@@ -174,12 +174,20 @@ def run_chain(
             drop_dest(dst)
 
 
+def _plain(value: Any) -> Any:
+    """A driver LOB cell (raw oracledb returns CLOB columns as LOB objects) read to
+    its value, so every engine's read-back compares as plain text. Call while the
+    cursor's connection is still open."""
+    read = getattr(value, "read", None)
+    return read() if callable(read) else value
+
+
 def rows_by_name(description: Any, rows: list[tuple]) -> list[tuple]:
     """``(id, name, note, region)`` from a ``SELECT *`` whatever the column case."""
     names = [str(d[0]).lower() for d in description]
     out = []
     for row in rows:
-        rec = dict(zip(names, row))
+        rec = dict(zip(names, (_plain(v) for v in row)))
         out.append(
             (
                 int(rec["id"]),

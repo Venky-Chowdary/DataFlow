@@ -224,3 +224,16 @@ def test_rows_below_the_watermark_are_never_dropped_on_a_partial_key(monkeypatch
                 remap_dest_types=None, destination_pk_columns=[],
             ),
         )
+
+
+def test_ia_chain_read_back_reads_driver_lob_cells_as_text() -> None:
+    """oracle-live (PR #444): raw oracledb returns a CLOB cell as a LOB object, so the
+    Oracle leg of the D359 chain compared LOB objects with the model's strings."""
+    from tests.helpers.d359_ia_chain_scenario import rows_by_name
+
+    class _Lob:
+        def read(self) -> str:
+            return "name1"
+
+    rows = rows_by_name([("ID",), ("NAME",), ("NOTE",)], [(1, _Lob(), "NOTE 1")])
+    assert rows == [(1, "name1", "NOTE 1", None)]
