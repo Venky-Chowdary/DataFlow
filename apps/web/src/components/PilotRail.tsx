@@ -4,6 +4,7 @@
  * on the handle, double-click or Enter to restore, and an Expand panel /
  * Restore panel width toggle beside Close. The width is remembered per viewer.
  */
+import { useMemo } from "react";
 import type { Screen } from "../lib/types";
 import {
   PILOT_RAIL_DEFAULT_WIDTH_PX,
@@ -25,12 +26,21 @@ export function PilotRail({ onNavigate, onClose }: { onNavigate: (screen: Screen
     minViewport: PILOT_RAIL_RESIZE_MIN_VIEWPORT_PX,
     storageKey: PILOT_RAIL_WIDTH_KEY,
   });
+  // One object per toggle state: a drag frame changes only the width, so the
+  // memoised Pilot (header and message list) does not re-render while dragging.
+  const { toggle, toggleExpanded } = rail;
+  const widthControl = useMemo(
+    () => (toggle ? { expanded: toggle === "restore", onToggle: toggleExpanded } : undefined),
+    [toggle, toggleExpanded],
+  );
   return (
     <aside
       className={`df2-copilot-rail${rail.enabled ? " is-resizable" : ""}${rail.dragging ? " is-resizing" : ""}`}
       aria-label="Datawrap Pilot"
       style={rail.customised ? { width: `${rail.width}px` } : undefined}
     >
+      <AICopilot variant="rail" onNavigate={onNavigate} onClose={onClose} widthControl={widthControl} />
+      {/* After the Pilot in the DOM (Tab reaches it last); CSS puts it on the left edge. */}
       {rail.enabled && (
         <div
           className="df2-resize-handle df2-copilot-rail-resize"
@@ -39,12 +49,6 @@ export function PilotRail({ onNavigate, onClose }: { onNavigate: (screen: Screen
           {...rail.handleProps}
         />
       )}
-      <AICopilot
-        variant="rail"
-        onNavigate={onNavigate}
-        onClose={onClose}
-        widthControl={rail.enabled ? { expanded: rail.expanded, onToggle: rail.toggleExpanded } : undefined}
-      />
     </aside>
   );
 }

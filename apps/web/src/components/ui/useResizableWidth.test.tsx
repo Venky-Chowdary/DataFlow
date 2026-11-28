@@ -138,7 +138,7 @@ describe("Pilot rail width", () => {
     setViewport(1000);
     dom.window.localStorage.setItem("df2.pilot-rail.width", "600");
     await mount();
-    assert.equal(handle(), null);
+    assert.ok(!handle());
     assert.equal(railEl().style.width, "");
   });
 

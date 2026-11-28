@@ -384,8 +384,116 @@ describe("Drawer resize", () => {
     setViewport(700);
     dom.window.localStorage.setItem("df2.drawer.width.lg", "900");
     await render(drawer());
-    assert.equal(handle(), null);
-    assert.equal(document.querySelector(".df2-drawer-width-toggle"), null);
+    assert.ok(!handle());
+    assert.ok(!document.querySelector(".df2-drawer-width-toggle"));
     assert.equal(panel().style.width, "min(720px, 96vw)", "a remembered width never applies on a phone");
+  });
+});
+
+
+/* ── Review round: a drag the drawer closes on, shared class, toggle, Tab order ── */
+
+describe("Drawer resize — closing mid-drag and edge cases", () => {
+  afterEach(() => {
+    dom.window.localStorage.clear();
+    forgetRememberedWidths();
+    setViewport(1440);
+  });
+
+  const html = () => document.documentElement.classList;
+
+  async function startDrag(h: Element, pointerId = 1) {
+    await act(async () => {
+      h.dispatchEvent(new TestPointerEvent("pointerdown", { clientX: 720, button: 0, pointerId }));
+    });
+    await act(async () => {
+      h.dispatchEvent(new TestPointerEvent("pointermove", { clientX: 600, button: 0, pointerId }));
+    });
+  }
+
+  async function outsideClick() {
+    await pointer(overlay(), "pointerdown", 4);
+    await click(overlay());
+  }
+
+  it("ends the drag when Escape closes the drawer mid-drag, and reopens clean", async () => {
+    setViewport(1440);
+    let open = true;
+    let closed = 0;
+    const view = () => drawer({ open, onClose: () => { closed += 1; open = false; } });
+    await render(view());
+    await startDrag(handle()!);
+    assert.ok(html().contains("df2-resizing-x"), "dragging");
+    await escape();
+    assert.equal(closed, 1);
+    await render(view());
+    // The handle is gone with its capture: the release lands on the page.
+    await act(async () => {
+      document.body.dispatchEvent(new TestPointerEvent("pointerup", { clientX: 600, button: 0 }));
+    });
+    assert.equal(html().contains("df2-resizing-x"), false, "no col-resize / no-select page left behind");
+    open = true;
+    await render(view());
+    assert.equal(panel().classList.contains("is-resizing"), false, "the reopened drawer is not resizing");
+    assert.equal(html().contains("df2-resizing-x"), false);
+    await outsideClick();
+    assert.equal(closed, 2, "an outside click closes the reopened drawer");
+  });
+
+  it("ends the drag when the parent closes the drawer mid-drag", async () => {
+    setViewport(1440);
+    let closed = 0;
+    const view = (open: boolean) => drawer({ open, onClose: () => { closed += 1; } });
+    await render(view(true));
+    await startDrag(handle()!);
+    await render(view(false)); // navigation, a poll, a parent decision
+    assert.equal(html().contains("df2-resizing-x"), false);
+    await render(view(true));
+    assert.equal(panel().classList.contains("is-resizing"), false);
+    await outsideClick();
+    assert.equal(closed, 1, "outside clicks are not swallowed by a stale drag");
+  });
+
+  it("keeps the page in resize mode while another panel is still dragging", async () => {
+    setViewport(1440);
+    await render(createElement(Fragment, null,
+      createElement(Drawer, { open: true, onClose: () => {}, ariaLabel: "A" }, "a"),
+      createElement(Drawer, { open: true, onClose: () => {}, ariaLabel: "B" }, "b"),
+    ));
+    const [a, b] = Array.from(document.querySelectorAll<HTMLElement>('[role="separator"]'));
+    await startDrag(a, 1);
+    await startDrag(b, 2);
+    await act(async () => {
+      a.dispatchEvent(new TestPointerEvent("pointerup", { clientX: 600, button: 0, pointerId: 1 }));
+    });
+    assert.ok(html().contains("df2-resizing-x"), "B is still dragging");
+    await act(async () => {
+      b.dispatchEvent(new TestPointerEvent("pointerup", { clientX: 600, button: 0, pointerId: 2 }));
+    });
+    assert.equal(html().contains("df2-resizing-x"), false, "cleared once the last drag ends");
+  });
+
+  it("offers no toggle when the default already is the widest width (768px screen)", async () => {
+    setViewport(768);
+    await render(drawer());
+    assert.equal(handle()!.getAttribute("aria-valuemax"), "720");
+    assert.ok(!document.querySelector(".df2-drawer-width-toggle"), "nothing to expand, nothing to restore");
+    await key(handle()!, "ArrowRight", true);
+    const toggle = document.querySelector<HTMLButtonElement>(".df2-drawer-width-toggle");
+    assert.ok(toggle, "once narrowed, the toggle offers to expand");
+    assert.equal(toggle.getAttribute("aria-label"), "Expand panel");
+  });
+
+  it("puts the handle last in Tab order: header, content, then the handle", async () => {
+    setViewport(1440);
+    await render(drawer({ footer: createElement("button", { type: "button", id: "footer-btn" }, "Save") }));
+    const h = handle()!;
+    const body = panel().querySelector(".df2-drawer-body")!;
+    const footerBtn = document.getElementById("footer-btn")!;
+    assert.ok(body.compareDocumentPosition(h) & dom.window.Node.DOCUMENT_POSITION_FOLLOWING, "after the body");
+    assert.ok(footerBtn.compareDocumentPosition(h) & dom.window.Node.DOCUMENT_POSITION_FOLLOWING, "after the footer");
+    const focusables = Array.from(panel().querySelectorAll<HTMLElement>('button, [tabindex="0"]'));
+    assert.equal(focusables[0].getAttribute("aria-label"), "Expand panel", "the first Tab lands in the header");
+    assert.ok(focusables[focusables.length - 1] === h, "the handle is the last stop");
   });
 });

@@ -176,6 +176,8 @@ function AppShell({
   const [modalType, setModalType] = useState("");
   const [editingConnector, setEditingConnector] = useState<Connector | null>(null);
   const [copilotOpen, setCopilotOpen] = useState(false);
+  // Stable, so the memoised Pilot does not re-render with every shell render.
+  const closeCopilot = useCallback(() => setCopilotOpen(false), []);
   const [commandOpen, setCommandOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -1123,7 +1125,7 @@ function AppShell({
       </div>
 
       {showCopilotRail && (
-        <PilotRail onNavigate={setScreen} onClose={() => setCopilotOpen(false)} />
+        <PilotRail onNavigate={setScreen} onClose={closeCopilot} />
       )}
 
       {showModal && (

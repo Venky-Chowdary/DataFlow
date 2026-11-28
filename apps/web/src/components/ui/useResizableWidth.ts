@@ -45,6 +45,23 @@ export const RESIZE_BIG_STEP_PX = 64;
 /** Set on <html> while a drag is live: col-resize cursor, no text selection. */
 export const RESIZING_CLASS = "df2-resizing-x";
 
+/**
+ * Panels dragging right now. The class stays while any of them is (two
+ * touches can drag two panels at once): one panel ending or abandoning its
+ * drag never strips the class from under another.
+ */
+let resizingPanels = 0;
+
+function holdResizingClass() {
+  resizingPanels += 1;
+  document.documentElement.classList.add(RESIZING_CLASS);
+}
+
+function releaseResizingClass() {
+  resizingPanels = Math.max(0, resizingPanels - 1);
+  if (resizingPanels === 0) document.documentElement.classList.remove(RESIZING_CLASS);
+}
+
 function readViewport(): number {
   return typeof window === "undefined" ? 1024 : window.innerWidth;
 }
@@ -113,7 +130,19 @@ export function useResizableWidth(options: ResizableWidthOptions) {
   const enabled = viewport >= minViewport;
   const width = custom == null ? defaultWidth : clamp(Math.round(custom), min, max);
   const customised = enabled && custom != null;
-  const expanded = enabled && width >= max;
+  /**
+   * What the header toggle offers: `expand` while there is room to widen,
+   * `restore` once the operator chose the widest width, and nothing when the
+   * default already is the widest (a 768px screen) and nothing was chosen.
+   */
+  const toggle: "expand" | "restore" | null = !enabled
+    ? null
+    : width < max
+      ? "expand"
+      : customised
+        ? "restore"
+        : null;
+  const expanded = toggle === "restore";
 
   // Event handlers and the rAF callback read the latest bounds through a ref.
   const live = useRef({ min, max, width, defaultWidth, edge, storageKey });
@@ -121,6 +150,26 @@ export function useResizableWidth(options: ResizableWidthOptions) {
 
   const drag = useRef<DragState | null>(null);
   const frame = useRef(0);
+  /** Whether this panel counts towards the <html> resizing class. */
+  const holdsClass = useRef(false);
+
+  /**
+   * Drop a live drag without committing it. Used when the handle disappears
+   * mid-drag (the panel closed or the screen got narrow): the browser then
+   * never sends pointerup or lostpointercapture to the handle.
+   */
+  const abandonDrag = useCallback((updateState: boolean) => {
+    if (frame.current) {
+      window.cancelAnimationFrame(frame.current);
+      frame.current = 0;
+    }
+    drag.current = null;
+    if (holdsClass.current) {
+      holdsClass.current = false;
+      releaseResizingClass();
+    }
+    if (updateState) setDragging(false);
+  }, []);
 
   // Opening again, or a different key (the drawer changed size), reads the
   // remembered width afresh.
@@ -132,6 +181,12 @@ export function useResizableWidth(options: ResizableWidthOptions) {
     }
     if (active) setCustom(readStored(storageKey));
   }, [active, storageKey]);
+
+  // A panel that closes (or loses its handle) mid-drag ends the drag: no
+  // stuck col-resize page, no panel reopening as "resizing".
+  useEffect(() => {
+    if (!active || !enabled) abandonDrag(true);
+  }, [active, enabled, abandonDrag]);
 
   useEffect(() => {
     let raf = 0;
@@ -192,15 +247,15 @@ export function useResizableWidth(options: ResizableWidthOptions) {
     } catch {
       /* already released */
     }
-    document.documentElement.classList.remove(RESIZING_CLASS);
+    if (holdsClass.current) {
+      holdsClass.current = false;
+      releaseResizingClass();
+    }
     setDragging(false);
   }, [commit, widthAt]);
 
   // Never leave the page stuck in col-resize if the panel unmounts mid-drag.
-  useEffect(() => () => {
-    if (frame.current) window.cancelAnimationFrame(frame.current);
-    if (drag.current) document.documentElement.classList.remove(RESIZING_CLASS);
-  }, []);
+  useEffect(() => () => abandonDrag(false), [abandonDrag]);
 
   const onPointerDown = useCallback((e: ReactPointerEvent<HTMLElement>) => {
     if (e.button !== 0) return;
@@ -217,7 +272,10 @@ export function useResizableWidth(options: ResizableWidthOptions) {
     } catch {
       /* capture is a nicety: the handlers below still run on the handle */
     }
-    document.documentElement.classList.add(RESIZING_CLASS);
+    if (!holdsClass.current) {
+      holdsClass.current = true;
+      holdResizingClass();
+    }
     setDragging(true);
   }, []);
 
@@ -283,6 +341,8 @@ export function useResizableWidth(options: ResizableWidthOptions) {
     max,
     defaultWidth,
     expanded,
+    /** The header toggle to show, if any (see `toggle` above). */
+    toggle,
     dragging,
     reset,
     expand,

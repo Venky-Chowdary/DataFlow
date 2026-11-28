@@ -35,6 +35,7 @@ globalThis.fetch = (async () => new Response(JSON.stringify({ prompts: [] }), {
 const { act, createElement } = await import("react");
 const { createRoot } = await import("react-dom/client");
 const { PilotRail } = await import("./PilotRail.js");
+const copilotModule = await import("./AICopilot.js");
 const { forgetRememberedWidths } = await import("./ui/useResizableWidth.js");
 
 let root: ReturnType<typeof createRoot> | undefined;
@@ -115,8 +116,46 @@ describe("Pilot rail width toggle", () => {
     await unmount();
     setViewport(1023);
     await mount();
-    assert.equal(toggle(), null, "no toggle below 1024px");
-    assert.equal(rail().querySelector('[role="separator"]'), null, "and no handle");
+    assert.ok(!toggle(), "no toggle below 1024px");
+    assert.ok(!rail().querySelector('[role="separator"]'), "and no handle");
     assert.ok(rail().querySelector('.df2-copilot-head button[aria-label="Close"]'), "Close stays");
+  });
+});
+
+
+describe("Pilot rail — review round", () => {
+  it("does not re-render the Pilot on every drag frame", async () => {
+    setViewport(1440);
+    const memoised = copilotModule.AICopilot as unknown as { $$typeof?: symbol; type?: (props: unknown) => unknown };
+    assert.equal(memoised.$$typeof, Symbol.for("react.memo"), "AICopilot is memoised");
+    const inner = memoised.type!;
+    let renders = 0;
+    memoised.type = (props: unknown) => {
+      renders += 1;
+      return inner(props);
+    };
+    try {
+      await mount();
+      const h = rail().querySelector<HTMLElement>('[role="separator"]')!;
+      const before = renders;
+      assert.ok(before > 0, "the render counter sees the Pilot");
+      for (const [type, x] of [["pointerdown", 1080], ["pointermove", 1060], ["pointermove", 1000], ["pointermove", 950], ["pointerup", 950]] as const) {
+        await act(async () => {
+          h.dispatchEvent(new dom.window.MouseEvent(type, { bubbles: true, cancelable: true, clientX: x, button: 0 }));
+        });
+      }
+      assert.equal(rail().style.width, "490px", "the drag did resize the rail");
+      assert.equal(renders, before, "the header and message list were not re-rendered by the drag");
+    } finally {
+      memoised.type = inner;
+    }
+  });
+
+  it("puts the handle after the Pilot in the DOM, so Tab reaches it last", async () => {
+    setViewport(1440);
+    await mount();
+    const h = rail().querySelector('[role="separator"]')!;
+    const pilot = rail().querySelector(".df2-copilot")!;
+    assert.ok(pilot.compareDocumentPosition(h) & dom.window.Node.DOCUMENT_POSITION_FOLLOWING);
   });
 });

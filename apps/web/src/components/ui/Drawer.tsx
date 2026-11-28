@@ -185,14 +185,6 @@ export function Drawer({
         tabIndex={-1}
         onClick={(e) => e.stopPropagation()}
       >
-        {resize.enabled && (
-          <div
-            className="df2-resize-handle df2-drawer-resize-handle"
-            aria-label="Resize panel"
-            title="Drag to resize the panel. Double-click to restore the default width."
-            {...resize.handleProps}
-          />
-        )}
         <div className="df2-drawer-header">
           <div className="df2-drawer-header-main">
             {icon && <span className="df2-drawer-icon" aria-hidden>{icon}</span>}
@@ -205,10 +197,10 @@ export function Drawer({
             </div>
           </div>
           <div className="df2-drawer-header-actions">
-            {resize.enabled && (
+            {resize.toggle && (
               <PanelWidthToggle
                 className="df2-drawer-width-toggle"
-                expanded={resize.expanded}
+                expanded={resize.toggle === "restore"}
                 onToggle={resize.toggleExpanded}
               />
             )}
@@ -221,6 +213,17 @@ export function Drawer({
         <div className="df2-drawer-body">{children}</div>
 
         {footer && <div className="df2-drawer-footer">{footer}</div>}
+
+        {/* Last in the DOM, so Tab reads header, content, then the handle;
+            CSS places it on the panel's inner edge. */}
+        {resize.enabled && (
+          <div
+            className="df2-resize-handle df2-drawer-resize-handle"
+            aria-label="Resize panel"
+            title="Drag to resize the panel. Double-click to restore the default width."
+            {...resize.handleProps}
+          />
+        )}
       </div>
     </div>,
     container ?? document.body,

@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from "react";
+import { memo, useState, useEffect, useRef } from "react";
 import { DtIcon } from "./DtIcon";
 import { PanelWidthToggle } from "./ui/PanelWidthToggle";
 import { PilotConfirmCard } from "./pilot/PilotConfirmCard";
@@ -60,7 +60,12 @@ interface AICopilotProps {
   widthControl?: { expanded: boolean; onToggle: () => void };
 }
 
-export function AICopilot({ onNavigate, variant = "fab", onClose, widthControl }: AICopilotProps) {
+/**
+ * Memoised: the rail around it re-renders on every resize frame, and its own
+ * props (setScreen, a stable close callback, a memoised widthControl) do not
+ * change while dragging.
+ */
+export const AICopilot = memo(function AICopilot({ onNavigate, variant = "fab", onClose, widthControl }: AICopilotProps) {
   const { activeData } = useActiveData();
   const { toast } = useToast();
   const { confirm } = useConfirm();
@@ -350,4 +355,4 @@ export function AICopilot({ onNavigate, variant = "fab", onClose, widthControl }
       )}
     </>
   );
-}
+});
