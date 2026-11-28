@@ -300,3 +300,31 @@ def test_a_qualified_table_probes_the_schema_it_is_written_to(catalog, monkeypat
     gate = dest_namespace_gate({**_ORACLE, "schema": "APP_SCHEMA"}, False, "OTHER.ORDERS_OUT")
     assert gate and gate["details"]["schema"] == "OTHER"
     assert dest_namespace_gate({**_ORACLE, "schema": "APP_SCHEMA"}, False, "ORDERS_OUT") is None
+
+
+def test_a_quoted_grant_column_in_a_create_still_names_the_missing_owner():
+    """Review of 6f10f0a1f: only the statement's leading verb decides grantee vs owner."""
+    from services.error_taxonomy import classify
+
+    text = ("ORA-01918: user 'NOSUCH' does not exist "
+            '[SQL: CREATE TABLE "NOSUCH"."T" ("GRANT" VARCHAR2(10), "REVOKE" NUMBER(1))]')
+    out = classify(text, side="destination", phase="")
+    assert out.code == "object.schema_not_found", out
+    assert out.object.get("schema") == "NOSUCH"
+
+
+@pytest.mark.parametrize("table,schema,exact", [
+    ("OTHER.T", "OTHER", False),                 # two-part: the first segment
+    ("CAT.OTHER.T", "OTHER", False),             # three-part: the second segment
+    ('CAT."sch".T', "sch", True),                # quoted schema in three parts keeps its case
+    ('"Sch".T', "Sch", True),                    # quoted two-part
+    ('"a.b".T', "a.b", True),                    # a quoted name with a dot stays whole
+    ("[etl].[t]", "etl", True),                  # bracketed
+])
+def test_the_table_qualifier_is_split_like_the_writer(table, schema, exact):
+    from services.dest_namespace import _configured_namespace, _probe_cfg_for_table
+
+    cfg = _probe_cfg_for_table({**_ORACLE, "schema": "APP_SCHEMA"}, table)
+    assert cfg["schema"] == schema and cfg["_schema_exact"] is exact
+    probed = _configured_namespace("oracle", cfg)
+    assert probed == (schema if exact else schema.upper())

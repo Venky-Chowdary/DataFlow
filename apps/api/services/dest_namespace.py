@@ -46,9 +46,12 @@ def _configured_namespace(db_type: str, cfg: Mapping[str, Any]) -> str:
     raw = str(cfg.get("schema") or "").strip()
     if not raw:
         return ""  # the login's own default schema, which exists if the login does
-    name = _strip_delimiters(
-        normalize_schema(db_type, raw, username=str(cfg.get("username") or "")) or ""
-    )
+    if cfg.get("_schema_exact"):
+        name = raw  # a quoted table qualifier: its spelling, never folded
+    else:
+        name = _strip_delimiters(
+            normalize_schema(db_type, raw, username=str(cfg.get("username") or "")) or ""
+        )
     if db_type == "oracle":
         user = _strip_delimiters(fold_identifier(db_type, str(cfg.get("username") or "")))
         if name == user:
@@ -62,18 +65,22 @@ def _probe_cfg_for_table(cfg: Mapping[str, Any], table: str) -> Mapping[str, Any
     """The config whose schema the writer uses for ``table``: its own qualifier wins.
 
     ``OTHER.T`` is written to OTHER, not the connector's schema, so both the
-    table lookup and the namespace probe ask about OTHER. A quoted or bracketed
-    qualifier keeps its exact spelling.
+    table lookup and the namespace probe ask about OTHER. The qualifier is the
+    schema segment the writer's quote-aware splitter takes (the first of two,
+    the second of three, a quoted name with a dot kept whole); a quoted or
+    bracketed segment keeps its exact spelling.
     """
-    from connectors.sql_identifiers import split_qualified_table
+    from connectors.sql_identifiers import _ident_parts, _unquote_sql_ident
 
-    text = str(table or "").strip()
-    qualifier, _bare = split_qualified_table(text, None)
+    parts = _ident_parts(str(table or "").strip())
+    if len(parts) < 2:
+        return cfg
+    segment = parts[-2]
+    qualifier = _unquote_sql_ident(segment)
     if not qualifier:
         return cfg
-    head = text.split(".", 1)[0].strip()
-    exact = head[:1] in {'"', "["}
-    return {**cfg, "schema": f'"{qualifier}"' if exact else qualifier}
+    exact = segment[:1] in {'"', "[", "`"}
+    return {**cfg, "schema": qualifier, "_schema_exact": exact}
 
 
 #: The namespace probe's own budget: one catalog row, never the run's deadline.
@@ -86,7 +93,8 @@ def _ask_namespace(cfg: Mapping[str, Any], sql: str, name: str) -> bool:
 
     from connectors.generic_sql import _engine
 
-    with _engine(dict(cfg)).connect() as conn:
+    dial = {k: v for k, v in cfg.items() if k != "_schema_exact"}
+    with _engine(dial).connect() as conn:
         return conn.execute(sa.text(sql), {"name": name}).first() is not None
 
 

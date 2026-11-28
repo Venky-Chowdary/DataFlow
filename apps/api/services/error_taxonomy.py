@@ -1170,19 +1170,21 @@ def _anchored(raw: str) -> str:
 
 
 _ORA_MISSING_USER = re.compile(r"\bora-01918\b", re.I)
-_ORA_USER_AS_GRANTEE = re.compile(r"\b(?:grant|revoke|alter\s+user|drop\s+user|connect\s+through)\b", re.I)
+# Judged on the statement's leading verb only (``[SQL: <verb> ...]``): a quoted
+# column named "GRANT" inside a CREATE TABLE is not a GRANT statement.
+_ORA_USER_AS_GRANTEE = re.compile(r"\[SQL:\s*(?:GRANT|REVOKE|ALTER\s+USER|DROP\s+USER)\b", re.I)
 _ORA_OWNER_STATEMENT = re.compile(
-    r"\bcreate\s+(?:global\s+temporary\s+)?(?:table|view|index|sequence)\b|\binsert\s+into\b|"
-    r"\bmerge\s+into\b", re.I)
+    r"\[SQL:\s*(?:CREATE\s+(?:GLOBAL\s+TEMPORARY\s+)?(?:TABLE|VIEW|INDEX|SEQUENCE)|"
+    r"INSERT\s+INTO|MERGE\s+INTO)\b", re.I)
 
 
 def _ora_missing_owner(text: str, phase: str) -> bool:
     """ORA-01918 ("user does not exist") read as a missing schema owner (D431).
 
-    Only where the user is the owner of the object being written: a CREATE /
-    INSERT / MERGE statement, or a DDL / write phase. A GRANT, REVOKE or ALTER
-    USER naming a missing user is about that user, not a schema, and keeps its
-    own classification.
+    Only where the user is the owner of the object being written: a statement
+    that leads with CREATE / INSERT / MERGE, or a DDL / write phase. A statement
+    that leads with GRANT, REVOKE, ALTER USER or DROP USER is about that user,
+    not a schema, and keeps its own classification.
     """
     if not _ORA_MISSING_USER.search(text or "") or _ORA_USER_AS_GRANTEE.search(text or ""):
         return False
