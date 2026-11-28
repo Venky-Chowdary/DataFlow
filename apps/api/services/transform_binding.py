@@ -141,7 +141,9 @@ def compile_transfer_recipe(request: Any, *, read_columns: Any = None) -> bool:
             version=version if mode == "pin" else None,
             params=params if isinstance(params, dict) else None,
             source_columns=read,
-            workspace_id=str(getattr(request, "workspace_id", "") or "") or None,
+            # "" is the unassigned bucket, never "every workspace": the lookup
+            # stays inside the run's workspace, as the Library route's does.
+            workspace_id=str(getattr(request, "workspace_id", "") or "").strip(),
         )
     except ShapeError as exc:
         if read is None:

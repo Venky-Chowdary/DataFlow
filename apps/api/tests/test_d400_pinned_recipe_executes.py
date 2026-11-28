@@ -347,3 +347,95 @@ def test_plan_validate_shapes_a_stored_upload_from_its_own_columns(tmp_path, mon
     assert len(population) == 9
     assert all("note" not in row and row["memo"].startswith("note-") for row in population)
     assert population[0]["name"] == "n1"
+
+
+def test_execute_refuses_a_recipe_whose_input_column_the_source_lacks(tmp_path, monkeypatch):
+    """The declared input contract is checked against the live read, before any write."""
+    monkeypatch.setenv("DATAFLOW_JOB_STORE", "memory")
+    monkeypatch.setenv("DATAFLOW_DISABLE_OBJECT_STORE", "1")
+    import src.transfer.engine as engine_mod
+    from services.transform_recipe import RecipeStep, TransformRecipe, compile_recipe
+    from src.transfer.engine import UniversalTransferEngine
+    from src.transfer.models import EndpointConfig, TransferRequest
+    from tests.test_property2_golden_path_never_blocked import _FakeMongo
+
+    store = _library(tmp_path, monkeypatch)
+    saved = store.save(TransformRecipe(
+        name="mahi_qa_20261121_d400_contract",
+        steps=[RecipeStep(column="name", op="trim")],
+        input_columns=["id", "name", "region"],
+    ))
+    assert saved.status == "active", saved.issues
+    # Staged without a source (as a schedule or an API caller can): Execute must still check.
+    payload, shape = compile_recipe(saved, source_columns=None)
+    assert payload.get("input_columns") == ["id", "name", "region"]
+
+    src = tmp_path / "src.sqlite"
+    dst = tmp_path / "dst.sqlite"
+    with sqlite3.connect(src) as conn:
+        conn.execute("CREATE TABLE mahi_qa_20261121_late (id INTEGER PRIMARY KEY, name TEXT, qty INTEGER)")
+        conn.executemany(
+            "INSERT INTO mahi_qa_20261121_late VALUES (?, ?, ?)",
+            [(i, f"  n{i}  ", i) for i in range(1, 6)],
+        )
+    sqlite3.connect(dst).close()
+    mappings = [
+        {"source": name, "target": name, "user_override": True, "confidence": 1}
+        for name in ("id", "name", "qty")
+    ]
+    request = TransferRequest(
+        source=EndpointConfig(kind="database", format="sqlite", database=str(src), table="mahi_qa_20261121_late"),
+        destination=EndpointConfig(kind="database", format="sqlite", database=str(dst), table="mahi_qa_20261121_contract"),
+        mappings=mappings,
+        shape_recipe=payload,
+        approved_shape_recipe_hash=shape.recipe_hash,
+        transform_recipe_id=saved.id,
+        transform_recipe_version=saved.version,
+        transform_recipe_version_mode="pin",
+        sync_mode="full_refresh_overwrite",
+        skip_preflight=True,
+        validation_mode="off",
+        stream_contracts=[{"name": "mahi_qa_20261121_late", "primary_key": ["id"], "selected": True}],
+    )
+    fake = _FakeMongo()
+    monkeypatch.setattr(engine_mod, "get_mongodb_service", lambda: fake)
+    job_id = "d400c" + uuid.uuid4().hex[:11]
+    fake.update_job_status(job_id, "pending", transfer_request={})
+    result = UniversalTransferEngine().execute_tracked(request, job_id)
+
+    assert not result.success
+    assert "region" in (result.error or ""), result.error
+    assert "Library" in (result.error or ""), result.error
+    with sqlite3.connect(dst) as out:
+        tables = [row[0] for row in out.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+    assert "mahi_qa_20261121_contract" not in tables, "nothing is created or written"
+
+
+def test_the_recipe_lookup_never_spans_workspaces(tmp_path, monkeypatch):
+    """An unstamped request finds unassigned recipes only, as the Library route does."""
+    from types import SimpleNamespace
+
+    from services.transform_binding import compile_transfer_recipe
+    from services.transform_recipe import RecipeStep, TransformRecipe
+
+    store = _library(tmp_path, monkeypatch)
+    owned = store.save(TransformRecipe(
+        name="ws_a_recipe", steps=[RecipeStep(column="name", op="trim")], workspace_id="ws_a",
+    ))
+    unassigned = store.save(TransformRecipe(name="shared", steps=[RecipeStep(column="name", op="trim")]))
+
+    def execute(recipe_id, workspace_id):
+        return SimpleNamespace(
+            transform_recipe_id=recipe_id, transform_recipe_version=0,
+            transform_recipe_version_mode="pin", transform_recipe_params=None,
+            mappings=[], workspace_id=workspace_id, shape_recipe={}, approved_shape_recipe_hash="",
+        )
+
+    with pytest.raises(ValueError, match="not found"):
+        compile_transfer_recipe(execute(owned.id, ""))
+    with pytest.raises(ValueError, match="not found"):
+        compile_transfer_recipe(execute(owned.id, "ws_b"))
+    assert compile_transfer_recipe(execute(owned.id, "ws_a")) is True
+    assert compile_transfer_recipe(execute(unassigned.id, "")) is True
+    # The Library route answers the same for an unstamped (All view) read.
+    assert store.get(owned.id, workspace_id="") is None

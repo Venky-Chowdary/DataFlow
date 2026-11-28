@@ -281,6 +281,44 @@ def is_typed_value_source(fmt: str) -> bool:
     return family_or_kind(fmt) in TYPED_VALUE_SOURCES
 
 
+def _declared_input_columns(payload: Any) -> list[str]:
+    """The input contract a Library recipe declares (``input_columns``), if any."""
+    if isinstance(payload, str):
+        import json
+
+        try:
+            payload = json.loads(payload) if payload.strip() else {}
+        except ValueError:
+            return []
+    if not isinstance(payload, Mapping):
+        return []
+    declared = payload.get("input_columns")
+    if not isinstance(declared, (list, tuple)):
+        return []
+    return [str(c).strip() for c in declared if str(c or "").strip()]
+
+
+def input_contract_refusal(payload: Any, source_columns: Sequence[str] | None) -> str:
+    """Why the read cannot feed this recipe's declared input contract, or ``""``.
+
+    Validate checks the contract when it compiles the recipe. Execute compiles
+    before the read, so the read checks it here, on the columns it actually got,
+    before a row is shaped or written (D400). No columns means nothing to judge.
+    """
+    declared = _declared_input_columns(payload)
+    if not declared or not source_columns:
+        return ""
+    have = {str(c) for c in source_columns}
+    missing = [c for c in declared if c not in have]
+    if not missing:
+        return ""
+    return (
+        f"The transform recipe expects input column(s) {', '.join(missing)}, "
+        "which this source does not have. Add the column to the source, or "
+        "update the recipe's input columns in the Library, then run Validate again"
+    )
+
+
 def build_shape_runner(
     payload: Any,
     *,
@@ -303,6 +341,9 @@ def build_shape_runner(
     no graph. A graph that cannot run raises before the pass-through return, so
     a recipe with no row steps and a join is not treated as "do nothing".
     """
+    contract = input_contract_refusal(payload, source_columns)
+    if contract:
+        raise ShapeError(contract)
     recipe = ShapeRecipe.parse(
         payload, source_columns=source_columns, source_types=source_types
     )
