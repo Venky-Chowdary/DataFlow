@@ -301,6 +301,104 @@ def test_a_finished_or_failed_run_leaves_no_source_transaction(monkeypatch, outc
         _teardown(pg, my, src_t, dst_t)
 
 
+#: How often the lock views are asked while waiting for the writer to block.
+_LOCK_POLL_SECONDS = 0.25
+
+
+def _status_lock_waits(my, table: str) -> int:
+    """Transactions ``SHOW ENGINE INNODB STATUS`` lists as waiting on ``table``.
+
+    Read live on every call. ``information_schema.innodb_trx`` is not: InnoDB
+    refreshes it only once nobody on the server has read it for 0.1 s, so on a
+    shared server it can show a snapshot from before the writer waited for as
+    long as anyone keeps polling it. Needs PROCESS (MariaDB here; the MySQL CI
+    login reads ``performance_schema.data_locks`` instead).
+    """
+    with my.cursor() as cur:
+        cur.execute("SHOW ENGINE INNODB STATUS")
+        status = str(cur.fetchone()[2])
+    blocks = status.split("---TRANSACTION")[1:]
+    return sum(1 for b in blocks if "LOCK WAIT" in b and f"`{table}`" in b)
+
+
+def _writer_lock_waits(my, table: str, exclude_conn: int) -> int | None:
+    """Sessions other than ``exclude_conn`` waiting on a lock on ``table``.
+
+    Asks every lock view this server offers: MySQL 8's
+    ``performance_schema.data_locks`` (the CI login has SELECT on it), InnoDB's
+    own status (:func:`_status_lock_waits`) and the processlist for a
+    metadata-lock wait. The blocker holds its locks and never waits. Returns
+    ``None`` when no view could be read at all, so the caller can tell "not
+    waiting" from "cannot see".
+    """
+    def data_locks() -> int:
+        with my.cursor() as cur:
+            cur.execute(
+                "SELECT COUNT(*) FROM performance_schema.data_locks "
+                "WHERE object_schema = DATABASE() AND object_name = %s "
+                "AND lock_status = 'WAITING'",
+                (table,),
+            )
+            return int(cur.fetchone()[0])
+
+    def metadata_lock_waits() -> int:
+        with my.cursor() as cur:
+            cur.execute(
+                "SELECT COUNT(*) FROM information_schema.processlist "
+                "WHERE id <> %s AND id <> CONNECTION_ID() AND command = 'Query' "
+                "AND state LIKE 'Waiting for table metadata lock%%' AND info LIKE %s",
+                (exclude_conn, f"%`{table}`%"),
+            )
+            return int(cur.fetchone()[0])
+
+    seen, readable = 0, False
+    for probe in (data_locks, lambda: _status_lock_waits(my, table), metadata_lock_waits):
+        try:
+            seen += probe()
+            readable = True
+        except Exception:  # noqa: BLE001 - this server lacks the view or the grant
+            continue
+    return seen if readable else None
+
+
+def _wait_writer_blocked(my, table: str, blocker_conn: int, worker, budget: float) -> None:
+    """Poll until the job's writer is really waiting on the destination lock.
+
+    A fixed sleep assumed it: in CI the cancel once landed while the writer
+    was still between batches, so the run ended cancelled without ever
+    touching the lock and the "writer still stalled" check failed vaguely.
+    """
+    deadline = time.monotonic() + budget
+    waits = _writer_lock_waits(my, table, blocker_conn)
+    if waits is None:
+        pytest.fail("cannot read any lock view (data_locks, InnoDB status, processlist)")
+    while not waits and worker.is_alive() and time.monotonic() < deadline:
+        time.sleep(_LOCK_POLL_SECONDS)
+        waits = _writer_lock_waits(my, table, blocker_conn)
+    if not waits:
+        state = "the run had already ended" if not worker.is_alive() else f"after {budget:.0f} s"
+        pytest.fail(
+            f"the writer never blocked on the destination lock ({state}); "
+            f"table {table}, blocker {blocker_conn}, sessions: {_session_snapshot(my)}"
+        )
+
+
+def _session_snapshot(my) -> list:
+    """What the server says every other session is doing (failure context only)."""
+    out: list = []
+    for sql in (
+        "SELECT id, command, state, time, LEFT(info, 120) FROM information_schema.processlist "
+        "WHERE id <> CONNECTION_ID() AND command <> 'Sleep'",
+    ):
+        try:
+            with my.cursor() as cur:
+                cur.execute(sql)
+                out.extend(cur.fetchall())
+        except Exception as exc:  # noqa: BLE001 - context only
+            out.append(repr(exc))
+    return out
+
+
 @pytest.mark.parametrize("workers", [1, 4])
 def test_cancel_releases_the_source_while_a_writer_is_stuck(monkeypatch, workers):
     """The writer is blocked on the destination (another session holds the
@@ -349,7 +447,9 @@ def test_cancel_releases_the_source_while_a_writer_is_stuck(monkeypatch, workers
         with blocker.cursor() as cur:
             cur.execute(f"SELECT COUNT(*) FROM `{dst_t}` FOR UPDATE")  # nosec B608
         locked = True
-        time.sleep(1.0)
+        # Cancel only once the writer is provably stalled behind that lock
+        # (inside innodb_lock_wait_timeout, 50 s by default).
+        _wait_writer_blocked(my, dst_t, blocker.thread_id(), worker, 30.0)
         assert _source_lock_holders(pg, src_t), "no source session is reading"
         store.request_job_cancel(job_id)
         store.update_job_status(job_id, "cancelled", operator_command=True)

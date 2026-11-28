@@ -198,7 +198,9 @@ def append_boundary_rows_landed(
         )
         summary = _summary(run)
         if ack is None:
-            raise BoundaryRefused(_refused_message(str(exc))) from exc
+            from .stream_boundary_recipe import refusal_text
+
+            raise BoundaryRefused(refusal_text(exc)) from exc
         if summary is not None:
             summary.setdefault(BOUNDARY_TIE_KEY, {})["accepted"] = {**ack, "why": str(exc)}
         import logging
@@ -249,7 +251,13 @@ def _landed(run, headers, rows, *, cursor_dest_col, watermark, keyed, record):
     dialect = cfg.dest_bind_dialect or cfg.dest_type
     types = dict(cfg.digest_dest_types or {})
     targets = list(cfg.target_cols or [])
-    mapped = remap_boundary_rows(cfg, headers, rows)
+    # Keyless peers are compared on every column, so as the recipe wrote them.
+    from .stream_boundary_recipe import recipe_touches
+
+    mapped = remap_boundary_rows(
+        cfg, headers, rows,
+        shape=not keyed and recipe_touches(getattr(cfg, "shape_runner", None), cfg.mappings, targets),
+    )
     summary = _summary(run)
     tie = None
     if summary is not None and record:
@@ -260,6 +268,11 @@ def _landed(run, headers, rows, *, cursor_dest_col, watermark, keyed, record):
         return _keyed_landed(run, headers, rows, mapped, tie, dialect=dialect, types=types,
                              cursor_dest_col=cursor_dest_col, watermark=watermark)
     if "keyless_pool" not in state:
+        from .stream_boundary_recipe import run_stamped_targets
+
+        # A run-stamped column holds the earlier run's start on the stored copy
+        # and this run's start on the probe: never part of the match (D359).
+        stamped = {c.lower() for c in run_stamped_targets(getattr(cfg, "shape_runner", None), cfg.mappings)}
         live = live_columns(dialect=dialect, dest_cfg=cfg.dest_cfg, table=cfg.dest_table)
         stored = read_candidates(
             dialect=dialect, dest_cfg=cfg.dest_cfg, table=cfg.dest_table,
@@ -271,12 +284,24 @@ def _landed(run, headers, rows, *, cursor_dest_col, watermark, keyed, record):
         for r in stored:
             if cols is None:
                 have = live if live is not None else set(r.keys())
-                cols = [c for c in targets if c.lower() in have and c != cursor_dest_col]
+                cols = [c for c in targets if c.lower() in have and c != cursor_dest_col
+                        and c.lower() not in stamped]
             k = _fp(tuple(r.get(c.lower()) for c in cols), cols, dialect, types)
             pool[k] = pool.get(k, 0) + 1
         if cols is None:
             have = live if live is not None else set()
-            cols = [c for c in targets if c.lower() in have and c != cursor_dest_col]
+            cols = [c for c in targets if c.lower() in have and c != cursor_dest_col
+                    and c.lower() not in stamped]
+        if stamped and not cols:
+            from .stream_boundary_recipe import RecipeBoundaryStructural
+
+            raise RecipeBoundaryStructural(
+                "Every column this route writes besides the cursor holds a value its recipe "
+                "stamps on every run (run_timestamp, surrogate_key), so a re-read row at the "
+                "stored watermark cannot be told apart from its stored copy. Declare a key on "
+                "this route, add a source column to it, run it as full_refresh_overwrite, or "
+                "record the route's acknowledgement 'accept possible boundary duplicates'."
+            )
         state["keyless_pool"], state["keyless_cols"] = pool, cols
     pool = dict(state["keyless_pool"])  # the verify pass asks the same question
     cols = state["keyless_cols"]
@@ -468,16 +493,29 @@ def _accepted_verdict(recon: dict[str, Any], tie: dict[str, Any], kwargs: dict[s
     """
     ack = tie["accepted"]
     count: int | None = None
+    why_unmeasured = ""
     window = recon.get("window_duplicates")
     if isinstance(window, dict) and window.get("accepted"):
         count = int(window.get("rows") or 0)
+    elif not tie.get("mode"):
+        # The tie group was never imaged (the recipe has no single image of a
+        # re-read row): a re-read has nothing to count against, and "0" would
+        # be an invented measurement.
+        why_unmeasured = str(tie.get("unmeasured") or (
+            "the rows at the watermark could not be imaged to count their copies"
+        ))
     else:
         try:
             count = sum(int(d["copies"]) - int(d["expected"]) for d in boundary_duplicates(**kwargs))
         except Exception:  # noqa: BLE001 - an unmeasured count is said as such
             count = None
-    shown = "not measured" if count is None else str(count)
+            why_unmeasured = "the destination could not be re-read to count them"
+    shown = f"not measured ({why_unmeasured})" if count is None and why_unmeasured else (
+        "not measured" if count is None else str(count)
+    )
     ack["duplicates"] = count
+    if count is None:
+        ack["duplicates_not_measured"] = why_unmeasured or "not measured"
     recon["boundary_check"] = {"status": "accepted", **ack}
     recon["migration_proven"] = False
     if recon.get("passed") is not False and recon.get("verification_verdict") not in ("failed",):

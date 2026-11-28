@@ -1407,7 +1407,7 @@ def _transform_applied_proof_impl(
 
         target_cols, _ = resolve_target_columns(
             mappings, source_schema or {}, preserve_case=True,
-            identifier=target_identifier(dest_db_type),
+            identifier=target_identifier(dest_db_type), dest_db=dest_db_type or "",
         )
         digest_cols = [c for c in target_cols if c not in _stamp_set(scd2_opts)]
     else:
@@ -2935,7 +2935,7 @@ def _compute_source_checksum_from_spool(
 
         target_cols, _ = resolve_target_columns(
             mappings, source_schema or {}, preserve_case=True,
-            identifier=target_identifier(dest_db_type),
+            identifier=target_identifier(dest_db_type), dest_db=dest_db_type or "",
         )
     acc = FingerprintAccumulator()
     policy = transform_error_policy_for_validation_mode(validation_mode)
@@ -3010,7 +3010,7 @@ def _compute_source_checksum(
 
         target_cols, _ = resolve_target_columns(
             mappings, source_schema or {}, preserve_case=True,
-            identifier=target_identifier(dest_db_type),
+            identifier=target_identifier(dest_db_type), dest_db=dest_db_type or "",
         )
     mapped_rows, _rejected = map_rows_for_fingerprint(
         headers=columns,
@@ -3421,6 +3421,12 @@ def _maybe_engine_profile_ladder(
 
 
 
+#: Engines :func:`_read_verify_rows` can re-read; any other returns ``[]``.
+_VERIFY_READ_ENGINES = frozenset(
+    {"sqlite", "mysql", "snowflake", "sqlserver", "mssql", "azure_sql", "postgresql", "redshift"}
+)
+
+
 def _read_verify_rows(
     db_type: str,
     cfg: dict[str, Any],
@@ -3543,6 +3549,12 @@ def _covered_keyed_noop_verify(
     from .connector_capabilities import resolve_driver_type
 
     src_type = resolve_driver_type(source_endpoint.format)
+    if str(src_type or "").strip().lower() not in _VERIFY_READ_ENGINES:
+        # D421: a file or object source has no population re-read here. Its
+        # empty "re-read" reported every destination key as "only in the
+        # destination" on a no-op poll. No re-read, no drift claim - and the
+        # run says the comparison did not happen.
+        return _noop_drift_unmeasured(target_rows)
     src_cfg = resolve_connector_config(source_endpoint)
     dest_cfg = resolve_connector_config(endpoint)
     map_list = mappings or []
@@ -3622,9 +3634,13 @@ def _covered_keyed_noop_verify(
     from services.incremental_drift import attach_drift, measure_drift
 
     pairs = list(verify_pairs)
-    as_target = [
-        {t: r.get(s) for s, t in pairs} for r in src_rows if isinstance(r, dict)
-    ]
+    as_target = _noop_source_as_written(
+        [r for r in src_rows if isinstance(r, dict)],
+        pairs=pairs, mappings=map_list, dest_summary=dest_summary, db_type=db_type,
+        src_type=src_type,
+    )
+    if as_target is None:
+        return _noop_drift_unmeasured(target_rows, NOOP_DRIFT_NO_RECIPE_IMAGE)
     drift = measure_drift(
         source_rows=as_target,
         target_rows=[r for r in dest_rows if isinstance(r, dict)],
@@ -3648,6 +3664,86 @@ def _covered_keyed_noop_verify(
             resource=str(endpoint.table or ""),
         )
     return None
+
+
+#: D421: the no-op poll's out-of-window comparison did not run.
+NOOP_DRIFT_UNMEASURED = (
+    "Out-of-window drift was not measured: this source cannot be re-read for comparison."
+)
+#: The source was re-read, but the route's recipe gives no row-for-row image of it.
+NOOP_DRIFT_NO_RECIPE_IMAGE = (
+    "Out-of-window drift was not measured: this route's recipe cannot be re-applied "
+    "row for row to the re-read source rows."
+)
+
+
+def _noop_drift_unmeasured(target_rows: int, why: str = NOOP_DRIFT_UNMEASURED) -> dict[str, Any]:
+    """A quiet poll whose out-of-window drift could not be compared, said plainly."""
+    return {
+        "passed": True,
+        "message": (
+            "No new source rows since the last watermark — nothing written, "
+            f"destination unchanged at {target_rows:,} row(s). {why}"
+        ),
+        "assurance_level": NO_OP_DEST_UNCHANGED,
+        "out_of_window_drift_measured": False,
+    }
+
+
+def _noop_source_as_written(
+    src_rows: list[dict],
+    *,
+    pairs: list[tuple[str, str]],
+    mappings: list[dict],
+    dest_summary: dict[str, Any],
+    db_type: str,
+    src_type: str,
+) -> list[dict] | None:
+    """The re-read source rows as this route writes them, keyed by destination name.
+
+    D421: compared raw, every transformed cell (``lower``, ``hash_pii``, a
+    recipe step) read as out-of-window drift on a quiet re-run ("30 differ")
+    although nothing had changed. The rows run through the route's recipe (the
+    steps the run's ``shape_proof`` pinned) and then the writer's own mapping.
+    ``None`` when that image cannot be built (a recipe that is not one row in,
+    one row out, or that refuses a row): no drift claim is made then.
+    """
+    rows = src_rows
+    steps = ((dest_summary or {}).get("shape_proof") or {}).get("steps")
+    if dest_summary.get("shape_recipe_hash") and not steps:
+        return None
+    if steps:
+        from services.shape_apply import TYPED_VALUE_SOURCES, build_shape_runner
+
+        try:
+            runner = build_shape_runner(
+                {"steps": list(steps)},
+                typed_values=str(src_type or "").lower() in TYPED_VALUE_SOURCES,
+            )
+            shaped = runner.records(rows) if runner is not None else rows
+            held = runner.drain() if runner is not None else []
+        except Exception:  # noqa: BLE001 - an image that cannot be built is no claim
+            _logger.debug("no-op drift: the recipe image could not be built", exc_info=True)
+            return None
+        if held or len(shaped) != len(rows):
+            return None
+        rows = shaped
+    from services.verification_ladder import mappings_rewrite_written_cells
+
+    if mappings_rewrite_written_cells(mappings):
+        targets = [t for _s, t in pairs]
+        written = _source_rows_as_written(
+            rows,
+            mappings=mappings,
+            target_cols=targets,
+            dest_types={},
+            dest_type=db_type,
+            validation_mode=str(dest_summary.get("validation_mode") or "strict"),
+        )
+        if len(written) != len(rows):
+            return None
+        return written
+    return [{t: r.get(s) for s, t in pairs} for r in rows]
 
 
 def _ladder_key(row: Any, key_cols: list[str]) -> tuple[str, ...] | None:
@@ -3742,8 +3838,11 @@ def source_rewrites_needed(
 ) -> bool:
     """Whether the ladder's source rows must be mapped to the written image.
 
-    A re-read always is the pre-image. In-memory rows are when they still
-    carry a renamed column under its source name and not its target name.
+    A re-read always is the pre-image. In-memory rows are too, unless a
+    renamed column already carries its target name and not its source name.
+    D414 — the engine's buffered records are the raw read (Gate-8 maps them
+    for its own source digest); a value transform with no rename (hash_pii on
+    ``payload``) left them raw, so L2 graded source JSON against the hashes.
     """
     if not rewrites:
         return False
@@ -3755,9 +3854,12 @@ def source_rewrites_needed(
     for m in mappings or []:
         src = str((m or {}).get("source") or "").strip()
         tgt = str((m or {}).get("target") or "").strip()
-        if src and tgt and src.casefold() != tgt.casefold() and src in first and tgt not in first:
-            return True
-    return False
+        if src and tgt and src.casefold() != tgt.casefold():
+            if src in first and tgt not in first:
+                return True
+            if tgt in first and src not in first:
+                return False
+    return True
 
 
 def _run_sub_summary(dest_summary: Any) -> dict[str, Any]:
@@ -5606,13 +5708,17 @@ def _generic_key_census(
             for c in (summary.get("conflict_columns") or [])
             if str(c or "").strip()
         ]
+    from services.mapping_constraints import write_mappings
+
+    # D430: a declared omit has no destination column; selecting it crashed the
+    # census (MySQL 1054 "Unknown column 'LONG_TXT'").
     pairs = [
         (
             str(m.get("source") or ""),
             str(m.get("target") or m.get("destination") or m.get("source") or ""),
         )
-        for m in (mappings or [])
-        if isinstance(m, dict) and str(m.get("source") or "").strip()
+        for m in write_mappings([m for m in (mappings or []) if isinstance(m, dict)])
+        if str(m.get("source") or "").strip()
     ]
     if not pk_cols and pairs:
         # The census needs the key the writer joined on — engine-copy
@@ -7642,6 +7748,15 @@ def _run_reconciliation_impl(
         )
 
     target_cols = _mapped_targets(mapping_dicts, columns)
+    # The writer names each target with the destination's identifier rule
+    # (``Customer ID`` lands as ``Customer_ID``). Read back by the raw header,
+    # SQLite answered the unknown quoted name with the literal string on every
+    # row and the strict checksum failed an exact keep_last load.
+    from connectors.destination_naming import target_identifier as _writer_ident
+
+    _ident = _writer_ident(db_type)
+    if _ident is not None:
+        target_cols = list(dict.fromkeys(_ident(c) for c in target_cols))
     pk_cols = list(
         dest_summary.get("primary_key_columns")
         or dest_summary.get("conflict_columns")
@@ -9772,7 +9887,12 @@ def engine_copy_identity_alignment(
     summary = dest_summary if isinstance(dest_summary, dict) else {}
     mode = str(summary.get("sync_mode") or summary.get("effective_sync_mode") or "")
     before = recon.get("target_rows_before", summary.get("target_rows_before"))
-    replaced = is_overwrite_sync(mode) or (isinstance(before, int) and before == 0)
+    # A mirror's active population is the source by definition (deleted keys
+    # tombstoned or removed) unless keys absent from the source were retained.
+    mirrored = mode.strip().lower() in {"full_refresh_mirror", "mirror"} and not int(
+        summary.get("retained_missing_rows") or 0
+    )
+    replaced = is_overwrite_sync(mode) or mirrored or (isinstance(before, int) and before == 0)
     if not replaced:
         return None
     return {
@@ -9783,6 +9903,37 @@ def engine_copy_identity_alignment(
             "digest equals the source re-read"
         ),
     }
+
+
+def _stamp_unmeasured_reread_alignment(
+    recon: dict[str, Any], dest_summary: dict[str, Any] | None
+) -> None:
+    """D381: a re-read route whose write pass was not fingerprinted.
+
+    The job message said "Row fidelity verified" while the certificate refused
+    "source re-read identity/hash alignment is required": the route re-reads
+    the source on purpose and never fingerprints the write pass, so alignment
+    was unmeasured (``None``), not failed. When the run replaced the
+    destination with its write and the whole-population digests of the
+    independent re-read and the destination match, that is the alignment
+    (as on the engine-copy route). A measured mismatch is never overridden.
+    """
+    summary = dest_summary if isinstance(dest_summary, dict) else {}
+    if not isinstance(recon, dict) or recon.get("passed") is not True:
+        return
+    if recon.get("identity_hash_aligned") is True or summary.get("identity_hash_aligned") is False:
+        return
+    measured = summary.get("identity_alignment")
+    if isinstance(measured, dict) and measured.get("reason") != "write_pass_not_fingerprinted":
+        return
+    # The pass that read the *source* says it re-read it (a staged merge's
+    # provenance can be its staging re-read, which proves nothing about it).
+    if summary.get("source_independently_reread") is not True or str(recon.get("checksum_scope") or ""):
+        return
+    alignment = engine_copy_identity_alignment(recon, summary)
+    if alignment:
+        recon["identity_alignment"] = alignment
+        recon["identity_hash_aligned"] = True
 
 
 def run_reconciliation(
@@ -10105,6 +10256,7 @@ def run_reconciliation(
                 _ri_msg = str(_ri_gate.get("message") or "").strip()
                 if _ri_msg and _ri_msg not in str(recon.get("message") or ""):
                     recon["message"] = f"{str(recon.get('message') or '').rstrip()} {_ri_msg}".strip()
+    _stamp_unmeasured_reread_alignment(recon, dest_summary)
     # Unshaped digest failures only: for shaped runs the transform_applied
     # proof names its own culprit keys via culprit_keys_by_kind; hashing raw
     # src vs shaped dest here would flag every transformed row. And this is a

@@ -231,7 +231,7 @@ def stream_scd2_mirror_transfer(
 
     if not mappings:
         mappings = [{"source": c, "target": c, "confidence": 0.95} for c in schema]
-    target_cols, _ = resolve_target_columns(mappings, schema, preserve_case=True)
+    target_cols, _ = resolve_target_columns(mappings, schema, preserve_case=True, dest_db=dest_type)
     # The merge reads staging rows, which are already in target space: it maps
     # each staged column to itself, never through the source-space Map again.
     merge_mappings, merge_schema = staged_merge_map(mappings, schema, target_cols)
@@ -239,7 +239,7 @@ def stream_scd2_mirror_transfer(
     # Read-back digests are steered by the same types the write pass used.
     from services.mirror_engine import target_fingerprint_types
 
-    digest_types = target_fingerprint_types(mappings, schema)
+    digest_types = target_fingerprint_types(mappings, schema, dest_type)
 
     staging = _staging_endpoint(destination, job_id or "", mappings)
     staging_qualified = _qualified(staging.table, schema_name, dest_type)
@@ -289,6 +289,12 @@ def stream_scd2_mirror_transfer(
         # subtracting the quarantined ones failed every run that held a row
         # out ("expected target 1 vs target 2").
         rows_read = max(rows_staged, int(stage_summary.get("source_row_count") or 0))
+        # D430: the apply's active/scoped digests are compared with the staging
+        # write-pass digest, so they hash on its basis (a text column carrying a
+        # source instant, e.g. Oracle TSTZ as '…-05:00' text in MySQL VARCHAR).
+        _stage_basis = stage_summary.get("gate8_digest_types")
+        if isinstance(_stage_basis, dict):
+            digest_types = {**digest_types, **{str(k): str(v) for k, v in _stage_basis.items() if v}}
         dest_summary = {
             "source_rows": rows_read,
             "source_row_count": rows_read,
@@ -873,6 +879,25 @@ def _stamp_merge_source_digest(
     if checksum:
         dest_summary["checksum"] = checksum
         dest_summary["checksum_mode"] = mode
+        # D430: the read-back hashes on the basis that digest was taken on. The
+        # staging pass marked a text column carrying a source instant; without
+        # it the mirror re-read hashed '…+05:30' text against the instant.
+        for summary in (stage_summary, apply_summary):
+            basis = (summary or {}).get("gate8_digest_types")
+            if str((summary or {}).get("checksum") or "").strip() == checksum and isinstance(basis, dict):
+                dest_summary.setdefault("gate8_digest_types", dict(basis))
+                break
+        stage = stage_summary or {}
+        if str(stage.get("checksum") or "").strip() == checksum:
+            # D381: the evidence about the *source* (its re-read, alignment and
+            # connector releases) comes only from the pass that read it — never
+            # from the staging → target apply, whose re-read is of staging.
+            for key in ("connector_versions", "identity_alignment"):
+                if isinstance(stage.get(key), dict):
+                    dest_summary.setdefault(key, dict(stage[key]))
+            for key in ("source_independently_reread", "identity_hash_aligned"):
+                if isinstance(stage.get(key), bool):
+                    dest_summary.setdefault(key, stage[key])
         return
     apply_summary = apply_summary or {}
     if apply_summary.get("checksum") and apply_summary.get("proof_scope"):

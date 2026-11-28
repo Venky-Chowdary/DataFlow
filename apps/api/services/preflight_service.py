@@ -1348,6 +1348,7 @@ def run_file_preflight(
                     source_table=source_table,
                     primary_key=source_pk_cols[0],
                     primary_key_columns=source_pk_cols,
+                    source_filter=source_filter,  # D420: the rows the run reads
                 )
                 source_duplicate_findings = list(probe_result.findings or [])
                 source_duplicate_probe_status = probe_result.status
@@ -1729,6 +1730,7 @@ def run_file_preflight(
     )
     ctx.sample_unavailable_reason = sample_unavailable_reason
     ctx.source_null_key_rows = source_null_key_rows
+    ctx.source_null_key_filter = dict(source_filter or {}) or None  # D420
     ctx.source_key_collisions = source_key_collisions
     ctx.source_measured_empty = source_measured_empty
     # Always collect every reachable gate on Validate. fail_fast=True hid G6 DDL
@@ -1980,13 +1982,13 @@ def run_file_preflight(
 
     # D243: execute refuses a pre-load recipe on a route that merges against
     # stored history. Preflight must refuse the same recipe, not pass it green.
-    from services.source_filter_gate import route_request_gate  # + source_filter (audit H2)
+    from services.source_filter_gate import route_request_gates  # + filter (H2), unread dest (D431)
 
-    shape_route_gate = route_request_gate(shape_recipe, sync_mode, source_filter)
-    if shape_route_gate:
-        blockers.append({k: shape_route_gate[k] for k in ("id", "message")}
-                        | {"details": dict(shape_route_gate["details"])})
-    shape_route_blocked = shape_route_gate is not None
+    route_gates = route_request_gates(shape_recipe, sync_mode, source_filter, stream_contracts, mappings,
+                                      destination_config, destination_table_exists, destination_table)
+    blockers.extend({k: g[k] for k in ("id", "message")} | {"details": dict(g["details"])}
+                    for g in route_gates)
+    shape_route_blocked = bool(route_gates)
 
     # Bounded destination carriers (DECIMAL(p,s) / VARCHAR(n) / sized INTEGER)
     # are decidable before the write. Screening a preview and letting the writer
@@ -2183,7 +2185,7 @@ def run_file_preflight(
         + ([require_pk_gate] if require_pk_gate else [])
         + ([overwrite_governance_gate] if overwrite_governance_gate else [])
         + ([pii_hash_gate] if pii_hash_gate else [])
-        + ([shape_route_gate] if shape_route_gate else []) + ([oracle_empty_gate] if oracle_empty_gate else [])
+        + route_gates + ([oracle_empty_gate] if oracle_empty_gate else [])
     )
     extra_passed = sum(1 for g in extra_gates if g.get("status") != "block")
     total_gates = result.total_gates + len(extra_gates)

@@ -9,6 +9,8 @@ backwards and carries the commit-order bound only once the rows are at rest.
 
 from __future__ import annotations
 
+from collections import Counter
+
 import dataclasses
 import logging
 from typing import Any
@@ -551,6 +553,76 @@ def _map_target(source_col: str, mappings: list[dict[str, Any]] | None) -> str:
     return source_col
 
 
+def _content_match_columns(cfg: Any, read_cols: list[str]) -> tuple[list[str], Exception | None]:
+    """``(columns, structural finding)`` for a whole-content match of re-read rows."""
+    from .stream_boundary_recipe import RecipeBoundaryStructural, run_stamped_targets
+
+    try:
+        stamped = {c.lower() for c in run_stamped_targets(cfg.shape_runner, cfg.mappings)}
+    except RecipeBoundaryStructural as exc:
+        return list(read_cols), exc
+    content = [c for c in read_cols if c.lower() not in stamped]
+    if not content:
+        return list(read_cols), RecipeBoundaryStructural(
+            "Every column this route writes holds a value its recipe stamps on every run "
+            "(run_timestamp, surrogate_key), so a re-read row cannot be told apart from "
+            "its stored copy. Add a source column to the route, run it as upsert on a key "
+            "or as full_refresh_overwrite, or record the route's acknowledgement 'accept "
+            "possible boundary duplicates'."
+        )
+    return content, None
+
+
+def _structural_group_drop(
+    run: Any, exc: Exception, *, at_mark: bool, headers: list[str], peers: list, dedupe_kw: dict
+) -> set[int]:
+    """A re-read group the recipe gives no comparable image of (D359 review).
+
+    Without the route's audited acknowledgement: refused with its remedy. With
+    it, only the tie group *at* the stored watermark is appended unchecked (and
+    the acceptance recorded, as the tie-group dedupe records it).
+
+    Rows below the mark are never appended unchecked: the acknowledgement does
+    not cover them. They reach here only when their match needed the recipe's
+    image - no complete key, or a key the recipe rewrites - and matching them on
+    part of a key could drop a late row as another row's copy. Refused by name.
+    """
+    del headers, peers, dedupe_kw
+    from services.sync_cursor import requires_upsert
+
+    from .stream_boundary_keyed import (
+        BOUNDARY_TIE_KEY,
+        BoundaryRefused,
+        _accepted,
+        _summary,
+    )
+    from .stream_boundary_recipe import refusal_text
+
+    cfg = run.cfg
+    if requires_upsert(cfg.effective_sync):
+        return set()  # an upsert rewrites a re-read row by key: fail open, as always
+    ack = _accepted(getattr(cfg, "destination", None), cfg.dest_table,
+                    str(cfg.dest_cfg.get("schema") or ""))
+    if ack is None:
+        raise BoundaryRefused(refusal_text(exc)) from exc
+    if at_mark:
+        summary = _summary(run)
+        if summary is not None:
+            tie = summary.setdefault(BOUNDARY_TIE_KEY, {})
+            tie["accepted"] = {**ack, "why": str(exc)}
+            tie["unmeasured"] = "the recipe gives the re-read rows at the watermark no single image to count"
+        logger.warning("Re-read tie group not checked (%s); duplicates accepted by %s", exc, ack["actor"])
+        return set()
+    raise BoundaryRefused(
+        "The rows this run re-reads below the stored watermark have no complete key, or a "
+        "key this route's recipe rewrites, and the recipe gives them no single image, so a "
+        "row already delivered cannot be told apart from a late one. Declare a primary key "
+        "the recipe does not rewrite, or run this route as full_refresh_overwrite (the "
+        "route's acknowledgement 'accept possible boundary duplicates' covers only the rows "
+        "at the watermark)."
+    ) from exc
+
+
 def replay_rows_already_landed(
     run: Any, headers: list[str], rows: list[list[str]], *, verify: bool = False
 ) -> set[int]:
@@ -570,9 +642,12 @@ def replay_rows_already_landed(
     from services.value_serializer import present_cell_text
 
     from .stream_boundary import _boundary_append_dedupe
+    from .stream_boundary_read import BoundaryStructural
 
     cfg, cur = run.cfg, run.cur
-    through = str(getattr(cfg, "replay_through", "") or "")
+    from .resume_state import resumed_replay_through  # a resume's own rows are re-applied
+
+    through = resumed_replay_through(cfg, str(getattr(cfg, "replay_through", "") or ""))
     identity = str(getattr(cfg, "replay_identity", "") or "")
     state = cur._boundary_fps_state
     cidx = header_column_index(headers or [], cfg.cursor_source_col)
@@ -618,26 +693,35 @@ def replay_rows_already_landed(
                 # Without a proven unique key a row is its whole content: two
                 # rows that share (cursor, part of a key) are never one row.
                 if getattr(cfg, "replay_key_complete", True)
-                else read_cols
+                else None
             )
             keyed_append = bool(
                 not requires_upsert(cfg.effective_sync)
                 and cfg.pk_target_cols
                 and all(c in read_cols for c in cfg.pk_target_cols)
             )
+            # A content match leaves out the columns the recipe stamps per run
+            # (D359); a recipe whose stamp cannot be left out is a structural
+            # finding of the group that needs the content match, decided there.
+            content_cols, content_error = read_cols, None
+            if version is None or not keyed_append:
+                content_cols, content_error = _content_match_columns(cfg, read_cols)
             state.update(
                 replay_cols=read_cols,
-                replay_match=version,
-                replay_tie_match=version if keyed_append else read_cols,
+                replay_match=version if version is not None else content_cols,
+                replay_match_error=content_error if version is None else None,
+                replay_tie_match=version if keyed_append else content_cols,
+                replay_tie_error=None if keyed_append else content_error,
                 replay_seen=set(),
-                replay_tie_fps=set(),
+                # Stored copies are counted: one copy absorbs one re-read row.
+                replay_tie_fps=Counter(),
                 # Columns this run adds: an upsert keeps a tie peer that carries
                 # a value there (it rewrites the key in place) — D335.
                 new_cols=[c for c in all_cols if c.lower() not in live]
                 if probe and requires_upsert(cfg.effective_sync)
                 else [],
             )
-            state["fps"] = state.get("fps") or set()
+            state["fps"] = state.get("fps") or Counter()
         read_cols, match_cols = state["replay_cols"], state["replay_match"]
         tie_cols = state["replay_tie_match"]
         seen: set = state["replay_seen"]
@@ -671,27 +755,32 @@ def replay_rows_already_landed(
         tie_set = set(tie_idx)
         below_idx = [i for i in replay_idx if i not in tie_set]
         landed: set[int] = set()
-        for group, cols, fps, added in (
-            (below_idx, match_cols, state["fps"], []),
-            (tie_idx, tie_cols, state["replay_tie_fps"], state.get("new_cols") or []),
+        dedupe_kw = dict(
+            mappings=cfg.mappings, target_cols=all_cols, column_types=cfg.column_types,
+            stream_error_policy=cfg.stream_error_policy, digest_dest_types=cfg.digest_dest_types,
+            dest_bind_dialect=cfg.dest_bind_dialect, remap_dest_types=cfg.fingerprint_dest_types,
+            destination_pk_columns=list(cfg.pk_target_cols or []),
+        )
+        for group, cols, fps, added, error, at_mark in (
+            (below_idx, match_cols, state["fps"], [], state.get("replay_match_error"), False),
+            (tie_idx, tie_cols, state["replay_tie_fps"], state.get("new_cols") or [],
+             state.get("replay_tie_error"), True),
         ):
             if not (group and fps):
                 continue
-            drop = _boundary_append_dedupe(
-                list(headers or []),
-                [rows[i] for i in group],
-                fps,
-                match_cols=cols,
-                new_cols=added,
-                mappings=cfg.mappings,
-                target_cols=all_cols,
-                column_types=cfg.column_types,
-                stream_error_policy=cfg.stream_error_policy,
-                digest_dest_types=cfg.digest_dest_types,
-                dest_bind_dialect=cfg.dest_bind_dialect,
-                remap_dest_types=cfg.fingerprint_dest_types,
-                destination_pk_columns=list(cfg.pk_target_cols or []),
-            )
+            peers_in = [rows[i] for i in group]
+            try:
+                if error is not None:
+                    raise error
+                # Compared as the recipe wrote them (D359).
+                drop = _boundary_append_dedupe(
+                    list(headers or []), peers_in, fps, match_cols=cols, new_cols=added,
+                    shape_runner=cfg.shape_runner, **dedupe_kw,
+                )
+            except BoundaryStructural as exc:
+                drop = _structural_group_drop(
+                    run, exc, at_mark=at_mark, headers=headers, peers=peers_in, dedupe_kw=dedupe_kw,
+                )
             landed.update(group[i] for i in drop)
         if not verify:
             # The window's own re-read: rows below the mark (the tie group at
@@ -714,6 +803,17 @@ def replay_rows_already_landed(
             # An upsert rewrites a re-read row by key: writing it again is harmless.
             logger.warning("Re-read window dedupe skipped (upsert, fail-open): %s", exc)
             return set()
+        from .stream_boundary_keyed import BoundaryHeldBack as _Held, BoundaryRefused as _Refused
+
+        if isinstance(exc, (_Held, _Refused)):
+            raise
+        if isinstance(exc, BoundaryStructural):
+            # Every run would fail the same way: name the remedy instead of
+            # retrying forever. (The audited acknowledgement is decided per
+            # group above; it never lets the whole window through.)
+            from .stream_boundary_recipe import refusal_text
+
+            raise _Refused(refusal_text(exc)) from exc
         # D335: an append that cannot tell which re-read rows are already at the
         # destination stops before writing them and keeps its cursor.
         from .stream_boundary_keyed import BoundaryHeldBack, held_back_message

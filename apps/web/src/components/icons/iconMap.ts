@@ -78,6 +78,7 @@ import {
   Lock,
   LogOut,
   Maximize2,
+  Minimize2,
   Menu,
   Merge,
   Minus,
@@ -203,6 +204,8 @@ export const ICONS = {
   filter: Funnel,
   sliders: SlidersHorizontal,
   expand: Maximize2,
+  /** Restores a widened panel to its default width; the pair of `expand`. */
+  shrink: Minimize2,
   undo: Undo2,
   redo: Redo2,
   more: Ellipsis,

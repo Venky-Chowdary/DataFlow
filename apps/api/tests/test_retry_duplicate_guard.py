@@ -195,11 +195,17 @@ def _retry_via_api(monkeypatch, job: dict, *, force: bool = False):
     mongo = get_mongodb_service()
     created: dict[str, object] = {}
     monkeypatch.setattr(mongo, "get_job", lambda jid: job if jid == job["job_id"] else None)
-    monkeypatch.setattr(
-        mongo,
-        "update_job_status",
-        lambda jid, status, **kw: created.update({"job_id": jid, "status": status, **kw}),
-    )
+    real_update = mongo.update_job_status
+
+    def _record(jid, status, **kw):
+        # Only the retry's own job: another test's orphaned job reaped by the
+        # background sweeper must not overwrite what this retry recorded.
+        if jid != "new-job":
+            return real_update(jid, status, **kw)
+        created.update({"job_id": jid, "status": status, **kw})
+        return None
+
+    monkeypatch.setattr(mongo, "update_job_status", _record)
 
     import src.transfer.engine as engine_mod
 

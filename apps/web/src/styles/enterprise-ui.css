@@ -8329,6 +8329,110 @@ details.df2-theater-v3-mapping-proof[open] .df2-theater-v3-mapping-proof-actions
   .df2-drawer-left { animation: none; }
 }
 
+/* Header controls: width toggle (resizable drawers only) + close. */
+.df2-drawer-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+/* ── Resizable right panels (useResizableWidth): drawer + Pilot rail ──
+   The handle sits on the panel's inner edge. At rest only a short grip shows;
+   hover, focus and a live drag light the whole edge. */
+.df2-resize-handle {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  /* Above sticky table heads in the body, below menus and popovers. */
+  z-index: var(--df-z-action);
+  width: 12px;
+  cursor: col-resize;
+  touch-action: none;
+  background: transparent;
+  outline: none;
+}
+
+.df2-resize-handle[data-edge="left"] { left: -6px; }
+.df2-resize-handle[data-edge="right"] { right: -6px; }
+
+.df2-resize-handle::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 2px;
+  transform: translateX(-50%);
+  background: transparent;
+  transition: background var(--df-dur-fast) var(--df-ease);
+}
+
+.df2-resize-handle::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 4px;
+  height: 32px;
+  border-radius: 999px;
+  transform: translate(-50%, -50%);
+  background: var(--df-border-strong);
+  transition: background var(--df-dur-fast) var(--df-ease);
+}
+
+.df2-resize-handle:hover::before,
+.is-resizing > .df2-resize-handle::before {
+  background: var(--df-brand);
+}
+
+.df2-resize-handle:hover::after,
+.is-resizing > .df2-resize-handle::after {
+  background: var(--df-brand);
+}
+
+.df2-resize-handle:focus-visible::before {
+  width: 3px;
+  background: var(--df-focus-ring);
+}
+
+.df2-resize-handle:focus-visible::after {
+  background: var(--df-focus-ring);
+  box-shadow: 0 0 0 3px var(--df-focus);
+}
+
+/* Pilot header controls: width toggle (resizable rail only) + close. */
+.df2-copilot-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+/* The Pilot rail clips overflow: its handle sits just inside the edge. */
+.df2-copilot-rail > .df2-resize-handle[data-edge="left"] { left: 0; }
+
+/* While a drag is live: one cursor everywhere, no text selection. */
+html.df2-resizing-x,
+html.df2-resizing-x * {
+  cursor: col-resize;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+/* Expand / restore and arrow-key steps ease; a live drag follows the pointer. */
+.df2-drawer.is-resizable:not(.is-resizing),
+.df2-copilot-rail.is-resizable:not(.is-resizing) {
+  transition: width var(--df-dur-fast) var(--df-ease);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .df2-drawer.is-resizable:not(.is-resizing),
+  .df2-copilot-rail.is-resizable:not(.is-resizing),
+  .df2-resize-handle::before,
+  .df2-resize-handle::after { transition: none; }
+}
+
 /* Shell — enterprise density */
 .df2-sidebar-brand {
   padding: 14px 14px 12px;

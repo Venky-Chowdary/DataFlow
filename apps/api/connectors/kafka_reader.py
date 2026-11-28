@@ -243,6 +243,39 @@ def commit_kafka_offsets(cfg: dict[str, Any], cursor: dict[str, Any] | None) -> 
         consumer.close()
 
 
+def group_committed_offsets(cfg: dict[str, Any], topic: str, group_id: str) -> list[dict[str, Any]]:
+    """``[{topic, partition, offset}]`` the group has committed on ``topic``.
+
+    Read without joining the group (no subscribe, no assignment, no commit), so
+    a running pipeline that owns the group is never rebalanced. A partition the
+    group never committed is left out: a read starts it at the log start.
+    """
+    if not (topic and group_id):
+        return []
+    from kafka import KafkaConsumer, TopicPartition
+
+    from connectors.kafka_debezium_bridge import KAFKA_OFFSET_LOOKUP_TIMEOUT_MS
+    from services.copy_kafka_common import kafka_classified_bootstrap
+
+    with kafka_classified_bootstrap(cfg):
+        consumer = KafkaConsumer(
+            **_consumer_configs(
+                cfg, group_id=group_id, enable_auto_commit=False, request_timeout_ms=8000
+            )
+        )
+    try:
+        out = []
+        for partition in sorted(consumer.partitions_for_topic(topic) or ()):
+            offset = consumer.committed(
+                TopicPartition(topic, int(partition)), timeout_ms=KAFKA_OFFSET_LOOKUP_TIMEOUT_MS
+            )
+            if offset is not None:
+                out.append({"topic": topic, "partition": int(partition), "offset": int(offset)})
+        return out
+    finally:
+        consumer.close(autocommit=False)
+
+
 _JOIN_WAIT_S = 15.0
 
 
@@ -602,6 +635,7 @@ def read_topic_to_end(
     columns: list[str] | None = None,
     limit: int,
     skip_poison: bool = False,
+    written_image: bool = False,
 ) -> tuple[ReadBatch, bool]:
     """Every message from the log start to the end offsets at call time.
 
@@ -615,6 +649,8 @@ def read_topic_to_end(
     offset. Returns ``(batch, complete)``; ``complete`` is False when ``limit``
     or the time budget stopped the read first, so the caller reports the
     topic unverified instead of under-counted. No group, no commit.
+    ``written_image``: body fields named like envelope columns are kept as
+    written (``WRITTEN_IMAGE_FLAG``).
     """
     topic_name = (topic or cfg.get("database") or cfg.get("table") or "").strip()
     if not topic_name:
@@ -641,7 +677,9 @@ def read_topic_to_end(
                     if stop is None or int(msg.offset) >= stop:
                         break
                     row = kafka_value_to_row(
-                        msg.value, registry_url=registry_url, meta=kafka_message_meta(msg)
+                        msg.value,
+                        registry_url=registry_url,
+                        meta=kafka_message_meta(msg, written_image=written_image),
                     )
                     if row:
                         records.append(row)

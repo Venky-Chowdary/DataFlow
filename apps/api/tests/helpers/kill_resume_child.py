@@ -74,6 +74,32 @@ class DurableMemoryStore(mongo_mod.MemoryMongoDBService):
         return durable
 
 
+def _arm_kill_before_checkpoint(spec: dict) -> None:
+    """``kill_before_checkpoint_offset: N`` SIGKILLs this process at a fixed point.
+
+    The first checkpoint save whose committed offset reaches ``N`` kills the
+    process before it is written: that batch is committed at the destination
+    (and its route watermark advanced) while the durable checkpoint still
+    names the batch before it. A SIGKILL timed off a poll lands there only
+    sometimes; this lands there every time.
+    """
+    at = int(spec.get("kill_before_checkpoint_offset") or 0)
+    if at <= 0:
+        return
+    import signal
+
+    from services.checkpoint_service import CheckpointService
+
+    real = CheckpointService.require_save
+
+    def require_save(self, checkpoint):
+        if int(getattr(checkpoint, "offset", 0) or 0) >= at:
+            os.kill(os.getpid(), signal.SIGKILL)
+        return real(self, checkpoint)
+
+    CheckpointService.require_save = require_save
+
+
 def main() -> int:
     spec = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
     store = DurableMemoryStore(Path(spec["store_path"]))
@@ -85,6 +111,7 @@ def main() -> int:
     sc.STORE_PATH = Path(spec["cursor_path"])
     sc._mongo_cursors = lambda: None
     stream_mod.CHUNK_SIZE = int(spec["chunk_size"])
+    _arm_kill_before_checkpoint(spec)
 
     from src.transfer.engine import UniversalTransferEngine
     from src.transfer.models import EndpointConfig, TransferRequest

@@ -875,6 +875,9 @@ class UniversalTransferEngine:
         ident_err = compile_and_record_recipe(request, job_id, _job_store())
         ident_err = ident_err or start_refusal(request) or request_refusal(request)
         if ident_err:
+            from services.plan_execute_blockers import refusal_details
+
+            blocker = refusal_details(ident_err)  # the plan blocker id it repeats (D417)
             try:
                 from services.mongodb_service import get_mongodb_service
 
@@ -882,15 +885,17 @@ class UniversalTransferEngine:
                     job_id,
                     "failed",
                     phase="validate",
-                    error=ident_err,
-                    message=ident_err,
+                    error=str(ident_err),
+                    message=str(ident_err),
+                    **({"error_details": blocker} if blocker else {}),
                 )
             except Exception:
                 logger.exception("Could not record destination-name refusal on %s", job_id)
             return TransferResult(
                 success=False,
                 job_id=job_id,
-                error=ident_err,
+                error=str(ident_err),
+                error_details=blocker,
                 operation=request.operation,
             )
         if request.source.kind == "file":
@@ -1017,6 +1022,9 @@ class UniversalTransferEngine:
     ) -> TransferResult:
         """Core transfer engine body (see :meth:`execute_tracked`)."""
         self._resolve_saved_connectors(request)
+        from services.duplicate_policy import stamp_route_duplicate_options
+
+        stamp_route_duplicate_options(request)  # whether or not Validate runs
         # Programmatic callers (tests/CLI/fleet) may pass a job_id that is not yet
         # in the store. Mint a pending shell so checkpoint persistence cannot
         # fail-closed solely because the document is missing.

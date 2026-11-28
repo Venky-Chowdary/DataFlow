@@ -312,6 +312,10 @@ class PipelineSchedule:
     # Bookkeeping.
     last_run_at: str | None = None
     next_run_at: str | None = None
+    #: Set only by a human decision that re-armed the schedule at once
+    #: (``approval``, ``plan_change``, ``rebaseline``) so the run it starts is
+    #: recorded with that reason; cleared when a run claims the slot (D433).
+    next_run_reason: str = ""
     last_job_id: str | None = None
     last_status: str | None = None
     run_count: int = 0
@@ -519,6 +523,7 @@ class PipelineSchedule:
             notify_on_success=bool(data.get("notify_on_success", False)),
             last_run_at=data.get("last_run_at"),
             next_run_at=data.get("next_run_at"),
+            next_run_reason=str(data.get("next_run_reason") or ""),
             last_job_id=data.get("last_job_id"),
             last_status=data.get("last_status"),
             run_count=int(data.get("run_count", 0)),
@@ -676,6 +681,28 @@ def _refuse_history_route_recipe(payload: Mapping[str, Any], sync_mode: str) -> 
     refusal = schedule_recipe_refusal(payload.get("shape_recipe"), sync_mode)
     if refusal:
         raise ValueError(refusal)
+    _refuse_plan_blocker({**payload, "sync_mode": sync_mode})
+
+
+#: Fields a plan blocker is judged on; editing one re-asks the question (D422).
+_PLAN_ROUTE_KEYS = frozenset({
+    "mappings", "stream_contracts", "cursor_column", "source_connector_id", "source_table",
+})
+
+def _refuse_plan_blocker(payload: Mapping[str, Any]) -> None:
+    """Save-time twin of Execute's up-front plan blockers (D422, R8)."""
+    from services.plan_execute_blockers import schedule_plan_refusal
+    from services.schedule_mapping_contract import PLAN_BLOCKED_CODE, SchedulePlanBlocked
+
+    refusal = schedule_plan_refusal(payload)
+    if refusal:
+        blocker = str(getattr(refusal, "gate_id", "") or "")
+        raise SchedulePlanBlocked(
+            422, PLAN_BLOCKED_CODE,
+            f"This schedule was not saved, because every run would be refused for this "
+            f"reason. {refusal}",
+            extra={"blocker_id": blocker, "blocker_message": str(refusal)},
+        )
 
 
 def canonicalize_cadence(interval: str, cron: str) -> tuple[str, str]:
@@ -1033,6 +1060,7 @@ def _save_one_mongo(
     sched: PipelineSchedule,
     *,
     guard: _RunWrite | None = None,
+    touched: bool = False,
 ) -> None:
     """Write only what this caller changed, conditional on the stored revision.
 
@@ -1121,6 +1149,11 @@ def _save_one_mongo(
             reference["name_key"] = _canon(payload["name_key"])
         delta = _changed_fields(payload, reference)
         if not delta:
+            if touched:
+                # An explicit write that changed no field (a pause of a paused
+                # schedule) still moves the revision, so a conditional undo
+                # never mistakes it for "nothing happened".
+                coll.update_one({"_id": sched.id}, {"$inc": {"version": 1}})
             return
         filt: dict[str, Any] = {"_id": sched.id}
         filt["version"] = (
@@ -1161,6 +1194,7 @@ def _save_mongo(
     *,
     removed_ids: Sequence[str] = (),
     guard: _RunWrite | None = None,
+    touched: Sequence[str] = (),
 ) -> None:
     """Persist schedules as individual docs with three-way-merged version CAS.
 
@@ -1180,7 +1214,8 @@ def _save_mongo(
     for s in schedules:
         seen.add(s.id)
         _save_one_mongo(
-            coll, s, guard=guard if guard is not None and guard.schedule_id == s.id else None
+            coll, s, guard=guard if guard is not None and guard.schedule_id == s.id else None,
+            touched=s.id in touched,
         )
     # Only the ids a caller explicitly deleted are removed. Sweeping every doc
     # absent from this snapshot deleted schedules another instance created
@@ -1209,11 +1244,15 @@ def _save_all(
     *,
     removed_ids: Sequence[str] = (),
     guard: _RunWrite | None = None,
+    touched: Sequence[str] = (),
 ) -> None:
+    """Persist ``schedules``. ``touched`` names schedules an explicit write was
+    for: their revision moves even when no field changed."""
     svc = _mongo_backend()
     if svc:
-        _save_mongo(svc, schedules, removed_ids=removed_ids, guard=guard)
+        _save_mongo(svc, schedules, removed_ids=removed_ids, guard=guard, touched=touched)
         return
+    _bump_file_versions(schedules, touched)
     # One process owns the file: every writer loads and saves under the store
     # lock (``_CLAIM_LOCK``), so nothing lands between a caller's read and its
     # write and ``guard`` has nothing left to check. Two processes sharing one
@@ -1222,6 +1261,27 @@ def _save_all(
     # that window parsed nothing and saw no schedules at all (get_schedule ->
     # None; a run's result recorded against "no such schedule" was dropped).
     write_json_atomic(STORE_PATH, {"schedules": [s.to_dict() for s in schedules]})
+
+
+def _bump_file_versions(schedules: list[PipelineSchedule], touched: Sequence[str]) -> None:
+    """The file store keeps a revision like the Mongo one: +1 per write that
+    changes a schedule (or is explicitly for it). It stayed 0, so a conditional
+    write could not tell "unchanged" from "changed and changed back"."""
+    stored = {s.id: s for s in _load_schedules_from_file(STORE_PATH)} if STORE_PATH.exists() else {}
+    wanted = set(touched)
+    for sched in schedules:
+        old = stored.get(sched.id)
+        if old is None:
+            continue
+        base = int(old.version or 0)
+        if sched.id in wanted or _state_of(sched) != _state_of(old):
+            sched.version = base + 1
+        else:
+            sched.version = base
+
+
+def _state_of(sched: PipelineSchedule) -> str:
+    return _canon({k: v for k, v in sched.to_dict().items() if k != "version"})
 
 
 def schedule_overdue_seconds(
@@ -2349,7 +2409,12 @@ def _update_schedule_locked(
         if (enabling or contract_changed) and (contract_id or require_signed):
             assert_signed_contract(contract_id, require_signed=require_signed)
         recipe_edited = bool({"shape_recipe", *binding_keys} & set(data))
-        if enabling or recipe_edited or sync_mode != str(s.sync_mode or ""):
+        # D422: what the plan judged changed in value (the Studio form resends
+        # source_table and cursor_column with every cadence edit).
+        route_edited = any(
+            key in data and data[key] != getattr(s, key, None) for key in _PLAN_ROUTE_KEYS
+        )
+        if enabling or recipe_edited or route_edited or sync_mode != str(s.sync_mode or ""):
             _refuse_history_route_recipe(merged, sync_mode)
         if recipe_edited and "approved_shape_recipe_hash" not in data:
             from services.multi_stream_plan import enabled_recipe_steps
@@ -2485,10 +2550,18 @@ def _update_schedule_locked(
         # Recompute the next due time when the cadence changed.
         if (interval, cron, tz) != (s.interval, s.cron, s.timezone):
             updated.next_run_at = next_run_for(updated)
+            updated.next_run_reason = ""
         # Pausing clears the stored slot — a disabled schedule has no next run,
         # and a stale future stamp only pretends one is coming (M24).
         if s.enabled and not bool(merged.get("enabled", s.enabled)):
             updated.next_run_at = None
+            updated.next_run_reason = ""
+            # A retry still owed when the schedule is paused is cancelled with
+            # the cadence: resuming used to fire it at once, outside any cron
+            # window (D433). The failed run stays recorded; resume waits for
+            # the next window, or the operator presses Run now.
+            updated.retry_at = None
+            updated.retry_attempt = 0
         # Enabling a paused schedule waits for the next cron slot. A past
         # next_run_at used to be left in place, so the beat fired immediately.
         if enabling:
@@ -2497,7 +2570,7 @@ def _update_schedule_locked(
             if due is None or due <= now:
                 updated.next_run_at = next_run_for(updated, now)
         schedules[i] = updated
-        _save_all(schedules)
+        _save_all(schedules, touched=(schedule_id,))
         if "approval_request" not in data:
             released = _release_empty_mapping_if_mapped(updated)
             if released:
@@ -2599,6 +2672,48 @@ def _release_empty_mapping_if_mapped(sched: PipelineSchedule) -> PipelineSchedul
     )
     released = result.get("schedule") if result else None
     return released if isinstance(released, PipelineSchedule) else None
+
+
+def restore_if_unchanged(
+    schedule_id: str, expected_version: int, values: Mapping[str, Any]
+) -> str:
+    """Put ``values`` back on a schedule only if nobody wrote it since revision
+    ``expected_version`` (the revision this process's own change produced).
+
+    Used to undo a change this process made (a connector delete that failed
+    after pausing or re-pointing its schedules). The write is raw: re-enabling
+    through :func:`update_schedule` would re-arm the slot and drop a pending
+    retry or an approved re-run. On Mongo it is one conditional update on the
+    revision, so a write another replica lands between the read and the write
+    makes it match nothing. Returns ``restored``, ``changed`` (written since;
+    nothing changed here) or ``gone``.
+    """
+    svc = _mongo_backend()
+    if svc is not None:
+        coll = svc.get_database()["pipeline_schedules"]
+        doc = coll.find_one({"_id": schedule_id})
+        if doc is None:
+            return "gone"
+        result = coll.find_one_and_update(
+            {"_id": schedule_id, "version": int(expected_version)},
+            {"$set": bson_safe_document(dict(values)), "$inc": {"version": 1}},
+            return_document=True,
+        )
+        if result is None:
+            return "changed"
+        _remember_base(_schedule_from_doc(result))
+        return "restored"
+    with _CLAIM_LOCK:
+        schedules = _load_all()
+        for i, s in enumerate(schedules):
+            if s.id != schedule_id:
+                continue
+            if int(s.version or 0) != int(expected_version):
+                return "changed"
+            schedules[i] = PipelineSchedule.from_dict({**s.to_dict(), **dict(values)})
+            _save_all(schedules, touched=(schedule_id,))
+            return "restored"
+    return "gone"
 
 
 def delete_schedule(schedule_id: str) -> bool:
@@ -2791,7 +2906,27 @@ def _holder_entry(kind: str, holder: PipelineSchedule) -> dict[str, Any]:
         "running_since": holder.running_started_at,
         "running_instance": holder.running_instance,
         "dest_table": holder.dest_table,
+        "started_by": _open_run_started_by(holder),
     }
+
+
+def _open_run_started_by(sched: PipelineSchedule) -> str:
+    """How the run holding the claim started ("its cron window", "Run now"…)."""
+    from services.schedule_fire_rule import FIRE_REASON_LABELS
+    from services.schedule_run_lifecycle import is_open
+
+    job = str(sched.running_job_id or "")
+    for row in reversed(list(sched.run_history or [])):
+        if not isinstance(row, dict) or not is_open(row.get("status")):
+            continue
+        if str(row.get("job_id") or "") != job:
+            continue  # the record of the run holding the claim, not a newer attempt
+        reason = str(row.get("fire_reason") or row.get("trigger") or "")
+        label = FIRE_REASON_LABELS.get(reason) or {
+            "cadence": "Cron window", "retry": "Retry of a failed run", "manual": "Run now",
+        }.get(reason, "")
+        return label
+    return ""
 
 
 def describe_claim_holder(holder: Mapping[str, Any] | None) -> str:
@@ -2804,8 +2939,14 @@ def describe_claim_holder(holder: Mapping[str, Any] | None) -> str:
         f", running since {since})" if since else ")"
     )
     kind = holder.get("kind")
+    started_by = str(holder.get("started_by") or "")
+    if started_by:
+        tail = tail[:-1] + f", started by: {started_by})"
     if kind == "this_schedule":
-        return "A run of this schedule is already in progress" + tail + "."
+        return (
+            "A run of this schedule is already in progress" + tail + ". Wait for it to "
+            "finish, or cancel that job, then run again."
+        )
     name = holder.get("schedule_name") or holder.get("schedule_id")
     what = (
         f"destination table {holder.get('dest_table')!s}"
@@ -2874,6 +3015,7 @@ def _claim_running_mongo(
     job_id: str = "",
     catch_up_windows_left: int | None = None,
     claimed_catch_up: bool = False,
+    expect: Mapping[str, Any] | None = None,
 ) -> PipelineSchedule | None:
     """CAS the running flag on the per-schedule Mongo document.
 
@@ -2881,6 +3023,10 @@ def _claim_running_mongo(
     only when the document still carries exactly the claim that was judged
     stale (same start stamp and job id): two beats that both judged it stale
     cannot both win, and a claim re-taken meanwhile is not stolen.
+
+    ``expect``: fields that must still hold the values the claim was decided
+    on (an unattended claim's slot and retry), so a run recorded by another
+    replica in between makes this claim lose instead of firing on a moved slot.
     """
     svc = _mongo_backend()
     if not svc:
@@ -2900,10 +3046,15 @@ def _claim_running_mongo(
                 else str(stale.running_job_id),
             }
         )
+    condition: dict[str, Any] = {"_id": schedule_id, "$or": free}
+    for key, value in dict(expect or {}).items():
+        condition[key] = value
+    advancing = bool(next_run_at) and (stale is None or next_run_at != stale.next_run_at)
     result = coll.find_one_and_update(
-        {"_id": schedule_id, "$or": free},
+        condition,
         {
             "$set": {
+                **({"next_run_reason": ""} if advancing else {}),
                 "running": True,
                 "running_instance": instance,
                 "running_started_at": now,
@@ -2944,12 +3095,19 @@ def _workspace_claim_refusal(schedule_id: str) -> dict[str, Any] | None:
 
 
 def mark_schedule_running(
-    schedule_id: str, instance: str, job_id: str = ""
+    schedule_id: str, instance: str, job_id: str = "", *, unattended: bool = False
 ) -> PipelineSchedule | None:
     """Mark a schedule as running on this instance.
 
     Acts as a concurrency guard: returns ``None`` if this schedule or another
     schedule writing the same destination object already has a live, non-stale run.
+
+    ``unattended`` (a beat, not Run now): the claim is refused unless a cron
+    window, a catch-up or a retry is owed on the document as loaded here
+    (:func:`services.schedule_fire_rule.fire_reason`), and on Mongo only while
+    the slot the decision read is still the stored one. The beat judged the
+    schedule due on an earlier snapshot; a run that finished since moved the
+    slot, and the stale decision used to start an unrequested run (D433).
     """
     # The workspace check reads only the schedule's own workspace, outside
     # the claim lock (review 6): a closing workspace — or one whose state the
@@ -2968,12 +3126,19 @@ def mark_schedule_running(
             _record_refusal(schedule_id, holder)
             if holder is not None:
                 return None
+            current = _parse_ts(now) or schedule_clock.utc_now()
+            if unattended:
+                from services.schedule_fire_rule import fire_reason
+
+                if not fire_reason(s, current):
+                    _record_refusal(schedule_id, {"kind": "not_due", "schedule_id": schedule_id,
+                                                  "schedule_name": s.name})
+                    return None
             # One catch-up for a slot already in the past, then the next
             # cadence boundary. Leaving next_run_at behind made every beat
             # fire again (a resumed schedule ran three times in one window)
             # and a crashed finalize left the schedule due forever.
             nxt = _parse_ts(s.next_run_at)
-            current = _parse_ts(now) or schedule_clock.utc_now()
             advanced = s.next_run_at
             missed = 0
             catching_up = False
@@ -3021,6 +3186,10 @@ def mark_schedule_running(
                     job_id=job_id,
                     catch_up_windows_left=catch_up_left,
                     claimed_catch_up=catching_up,
+                    expect=(
+                        {"next_run_at": s.next_run_at, "retry_at": s.retry_at}
+                        if unattended else None
+                    ),
                 )
                 if claimed is None:
                     live = get_schedule(schedule_id)
@@ -3051,6 +3220,7 @@ def mark_schedule_running(
                 "running_started_at": now,
                 "running_job_id": str(job_id or ""),
                 "next_run_at": advanced,
+                "next_run_reason": "" if advanced != s.next_run_at else s.next_run_reason,
                 "claimed_missed_windows": missed,
                 "catch_up_windows_left": catch_up_left,
                 "claimed_catch_up": catching_up,
@@ -3368,6 +3538,7 @@ def _mark_schedule_run_once(
             **s.to_dict(),
             "last_run_at": now,
             "next_run_at": next_at,
+            "next_run_reason": "",
             "last_job_id": job_id,
             "last_status": status or s.last_status,
             "run_count": s.run_count + 1,
@@ -3763,7 +3934,7 @@ def _slot_due(sched: PipelineSchedule, current: datetime) -> bool:
     if retry_at is not None:
         return retry_at <= current
     nxt = _parse_ts(sched.next_run_at)
-    return nxt is None or nxt <= current
+    return nxt is not None and nxt <= current
 
 
 def _record_overlap_skip(sched: PipelineSchedule) -> None:
@@ -3804,6 +3975,7 @@ def due_schedules(now: datetime | None = None) -> list[PipelineSchedule]:
     if current.tzinfo is None:
         current = current.replace(tzinfo=timezone.utc)
     due: list[PipelineSchedule] = []
+    unslotted: list[str] = []
     for s in _load_all():
         try:
             if not s.enabled:
@@ -3818,14 +3990,7 @@ def due_schedules(now: datetime | None = None) -> list[PipelineSchedule]:
                 # A deterministic refusal waiting on a decision is not a cadence
                 # event: the same inputs would produce the same refusal, so running
                 # it again only buries the finding under identical failures.
-                retry_at = _parse_ts(s.retry_at)
-                next_run_at = _parse_ts(s.next_run_at)
-                is_due = (
-                    retry_at <= current
-                    if retry_at is not None
-                    else next_run_at is None or next_run_at <= current
-                )
-                if is_due:
+                if _slot_due(s, current):
                     emit_event(
                         logger,
                         "schedule.run.skip",
@@ -3835,22 +4000,80 @@ def due_schedules(now: datetime | None = None) -> list[PipelineSchedule]:
                     )
                     _record_approval_skip(s)
                 continue
-            retry_at = _parse_ts(s.retry_at)
-            if retry_at is not None:
-                # A parked retry owns the schedule until it runs: the cadence must
-                # not start a fresh attempt on top of the one still owed.
-                if retry_at <= current:
-                    due.append(s)
+            from services.schedule_fire_rule import fire_reason, needs_slot
+
+            if needs_slot(s):
+                # No stored slot is not "due now" (D433): an unslotted enabled
+                # schedule fired on the next beat, outside any cron window. It
+                # is armed to its next window instead.
+                unslotted.append(s.id)
                 continue
-            nxt = _parse_ts(s.next_run_at)
-            if nxt is None or nxt <= current:
+            if fire_reason(s, current):
                 due.append(s)
         except Exception:  # noqa: BLE001 — one document must not zero the beat
             logging.getLogger(__name__).exception(
                 "Schedule %s skipped this beat; its due time could not be read",
                 getattr(s, "id", ""),
             )
+    if unslotted:
+        # Never raises: each schedule is armed, or surfaced, on its own.
+        arm_unslotted_schedules(unslotted, current)
     return due
+
+
+def arm_unslotted_schedules(schedule_ids: Sequence[str], now: datetime) -> int:
+    """Give each enabled schedule that has no next run its next cron window.
+
+    One schedule at a time: a legacy document whose cadence cannot be computed
+    (``61 * * * *`` raises ``CronError``) or whose write fails must not stop the
+    beat for every other schedule. Each outcome is on the schedule's history: an
+    armed slot as a skipped beat that names the window it now waits for, a
+    cadence that cannot be armed as a skipped beat that names the fix.
+    """
+    armed = 0
+    for schedule_id in schedule_ids:
+        if _arm_one_unslotted(schedule_id, now):
+            armed += 1
+    return armed
+
+
+def _arm_one_unslotted(schedule_id: str, now: datetime) -> bool:
+    from services.schedule_fire_rule import needs_slot
+    from services.schedule_run_lifecycle import record_skip
+
+    try:
+        with _CLAIM_LOCK:
+            schedules = _load_all()
+            sched = next((s for s in schedules if s.id == schedule_id), None)
+            if sched is None or not needs_slot(sched):
+                return False
+            slot = next_run_for(sched, now)
+            updated = PipelineSchedule.from_dict(
+                {**sched.to_dict(), "next_run_at": slot, "next_run_reason": ""}
+            )
+            if _mongo_backend() is not None:
+                _save_all([updated])
+            else:
+                _save_all([updated if s.id == schedule_id else s for s in schedules])
+    except Exception as exc:  # noqa: BLE001 - one document must not stop the beat; it is surfaced below
+        logger.exception("Schedule %s has no next run and could not be armed", schedule_id)
+        emit_event(logger, "schedule.run.skip", outcome="skipped", reason_code="slot_unarmable",
+                   schedule_id=schedule_id, error=exc)
+        record_skip(
+            schedule_id, "slot_unarmable",
+            "This schedule has no next run stored and its next cron window could not be "
+            f"computed ({type(exc).__name__}: {str(exc)[:200]}). It will not run on its own: "
+            "fix the cron expression or time zone on the schedule, or press Run now.",
+        )
+        return False
+    emit_event(logger, "schedule.run.skip", outcome="skipped", reason_code="slot_armed",
+               schedule_id=schedule_id)
+    record_skip(
+        schedule_id, "slot_armed",
+        f"This schedule had no next run stored, so the scheduler set it to the next cron "
+        f"window ({slot}) instead of running it now.",
+    )
+    return True
 
 
 def seconds_until_next_schedule(

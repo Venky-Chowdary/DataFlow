@@ -114,6 +114,39 @@ def request_duplicate_option(request: Any) -> dict[str, str]:
     return {"duplicate_policy": policy} if policy else {}
 
 
+def stamp_route_duplicate_options(request: Any) -> None:
+    """Put the route's one duplicate choice on the destination before any write.
+
+    Validate stamped it there too (``engine_preflight``), but only when it ran:
+    ``skip_preflight=True`` with ``duplicate_policy='skip_duplicates'`` on the
+    request or the source left the writers (COPY and row path) without it, so
+    the stored rows were merged over under a green Gate-8.
+    """
+    dest = getattr(request, "destination", None)
+    if dest is None:
+        return
+    extra = dict(getattr(dest, "extra", None) or {})
+    options = route_duplicate_options(
+        dict(getattr(getattr(request, "source", None), "extra", None) or {}),
+        extra,
+        request_duplicate_option(request),
+    )
+    # An alias the destination already carries (``skip_duplicates`` for
+    # ``dedupe_skip``) is the same choice: keep the operator's own spelling,
+    # which the run summary and the parity evidence repeat back to them.
+    changed = {k: v for k, v in options.items() if not _same_route_option(extra, k, v)}
+    if changed:
+        extra.update(changed)
+        dest.extra = extra
+
+
+def _same_route_option(extra: dict[str, Any], key: str, value: Any) -> bool:
+    current = extra.get(key)
+    if key == "duplicate_policy":
+        return normalize_duplicate_policy(str(current or "")) == value
+    return current == value
+
+
 def route_keyed_duplicate_policy(request: Any) -> bool:
     """The route chose ``dedupe_skip`` / ``upsert``: a stored key resolves on the key."""
     extra = getattr(getattr(request, "destination", None), "extra", None) or {}
@@ -121,6 +154,18 @@ def route_keyed_duplicate_policy(request: Any) -> bool:
         str(extra.get("duplicate_policy") or getattr(request, "duplicate_policy", "") or "")
     )
     return policy in {"dedupe_skip", "upsert"}
+
+
+def copy_cannot_keep_stored_rows(destination: Any) -> bool:
+    """``dedupe_skip`` keeps a stored key's row; the engine COPY merge updates it.
+
+    The staged COPY upsert (``services.copy_upsert``) has one merge statement,
+    ``ON CONFLICT … DO UPDATE``: a same-server skip_duplicates run overwrote
+    the very rows it was told to keep, under a green Gate-8. Such a run takes
+    the row path, which skips stored keys and verifies around them.
+    """
+    extra = getattr(destination, "extra", None) or {}
+    return normalize_duplicate_policy(str(extra.get("duplicate_policy") or "")) == "dedupe_skip"
 
 
 def summary_keyed_duplicate_policy(summary: Any) -> bool:

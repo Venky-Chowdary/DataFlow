@@ -256,3 +256,121 @@ def test_sigkill_mid_write_then_resume_loses_and_duplicates_nothing(
                 bench_env.drop_table(engine, table)
             except Exception:  # noqa: BLE001 - cleanup only
                 pass
+
+
+#: The first run dies right before the checkpoint save of the batch that
+#: reaches this offset: that batch is committed, the checkpoint names the one
+#: before it.
+_KILL_BEFORE_CHECKPOINT = 6 * CHUNK
+
+
+@pytest.mark.parametrize("keyed", [True, False], ids=["keyed", "keyless"])
+@pytest.mark.parametrize("mode", sorted(_APPEND_MODES))
+@pytest.mark.parametrize(
+    "route", [("pg", "pg"), ("mysql", "pg"), ("mysql", "mysql")], ids=lambda r: f"{r[0]}-{r[1]}"
+)
+def test_kill_after_a_commit_before_its_checkpoint_resumes_exactly_once(
+    route, mode, keyed, tmp_path, bench_env
+):
+    _kill_before_checkpoint_then_resume(route, mode, keyed, tmp_path, bench_env)
+
+
+def _kill_before_checkpoint_then_resume(route, mode, keyed, tmp_path, bench_env) -> None:
+    """CI run 46167225921: the kill landed after a batch committed and before its
+    checkpoint was saved, so the destination held rows the checkpoint did not
+    name. The resumed append landed every row exactly once, yet Gate-8 failed it
+    ("Append delta mismatch ... 6000 appended, 5750 expected"): the rows the
+    killed pass committed after its last checkpoint (and after advancing the
+    route watermark) were dropped by the resumed pass's commit-safe replay as an
+    earlier run's, so they were in the job's delta but in neither pass's
+    expected count. Killed here at that exact point, every time, instead of by
+    a poll that only sometimes lands there. A keyless append must refuse the
+    resume rather than append those rows again (R6)."""
+    src_engine, dst_engine = route
+    for engine in {src_engine, dst_engine}:
+        if not _engine_up(engine):
+            pytest.skip(f"{'PostgreSQL' if engine == 'pg' else 'MySQL'} not reachable")
+    tag = uuid.uuid4().hex[:8]
+    src_table, dst_table = f"kr_src_{tag}", f"kr_dst_{tag}"
+    bench_env.create_source(src_engine, src_table, ROWS)
+    job_id = uuid.uuid4().hex[:24]
+    contract = {"name": src_table, "cursor_field": "id", "sync_mode": mode, "selected": True}
+    if keyed:
+        contract["primary_key"] = ["id"]
+    base = {
+        "job_id": job_id,
+        "store_path": str(tmp_path / "store.pickle"),
+        "cursor_path": str(tmp_path / "sync_cursors.json"),
+        "chunk_size": CHUNK,
+        "mode": mode,
+        "source": _endpoint(src_engine, src_table),
+        "destination": _endpoint(dst_engine, dst_table),
+        "contracts": [contract],
+        "source_filter": {"column": "id", "op": "gt", "value": 0},
+    }
+    counter = ""
+    try:
+        first = dict(base, result_path=str(tmp_path / "first.result"),
+                     started_path=str(tmp_path / "first.started"),
+                     kill_before_checkpoint_offset=_KILL_BEFORE_CHECKPOINT)
+        proc, log = _spawn(first, tmp_path, "first")
+        try:
+            proc.wait(timeout=600)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            pytest.fail("first run neither died at its checkpoint nor finished in time")
+        assert proc.returncode == -signal.SIGKILL, (
+            proc.returncode, log.read_text(errors="replace")[-3000:])
+        assert not Path(first["result_path"]).exists()
+        resume_point = _committed_rows(Path(base["store_path"]), job_id)
+        landed_before = _scalar(bench_env, dst_engine, f"SELECT COUNT(*) FROM {dst_table}")
+        # The state CI hit: committed rows the durable checkpoint does not name.
+        assert 0 < resume_point < _KILL_BEFORE_CHECKPOINT <= landed_before < ROWS, (
+            resume_point, landed_before)
+        counter = _count_writes(bench_env, dst_engine, dst_table, tag)
+
+        second = dict(base, resume=True, result_path=str(tmp_path / "second.result"),
+                      started_path=str(tmp_path / "second.started"))
+        proc2, log2 = _spawn(second, tmp_path, "second")
+        try:
+            proc2.wait(timeout=900)
+        except subprocess.TimeoutExpired:
+            proc2.kill()
+            pytest.fail("resumed run did not finish in time")
+        result_path = Path(second["result_path"])
+        assert result_path.exists(), log2.read_text(errors="replace")[-4000:]
+        result = json.loads(result_path.read_text(encoding="utf-8"))
+        written = _scalar(bench_env, dst_engine, f"SELECT COUNT(*) FROM {counter}")
+        if not keyed:
+            # R6: a keyless append cannot re-apply the rows past its checkpoint
+            # idempotently, so the resume refuses and writes nothing at all.
+            assert not result["success"], result
+            assert "without a primary key" in result["error"], result
+            assert written == 0, written
+            assert _scalar(bench_env, dst_engine, f"SELECT COUNT(*) FROM {dst_table}") == landed_before
+            assert _scalar(
+                bench_env, dst_engine, f"SELECT COUNT(DISTINCT id) FROM {dst_table}"
+            ) == landed_before
+            return
+        # Nothing lost or duplicated, checked independently of the engine ...
+        check = bench_env.independent_check(src_engine, src_table, dst_engine, dst_table, ROWS)
+        assert check["passed"], (check, result)
+        assert check["rows_compared"] == ROWS
+        # The resume starts at its checkpoint: it re-applies (by key) the rows
+        # committed after it, never more, and every row the kill left unwritten.
+        assert ROWS - landed_before <= written <= ROWS - resume_point, (
+            written, landed_before, resume_point)
+        # ... and the engine's own verdict agrees: a correct resume passes Gate-8.
+        assert result["success"], (result, log2.read_text(errors="replace")[-4000:])
+        assert result["reconciliation_passed"] is True, result
+    finally:
+        if counter:
+            try:
+                _drop_counter(bench_env, dst_engine, counter)
+            except Exception:  # noqa: BLE001, S110 - cleanup only
+                pass
+        for engine, table in ((src_engine, src_table), (dst_engine, dst_table)):
+            try:
+                bench_env.drop_table(engine, table)
+            except Exception:  # noqa: BLE001 - cleanup only
+                pass

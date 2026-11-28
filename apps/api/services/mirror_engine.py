@@ -252,19 +252,41 @@ def _target_columns(
     records_columns: list[str],
     mappings: list[dict[str, Any]] | None,
     source_schema: dict[str, str] | None,
+    dest_db: str = "",
 ) -> list[str]:
     """Return the ordered target column names for checksum comparison."""
     from connectors.writer_common import resolve_target_columns
 
     if mappings:
-        target_cols, _ = resolve_target_columns(mappings, source_schema or {}, preserve_case=True)
+        target_cols, _ = resolve_target_columns(
+            mappings, source_schema or {}, preserve_case=True, dest_db=dest_db
+        )
         return target_cols
     return records_columns
+
+
+def _stored_mirror_names(
+    engine: Any, table: str, schema: str | None, pk_columns: list[str], target_cols: list[str]
+) -> dict[str, str]:
+    """Stored spelling of the mirror's key and target columns.
+
+    The key columns are the target columns' own key: ``ID`` in the key and
+    ``id`` among the targets are one column, never a collision. Each list is
+    resolved on its own, so the collision refusal only ever compares distinct
+    targets with each other (and distinct key columns with each other).
+    """
+    from connectors.generic_sql import _resolve_physical_column_idents
+
+    stored = dict(_resolve_physical_column_idents(engine, table, schema, list(pk_columns)))
+    if target_cols:
+        stored.update(_resolve_physical_column_idents(engine, table, schema, list(target_cols)))
+    return stored
 
 
 def target_fingerprint_types(
     mappings: list[dict[str, Any]] | None,
     source_schema: dict[str, str] | None,
+    dest_db: str = "",
 ) -> dict[str, str]:
     """Target column → logical type, as the write pass fingerprints them."""
     from connectors.writer_common import resolve_target_columns
@@ -272,7 +294,7 @@ def target_fingerprint_types(
     if not mappings:
         return {c: str(t) for c, t in (source_schema or {}).items() if t}
     target_cols, logical = resolve_target_columns(
-        mappings, source_schema or {}, preserve_case=True
+        mappings, source_schema or {}, preserve_case=True, dest_db=dest_db
     )
     return {c: str(t) for c, t in zip(target_cols, logical) if t}
 
@@ -1144,7 +1166,10 @@ def apply_inferred_soft_deletes(
 
     import sqlalchemy as sa
 
-    target_cols = _target_columns(columns, mappings, schema)
+    from src.transfer.connector_capabilities import resolve_driver_type
+
+    mirror_dest = resolve_driver_type(str(getattr(endpoint, "format", "") or ""))
+    target_cols = _target_columns(columns, mappings, schema, mirror_dest)
     engine = get_sqlalchemy_engine(cfg)
     engine_dialect = str(getattr(getattr(engine, "dialect", None), "name", "") or "")
     from connectors.generic_sql import _resolve_physical_table_ident
@@ -1156,10 +1181,8 @@ def apply_inferred_soft_deletes(
     # Hand-built SQL quotes every identifier, so on a case-folding engine the
     # logical "id" is a different column from the ID the table stores (D250,
     # ORA-00904 on Oracle). Address the catalog's own spelling.
-    from connectors.generic_sql import _resolve_physical_column_idents
-
-    stored = _resolve_physical_column_idents(
-        engine, table, schema_name, [*pk_columns, *(target_cols if active_checksum else [])]
+    stored = _stored_mirror_names(
+        engine, table, schema_name, pk_columns, target_cols if active_checksum else []
     )
     pk_physical = [stored.get(c, c) for c in pk_columns]
     pk_quoted = ", ".join(
@@ -1231,7 +1254,7 @@ def apply_inferred_soft_deletes(
                     target_cols,
                     lattice,
                     batch_size,
-                    dest_types=target_fingerprint_types(mappings, schema),
+                    dest_types=target_fingerprint_types(mappings, schema, mirror_dest),
                     physical=stored,
                 )
                 kept = _live_held_out_keys(
@@ -1252,7 +1275,7 @@ def apply_inferred_soft_deletes(
                         target_cols,
                         lattice,
                         batch_size,
-                        dest_types=target_fingerprint_types(mappings, schema),
+                        dest_types=target_fingerprint_types(mappings, schema, mirror_dest),
                         physical=stored,
                         pk_columns=pk_physical,
                         exclude_keys=kept,
