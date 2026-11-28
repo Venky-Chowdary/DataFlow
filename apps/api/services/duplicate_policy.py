@@ -131,9 +131,20 @@ def stamp_route_duplicate_options(request: Any) -> None:
         extra,
         request_duplicate_option(request),
     )
-    if options and any(extra.get(k) != v for k, v in options.items()):
-        extra.update(options)
+    # An alias the destination already carries (``skip_duplicates`` for
+    # ``dedupe_skip``) is the same choice: keep the operator's own spelling,
+    # which the run summary and the parity evidence repeat back to them.
+    changed = {k: v for k, v in options.items() if not _same_route_option(extra, k, v)}
+    if changed:
+        extra.update(changed)
         dest.extra = extra
+
+
+def _same_route_option(extra: dict[str, Any], key: str, value: Any) -> bool:
+    current = extra.get(key)
+    if key == "duplicate_policy":
+        return normalize_duplicate_policy(str(current or "")) == value
+    return current == value
 
 
 def route_keyed_duplicate_policy(request: Any) -> bool:
