@@ -268,10 +268,15 @@ def test_2_twelve_columns_on_a_large_unindexed_table_under_a_scaled_down_budget_
                 for c in cols) + " FROM generate_series(1, 400000) i"
         )
         cur.execute(f'ANALYZE "{t}"')
-        start = time.monotonic()
-        cur.execute(f"""SELECT 1 FROM "{t}" WHERE c0 = '' AND octet_length(c0) = 0 LIMIT 1""")
-        one = time.monotonic() - start
-    budget = max(0.4, 4 * one)
+        laps = []
+        for _ in range(3):  # warm scans: the median, not a cold first read
+            start = time.monotonic()
+            cur.execute(f"""SELECT 1 FROM "{t}" WHERE c0 = '' AND octet_length(c0) = 0 LIMIT 1""")
+            laps.append(time.monotonic() - start)
+        one = sorted(laps)[1]
+    # About four of the twelve questions. No floor: on a fast runner one scan
+    # takes ~0.02 s, and a 0.4 s floor held all twelve (PR #444 oracle-live).
+    budget = 4 * one
     monkeypatch.setattr(oe, "CHECK_NOW_SECONDS", budget)
     monkeypatch.setattr(oe, "VALIDATE_BUDGET_SECONDS", budget)
     maps = [{"source": c, "target": c.upper(), "target_type": "TEXT"} for c in cols]
