@@ -37,7 +37,7 @@ import { AcceptInvitePage, ForgotPasswordPage, ResetPasswordPage, SignupPage } f
 import { fetchSignupConfig } from "./lib/signupApi";
 import { getStartedStage } from "./lib/getStarted";
 import { MarketingSite } from "./pages/marketing/MarketingSite";
-import { AICopilot } from "./components/AICopilot";
+import { PilotRail } from "./components/PilotRail";
 import { ConnectorModal } from "./components/ConnectorModal";
 import { LoadingBlock } from "./components/LoadingState";
 import { emailedJobLinkUrl, focusFromHash, inviteLinkToken, isInviteLinkRoute, isResetLinkRoute, isSignedInHelpHash, readAppHash, resetLinkToken, signedInHelpArticleFromHash, signedInScreenFromHash, writeAppHash, writeJobsDeepLink, exitFocusFromHash, type ExitFocus } from "./lib/appNavigation";
@@ -176,6 +176,8 @@ function AppShell({
   const [modalType, setModalType] = useState("");
   const [editingConnector, setEditingConnector] = useState<Connector | null>(null);
   const [copilotOpen, setCopilotOpen] = useState(false);
+  // Stable, so the memoised Pilot does not re-render with every shell render.
+  const closeCopilot = useCallback(() => setCopilotOpen(false), []);
   const [commandOpen, setCommandOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -1123,9 +1125,7 @@ function AppShell({
       </div>
 
       {showCopilotRail && (
-        <aside className="df2-copilot-rail" aria-label="Datawrap Pilot">
-          <AICopilot variant="rail" onNavigate={setScreen} onClose={() => setCopilotOpen(false)} />
-        </aside>
+        <PilotRail onNavigate={setScreen} onClose={closeCopilot} />
       )}
 
       {showModal && (

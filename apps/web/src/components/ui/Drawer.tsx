@@ -4,6 +4,8 @@ import { DtIcon } from "../DtIcon";
 import { captureFocusForRestore } from "../../lib/restoreFocus";
 import { lockBodyScroll } from "../../lib/bodyScrollLock";
 import { isTopOverlay, pushOverlay } from "../../lib/overlayStack";
+import { useResizableWidth } from "./useResizableWidth";
+import { PanelWidthToggle } from "./PanelWidthToggle";
 
 /**
  * Canonical right-rail width for every app slide-over (Transfer Studio, Jobs,
@@ -18,6 +20,33 @@ const DRAWER_WIDTH: Record<DrawerSize, number> = {
   /** Rare wide evidence panels — prefer `lg` unless content truly needs it. */
   full: 1400,
 };
+
+/** Narrowest a resized drawer gets: the header (icon, title, two controls) still fits. */
+export const DRAWER_MIN_WIDTH_PX = 400;
+/** Widest a resized drawer gets, whatever the screen. */
+export const DRAWER_MAX_WIDTH_PX = 1600;
+/** Room left between a fully expanded drawer and the left edge of the screen. */
+export const DRAWER_VIEWPORT_GUTTER_PX = 48;
+/** Below this viewport width the drawer is not resizable and keeps 96vw. */
+export const DRAWER_RESIZE_MIN_VIEWPORT_PX = 768;
+
+/** One remembered width per drawer size, per viewer. */
+export function drawerWidthStorageKey(size: DrawerSize): string {
+  return `df2.drawer.width.${size}`;
+}
+
+/** Today's CSS width of an untouched drawer, in px, for a viewport. */
+function drawerDefaultWidth(size: DrawerSize, viewport: number): number {
+  return size === "full"
+    ? Math.min(DRAWER_WIDTH.full, Math.floor(viewport * 0.92))
+    : Math.min(DRAWER_WIDTH.lg, Math.floor(viewport * 0.96));
+}
+
+function drawerMaxWidth(size: DrawerSize, viewport: number): number {
+  const max = Math.min(viewport - DRAWER_VIEWPORT_GUTTER_PX, DRAWER_MAX_WIDTH_PX);
+  // An untouched full drawer already fills 92vw; never offer less than that.
+  return size === "full" ? Math.max(max, Math.floor(viewport * 0.92)) : max;
+}
 
 interface DrawerProps {
   open: boolean;
@@ -83,6 +112,19 @@ export function Drawer({
   useEffect(() => { closeRef.current = onClose; }, [onClose]);
   const resolvedSize = resolveSize(size);
   const resolvedWidth = DRAWER_WIDTH[resolvedSize];
+  const resize = useResizableWidth({
+    edge: side === "right" ? "left" : "right",
+    defaultWidth: (viewport) => drawerDefaultWidth(resolvedSize, viewport),
+    minWidth: DRAWER_MIN_WIDTH_PX,
+    maxWidth: (viewport) => drawerMaxWidth(resolvedSize, viewport),
+    minViewport: DRAWER_RESIZE_MIN_VIEWPORT_PX,
+    storageKey: drawerWidthStorageKey(resolvedSize),
+    active: open,
+  });
+  // Set when a press starts anywhere but the overlay itself (the panel, the
+  // resize handle, a text selection): its click may land on the overlay when
+  // the pointer is released outside the panel, and must not close the drawer.
+  const pressedInsideRef = useRef(false);
 
   useEffect(() => {
     if (!open) return;
@@ -109,17 +151,34 @@ export function Drawer({
 
   if (!open) return null;
 
+  const legacyStyle = {
+    width: resolvedSize === "full"
+      ? `min(${resolvedWidth}px, 92vw)`
+      : `min(${resolvedWidth}px, 96vw)`,
+    maxWidth: resolvedSize === "full" ? "92vw" : undefined,
+  };
+  // Until the operator resizes, the drawer keeps today's CSS width exactly.
+  const panelStyle = resize.customised
+    ? { width: `${resize.width}px`, maxWidth: "none", flex: "0 0 auto" }
+    : legacyStyle;
+  const stateClass = `${resize.enabled ? " is-resizable" : ""}${resize.dragging ? " is-resizing" : ""}`;
+
   return createPortal(
-    <div className="df2-drawer-overlay" role="presentation" onClick={onClose}>
+    <div
+      className="df2-drawer-overlay"
+      role="presentation"
+      onPointerDown={(e) => { pressedInsideRef.current = e.target !== e.currentTarget; }}
+      onClick={(e) => {
+        const pressedInside = pressedInsideRef.current;
+        pressedInsideRef.current = false;
+        if (e.target !== e.currentTarget || pressedInside || resize.dragging) return;
+        onClose();
+      }}
+    >
       <div
         ref={panelRef}
-        className={`df2-drawer df2-drawer-${side} df2-drawer-size-${resolvedSize} ${className}`}
-        style={{
-          width: resolvedSize === "full"
-            ? `min(${resolvedWidth}px, 92vw)`
-            : `min(${resolvedWidth}px, 96vw)`,
-          maxWidth: resolvedSize === "full" ? "92vw" : undefined,
-        }}
+        className={`df2-drawer df2-drawer-${side} df2-drawer-size-${resolvedSize}${stateClass} ${className}`}
+        style={panelStyle}
         role="dialog"
         aria-modal="true"
         aria-label={ariaLabel}
@@ -137,14 +196,34 @@ export function Drawer({
               {subtitle && <p className="df2-drawer-subtitle">{subtitle}</p>}
             </div>
           </div>
-          <button type="button" className="df2-close-btn df2-drawer-close" onClick={onClose} aria-label="Close">
-            <DtIcon name="x" size={16} />
-          </button>
+          <div className="df2-drawer-header-actions">
+            {resize.toggle && (
+              <PanelWidthToggle
+                className="df2-drawer-width-toggle"
+                expanded={resize.toggle === "restore"}
+                onToggle={resize.toggleExpanded}
+              />
+            )}
+            <button type="button" className="df2-close-btn df2-drawer-close" onClick={onClose} aria-label="Close">
+              <DtIcon name="x" size={16} />
+            </button>
+          </div>
         </div>
 
         <div className="df2-drawer-body">{children}</div>
 
         {footer && <div className="df2-drawer-footer">{footer}</div>}
+
+        {/* Last in the DOM, so Tab reads header, content, then the handle;
+            CSS places it on the panel's inner edge. */}
+        {resize.enabled && (
+          <div
+            className="df2-resize-handle df2-drawer-resize-handle"
+            aria-label="Resize panel"
+            title="Drag to resize the panel. Double-click to restore the default width."
+            {...resize.handleProps}
+          />
+        )}
       </div>
     </div>,
     container ?? document.body,
