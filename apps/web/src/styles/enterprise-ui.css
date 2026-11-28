@@ -8401,6 +8401,14 @@ details.df2-theater-v3-mapping-proof[open] .df2-theater-v3-mapping-proof-actions
   box-shadow: 0 0 0 3px var(--df-focus);
 }
 
+/* Pilot header controls: width toggle (resizable rail only) + close. */
+.df2-copilot-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
 /* The Pilot rail clips overflow: its handle sits just inside the edge. */
 .df2-copilot-rail > .df2-resize-handle[data-edge="left"] { left: 0; }
 

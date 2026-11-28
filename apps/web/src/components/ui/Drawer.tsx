@@ -5,6 +5,7 @@ import { captureFocusForRestore } from "../../lib/restoreFocus";
 import { lockBodyScroll } from "../../lib/bodyScrollLock";
 import { isTopOverlay, pushOverlay } from "../../lib/overlayStack";
 import { useResizableWidth } from "./useResizableWidth";
+import { PanelWidthToggle } from "./PanelWidthToggle";
 
 /**
  * Canonical right-rail width for every app slide-over (Transfer Studio, Jobs,
@@ -205,15 +206,11 @@ export function Drawer({
           </div>
           <div className="df2-drawer-header-actions">
             {resize.enabled && (
-              <button
-                type="button"
-                className="df2-close-btn df2-drawer-width-toggle"
-                onClick={resize.toggleExpanded}
-                aria-label={resize.expanded ? "Restore panel width" : "Expand panel"}
-                title={resize.expanded ? "Restore the panel to its default width." : "Widen the panel to fill the screen."}
-              >
-                <DtIcon name={resize.expanded ? "shrink" : "expand"} size={16} />
-              </button>
+              <PanelWidthToggle
+                className="df2-drawer-width-toggle"
+                expanded={resize.expanded}
+                onToggle={resize.toggleExpanded}
+              />
             )}
             <button type="button" className="df2-close-btn df2-drawer-close" onClick={onClose} aria-label="Close">
               <DtIcon name="x" size={16} />

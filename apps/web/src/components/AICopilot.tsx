@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef } from "react";
 import { DtIcon } from "./DtIcon";
+import { PanelWidthToggle } from "./ui/PanelWidthToggle";
 import { PilotConfirmCard } from "./pilot/PilotConfirmCard";
 import { PilotSources } from "./pilot/PilotSources";
 import { useToast } from "./Toast";
@@ -51,9 +52,15 @@ interface AICopilotProps {
   onNavigate?: (screen: Screen) => void;
   variant?: "fab" | "rail";
   onClose?: () => void;
+  /**
+   * Rail only: the Expand panel / Restore panel width toggle beside Close,
+   * driven by the rail's useResizableWidth. Omitted where the rail is not
+   * resizable (below 1024px) and on the floating variant.
+   */
+  widthControl?: { expanded: boolean; onToggle: () => void };
 }
 
-export function AICopilot({ onNavigate, variant = "fab", onClose }: AICopilotProps) {
+export function AICopilot({ onNavigate, variant = "fab", onClose, widthControl }: AICopilotProps) {
   const { activeData } = useActiveData();
   const { toast } = useToast();
   const { confirm } = useConfirm();
@@ -202,14 +209,23 @@ export function AICopilot({ onNavigate, variant = "fab", onClose }: AICopilotPro
                 : "Any data question · app actions"}
           </div>
         </div>
-        <button
-          type="button"
-          className="df2-close-btn"
-          onClick={() => (variant === "rail" ? onClose?.() : setOpen(false))}
-          aria-label="Close"
-        >
-          <DtIcon name="x" size={16} />
-        </button>
+        <div className="df2-copilot-head-actions">
+          {variant === "rail" && widthControl && (
+            <PanelWidthToggle
+              className="df2-copilot-width-toggle"
+              expanded={widthControl.expanded}
+              onToggle={widthControl.onToggle}
+            />
+          )}
+          <button
+            type="button"
+            className="df2-close-btn"
+            onClick={() => (variant === "rail" ? onClose?.() : setOpen(false))}
+            aria-label="Close"
+          >
+            <DtIcon name="x" size={16} />
+          </button>
+        </div>
       </div>
 
       {activeData && (

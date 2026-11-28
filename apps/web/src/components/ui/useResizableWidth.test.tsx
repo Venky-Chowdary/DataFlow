@@ -145,7 +145,10 @@ describe("Pilot rail width", () => {
   it("is wired into the app shell's Pilot rail", () => {
     const here = path.dirname(fileURLToPath(import.meta.url));
     const app = readFileSync(path.resolve(here, "../../DataTransferApp.tsx"), "utf8");
-    assert.match(app, /useResizableWidth\(\{[\s\S]{0,400}storageKey: PILOT_RAIL_WIDTH_KEY/);
-    assert.match(app, /className="df2-resize-handle df2-copilot-rail-resize"[\s\S]{0,200}\{\.\.\.pilotRail\.handleProps\}/);
+    const rail = readFileSync(path.resolve(here, "../PilotRail.tsx"), "utf8");
+    assert.match(app, /<PilotRail onNavigate=\{setScreen\}/, "the shell renders the resizable rail");
+    assert.doesNotMatch(app, /<aside className="df2-copilot-rail"/, "no second, fixed-width rail");
+    assert.match(rail, /useResizableWidth\(\{[\s\S]{0,400}storageKey: PILOT_RAIL_WIDTH_KEY/);
+    assert.match(rail, /className="df2-resize-handle df2-copilot-rail-resize"[\s\S]{0,200}\{\.\.\.rail\.handleProps\}/);
   });
 });

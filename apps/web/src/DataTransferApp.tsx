@@ -12,7 +12,6 @@ import { Button } from "./components/ui/Button";
 import { WorkspaceSearch, type SearchNavigateTarget } from "./components/ui/WorkspaceSearch";
 import { CommandMenu } from "./components/ui/CommandMenu";
 import { ShortcutsSheet } from "./components/ui/ShortcutsSheet";
-import { useResizableWidth } from "./components/ui/useResizableWidth";
 import { shellShortcut } from "./lib/commandRegistry";
 import { WorkspaceSwitcher } from "./components/ui/WorkspaceSwitcher";
 import { FirstRunWorkspace } from "./components/ui/FirstRunWorkspace";
@@ -30,13 +29,6 @@ import { WORKSPACE_CHANGED_EVENT, getActiveWorkspaceId, setActiveWorkspaceId } f
 import { WORKSPACE_HYDRATE_FALLBACK_MS, isStaleGeneration } from "./lib/workspaceHydrate";
 import { connectorListFailed, connectorListLoaded, connectorListPageState, connectorListPatched, connectorListStarted, connectorListView, initialConnectorList } from "./lib/connectorListLoad";
 import { loadSidebarNavCompact, saveSidebarNavCompact } from "./lib/pilotChatStore";
-import {
-  PILOT_RAIL_DEFAULT_WIDTH_PX,
-  PILOT_RAIL_MIN_WIDTH_PX,
-  PILOT_RAIL_RESIZE_MIN_VIEWPORT_PX,
-  PILOT_RAIL_WIDTH_KEY,
-  pilotRailMaxWidth,
-} from "./lib/pilotRailWidth";
 import { useTheme } from "./lib/useTheme";
 import { loadTransferLiveCatalog, resolveCatalogIdToType } from "./lib/connectorTypes";
 import { Connector, PipelineSchedule, Screen, TransferJob } from "./lib/types";
@@ -45,7 +37,7 @@ import { AcceptInvitePage, ForgotPasswordPage, ResetPasswordPage, SignupPage } f
 import { fetchSignupConfig } from "./lib/signupApi";
 import { getStartedStage } from "./lib/getStarted";
 import { MarketingSite } from "./pages/marketing/MarketingSite";
-import { AICopilot } from "./components/AICopilot";
+import { PilotRail } from "./components/PilotRail";
 import { ConnectorModal } from "./components/ConnectorModal";
 import { LoadingBlock } from "./components/LoadingState";
 import { emailedJobLinkUrl, focusFromHash, inviteLinkToken, isInviteLinkRoute, isResetLinkRoute, isSignedInHelpHash, readAppHash, resetLinkToken, signedInHelpArticleFromHash, signedInScreenFromHash, writeAppHash, writeJobsDeepLink, exitFocusFromHash, type ExitFocus } from "./lib/appNavigation";
@@ -184,17 +176,6 @@ function AppShell({
   const [modalType, setModalType] = useState("");
   const [editingConnector, setEditingConnector] = useState<Connector | null>(null);
   const [copilotOpen, setCopilotOpen] = useState(false);
-  // The Pilot rail resizes like every drawer: drag its left edge, arrows on
-  // the handle, double-click or Enter to restore; remembered per viewer.
-  const pilotRail = useResizableWidth({
-    edge: "left",
-    defaultWidth: PILOT_RAIL_DEFAULT_WIDTH_PX,
-    minWidth: PILOT_RAIL_MIN_WIDTH_PX,
-    maxWidth: pilotRailMaxWidth,
-    minViewport: PILOT_RAIL_RESIZE_MIN_VIEWPORT_PX,
-    storageKey: PILOT_RAIL_WIDTH_KEY,
-    active: copilotOpen,
-  });
   const [commandOpen, setCommandOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -1142,21 +1123,7 @@ function AppShell({
       </div>
 
       {showCopilotRail && (
-        <aside
-          className={`df2-copilot-rail${pilotRail.enabled ? " is-resizable" : ""}${pilotRail.dragging ? " is-resizing" : ""}`}
-          aria-label="Datawrap Pilot"
-          style={pilotRail.customised ? { width: `${pilotRail.width}px` } : undefined}
-        >
-          {pilotRail.enabled && (
-            <div
-              className="df2-resize-handle df2-copilot-rail-resize"
-              aria-label="Resize Pilot panel"
-              title="Drag to resize the Pilot panel. Double-click to restore the default width."
-              {...pilotRail.handleProps}
-            />
-          )}
-          <AICopilot variant="rail" onNavigate={setScreen} onClose={() => setCopilotOpen(false)} />
-        </aside>
+        <PilotRail onNavigate={setScreen} onClose={() => setCopilotOpen(false)} />
       )}
 
       {showModal && (
