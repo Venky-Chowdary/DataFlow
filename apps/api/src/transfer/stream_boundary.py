@@ -5,13 +5,19 @@ Split out of ``stream`` (module size budget); ``stream`` re-exports it.
 
 from __future__ import annotations
 
+from typing import Any
+
 from connectors.writer_common import map_rows_for_fingerprint, row_fingerprints
+
+from .stream_boundary_recipe import recipe_touches, shape_boundary_peers
+
+__all__ = ["_boundary_append_dedupe", "remap_boundary_rows", "shape_boundary_peers"]
 
 
 def _boundary_append_dedupe(
     headers: list[str],
     boundary_rows: list[list[str]],
-    dest_fps: set,
+    dest_fps: Any,
     *,
     match_cols: list[str],
     new_cols: list[str] | None = None,
@@ -23,6 +29,7 @@ def _boundary_append_dedupe(
     dest_bind_dialect: str,
     remap_dest_types: dict | None = None,
     destination_pk_columns: list[str] | None = None,
+    shape_runner: Any = None,
 ) -> set[int]:
     """Indices of re-read boundary rows whose ``match_cols`` the destination holds.
 
@@ -49,7 +56,33 @@ def _boundary_append_dedupe(
     window check, a silently dropped row is not. A peer the remap itself holds
     out is kept (the writer quarantines it again); it no longer switches the
     drop off for its landed neighbours.
+
+    ``shape_runner`` is the run's approved recipe: the peers are compared as it
+    wrote them (:func:`shape_boundary_peers`, D359) - unless no recipe step
+    writes a column ``match_cols`` come from, e.g. a keyed (cursor, key) match.
+
+    ``dest_fps`` counts the stored copies of each fingerprint (a ``Counter``;
+    a plain set counts one each): one stored copy absorbs one re-read peer, so
+    two distinct source rows with the same image are not both dropped.
     """
+    if shape_runner is not None and recipe_touches(shape_runner, mappings, list(match_cols)):
+        headers, shaped = shape_boundary_peers(shape_runner, headers, boundary_rows)
+        live_idx = [i for i, r in enumerate(shaped) if r is not None]
+        inner = _boundary_append_dedupe(
+            headers, [shaped[i] for i in live_idx], dest_fps, match_cols=match_cols,
+            new_cols=new_cols, mappings=mappings, target_cols=target_cols,
+            column_types=column_types, stream_error_policy=stream_error_policy,
+            digest_dest_types=digest_dest_types, dest_bind_dialect=dest_bind_dialect,
+            remap_dest_types=remap_dest_types, destination_pk_columns=destination_pk_columns,
+        )
+        return {live_idx[j] for j in inner}
+    if shape_runner is not None:
+        # Compared unshaped: a column the recipe introduces is not on the raw
+        # page, and remapping it would hold every peer out. Only the compared
+        # columns are remapped.
+        wanted = {*match_cols, *(new_cols or [])}
+        mappings = [m for m in mappings or [] if isinstance(m, dict) and m.get("target") in wanted]
+        target_cols = [c for c in target_cols if c in wanted]
     remap_kw = dict(
         mappings=mappings,
         target_cols=target_cols,
@@ -87,26 +120,45 @@ def _boundary_append_dedupe(
     ]
     if len(fps) != len(live):
         return set()
-    landed = {live[j] for j, fp in enumerate(fps) if fp in dest_fps}
-    if new_cols:
-        from services.value_serializer import is_missing_sentinel, is_reader_null_cell
+    from collections import Counter
 
-        new_pos = [target_cols.index(c) for c in new_cols if c in target_cols]
-        landed = {
-            i
-            for i in landed
-            if all(
-                mapped[i][p] is None
-                or is_missing_sentinel(mapped[i][p])
-                or is_reader_null_cell(mapped[i][p])
-                for p in new_pos
-            )
-        }
+    from services.value_serializer import is_missing_sentinel, is_reader_null_cell
+
+    pool = Counter(dest_fps)  # a copy: the verify pass asks the same question
+    new_pos = [target_cols.index(c) for c in new_cols or [] if c in target_cols]
+    landed: set[int] = set()
+    for j, fp in enumerate(fps):
+        i = live[j]
+        if pool.get(fp, 0) <= 0:
+            continue
+        if new_pos and not all(
+            mapped[i][p] is None
+            or is_missing_sentinel(mapped[i][p])
+            or is_reader_null_cell(mapped[i][p])
+            for p in new_pos
+        ):
+            continue
+        pool[fp] -= 1
+        landed.add(i)
     return landed
 
 
-def remap_boundary_rows(cfg, headers: list[str], rows: list[list[str]]) -> list:
-    """Re-read peers mapped as the writer maps them; ``None`` where the remap holds one out."""
+def remap_boundary_rows(
+    cfg, headers: list[str], rows: list[list[str]], *, shape: bool = False
+) -> list:
+    """Re-read peers mapped as the writer maps them; ``None`` where the remap holds one out.
+
+    ``shape`` first applies the run's recipe (:func:`shape_boundary_peers`), so
+    every column is compared as it was written.
+    """
+    if shape:
+        headers, shaped = shape_boundary_peers(getattr(cfg, "shape_runner", None), headers, rows)
+        live = [i for i, r in enumerate(shaped) if r is not None]
+        mapped = remap_boundary_rows(cfg, headers, [shaped[i] for i in live])
+        out_aligned: list = [None] * len(rows)
+        for j, i in enumerate(live):
+            out_aligned[i] = mapped[j]
+        return out_aligned
     remap_kw = dict(
         mappings=cfg.mappings,
         target_cols=list(cfg.target_cols or []),

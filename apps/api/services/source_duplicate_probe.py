@@ -211,8 +211,13 @@ def _sql_duplicates(
     limit: int = 5,
     *,
     null_counts: dict[str, int] | None = None,
+    source_filter: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Duplicate key groups; fills ``null_counts["rows"]`` when a dict is passed."""
+    """Duplicate key groups; fills ``null_counts["rows"]`` when a dict is passed.
+
+    ``source_filter`` is the run's own filter: the NULL-key count is the rows
+    the run will read (R3, D420), so a filter that removes them leaves 0.
+    """
     import sqlalchemy as sa
 
     from connectors.generic_sql import _engine
@@ -223,11 +228,18 @@ def _sql_duplicates(
     schema, table = split_qualified_table(table, (cfg.get("schema") or "").strip() or None)
     # Case-folding engines and Studio ``schema.table`` spellings must address
     # the catalog object, not ``public."public.case_a_src"``.
-    ident = resolve_object_identity(engine, table, schema, columns=pk_columns)
+    from services.row_filter import filter_columns
+
+    filter_cols = filter_columns(source_filter) if source_filter else []
+    ident = resolve_object_identity(
+        engine, table, schema, columns=list(dict.fromkeys([*pk_columns, *filter_cols]))
+    )
+    filter_stored = list(filter_cols)
     if ident.exists:
         table = sa.sql.quoted_name(ident.table, True)
         schema = sa.sql.quoted_name(ident.schema, True) if ident.schema else None
         pk_columns = [ident.columns.get(c, c) for c in pk_columns]
+        filter_stored = [ident.columns.get(c, c) for c in filter_cols]
 
     # Build a dialect-agnostic query so SQLAlchemy emits the right LIMIT/TOP/FETCH
     # syntax for SQL Server, Oracle, etc.
@@ -255,6 +267,11 @@ def _sql_duplicates(
                 .where(sa.or_(*[c.is_(None) for c in pk_cols]))
             )
             null_counts["rows"] = int(conn.execute(null_stmt).scalar() or 0)
+            if source_filter and null_counts["rows"]:
+                null_counts["rows"] = _filtered_null_key_rows(
+                    conn, tbl, pk_cols, filter_cols, filter_stored, source_filter,
+                    engine=str(cfg.get("type") or ""),
+                )
 
     out: list[dict[str, Any]] = []
     n = len(pk_columns)
@@ -272,6 +289,42 @@ def _sql_duplicates(
             }
         )
     return out
+
+
+def _filtered_null_key_rows(
+    conn: Any,
+    tbl: Any,
+    pk_cols: list[Any],
+    filter_cols: list[str],
+    filter_stored: list[str],
+    source_filter: dict[str, Any],
+    *,
+    engine: str,
+) -> int:
+    """NULL-key rows the run's source filter keeps, judged as the read judges them.
+
+    The filter runs on the reader's wire cells (``row_filter``), so only the
+    NULL-key rows are read back, with the columns the filter names, and passed
+    through the same predicate.
+    """
+    import sqlalchemy as sa
+
+    from services.row_filter import iter_filtered_rows
+    from services.value_serializer import driver_cell_to_string
+
+    cols = [sa.column(sa.sql.quoted_name(str(c), True)) for c in filter_stored]
+    stmt = sa.select(*cols).select_from(tbl).where(sa.or_(*[c.is_(None) for c in pk_cols]))
+    kept = 0
+    result = conn.execute(stmt)
+    while True:
+        chunk = result.fetchmany(5000)
+        if not chunk:
+            return kept
+        records = [
+            {name: driver_cell_to_string(row[i]) for i, name in enumerate(filter_cols)}
+            for row in chunk
+        ]
+        kept += sum(1 for _ in iter_filtered_rows(records, source_filter, engine=engine))
 
 
 def _mongo_duplicates(
@@ -387,6 +440,32 @@ def _object_payload_duplicates(
     )
 
 
+def _kafka_run_start(cfg: dict[str, Any], topic: str) -> dict[str, Any] | None:
+    """Where an incremental Kafka run starts reading, as a reader continuation.
+
+    ``None`` reads from the log start: a full refresh (it re-reads the topic),
+    a read with no group, or a group that has committed nothing yet (the first
+    run reads the whole topic, so the whole topic is its population).
+    """
+    from connectors.kafka_reader import (
+        KAFKA_START_KEY,
+        configured_kafka_group_id,
+        group_committed_offsets,
+    )
+
+    # Only where the engine stamped this run's start (``stamp_kafka_source``):
+    # a plan or preview that names no run keeps reading the whole topic.
+    extra = cfg.get("extra") if isinstance(cfg.get("extra"), dict) else {}
+    stamped = str(cfg.get(KAFKA_START_KEY) or extra.get(KAFKA_START_KEY) or "").strip()
+    group = configured_kafka_group_id(cfg)
+    if stamped != "committed" or not group:
+        return None
+    offsets = group_committed_offsets(cfg, topic, group)
+    if not offsets:
+        return None
+    return {"topic": topic, "pending_offsets": offsets, "start_position": "committed"}
+
+
 def _paged_payload_duplicates(
     cfg: dict[str, Any],
     db_type: str,
@@ -416,7 +495,13 @@ def _paged_payload_duplicates(
     # group_id kicks the transfer member out on commit (kafka-python:
     # "consumer was kicked out of the group") after dest apply — fail-closed
     # on a unique payload.
+    first_token: Any = None
     if db_type == "kafka":
+        # R3 / D396: an incremental run reads only the messages past its
+        # group's committed offsets, so its uniqueness is judged there too.
+        # Scanning from the log start counted every earlier version of a key
+        # as a duplicate ("5x2, 3x2") and refused runs 2-3 of a changelog.
+        first_token = _kafka_run_start(cfg, key)
         cfg = dict(cfg)
         gid = f"dataflow-kafka-uniqueness-{uuid.uuid4().hex[:12]}"
         cfg["group_id"] = gid
@@ -435,7 +520,9 @@ def _paged_payload_duplicates(
     # re-read page one and reported its own re-reads as source duplicate keys —
     # a fail-closed gate on a unique keyspace.
     token_kwarg = CONTINUATION_KWARG.get(resolve_driver_type(db_type), "")
-    token: Any = None
+    token: Any = first_token
+    if token is not None:
+        token = {**token, "group_id": cfg["group_id"]}
     complete = True
     try:
         while True:
@@ -783,8 +870,13 @@ def probe_source_duplicate_keys_result(
     primary_key_columns: list[str] | None = None,
     workspace_id: str | None = None,
     limit: int = 5,
+    source_filter: dict[str, Any] | None = None,
 ) -> SourceDuplicateProbeResult:
-    """Run the source duplicate probe and return an honest status + findings."""
+    """Run the source duplicate probe and return an honest status + findings.
+
+    ``source_filter`` scopes the NULL-key count of a SQL source to the rows the
+    run reads (D420).
+    """
     try:
         from services.procedure_source import callable_skip_note, is_callable_source
 
@@ -1058,7 +1150,8 @@ def probe_source_duplicate_keys_result(
             scan = bounded_step(
                 f"checking key uniqueness on source table {table}",
                 lambda: _sql_duplicates(
-                    cfg, table, pk_columns, limit=limit, null_counts=null_counts
+                    cfg, table, pk_columns, limit=limit, null_counts=null_counts,
+                    source_filter=dict(source_filter or {}) or None,
                 ),
                 seconds=DUPLICATE_SCAN_STEP_SECONDS,
                 conn=cfg,
