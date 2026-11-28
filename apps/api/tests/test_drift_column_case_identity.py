@@ -125,3 +125,21 @@ def test_resolve_columns_refuses_two_columns_bound_to_one_stored_column(monkeypa
     )
     with pytest.raises(ValueError, match="'Name' and 'name' would both land in destination column 'NAME'"):
         _resolve_physical_column_idents(engine, "T", "S", ["id", "Name", "name"])
+
+
+def test_mirror_key_and_target_of_one_column_are_not_a_collision(monkeypatch) -> None:
+    """T2 round 5: the mirror apply resolves its key and its targets; the key ``id``
+    (or ``ID``) and the target ``id`` are one stored column, never refused."""
+    from services.mirror_engine import _stored_mirror_names
+
+    engine = _Engine("oracle")
+    monkeypatch.setattr(
+        "connectors.generic_sql._stored_column_spellings",
+        lambda *_args, **_kw: {"id": "ID", "label": "LABEL"},
+    )
+    assert _stored_mirror_names(engine, "T", "S", ["id"], ["id", "label"]) == {
+        "id": "ID", "label": "LABEL",
+    }
+    assert _stored_mirror_names(engine, "T", "S", ["ID"], ["id", "label"]) == {
+        "id": "ID", "label": "LABEL",
+    }

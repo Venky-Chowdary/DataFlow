@@ -424,3 +424,34 @@ def test_clickhouse_keeps_name_and_Name_apart():
     from services.target_name_collision import target_name_collisions
 
     assert target_name_collisions(_CASE_PAIR, dest_type="clickhouse") == []
+
+
+@pytest.mark.parametrize(
+    "store, exact",
+    [("pinecone", True), ("qdrant", True), ("milvus", True), ("couchbase", True),
+     ("neo4j", True), ("cosmosdb", True), ("azure_cosmos", True), ("firestore", True),
+     ("kinesis", True), ("pubsub", True), ("eventhubs", True), ("sqs", True),
+     ("rabbitmq", True), ("webhook", True), ("gsheets", True), ("google_sheets", True),
+     ("weaviate", False), ("cassandra", False)],
+)
+def test_store_case_classification(store, exact):
+    """Round 5: stores that keep field names exactly no longer refuse Name/name;
+    Weaviate (first letter lower-cased) and Cassandra (unquoted CQL folds) still do."""
+    from services.target_name_collision import target_name_collisions
+
+    assert (target_name_collisions(_CASE_PAIR, dest_type=store) == []) is exact
+
+
+def test_redshift_through_the_postgres_writer_refuses_a_case_pair():
+    """Round 5: the shared PostgreSQL writer serving Redshift named its targets as
+    PostgreSQL (case-exact), so a buffered Redshift run reached Redshift's raw
+    duplicate-column error. It now names the engine it writes to."""
+    from connectors import postgresql_writer
+
+    with pytest.raises(ValueError, match="'Name' and 'name'"):
+        postgresql_writer.write_mapped_rows(
+            headers=["id", "Name", "name"], data_rows=[[1, "a", "b"]], mappings=[
+                {"source": "id", "target": "id"}, *_CASE_PAIR], column_types={},
+            host="127.0.0.1", port=1, database="x", username="u", password="p", schema="public",
+            connection_string="", ssl=False, table_name="t", create_table=True, engine="redshift",
+        )

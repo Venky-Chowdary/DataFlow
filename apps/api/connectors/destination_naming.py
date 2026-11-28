@@ -94,10 +94,21 @@ def dest_kind(dest_type: str | None) -> str:
 OBJECT_STORE_EXPORTS = frozenset({"s3", "gcs", "azure_blob", "adls", "azure_data_lake", "sftp"})
 
 
-#: Other destinations whose writers keep a column/field name exactly: ClickHouse
-#: identifiers are case-sensitive; an e-mailed export is a file.
+#: Other destinations where ``Name`` and ``name`` stay two columns/fields:
+#: ClickHouse identifiers are case-sensitive; an e-mailed export is a file;
+#: vector payloads (Pinecone metadata, Qdrant payload, Milvus fields - its
+#: writer keys the exact name first), JSON documents (Couchbase, Cosmos DB,
+#: Firestore), Neo4j property keys, message bodies (Kinesis, Pub/Sub, Event
+#: Hubs, SQS, RabbitMQ, webhooks) and a sheet's header row keep field names
+#: exactly. Only the case rule: their writers' naming is not changed here.
+#: Folding: Weaviate (lower-cases a property's first letter) and Cassandra
+#: (unquoted CQL identifiers fold; no writer here quotes them).
 CASE_EXACT_SQL = frozenset({"clickhouse"})
-CASE_EXACT_OTHER = frozenset({"email"})
+CASE_EXACT_OTHER = frozenset({
+    "email", "pinecone", "qdrant", "milvus", "couchbase", "cosmosdb", "azure_cosmos",
+    "firestore", "neo4j", "kinesis", "pubsub", "eventhubs", "sqs", "rabbitmq", "webhook",
+    "gsheets", "google_sheets",
+})
 
 
 def stored_column_key(dest_type: str | None, landed: Any) -> str:

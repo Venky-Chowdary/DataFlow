@@ -265,6 +265,24 @@ def _target_columns(
     return records_columns
 
 
+def _stored_mirror_names(
+    engine: Any, table: str, schema: str | None, pk_columns: list[str], target_cols: list[str]
+) -> dict[str, str]:
+    """Stored spelling of the mirror's key and target columns.
+
+    The key columns are the target columns' own key: ``ID`` in the key and
+    ``id`` among the targets are one column, never a collision. Each list is
+    resolved on its own, so the collision refusal only ever compares distinct
+    targets with each other (and distinct key columns with each other).
+    """
+    from connectors.generic_sql import _resolve_physical_column_idents
+
+    stored = dict(_resolve_physical_column_idents(engine, table, schema, list(pk_columns)))
+    if target_cols:
+        stored.update(_resolve_physical_column_idents(engine, table, schema, list(target_cols)))
+    return stored
+
+
 def target_fingerprint_types(
     mappings: list[dict[str, Any]] | None,
     source_schema: dict[str, str] | None,
@@ -1163,10 +1181,8 @@ def apply_inferred_soft_deletes(
     # Hand-built SQL quotes every identifier, so on a case-folding engine the
     # logical "id" is a different column from the ID the table stores (D250,
     # ORA-00904 on Oracle). Address the catalog's own spelling.
-    from connectors.generic_sql import _resolve_physical_column_idents
-
-    stored = _resolve_physical_column_idents(
-        engine, table, schema_name, [*pk_columns, *(target_cols if active_checksum else [])]
+    stored = _stored_mirror_names(
+        engine, table, schema_name, pk_columns, target_cols if active_checksum else []
     )
     pk_physical = [stored.get(c, c) for c in pk_columns]
     pk_quoted = ", ".join(
