@@ -2,9 +2,9 @@
   "cases": {
     "mutation_then_read": {
       "prompt_sha256": [
-        "94bbfa697626cab80ab9860686606ee2f384ee0736dd6c5a6a9424e126b22c35",
-        "9174ef604b955bafff5bee95f935f4416eaf646f7ddb49e22972fd73d9e0c7b4",
-        "e8c820b49fd5b934aababcf2e132f59582db0763fe96e5373c7cafadd2ce71ed"
+        "7c84166ba143b3311b12bdd4707bd33b8c882756a51f76368006e569295fce05",
+        "93b80bbdc911fd551ff48b8b34fa5bfb71f265407454c7febc5427379894b58b",
+        "a9fc26f8730f8455d03e5ad6f132df60c7dc9ffa0350c09717e7fc2bfee44459"
       ],
       "responses": [
         {
