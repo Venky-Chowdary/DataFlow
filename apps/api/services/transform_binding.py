@@ -18,6 +18,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from services.shape_models import ShapeError, ShapeRecipe
 from services.transform_recipe import TransformRecipe, compile_recipe
 
 BINDING_MODES = frozenset({"pin", "follow"})
@@ -80,21 +81,6 @@ def resolve_recipe_binding(
     )
 
 
-def _mapping_source_columns(mappings: Any) -> list[str]:
-    columns: list[str] = []
-    for item in mappings or []:
-        row = item
-        if not isinstance(row, dict):
-            dump = getattr(row, "model_dump", None)
-            row = dump() if callable(dump) else {}
-        if not isinstance(row, dict):
-            continue
-        name = str(row.get("source") or row.get("source_column") or "").strip()
-        if name and name not in columns:
-            columns.append(name)
-    return columns
-
-
 def _recipe_steps(shape: Any) -> list[Any]:
     if not isinstance(shape, dict):
         return []
@@ -102,7 +88,21 @@ def _recipe_steps(shape: Any) -> list[Any]:
     return list(steps) if isinstance(steps, list) else []
 
 
-def compile_transfer_recipe(request: Any) -> bool:
+def _read_column_names(columns: Any) -> list[str] | None:
+    """The source read's column names, or ``None`` when the caller holds none."""
+    names = [str(name).strip() for name in (columns or []) if str(name).strip()]
+    return names or None
+
+
+def _program_hash(steps: list[Any]) -> str:
+    """The identity of staged steps, or ``""`` when they are not a program."""
+    try:
+        return ShapeRecipe.parse({"steps": steps}).recipe_hash
+    except ValueError:
+        return ""
+
+
+def compile_transfer_recipe(request: Any, *, read_columns: Any = None) -> bool:
     """Compile ``transform_recipe_id`` into ``shape_recipe``, or refuse.
 
     Execute reads ``shape_recipe`` only. A run that stored the library id and
@@ -111,6 +111,18 @@ def compile_transfer_recipe(request: Any) -> bool:
     stage and confirm changes the hash and is refused — the new recipe is
     not applied silently. An empty id does nothing. Returns True when this
     call attached the compiled recipe.
+
+    The recipe runs on the read, before Map, so its column contract is the
+    source read (``read_columns``), never Map's mapping sources. Those are the
+    recipe's output: after ``rename note -> memo`` Map holds ``memo``, and
+    checking the recipe against Map refused the rename preview had just run
+    (D400). Validate passes the source columns it judges. Execute holds none
+    before the read, so here it checks the program's identity, and the read
+    checks the columns it actually got (``build_shape_runner``).
+
+    Staged ``shape_recipe`` steps are kept only when they are the pinned
+    version's program (the same ``recipe_hash``), so Execute runs exactly the
+    version preview and Validate ran.
     """
     recipe_id = str(getattr(request, "transform_recipe_id", "") or "").strip()
     if not recipe_id:
@@ -122,18 +134,26 @@ def compile_transfer_recipe(request: Any) -> bool:
         )
     version = int(getattr(request, "transform_recipe_version", 0) or 0) or None
     params = getattr(request, "transform_recipe_params", None) or None
-    bound = resolve_recipe_binding(
-        recipe_id,
-        version=version if mode == "pin" else None,
-        params=params if isinstance(params, dict) else None,
-        source_columns=_mapping_source_columns(getattr(request, "mappings", None)) or None,
-        workspace_id=str(getattr(request, "workspace_id", "") or "") or None,
-    )
+    read = _read_column_names(read_columns)
+    try:
+        bound = resolve_recipe_binding(
+            recipe_id,
+            version=version if mode == "pin" else None,
+            params=params if isinstance(params, dict) else None,
+            source_columns=read,
+            workspace_id=str(getattr(request, "workspace_id", "") or "") or None,
+        )
+    except ShapeError as exc:
+        if read is None:
+            raise
+        raise ValueError(
+            f"Transform recipe {recipe_id} cannot run on this source. {exc}. "
+            "Fix the step in the Library, or pick the source that has this "
+            "column, then run Validate again."
+        ) from exc
     existing = _recipe_steps(getattr(request, "shape_recipe", None))
     approved = str(getattr(request, "approved_shape_recipe_hash", "") or "").strip()
     if existing:
-        if approved and approved == bound.recipe_hash:
-            return False
         if approved and approved != bound.recipe_hash:
             raise ValueError(
                 "Transform recipe "
@@ -142,11 +162,17 @@ def compile_transfer_recipe(request: Any) -> bool:
                 "The new recipe was not applied. Stage the run again so the "
                 "plan and the execute recipe are the same."
             )
-        raise ValueError(
-            f"This run has shape_recipe steps and transform_recipe_id {recipe_id}, "
-            "and they are not the same compiled recipe. Put the steps in the "
-            "library recipe, or drop one of them, then stage the run again."
-        )
+        if _program_hash(existing) != bound.recipe_hash:
+            raise ValueError(
+                f"This run has shape_recipe steps and transform_recipe_id {recipe_id}, "
+                "and they are not the same compiled recipe. Put the steps in the "
+                "library recipe, or drop one of them, then stage the run again."
+            )
+        # Preview compiled this version: keep its steps and stamp what they are.
+        request.transform_recipe_version = bound.bound_version
+        request.transform_recipe_version_mode = mode
+        request.approved_shape_recipe_hash = bound.recipe_hash
+        return False
     request.shape_recipe = bound.payload
     request.transform_recipe_version = bound.bound_version
     request.transform_recipe_version_mode = mode
@@ -154,13 +180,19 @@ def compile_transfer_recipe(request: Any) -> bool:
     return True
 
 
-def compile_preflight_recipe(body: Any) -> None:
+def compile_preflight_recipe(body: Any, *, read_columns: Any = None) -> None:
     """Validate judges the library recipe Execute will run (D400, R8).
 
     ``body`` is a preflight request: its ``shape_recipe`` becomes the compiled
     recipe, so the gates see the shaped image. A recipe that cannot compile
-    (a draft, a missing id, steps mixed with another recipe) raises
-    ValueError here, before Confirm, with the same text Execute would give.
+    (a draft, a missing id, steps mixed with another recipe, a step on a
+    column the source does not have) raises ValueError here, before Confirm.
+
+    The recipe is checked against the source the run reads: ``read_columns``
+    when given (a plan's source columns), else the body's ``columns`` (the
+    source table Validate judges; a rename's old name is still there). Map's
+    source names are the names the recipe emits, so they are never the
+    contract (D400).
 
     The recipe is looked up in the caller's workspace, as Execute does: a
     preflight body carries none, and an unscoped lookup compiled another
@@ -176,13 +208,31 @@ def compile_preflight_recipe(body: Any) -> None:
         transform_recipe_version=int(getattr(body, "transform_recipe_version", 0) or 0),
         transform_recipe_version_mode=str(getattr(body, "transform_recipe_version_mode", "") or "pin"),
         transform_recipe_params=getattr(body, "transform_recipe_params", None),
-        mappings=getattr(body, "mappings", None),
         workspace_id=current_workspace_stamp(for_write=False) or "",
         shape_recipe=getattr(body, "shape_recipe", None),
         approved_shape_recipe_hash="",
     )
-    if compile_transfer_recipe(probe):
+    if read_columns is None:
+        read_columns = getattr(body, "columns", None)
+    if compile_transfer_recipe(probe, read_columns=read_columns):
         body.shape_recipe = probe.shape_recipe
+
+
+def compile_plan_recipe(plan_id: str, body: Any) -> None:
+    """:func:`compile_preflight_recipe` for the plan-scoped Validate.
+
+    Studio validates through ``POST /transfer/plans/{id}/preflight``, so the
+    pinned recipe is compiled there too, against the plan's source columns
+    (what the read returns), before a plan can turn green.
+    """
+    if not str(getattr(body, "transform_recipe_id", "") or "").strip():
+        return
+    from services.transfer_plan_store import get_plan
+
+    plan = get_plan(plan_id)
+    if plan is None:
+        return  # The plan preflight answers "not found" the usual way.
+    compile_preflight_recipe(body, read_columns=list(plan.source_columns or []))
 
 
 def recipe_ignored_failure(request: Any) -> str:

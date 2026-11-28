@@ -370,6 +370,7 @@ import {
   type RuleCompileReport,
 } from "../lib/businessRules";
 import { recipePayload, type ShapeStepWire, type TransformImage } from "../lib/shape";
+import { recipeBindingWire } from "../lib/recipeBindingWire";
 import { mergeComputedSteps } from "../lib/mappingCode";
 import { mapApprovalPendingCount, mapBlockerSummary, mapCanContinueToValidate } from "../lib/mapBlockers";
 import { persistedMappingRows, studioIntentConnectorsReady } from "../lib/scheduleApprovalCta";
@@ -5652,6 +5653,7 @@ export function TransferPage({
             },
             recipePayload(shapeSteps),
             setValidateProgress,
+            recipeBindingWire(recipeBinding),
           );
           // The verdict is about the revision Validate read. Unless that is the
           // revision this page just saved, it is not about the mappings on
@@ -5821,6 +5823,10 @@ export function TransferPage({
           // the read, so a gate judging the raw source refuses values the
           // transform already removed.
           shape_recipe: recipePayload(shapeSteps),
+          // The pinned Library recipe: Validate compiles this exact version
+          // against the source columns, so a step on a column the source does
+          // not have is refused here, not at Execute (D400).
+          ...recipeBindingWire(recipeBinding),
           sample_rows: sampleRows,
           estimated_bytes: estimatedBytes,
           sync_mode: syncMode,
@@ -6914,12 +6920,7 @@ export function TransferPage({
         stream_contracts: streamContracts,
         shape_recipe: recipePayload(shapeSteps),
         approved_shape_recipe_hash: shapeIdentity?.hash || "",
-        ...(recipeBinding ? {
-          transform_recipe_id: recipeBinding.recipe_id,
-          transform_recipe_version: recipeBinding.version,
-          transform_recipe_version_mode: recipeBinding.version_mode,
-          transform_recipe_params: recipeBinding.params,
-        } : {}),
+        ...recipeBindingWire(recipeBinding),
         ...studioScheduleValidateIdentity(preflight),
         ...studioSchedulePolicies({
           validationMode,

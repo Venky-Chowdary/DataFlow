@@ -18,6 +18,7 @@ import { permissionFromRefusal, refusalSentence } from "./permissionCopy";
 import { readErrorEnvelope, type ErrorCopy } from "./errorCopy";
 import { readOptionsPayload } from "./readOptions";
 import { neutralizeFormulaCell } from "./csvSafety";
+import type { RecipeBindingWire } from "./recipeBindingWire";
 import type { RuleCompileReport } from "./businessRules";
 import type {
   ShapeCatalog,
@@ -602,7 +603,7 @@ export async function runPreflight(payload: {
    * never carries.
    */
   shape_recipe?: ShapeRecipeWire;
-}): Promise<import("./types").PreflightResult> {
+} & RecipeBindingWire): Promise<import("./types").PreflightResult> {
   const res = await apiFetch(`${API_BASE}/preflight/run`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -3361,6 +3362,9 @@ export async function preflightTransferPlan(
     rows_estimate?: number;
     phase?: string;
   }) => void,
+  // The pinned Library recipe: Validate compiles this version against the
+  // plan's source columns, the version Execute runs (D400).
+  recipeBinding: RecipeBindingWire = {},
 ) {
   const res = await apiFetch(`${API_BASE}/transfer/plans/${planId}/preflight`, {
     method: "POST",
@@ -3373,6 +3377,7 @@ export async function preflightTransferPlan(
       acknowledgment_actor: acknowledgments.acknowledgment_actor ?? "",
       acknowledgment_reason: acknowledgments.acknowledgment_reason ?? "",
       shape_recipe: shapeRecipe ?? null,
+      ...recipeBinding,
       async_run: true,
     }),
     timeoutMs: 45_000,

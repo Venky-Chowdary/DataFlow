@@ -446,10 +446,11 @@ def run_plan_preflight(
 
     stored_population = iter_stored_upload_rows(source_file_id) if source_file_id else None
     if stored_population is not None and shaped_image.applied:
+        # The recipe reads the upload's own columns, not its shaped image (D400).
         stored_population = shaped_population_rows(
             shape_recipe,
             stored_population,
-            source_columns=shaped_image.columns,
+            source_columns=list(plan.source_columns or []) or None,
         )
 
     plan_priority = str(policies.get("priority_column") or "").strip()
