@@ -4745,10 +4745,14 @@ def sample_compare_rows(
         # holding its key is not corruption evidence.
         if not isinstance(src, dict):
             return False
+        from services.mapping_constraints import is_intentional_omit
+
         for m in mappings:
             src_col = str(m.get("source") or "")
             tgt_col = str(m.get("target") or "")
-            if not src_col or not tgt_col:
+            if not src_col or not tgt_col or is_intentional_omit(m):
+                # An omit is never written: its "intentional omit" error is not
+                # a refusal (it excluded every row and left the sample empty).
                 continue
             if src_col not in src:
                 # Sparse documents may legitimately lack a column — keep the
@@ -4853,7 +4857,9 @@ def sample_compare_rows(
                 "exclude",
             }:
                 continue
-            physical_tgt = tgt_keys.get(tgt_col.lower())
+            # Exact name first: a destination that keeps case (PostgreSQL) holds
+            # "Name" and "name" as two columns, and the folded map keeps only one.
+            physical_tgt = tgt_col if tgt_col in tgt else tgt_keys.get(tgt_col.lower())
             if physical_tgt is None:
                 # Column absent from read-back sample — do not invent NULL mismatch.
                 continue
@@ -4876,6 +4882,12 @@ def sample_compare_rows(
                     )
                 except Exception:
                     transform = m.get("transform")
+            if str(transform or "").strip().lower() in {"trim", "trim_id"} and not (
+                m.get("user_override") or m.get("userOverride") or m.get("transform_override")
+            ):
+                # The writer applies a name-triggered trim only when the operator
+                # asked (writer_common._convert_mapped_cell); so does the compare.
+                transform = None
             # Sparse CDC / STOP_COLUMN / coerce_null: source DF_MISSING means
             # omit-from-SET — skip compare (do not fingerprint as NULL).
             # Destination DF_MISSING is a leak and must still mismatch.

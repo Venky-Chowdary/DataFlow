@@ -1552,18 +1552,16 @@ def write_mapped_rows(
     batch_samples = sample_sql_source_values(
         headers, data_rows, mappings, records=_sql_src["records"]
     )
+    _pg_family_engine = str(_kwargs.get("engine") or _kwargs.get("db_type") or "postgresql")
     target_cols, logical_types = resolve_target_columns(
         mappings,
         column_types,
         preserve_case=True,
         sample_values_by_source=batch_samples,
         table_exists=False if create_table else None,
-        dest_db="postgresql",
-        # G11: Redshift shares this writer but names columns by its own limit.
-        identifier=writer_identifier(
-            str(_kwargs.get("engine") or _kwargs.get("db_type") or "postgresql"),
-            preserve_case=True,
-        ),
+        # G11: Redshift shares this writer but names (and folds) columns by its own rules.
+        dest_db=_pg_family_engine,
+        identifier=writer_identifier(_pg_family_engine, preserve_case=True),
     )
     if not target_cols:
         return WriteResult(

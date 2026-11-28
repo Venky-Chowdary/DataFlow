@@ -1407,7 +1407,7 @@ def _transform_applied_proof_impl(
 
         target_cols, _ = resolve_target_columns(
             mappings, source_schema or {}, preserve_case=True,
-            identifier=target_identifier(dest_db_type),
+            identifier=target_identifier(dest_db_type), dest_db=dest_db_type or "",
         )
         digest_cols = [c for c in target_cols if c not in _stamp_set(scd2_opts)]
     else:
@@ -2935,7 +2935,7 @@ def _compute_source_checksum_from_spool(
 
         target_cols, _ = resolve_target_columns(
             mappings, source_schema or {}, preserve_case=True,
-            identifier=target_identifier(dest_db_type),
+            identifier=target_identifier(dest_db_type), dest_db=dest_db_type or "",
         )
     acc = FingerprintAccumulator()
     policy = transform_error_policy_for_validation_mode(validation_mode)
@@ -3010,7 +3010,7 @@ def _compute_source_checksum(
 
         target_cols, _ = resolve_target_columns(
             mappings, source_schema or {}, preserve_case=True,
-            identifier=target_identifier(dest_db_type),
+            identifier=target_identifier(dest_db_type), dest_db=dest_db_type or "",
         )
     mapped_rows, _rejected = map_rows_for_fingerprint(
         headers=columns,
@@ -3838,8 +3838,11 @@ def source_rewrites_needed(
 ) -> bool:
     """Whether the ladder's source rows must be mapped to the written image.
 
-    A re-read always is the pre-image. In-memory rows are when they still
-    carry a renamed column under its source name and not its target name.
+    A re-read always is the pre-image. In-memory rows are too, unless a
+    renamed column already carries its target name and not its source name.
+    D414 — the engine's buffered records are the raw read (Gate-8 maps them
+    for its own source digest); a value transform with no rename (hash_pii on
+    ``payload``) left them raw, so L2 graded source JSON against the hashes.
     """
     if not rewrites:
         return False
@@ -3851,9 +3854,12 @@ def source_rewrites_needed(
     for m in mappings or []:
         src = str((m or {}).get("source") or "").strip()
         tgt = str((m or {}).get("target") or "").strip()
-        if src and tgt and src.casefold() != tgt.casefold() and src in first and tgt not in first:
-            return True
-    return False
+        if src and tgt and src.casefold() != tgt.casefold():
+            if src in first and tgt not in first:
+                return True
+            if tgt in first and src not in first:
+                return False
+    return True
 
 
 def _run_sub_summary(dest_summary: Any) -> dict[str, Any]:
@@ -5702,13 +5708,17 @@ def _generic_key_census(
             for c in (summary.get("conflict_columns") or [])
             if str(c or "").strip()
         ]
+    from services.mapping_constraints import write_mappings
+
+    # D430: a declared omit has no destination column; selecting it crashed the
+    # census (MySQL 1054 "Unknown column 'LONG_TXT'").
     pairs = [
         (
             str(m.get("source") or ""),
             str(m.get("target") or m.get("destination") or m.get("source") or ""),
         )
-        for m in (mappings or [])
-        if isinstance(m, dict) and str(m.get("source") or "").strip()
+        for m in write_mappings([m for m in (mappings or []) if isinstance(m, dict)])
+        if str(m.get("source") or "").strip()
     ]
     if not pk_cols and pairs:
         # The census needs the key the writer joined on — engine-copy
@@ -7738,6 +7748,15 @@ def _run_reconciliation_impl(
         )
 
     target_cols = _mapped_targets(mapping_dicts, columns)
+    # The writer names each target with the destination's identifier rule
+    # (``Customer ID`` lands as ``Customer_ID``). Read back by the raw header,
+    # SQLite answered the unknown quoted name with the literal string on every
+    # row and the strict checksum failed an exact keep_last load.
+    from connectors.destination_naming import target_identifier as _writer_ident
+
+    _ident = _writer_ident(db_type)
+    if _ident is not None:
+        target_cols = list(dict.fromkeys(_ident(c) for c in target_cols))
     pk_cols = list(
         dest_summary.get("primary_key_columns")
         or dest_summary.get("conflict_columns")
@@ -9868,7 +9887,12 @@ def engine_copy_identity_alignment(
     summary = dest_summary if isinstance(dest_summary, dict) else {}
     mode = str(summary.get("sync_mode") or summary.get("effective_sync_mode") or "")
     before = recon.get("target_rows_before", summary.get("target_rows_before"))
-    replaced = is_overwrite_sync(mode) or (isinstance(before, int) and before == 0)
+    # A mirror's active population is the source by definition (deleted keys
+    # tombstoned or removed) unless keys absent from the source were retained.
+    mirrored = mode.strip().lower() in {"full_refresh_mirror", "mirror"} and not int(
+        summary.get("retained_missing_rows") or 0
+    )
+    replaced = is_overwrite_sync(mode) or mirrored or (isinstance(before, int) and before == 0)
     if not replaced:
         return None
     return {
@@ -9879,6 +9903,37 @@ def engine_copy_identity_alignment(
             "digest equals the source re-read"
         ),
     }
+
+
+def _stamp_unmeasured_reread_alignment(
+    recon: dict[str, Any], dest_summary: dict[str, Any] | None
+) -> None:
+    """D381: a re-read route whose write pass was not fingerprinted.
+
+    The job message said "Row fidelity verified" while the certificate refused
+    "source re-read identity/hash alignment is required": the route re-reads
+    the source on purpose and never fingerprints the write pass, so alignment
+    was unmeasured (``None``), not failed. When the run replaced the
+    destination with its write and the whole-population digests of the
+    independent re-read and the destination match, that is the alignment
+    (as on the engine-copy route). A measured mismatch is never overridden.
+    """
+    summary = dest_summary if isinstance(dest_summary, dict) else {}
+    if not isinstance(recon, dict) or recon.get("passed") is not True:
+        return
+    if recon.get("identity_hash_aligned") is True or summary.get("identity_hash_aligned") is False:
+        return
+    measured = summary.get("identity_alignment")
+    if isinstance(measured, dict) and measured.get("reason") != "write_pass_not_fingerprinted":
+        return
+    # The pass that read the *source* says it re-read it (a staged merge's
+    # provenance can be its staging re-read, which proves nothing about it).
+    if summary.get("source_independently_reread") is not True or str(recon.get("checksum_scope") or ""):
+        return
+    alignment = engine_copy_identity_alignment(recon, summary)
+    if alignment:
+        recon["identity_alignment"] = alignment
+        recon["identity_hash_aligned"] = True
 
 
 def run_reconciliation(
@@ -10201,6 +10256,7 @@ def run_reconciliation(
                 _ri_msg = str(_ri_gate.get("message") or "").strip()
                 if _ri_msg and _ri_msg not in str(recon.get("message") or ""):
                     recon["message"] = f"{str(recon.get('message') or '').rstrip()} {_ri_msg}".strip()
+    _stamp_unmeasured_reread_alignment(recon, dest_summary)
     # Unshaped digest failures only: for shaped runs the transform_applied
     # proof names its own culprit keys via culprit_keys_by_kind; hashing raw
     # src vs shaped dest here would flag every transformed row. And this is a
