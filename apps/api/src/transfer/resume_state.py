@@ -141,6 +141,58 @@ def _note_resumed(job_id: str, checkpoint: Any) -> None:
                  stream=checkpoint_stream_name(checkpoint) or "")
 
 
+def note_resumed_replay_seed(cfg: Any, checkpoint: Any) -> None:
+    """Cap a resumed keyed pass's commit-safe replay at the job's own seed.
+
+    The route watermark advances with every committed batch (ACC-05), before
+    that batch's checkpoint is saved, so a worker killed between the two leaves
+    the stored mark ahead of the checkpoint. The resumed pass plans its
+    commit-safe window from that advanced mark, and the window's replay drops
+    every re-read row at or below it that the destination already holds, as
+    delivered by an earlier run. The rows between the checkpoint and the mark
+    were delivered by this job's killed pass: they are in the job's delta from
+    its first-pass "before", but dropped they were neither re-applied nor
+    counted, and Gate-8 failed a load that had landed exactly once ("Append
+    delta mismatch ... 6000 appended, 5750 expected", CI 46167225921).
+
+    Recorded only where re-applying them is idempotent: a keyed upsert (every
+    resumed keyed append becomes one). A keyless append resume is refused
+    before this; the read bound itself is the job's first-pass horizon already
+    (``persist_batch_watermark``).
+    """
+    cfg.resume_replay_seed = None
+    if checkpoint is None or int(getattr(checkpoint, "chunk_index", 0) or 0) <= 0:
+        return
+    seed = getattr(checkpoint, "incremental_seed", None)
+    if (
+        seed is None
+        or write_pass_complete(checkpoint)
+        or str(getattr(cfg, "write_mode", "") or "") != "upsert"
+        or not getattr(cfg, "pk_target_cols", None)
+    ):
+        return
+    cfg.resume_replay_seed = str(seed or "")
+
+
+def resumed_replay_through(cfg: Any, through: str) -> str:
+    """The highest cursor a commit-safe replay may treat as delivered before this job.
+
+    On a resumed keyed pass the rows above the job's seed were written by this
+    job's earlier pass: they are re-applied by key and counted, not dropped as
+    an earlier run's (see :func:`note_resumed_replay_seed`).
+    """
+    seed = getattr(cfg, "resume_replay_seed", None)
+    if seed is None or not through:
+        return through
+    if not seed:
+        return ""
+    from services.keyset_pagination import split_cursor_bookmark
+    from services.sync_cursor import compare_cursor_values
+
+    ceiling, _ = split_cursor_bookmark(seed, has_tiebreak=True)
+    return str(ceiling) if compare_cursor_values(str(ceiling), through) < 0 else through
+
+
 def reapplies_population(job_id: str) -> int:
     """The buffered route resumes by re-applying every row it holds: its count starts at 0 (review 6).
 

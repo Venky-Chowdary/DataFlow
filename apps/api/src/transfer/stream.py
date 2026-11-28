@@ -1024,6 +1024,9 @@ def _stream_database_transfer_impl(
         )
         cursor_key = run.cfg.boundary_route_key = scope.cursor_key  # D335 hold-back count
         run.cfg.watermark = scope.read_watermark
+        from .resume_state import note_resumed_replay_seed  # a resume re-applies its own rows
+
+        note_resumed_replay_seed(run.cfg, checkpoint)
         from services.preflight_cursor_gate import refuse_unusable_cursor_state
         from services.sync_cursor import reconcile_cursor_tiebreak
 

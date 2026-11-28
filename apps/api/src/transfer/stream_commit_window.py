@@ -645,7 +645,9 @@ def replay_rows_already_landed(
     from .stream_boundary_read import BoundaryStructural
 
     cfg, cur = run.cfg, run.cur
-    through = str(getattr(cfg, "replay_through", "") or "")
+    from .resume_state import resumed_replay_through  # a resume's own rows are re-applied
+
+    through = resumed_replay_through(cfg, str(getattr(cfg, "replay_through", "") or ""))
     identity = str(getattr(cfg, "replay_identity", "") or "")
     state = cur._boundary_fps_state
     cidx = header_column_index(headers or [], cfg.cursor_source_col)
