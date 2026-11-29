@@ -161,3 +161,54 @@ def test_a_run_whose_picked_bucket_is_gone_never_falls_back_to_a_disk(world, clo
     with bind_export_target(request.destination, "ws1"):
         assert bound_export_target() is None
         assert start_refusal(request) == "The extract destination connection was not found in this workspace."
+
+
+# --- Review round -----------------------------------------------------------------------------
+
+
+def test_a_deleted_bucket_refuses_the_rehearsal_before_any_row_is_read(world, cloud_with_a_picked_bucket):
+    from services import exit_store
+    from services.exit_inventory import ExitInvalid, rehearsals_of
+    from services.exit_rehearsal import start
+
+    s3 = cloud_with_a_picked_bucket["s3"]
+    system = _system(tables=[{"name": "orders"}], extract_target={"connector_id": "bucket-conn"})
+    s3.delete_bucket(Bucket=BUCKET)
+    with pytest.raises(ExitInvalid) as raised:
+        start(system, actor="owner@example.com")
+    assert str(raised.value) == (
+        f"The bucket {BUCKET} of Tenant exit bucket was not found. Create it, or pick another extract destination."
+    )
+    assert rehearsals_of(system["id"]) == []
+    assert not exit_store.get(exit_store.SYSTEMS, system["id"]).get("running_rehearsal_id")
+
+
+def test_a_target_that_failed_to_bind_never_falls_back_even_if_a_second_lookup_works(
+        world, cloud_with_a_picked_bucket, monkeypatch):
+    from services import export_target
+    from services.export_target import TARGET_KEY, UNBOUND_TARGET, bind_export_target, bound_export_target
+    from services.file_export_append import land_export_bytes
+    from src.transfer.job_scope import start_refusal
+    from src.transfer.models import EndpointConfig, TransferRequest
+
+    real = export_target.resolve_export_target
+    calls = {"n": 0}
+
+    def flaky(*a, **k):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise ValueError("The extract destination connection was not found in this workspace.")
+        return real(*a, **k)
+
+    monkeypatch.setattr(export_target, "resolve_export_target", flaky)
+    monkeypatch.setenv("DATAWRAP_EXPORT_BUCKET", "deployment-bucket")  # the fallback that must not be used
+    destination = EndpointConfig(kind="file_export", format="jsonl", extra={TARGET_KEY: "bucket-conn"})
+    request = TransferRequest(source=EndpointConfig(kind="database", format="sqlite", table="orders"),
+                              destination=destination, workspace_id="ws1")
+    with bind_export_target(destination, "ws1"):
+        assert bound_export_target() is None
+        assert start_refusal(request) == UNBOUND_TARGET
+        with pytest.raises(ValueError) as raised:
+            land_export_bytes(destination, b'{"id": 1}\n', job_id="job-x", sync_mode="full_refresh_overwrite",
+                              export_name="orders.jsonl")
+        assert str(raised.value) == UNBOUND_TARGET

@@ -226,14 +226,20 @@ def _extract_target(raw: Any) -> dict[str, Any] | None:
     return {"connector_id": connector_id, "prefix": _text(raw.get("prefix"), "extract_target.prefix", limit=200)}
 
 
-def resolve_extract_target(target: dict[str, Any] | None, workspace_id: str) -> dict[str, Any] | None:
-    """The picked bucket connection, in the system's workspace (else 422 with the reason, D384)."""
+def resolve_extract_target(target: dict[str, Any] | None, workspace_id: str, *,
+                           probe: bool = False) -> dict[str, Any] | None:
+    """The picked bucket connection, in the system's workspace (else 422 with the reason, D384).
+
+    ``probe`` (a rehearsal starting) also checks the bucket answers, bounded in time.
+    """
     if not target:
         return None
-    from services.export_target import resolve_export_target
+    from services.export_target import probe_bucket, resolve_export_target
 
     try:
         found = resolve_export_target(target["connector_id"], workspace_id, target.get("prefix"))
+        if probe:
+            probe_bucket(found)
     except ValueError as exc:
         raise ExitInvalid(str(exc)) from exc
     return found.describe()

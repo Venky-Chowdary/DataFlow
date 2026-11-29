@@ -316,8 +316,10 @@ def start(system: dict[str, Any], *, actor: str, trigger: str = "manual") -> dic
 
     # A refusal known before any work is a 422 with its reason, not a
     # rehearsal record whose tables fail as "see the server log" (D384, R8).
-    # A picked destination is checked again now: it may have been deleted or changed.
-    target = resolve_extract_target(system.get("extract_target") or None, str(system.get("workspace_id") or ""))
+    # A picked destination is checked again now (it may have been deleted or changed),
+    # and its bucket must answer before any row is read.
+    target = resolve_extract_target(system.get("extract_target") or None, str(system.get("workspace_id") or ""),
+                                    probe=True)
     refusal = extract_destination_refusal(target)
     if refusal:
         raise ExitInvalid(refusal)

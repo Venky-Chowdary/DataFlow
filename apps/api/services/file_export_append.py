@@ -203,6 +203,13 @@ def land_export_bytes(
     from services.local_file_policy import local_destination_refusal
     from services.sync_cursor import is_append_sync, resolve_effective_sync_mode
 
+    from services.export_target import unbound_target_refusal
+
+    # A picked bucket that is not bound for this job never falls back to the
+    # deployment's bucket or disk (D384).
+    unbound = unbound_target_refusal(destination)
+    if unbound:
+        raise ValueError(unbound)
     if exports_use_object_store():
         return store_job_export(destination, export_bytes, job_id=job_id, export_name=export_name)
     # D276: the last door before a job's export lands on this server's own disk

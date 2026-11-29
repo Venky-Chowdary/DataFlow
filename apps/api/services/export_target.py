@@ -93,6 +93,53 @@ def resolve_export_target(connector_id: str, workspace_id: str, prefix: Any = ""
                         bucket=bucket, prefix=clean_prefix(prefix), cfg=cfg)
 
 
+#: How long a rehearsal waits for the picked bucket to answer before it starts.
+PROBE_TIMEOUT_SECONDS = 15.0
+
+
+def probe_bucket(target: ExportTarget, *, timeout: float = PROBE_TIMEOUT_SECONDS) -> None:
+    """Check the picked bucket answers before any row is read; ``ValueError`` in plain words.
+
+    One ``HeadBucket``, bounded in time: a deleted bucket, revoked credentials
+    or an endpoint that does not answer refuse the rehearsal up front instead
+    of failing every table after its source was read.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    from concurrent.futures import TimeoutError as FutureTimeout
+
+    name = target.connector_name or target.connector_id
+    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="export-target-probe")
+    try:
+        future = pool.submit(lambda: target_client(target).head_bucket(Bucket=target.bucket))
+        try:
+            future.result(timeout=timeout)
+        except FutureTimeout as exc:
+            raise ValueError(
+                f"The bucket {target.bucket} of {name} did not answer within {timeout:.0f} seconds. "
+                "Check the connection's endpoint, or pick another extract destination."
+            ) from exc
+        except ValueError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - the reason is named by its code, never a raw dump
+            code = str(getattr(exc, "response", {}).get("Error", {}).get("Code", "") or "")
+            if code in {"404", "NoSuchBucket", "NotFound"}:
+                raise ValueError(
+                    f"The bucket {target.bucket} of {name} was not found. Create it, or pick another "
+                    "extract destination."
+                ) from exc
+            if code in {"403", "AccessDenied", "Forbidden"}:
+                raise ValueError(
+                    f"{name} may not use the bucket {target.bucket} (access denied). Check the "
+                    "connection's credentials, or pick another extract destination."
+                ) from exc
+            raise ValueError(
+                f"The bucket {target.bucket} of {name} could not be reached ({type(exc).__name__}). "
+                "Check the connection, or pick another extract destination."
+            ) from exc
+    finally:
+        pool.shutdown(wait=False)
+
+
 def destination_target_fields(destination: Any) -> tuple[str, str]:
     """(connector id, prefix) a file-export destination names, or ``("", "")``."""
     extra = getattr(destination, "extra", None)
@@ -129,8 +176,21 @@ def bind_export_target(destination: Any, workspace_id: str) -> Iterator[ExportTa
         _bound.reset(token)
 
 
+#: Said when a run names a bucket but none is bound for it (a lookup failed while the job started).
+UNBOUND_TARGET = (
+    "The extract destination could not be bound to this run, so nothing was written. "
+    "Start the run again; if it repeats, check the destination connection."
+)
+
+
 def export_target_refusal(request: Any) -> str | None:
-    """Why the bucket this run's file export picked cannot be written, or ``None``."""
+    """Why the bucket this run's file export picked cannot be written, or ``None``.
+
+    Asked inside the tracked job (``job_scope.start_refusal``): a destination
+    that names a bucket but has none bound is refused even when a second
+    lookup now succeeds, so the export can never fall back to the
+    deployment's bucket or disk.
+    """
     connector_id, prefix = destination_target_fields(getattr(request, "destination", None))
     if not connector_id:
         return None
@@ -138,7 +198,15 @@ def export_target_refusal(request: Any) -> str | None:
         resolve_export_target(connector_id, str(getattr(request, "workspace_id", "") or ""), prefix)
     except ValueError as exc:
         return str(exc)
+    if bound_export_target() is None:
+        return UNBOUND_TARGET
     return None
+
+
+def unbound_target_refusal(destination: Any) -> str | None:
+    """The last door before an export lands: a destination naming a bucket with none bound is refused."""
+    connector_id, _prefix = destination_target_fields(destination)
+    return UNBOUND_TARGET if connector_id and bound_export_target() is None else None
 
 
 def bound_export_target() -> ExportTarget | None:
