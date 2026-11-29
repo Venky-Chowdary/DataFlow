@@ -141,24 +141,31 @@ def test_mcp_streamable_initialized_notification(client: TestClient):
 def test_streamable_ping_returns_while_a_tool_is_still_running(monkeypatch):
     """DEF-MCP-OUTAGE: a long tools/call must not freeze ping on the listener.
 
-    The client timeout is JSON-RPC -32001. The server auth error uses the
-    same code and is a different failure. This proves the listener stays
-    free. A process restart during deploy still drops the in-flight call.
+    The tool is held inside ``execute`` until ping has answered, so ping can
+    answer first only when the call runs off the event loop. No wall-clock
+    bound: a process-wide pause (a full GC pass late in a long CI shard)
+    delays both requests equally and proves nothing about the listener.
     """
     import asyncio
-    import time
+    import threading
 
     import httpx
 
     from src.ai.copilot.tools import ToolResult
 
-    class _Slow:
+    entered = threading.Event()
+    release = threading.Event()
+
+    class _Held:
         def execute(self, name, arguments):
-            time.sleep(0.3)
-            return ToolResult(name=name, success=True, output={"ok": True})
+            entered.set()
+            # On the event loop this wait would freeze ping; bounded so that
+            # regression fails the test instead of hanging it.
+            released = release.wait(timeout=5)
+            return ToolResult(name=name, success=True, output={"released": released})
 
     monkeypatch.setattr("src.services.auth_service.auth_required", lambda: False)
-    monkeypatch.setattr("src.ai.copilot.tools.get_pilot_tools", lambda: _Slow())
+    monkeypatch.setattr("src.ai.copilot.tools.get_pilot_tools", lambda: _Held())
 
     async def _main():
         transport = httpx.ASGITransport(app=app)
@@ -175,20 +182,26 @@ def test_streamable_ping_returns_while_a_tool_is_still_running(monkeypatch):
                     },
                 )
             )
-            await asyncio.sleep(0.05)
-            started = time.perf_counter()
+            for _ in range(500):
+                if entered.is_set() or tool_task.done():
+                    break
+                await asyncio.sleep(0.01)
             ping = await client.post(
                 "/api/v1/mcp",
                 headers={"Accept": "application/json"},
                 json={"jsonrpc": "2.0", "id": 2, "method": "ping"},
             )
-            elapsed = time.perf_counter() - started
+            tool_still_running = not tool_task.done()
+            release.set()
             tool = await tool_task
-            return elapsed, ping, tool
+            return ping, tool_still_running, tool
 
-    elapsed, ping, tool = asyncio.run(_main())
-    assert elapsed < 0.2, elapsed
+    ping, tool_still_running, tool = asyncio.run(_main())
+    assert entered.is_set()
+    assert tool_still_running, "ping waited for the tools/call to finish"
     assert ping.status_code == 200
     assert ping.json()["result"] == {}
     assert tool.status_code == 200
-    assert tool.json()["result"]["isError"] is False
+    body = tool.json()["result"]
+    assert body["isError"] is False
+    assert '"released": true' in body["content"][0]["text"]
