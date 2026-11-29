@@ -155,3 +155,62 @@ def test_a_retry_of_the_job_runs_the_gates_instead_of_reusing_the_staged_check(m
     assert _bound(request, first) is True
     # A retry is a new job with the same request: it runs the gates.
     assert _bound(request, "retry-" + uuid.uuid4().hex[:8]) is False
+
+
+def _stage_run(request: TransferRequest) -> str:
+    import services.staged_preflight as staged
+
+    request.preflight_run_id = "pf_d308_" + uuid.uuid4().hex[:8]
+    staged.remember_staged_preflight(
+        request.preflight_run_id,
+        staged.request_preflight_fingerprint(request),
+        {"passed": True, "gates": [], "blockers": []},
+        schema_version="shape-1",
+    )
+    return request.preflight_run_id
+
+
+def _bind(run_id: str, fingerprint: str, version, job_id: str) -> bool:
+    import services.staged_preflight as staged
+
+    with staged.bind_staged_preflight(run_id, fingerprint, version, job_id=job_id):
+        return staged.staged_preflight_for_bound() is not None
+
+
+def test_a_job_that_does_not_match_never_claims_the_staged_run():
+    """Only a full match (fingerprint, age, schema) claims the run."""
+    import services.staged_preflight as staged
+
+    request = _request()
+    run_id = _stage_run(request)
+    fp = staged.request_preflight_fingerprint(request)
+    assert _bind(run_id, fp, "shape-2", "job-schema-moved") is False
+    assert _bind(run_id, "other-fingerprint", "shape-1", "job-other-request") is False
+    assert _bind(run_id, fp, "shape-1", "job-match") is True
+    assert _bind(run_id, fp, "shape-1", "job-later") is False
+
+
+def test_two_jobs_matching_at_once_reuse_the_staged_run_only_once():
+    import threading
+
+    import services.staged_preflight as staged
+
+    request = _request()
+    run_id = _stage_run(request)
+    fp = staged.request_preflight_fingerprint(request)
+    both_checked = threading.Barrier(2, timeout=10)
+
+    def version() -> str:
+        both_checked.wait()  # both jobs pass every check before either claims
+        return "shape-1"
+
+    results: dict[str, bool] = {}
+    threads = [
+        threading.Thread(target=lambda j=j: results.__setitem__(j, _bind(run_id, fp, version, j)))
+        for j in ("job-a", "job-b")
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(15)
+    assert sorted(results.values()) == [False, True], results

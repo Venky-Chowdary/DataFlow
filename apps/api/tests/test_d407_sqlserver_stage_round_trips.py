@@ -20,6 +20,7 @@ from __future__ import annotations
 import datetime as dt
 import decimal
 
+import pytest
 import sqlalchemy as sa
 from sqlalchemy.pool import StaticPool
 
@@ -126,8 +127,9 @@ def test_a_1024_row_upsert_batch_takes_a_handful_of_round_trips():
     stage = _stage_statements(log)
     staged_rows = sum(len(params) // len(cols) for _sql, params in stage)
     assert staged_rows == 1024, staged_rows
-    # SELECT TOP 0 INTO, the stage load (1,000 + 24 rows), MERGE, DROP.
-    assert len(stage) <= 2, f"{len(stage)} stage INSERT round trips for one batch"
+    # SELECT TOP 0 INTO, the stage load (2,099 // 4 = 524 rows per statement:
+    # 524 + 500), MERGE, DROP.
+    assert len(stage) == 2, f"{len(stage)} stage INSERT round trips for one batch"
     assert len(log) <= 5, [str(s)[:60] for s, _ in log]
     merge = [s for s, _ in log if str(s).lstrip().upper().startswith("MERGE ")]
     assert len(merge) == 1 and "WITH (HOLDLOCK)" in merge[0]
@@ -183,3 +185,79 @@ def test_column_names_with_spaces_and_dashes_stage():
     (sql, params), = _stage_statements(log)
     assert "[Order Id]" in sql and "[unit-price]" in sql, sql
     assert sorted(v for k, v in params.items() if k.startswith("Order")) == [1, 2, 3, 4, 5]
+
+
+@pytest.mark.parametrize("ncols", [2, 4, 40])
+def test_rows_per_statement_is_2099_over_the_column_count(ncols):
+    """The documented packing (2,099 // columns rows, at most 1,000) is what is sent."""
+    import math
+
+    from connectors.merge_dialects import _mssql_merge_upsert, mssql_stage_rows_per_statement
+
+    md = sa.MetaData()
+    cols = ["id"] + [f"c{i}" for i in range(1, ncols)]
+    table = sa.Table(
+        "wide", md, sa.Column("id", sa.Integer, primary_key=True),
+        *(sa.Column(c, sa.Integer) for c in cols[1:]), schema="dbo",
+    )
+    rows = [{c: i for c in cols} for i in range(1, 1025)]
+    log: list = []
+    with _engine(log).connect() as conn:
+        log.clear()
+        _mssql_merge_upsert(conn, table, rows, ["id"], cols, cols[1:])
+    per = mssql_stage_rows_per_statement(ncols)
+    assert per == min(1000, 2099 // ncols)
+    assert len(_stage_statements(log)) == math.ceil(1024 / per)
+
+
+def test_a_column_mixing_python_types_is_staged_row_by_row():
+    """A multi-row VALUES list is typed like UNION ALL on SQL Server: a column
+    mixing types would convert through a type the server picked, so that batch
+    is staged one row at a time (each value converts on its own)."""
+    from connectors.merge_dialects import _mssql_merge_upsert
+
+    table = _target()
+    cols = ["id", "name", "qty", "seen_at"]
+    rows = _rows(6)
+    rows[3]["name"] = 4  # an int among strings
+    log: list = []
+    with _engine(log).connect() as conn:
+        log.clear()
+        _mssql_merge_upsert(conn, table, rows, ["id"], cols, ["name", "qty", "seen_at"])
+    stage = _stage_statements(log)
+    assert len(stage) == 6, [str(s)[:50] for s, _ in stage]
+    assert [p["name"] for _s, p in stage] == ["n1", "n2", "n3", 4, "n5", "n6"]
+
+
+class _AseConn:
+    """A connection on a dialect other than SQL Server (SAP ASE)."""
+
+    class dialect:  # noqa: N801 - attribute shape of a SQLAlchemy connection
+        name = "sybase"
+
+    def __init__(self) -> None:
+        self.statements: list[tuple[str, object]] = []
+
+    def execute(self, stmt, params=None):
+        self.statements.append((str(stmt), params))
+
+
+def test_sap_ase_keeps_its_own_stage_statement():
+    """ASE stages into ``#df_mrg_*`` too. A Core INSERT renders ``"#df_mrg_1"``
+    there, which ASE with quoted_identifier off reads as a string literal: the
+    MERGE failed and fell back. The packed stage is SQL Server's only."""
+    from connectors.merge_dialects import _sybase_merge_upsert
+
+    conn = _AseConn()
+    rows = [{"id": i, "name": f"n{i}"} for i in range(1, 4)]
+    table = sa.Table(
+        "t", sa.MetaData(), sa.Column("id", sa.Integer, primary_key=True),
+        sa.Column("name", sa.String(20)),
+    )
+    _sybase_merge_upsert(conn, table, rows, ["id"], ["id", "name"], ["name"])
+    stage = [(sql, p) for sql, p in conn.statements if sql.lstrip().upper().startswith("INSERT INTO")]
+    assert len(stage) == 3, stage
+    for sql, params in stage:
+        assert sql.startswith("INSERT INTO #df_mrg_"), sql
+        assert '"#' not in sql, sql
+        assert isinstance(params, dict), params

@@ -13,11 +13,13 @@ at-least-once idempotent applies, never exactly-once.
 from __future__ import annotations
 
 import contextlib
+import logging
 import re
 from typing import Any
 
 import sqlalchemy as sa
 
+logger = logging.getLogger(__name__)
 
 
 def _stage_insert(
@@ -83,9 +85,19 @@ def _stage_insert_compiled(
 
 _MSSQL_TEMP_STAGE = re.compile(r"^\s*INSERT\s+INTO\s+(#[A-Za-z0-9_]+)\s*\(", re.IGNORECASE)
 
+#: SQLAlchemy's insertmanyvalues bound for SQL Server: at most this many
+#: parameters (and 1,000 rows) per packed statement.
+MSSQL_MAX_STAGE_PARAMETERS = 2099
+MSSQL_MAX_STAGE_ROWS = 1000
+
+
+def mssql_stage_rows_per_statement(ncols: int) -> int:
+    """Rows one packed SQL Server stage INSERT carries for ``ncols`` columns."""
+    return max(1, min(MSSQL_MAX_STAGE_ROWS, MSSQL_MAX_STAGE_PARAMETERS // max(1, int(ncols))))
+
 
 def _stage_insert_many_values(
-    table_obj: sa.Table, stage_insert_sql: str, target_cols: list[str]
+    conn: Any, table_obj: sa.Table, stage_insert_sql: str, target_cols: list[str]
 ) -> Any:
     """A SQL Server ``#temp`` stage as a Core INSERT, typed by the target columns.
 
@@ -95,10 +107,17 @@ def _stage_insert_many_values(
     job read "waiting for the source" (D407: a 40k-row retry crawled to 2,048
     rows in 13 minutes). A Core INSERT executed with the whole batch lets
     SQLAlchemy pack the rows into multi-row ``VALUES`` statements
-    (insertmanyvalues, within SQL Server's 1,000-row and 2,100-parameter
-    limits): two round trips per batch, with the same per-column bind types
-    as the typed ``text()`` insert. ``None`` for any other stage.
+    (insertmanyvalues): :func:`mssql_stage_rows_per_statement` rows each
+    (2,099 // columns, at most 1,000), so a 1,024-row batch of 4 columns is
+    two statements and one of 40 columns is twenty, with the same
+    per-column bind types as the typed ``text()`` insert.
+
+    Only on the SQL Server dialect: SAP ASE stages into ``#df_mrg_*`` too, and
+    its dialect renders ``"#df_mrg_1"``, which ASE with ``quoted_identifier``
+    off reads as a string literal. ``None`` for any other stage or dialect.
     """
+    if str(getattr(getattr(conn, "dialect", None), "name", "") or "") != "mssql":
+        return None
     match = _MSSQL_TEMP_STAGE.match(stage_insert_sql or "")
     if not match:
         return None
@@ -107,6 +126,25 @@ def _stage_insert_many_values(
         for c in target_cols
     ]
     return sa.table(match.group(1), *columns).insert()
+
+
+def _mixed_type_columns(params: list[dict[str, Any]], target_cols: list[str]) -> list[str]:
+    """Stage columns whose non-NULL values are not all one Python type.
+
+    A multi-row ``VALUES`` list is a table value constructor: SQL Server types
+    each column the way ``UNION ALL`` does, by data-type precedence over every
+    row, before converting to the stage column. A column mixing, say, text and
+    integers (or ``Decimal`` and ``float``) could then be converted through a
+    type the server picked, not the column's own. The writer coerces each
+    column to one type before this point; a column that is still mixed is
+    staged one row at a time instead, where each value converts on its own.
+    """
+    mixed = []
+    for col in target_cols:
+        kinds = {type(p[col]) for p in params if p.get(col) is not None}
+        if len(kinds) > 1:
+            mixed.append(col)
+    return mixed
 
 
 def _stage_rows(
@@ -119,15 +157,24 @@ def _stage_rows(
     """Load ``rows`` into a staging table with type-carrying binds.
 
     SQL Server's ``#temp`` stage is one ``execute`` with every row, packed into
-    multi-row statements (:func:`_stage_insert_many_values`). Other stages keep
-    a call per row.
+    multi-row statements (:func:`_stage_insert_many_values`), unless a column
+    mixes Python types (:func:`_mixed_type_columns`). Other stages, and a
+    mixed batch, keep a call per row.
     """
     params = [{c: row.get(c) for c in target_cols} for row in rows]
-    packed = _stage_insert_many_values(table_obj, stage_insert_sql, target_cols)
-    if packed is not None:
-        if params:
-            conn.execute(packed, params)
+    if not params:
         return
+    packed = _stage_insert_many_values(conn, table_obj, stage_insert_sql, target_cols)
+    if packed is not None:
+        mixed = _mixed_type_columns(params, target_cols)
+        if not mixed:
+            conn.execute(packed, params)
+            return
+        logger.warning(
+            "SQL Server stage column(s) %s carry more than one value type; "
+            "staging this batch one row at a time",
+            ", ".join(mixed),
+        )
     insert_sql = _stage_insert_compiled(conn, table_obj, stage_insert_sql, target_cols)
     if insert_sql is None:
         insert_sql = _stage_insert(table_obj, stage_insert_sql, target_cols)

@@ -4,11 +4,11 @@ QA (PG 40k rows -> SQL Server, upsert): a retry after a cancel crawled to
 2,048 of 40,000 rows in 13 minutes ("waiting for the source") while the only
 source session sat idle in transaction. Each upsert batch staged its rows into
 ``#df_mrg_*`` one ``execute`` per row: 1,024 round trips per batch. The stage
-is now one multi-row INSERT per 1,000 rows, with the target's bind types.
+is now multi-row INSERTs of 2,099 // columns rows each, with the target's bind types.
 
 Here: PG -> SQL Server upsert of 3,000 rows (with a ``timestamptz`` whose
 instant must survive the stage), then an upsert that changes every row. Every
-batch's stage takes at most two statements, and the destination is exact.
+batch's stage takes ceil(rows / (2,099 // 4)) statements (two for a full\nbatch), never one per row, and the destination is exact.
 The driver model: ``test_d407_sqlserver_stage_round_trips.py``.
 """
 
@@ -83,7 +83,7 @@ def _upsert(store, src_t: str, dst_t: str):
     return UniversalTransferEngine().execute_tracked(request, job_id)
 
 
-def test_live_pg_to_sqlserver_upsert_stages_each_batch_in_two_statements(store):
+def test_live_pg_to_sqlserver_upsert_stages_each_batch_in_a_few_statements(store):
     from tests.c3_live_helpers import pg_sql, sqlalchemy_sql
 
     tag = uuid.uuid4().hex[:8]
@@ -104,8 +104,8 @@ def test_live_pg_to_sqlserver_upsert_stages_each_batch_in_two_statements(store):
             merges = [s for s in seen if s.lstrip().upper().startswith("MERGE ")]
             stage = [s for s in seen if s.lstrip().upper().startswith(("INSERT INTO [#DF_MRG_", "INSERT INTO #DF_MRG_"))]
             assert merges, "the upsert never reached the SQL Server MERGE"
-            # One batch of up to 1,024 rows is at most two multi-row INSERTs
-            # (1,000 rows per statement), never one per row.
+            # One batch of up to 1,024 rows of 4 columns is at most two
+            # multi-row INSERTs (2,099 // 4 = 524 rows each), never one per row.
             assert len(stage) <= 2 * len(merges), (len(stage), len(merges))
             total, qty = sqlalchemy_sql(
                 _cfg(), f"SELECT COUNT(*), SUM(CAST(qty AS BIGINT)) FROM dbo.{dst_t}", fetch=True,  # nosec B608

@@ -276,11 +276,14 @@ def bind_staged_preflight(
     schema that no longer matches the one staging read all skip reuse. Skipping
     runs the gates. It does not reuse a check of different inputs.
 
-    A staged run belongs to the first job that binds it (``job_id``): the job
-    its Confirm started. A retry, re-run or any later job carries the same
+    A staged run belongs to the first job that reuses it (``job_id``): the
+    job its Confirm started. A retry, re-run or any later job carries the same
     ``preflight_run_id`` in its saved request, and inside the ten minutes it
     reused the check staged before the first attempt ran, although a retry
     from zero promises to run preflight again (D308/D407). It runs the gates.
+    Only a full match (fingerprint, age, schema) claims the run, and the claim
+    is taken under the store lock, so a job that did not match never takes it
+    and two jobs can never both reuse it.
 
     ``schema_version`` may be a callable: the destination is then read only
     when a staged run with this fingerprint exists. A run with nothing staged
@@ -289,11 +292,10 @@ def bind_staged_preflight(
     """
     rid = str(run_id or "").strip()
     with _LOCK:
-        row = _RUNS.get(rid) if rid else None
-        if row is not None and job_id and row.setdefault("bound_job", job_id) != job_id:
-            row = None
-        if row is not None:
-            row = dict(row)
+        live = _RUNS.get(rid) if rid else None
+        row = dict(live) if live is not None else None
+    if row is not None and job_id and row.get("bound_job") not in (None, job_id):
+        row = None  # another job already reused it: no schema read either
     if row is not None and row.get("fingerprint") != fingerprint:
         row = None
     if row is not None and time.time() - float(row.get("saved_at") or 0) > _TTL_SECONDS:
@@ -302,6 +304,20 @@ def bind_staged_preflight(
         fresh = schema_version() if callable(schema_version) else schema_version
         if not _schema_still_current(str(row.get("schema_version") or ""), fresh):
             row = None
+    if row is not None and job_id:
+        with _LOCK:
+            # The run checked above, unchanged since (not re-staged or
+            # re-aligned) and not claimed by another job meanwhile.
+            current = _RUNS.get(rid)
+            if (
+                current is live
+                and current.get("fingerprint") == row.get("fingerprint")
+                and current.get("saved_at") == row.get("saved_at")
+                and current.setdefault("bound_job", job_id) == job_id
+            ):
+                row["bound_job"] = job_id
+            else:
+                row = None
     token = _BOUND.set(row)
     try:
         yield
