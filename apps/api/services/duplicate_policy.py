@@ -642,13 +642,15 @@ def resolve_duplicate_policy(
         )
     from services.sync_cursor import is_append_sync
 
-    # Not incremental_append: its CREATE keeps the declared key (d334,
-    # D395), so a changed key is refused loudly at the write, never merged.
-    append_sync = (
-        caller != "upsert"
-        and is_append_sync(sync_mode or "")
-        and "incremental" not in str(sync_mode or "").lower()
-    )
+    # Owner decision R6: every append keeps every version of a key, the
+    # incremental one included (Airbyte incremental append, Fivetran history
+    # loads). Its watermark overlap is dropped against the destination before
+    # the write (the boundary-peer drop), never merged on the key, so its
+    # CREATE leaves the key unenforced like full_refresh_append's and puts a
+    # plain non-unique index on it instead (schema_fidelity). A table created
+    # earlier with a key keeps it; a repeated key there is still refused before
+    # any write, naming the remedy (incremental_upsert, duplicate_policy upsert).
+    append_sync = caller != "upsert" and is_append_sync(sync_mode or "")
     return DuplicateDecision(
         "append" if caller != "upsert" else "upsert",
         caller or "insert",
@@ -687,8 +689,9 @@ def schedule_default_duplicate_policy(
 
 
 #: The implicit decision of an append sync mode: each run inserts its rows
-#: again (two runs land 2N), so a declared key is not enforced on the CREATE —
-#: the same table the fast path creates (MYSQL-DEF-1).
+#: again (two runs land 2N; an incremental append lands each new version), so a
+#: declared key is not enforced on the CREATE — the same table the fast path
+#: creates (MYSQL-DEF-1, owner decision R6) — and gets a non-unique index.
 APPEND_SYNC_REASON = "Append sync mode: every run inserts its rows again."
 
 

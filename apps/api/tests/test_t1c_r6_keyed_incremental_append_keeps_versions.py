@@ -128,12 +128,12 @@ def _rows(path: Path) -> list[tuple]:
         conn.close()
 
 
-def test_scheduled_keyed_incremental_append_refuses_a_changed_key_and_never_merges(
-    tmp_path, isolated
-):
+def _scheduled_route(tmp_path, isolated, *, precreate_pk: bool):
     src, dst = tmp_path / "src.sqlite", tmp_path / "dst.sqlite"
     _exec(src, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT, u INTEGER NOT NULL)")
     _exec(src, "INSERT INTO t VALUES (?, ?, ?)", [(i, f"v{i}", i) for i in range(1, 6)])
+    if precreate_pk:
+        _exec(dst, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT, u INTEGER NOT NULL)")
     sched = _sched("incremental_append")
     src_conn, dst_conn = {"type": "sqlite", "database": str(src)}, {"type": "sqlite", "database": str(dst)}
 
@@ -143,6 +143,34 @@ def test_scheduled_keyed_incremental_append_refuses_a_changed_key_and_never_merg
         isolated.update_job_status(job_id, "pending", transfer_request={})
         return UniversalTransferEngine().execute_tracked(request, job_id)
 
+    return src, dst, beat
+
+
+def test_scheduled_keyed_incremental_append_keeps_every_version_and_never_merges(
+    tmp_path, isolated
+):
+    """Owner decision R6: the schedule's own CREATE indexes id without enforcing it,
+    so a changed key lands as its second version; nothing is merged in place."""
+    from tests.helpers.append_key_state import assert_key_indexed_not_enforced
+    from src.transfer.models import EndpointConfig
+
+    src, dst, beat = _scheduled_route(tmp_path, isolated, precreate_pk=False)
+    first = beat()
+    assert first.success, first.error
+    assert_key_indexed_not_enforced(
+        EndpointConfig(kind="database", format="sqlite", database=str(dst), table="t"), ["id"])
+    _exec(src, "UPDATE t SET v = 'changed', u = 10 WHERE id = 2")
+    second = beat()
+    assert second.success, second.error
+    assert _rows(dst) == [(1, "v1"), (2, "changed"), (2, "v2"), (3, "v3"), (4, "v4"), (5, "v5")]
+
+
+def test_scheduled_keyed_incremental_append_into_a_keyed_table_is_refused_with_the_remedy(
+    tmp_path, isolated
+):
+    """A destination created earlier with a PRIMARY KEY keeps it: the changed key is
+    refused by the pre-write collision gate, naming the key and the remedy."""
+    src, dst, beat = _scheduled_route(tmp_path, isolated, precreate_pk=True)
     first = beat()
     assert first.success, first.error
     landed = _rows(dst)

@@ -12,7 +12,9 @@ A three-run incremental_append schedule into a table Datawrap creates:
 
 Also: plan_transfer allows append into an existing keyed table and discloses
 the key (D395, R6/R8), and an existing keyed destination refuses a changed key
-loudly, never merging it (R6).
+loudly, never merging it, naming the remedy (R6). Owner decision R6: a table
+the append creates enforces no key (a non-unique index on it), so there a
+changed key lands as a second version.
 
 SQLite -> SQLite in process, PostgreSQL -> PostgreSQL live, through the engine
 with preflight on.
@@ -127,10 +129,14 @@ def test_changed_rows_append_as_versions_and_ties_land_once(tmp_path, isolated, 
 
 
 @pytest.mark.parametrize("route", ["sqlite_sqlite", "pg_pg_rowpath"])
-def test_created_table_with_a_declared_key_refuses_a_changed_key_loudly(tmp_path, isolated, route):
-    """A declared contract key is carried on CREATE for incremental_append (base rule,
-    87c5ea7a0). A changed key then collides: the run fails loudly and nothing merges.
+def test_created_table_with_a_declared_key_keeps_every_version(tmp_path, isolated, route):
+    """Owner decision R6: append keeps every version. A declared contract key is
+    not enforced on an incremental_append CREATE; the table gets a plain non-unique
+    index on it, so a changed key lands as its second version and nothing merges.
+    Was: the key was carried as a PRIMARY KEY and the changed key failed run 3.
     A new key and the boundary tie group still land exactly once."""
+    from tests.helpers.append_key_state import assert_key_indexed_not_enforced
+
     probe, kind, row_path = _ROUTES[route]
     if probe is not None and not probe():
         pytest.skip(f"{route}: live database not available")
@@ -142,6 +148,7 @@ def test_created_table_with_a_declared_key_refuses_a_changed_key_loudly(tmp_path
     try:
         src.execute(f"INSERT INTO \"{src_table}\" VALUES (1, 1, 'a'), (2, 2, 'b'), (3, 2, 'c')")
         assert (first := _run(isolated, src, dst, src_table, dst_table, row_path)).success, first.error
+        assert_key_indexed_not_enforced(dst.endpoint(dst_table), ["id"])
         src.execute(f"INSERT INTO \"{src_table}\" VALUES (0, 2, 'z'), (4, 4, 'd')")
         second = _run(isolated, src, dst, src_table, dst_table, row_path)
         assert second.success, second.error
@@ -149,9 +156,13 @@ def test_created_table_with_a_declared_key_refuses_a_changed_key_loudly(tmp_path
         assert dst.rows(dst_table) == stored
         src.execute(f"UPDATE \"{src_table}\" SET seq = 9, v = 'b9' WHERE id = 2")
         third = _run(isolated, src, dst, src_table, dst_table, row_path)
-        assert not third.success
-        assert "id" in (third.error or "")
-        assert dst.rows(dst_table) == stored
+        assert third.success, third.error
+        assert (third.reconciliation or {}).get("passed") is True, third.reconciliation
+        assert int(third.records_transferred or 0) == 1
+        assert dst.rows(dst_table) == sorted([*stored, (2, 9, "B9")])
+        quiet = _run(isolated, src, dst, src_table, dst_table, row_path)
+        assert quiet.success, quiet.error
+        assert dst.rows(dst_table) == sorted([*stored, (2, 9, "B9")])
     finally:
         src.drop(src_table)
         dst.drop(dst_table)
@@ -185,6 +196,9 @@ def test_existing_keyed_destination_refuses_a_changed_key_and_never_merges(
         third = _run(isolated, src, dst, src_table, dst_table, row_path)
         assert not third.success
         assert "id" in (third.error or "")
+        # Owner decision R6: the refusal names the remedy.
+        assert "incremental_upsert" in (third.error or ""), third.error
+        assert "duplicate_policy to upsert" in (third.error or ""), third.error
         assert dst.rows(dst_table) == before
     finally:
         src.drop(src_table)
