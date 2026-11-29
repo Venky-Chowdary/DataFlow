@@ -277,3 +277,39 @@ def test_the_rule_compiler_catalog_tests_reach_the_postgres_the_environment_name
     assert (out.returncode, out.stdout.strip()) == (0, "1")
     assert {k: seen["kwargs"][k] for k in ("host", "port", "user", "dbname")} == {
         "host": "127.0.0.1", "port": 5432, "user": "dataflow", "dbname": "dataflow"}
+
+
+# start_ci_databases.sh service → the live_engine_jobs.json engine whose tokens name it.
+_STARTED_ENGINE = {
+    "postgres": "postgresql", "postgres-cdc": "postgresql", "mysql": "mysql",
+    "mysql-forcedpk": "mysql", "mariadb": "mysql", "mongo": "mongodb", "redis": "redis",
+    "sqlserver": "sqlserver", "oracle": "oracle", "kafka": "kafka", "gcs": "gcs",
+    "adls": "adls", "bigquery": "bigquery",
+}
+
+
+def test_every_engine_a_strict_live_job_starts_is_one_of_its_engines() -> None:
+    """A skip naming an engine the job started but did not declare is miscounted.
+
+    cdc-sqlserver started MongoDB for the D349 Mongo -> SQL Server route while its
+    entry still read [sqlserver, postgresql, mysql]: check_live_skips judges a
+    skip by the job's declared engines, so a MongoDB skip there would not have
+    been charged to the job that started MongoDB.
+    """
+    import re
+
+    jobs = json.loads((API / "scripts" / "live_engine_jobs.json").read_text(encoding="utf-8"))["jobs"]
+    workflow = _workflows()["ci.yml"]["jobs"]
+    missing: dict[str, list[str]] = {}
+    for name, spec in jobs.items():
+        job = workflow.get(name)
+        if not job:
+            continue
+        started: set[str] = set()
+        for step in job.get("steps") or []:
+            for found in re.finditer(r"start_ci_databases\.sh((?:[ \t]+[a-z-]+)+)", str(step.get("run", ""))):
+                started |= {_STARTED_ENGINE.get(svc, svc) for svc in found.group(1).split()}
+        extra = sorted(started - set(spec.get("engines") or []))
+        if extra:
+            missing[name] = extra
+    assert not missing, missing
