@@ -49,12 +49,14 @@ def route(tmp_path, monkeypatch):
     u = live.uid()
     src, dst = f"d370s_{u}", f"d370d_{u}"
     real = engine_mod.run_reconciliation
-    fault = {"false_verdict": False}
+    fault = {"false_verdict": False, "mutate": None}
 
     def reconcile(*args, **kwargs):
         out = real(*args, **kwargs)
         if fault["false_verdict"] and isinstance(out, dict):
             out = {**out, "passed": False, "checksum_match": False, "error": _FALSE}
+            if fault["mutate"] is not None:
+                out = fault["mutate"](out)
         return out
 
     monkeypatch.setattr(engine_mod, "run_reconciliation", reconcile)
@@ -86,13 +88,15 @@ def _job() -> str:
     return "d370" + uuid.uuid4().hex[:16]
 
 
-def _fail_and_keep(route) -> str:
+def _fail_and_keep(route, mutate=None) -> str:
     """Run 2: the right rows land, a false verdict fails the job, the rows stay."""
     route["add"](6, 7)
     route["fault"]["false_verdict"] = True
+    route["fault"]["mutate"] = mutate
     job = _job()
     failed = route["run"](job)
     route["fault"]["false_verdict"] = False
+    route["fault"]["mutate"] = None
     assert not failed.success
     assert (failed.destination_summary or {}).get("partial_batch_undo") == "retained"
     assert route["landed"]() == [1, 2, 3, 4, 5, 6, 7]
@@ -183,3 +187,124 @@ def test_a_failed_first_run_whose_rows_were_removed_starts_clean(route):
     second = route["run"]()
     assert second.success, second.error
     assert route["landed"]() == [1, 2, 3, 4, 5]
+
+
+# --- Review of ed8af78ed: adoption needs positive proof (allow-list) -------------
+
+
+def _value_mismatch(out: dict) -> dict:
+    sample = dict(out.get("sample_compare") or {})
+    sample.update(passed=False, mismatches=[
+        {"column": "v", "key": "6", "source_value": "v6", "target_value": "corrupt"}])
+    return {**out, "sample_compare": sample}
+
+
+def _count_mismatch(out: dict) -> dict:
+    """The source sent 3 rows, 2 landed: one row silently lost past the watermark."""
+    ladder = dict(out.get("verification_ladder") or {})
+    layers = dict(ladder.get("layers") or {})
+    l1 = dict(layers.get("L1") or {})
+    l1.update(passed=False, details={**(l1.get("details") or {}), "source_rows": 3,
+                                     "expected_rows": 3, "dest_delta": 2})
+    layers["L1"] = l1
+    return {**out, "source_rows": 3, "verification_ladder": {**ladder, "layers": layers}}
+
+
+def _unavailable(out: dict) -> dict:
+    return {**out, "verification_unavailable": True,
+            "sample_compare": {"passed": False, "error": "connection lost"}}
+
+
+def _no_sample(out: dict) -> dict:
+    return {k: v for k, v in out.items() if k != "sample_compare"}
+
+
+@pytest.mark.parametrize(
+    ("mutate", "why"),
+    [
+        (_value_mismatch, "Gate-8 value mismatch"),
+        (_count_mismatch, "row count did not match"),
+        (_unavailable, "could not read the destination back"),
+        (_no_sample, "sample compare did not pass"),
+    ],
+    ids=["gate8_value_mismatch", "row_count_mismatch", "verification_unavailable",
+         "sample_missing"],
+)
+def test_rows_not_proven_right_are_not_adopted_by_a_new_job(route, mutate, why):
+    """Only positive proof on every check adopts; Validate and Execute agree."""
+    from services.append_continuity import continuity_preflight_gate
+
+    assert route["run"]().success
+    _fail_and_keep(route, mutate)
+
+    gate = continuity_preflight_gate(
+        live.ep_pg(route["dst"]), sync="incremental_append",
+        contracts=[{"name": route["src"], "selected": True}],
+        pass_status="pass", block_status="block")
+    assert gate is not None and gate["status"] == "block", gate
+    assert why in gate["message"], gate["message"]
+
+    nxt = route["run"]()  # a NEW job: before the fix it adopted the rows and went green
+    assert not nxt.success
+    assert "not adopted as the baseline" in str(nxt.error), nxt.error
+    assert why in str(nxt.error), nxt.error
+    assert route["landed"]() == [1, 2, 3, 4, 5, 6, 7]
+
+
+def test_an_outside_write_before_the_state_is_recorded_is_not_adopted(route, monkeypatch):
+    """The fingerprint follows the commit outside its transaction; a count that
+    moved in between is an outside write, never adopted."""
+    import services.continuity_kept_write as kept_mod
+
+    real = kept_mod._record
+
+    def racing(request, summary, recon):
+        live.pg(f"INSERT INTO public.\"{route['dst']}\" (id, v, updated_at) "
+                "VALUES (98, 'race', timestamp '2026-01-01')")
+        return real(request, summary, recon)
+
+    assert route["run"]().success
+    monkeypatch.setattr(kept_mod, "_record", racing)
+    _fail_and_keep_racing(route)
+    monkeypatch.setattr(kept_mod, "_record", real)
+    nxt = route["run"]()
+    assert not nxt.success
+    assert route["landed"]() == [1, 2, 3, 4, 5, 6, 7, 98]
+
+
+def _fail_and_keep_racing(route) -> None:
+    route["add"](6, 7)
+    route["fault"]["false_verdict"] = True
+    failed = route["run"](_job())
+    route["fault"]["false_verdict"] = False
+    assert not failed.success
+
+
+def test_validate_refuses_a_kept_write_whose_values_changed(route):
+    """Same row count as the kept write, different values: Execute refuses on
+    the digest, so Validate must not report ready on the count alone (R8)."""
+    from services.append_continuity import continuity_preflight_gate
+
+    assert route["run"]().success
+    _fail_and_keep(route)
+    live.pg(f"UPDATE public.\"{route['dst']}\" SET v = 'edited' WHERE id = 6")
+    gate = continuity_preflight_gate(
+        live.ep_pg(route["dst"]), sync="incremental_append",
+        contracts=[{"name": route["src"], "selected": True}],
+        pass_status="pass", block_status="block")
+    assert gate is not None and gate["status"] == "block", gate
+    nxt = route["run"]()
+    assert not nxt.success
+
+
+def test_validate_passes_the_kept_write_execute_adopts(route):
+    from services.append_continuity import continuity_preflight_gate
+
+    assert route["run"]().success
+    _fail_and_keep(route)
+    gate = continuity_preflight_gate(
+        live.ep_pg(route["dst"]), sync="incremental_append",
+        contracts=[{"name": route["src"], "selected": True}],
+        pass_status="pass", block_status="block")
+    assert gate is not None and gate["status"] == "pass", gate
+    assert route["run"]().success

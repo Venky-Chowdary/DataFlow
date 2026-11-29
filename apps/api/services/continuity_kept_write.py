@@ -16,13 +16,25 @@ append adopts that fingerprint as its baseline only when all of these hold:
 * the destination is exactly what the failed run left (same rows, same value
   digest, same columns) — any later change is still an external change and is
   refused (D370 AC-3);
-* the failed run's verification did not prove its rows wrong (no row inside
-  its cursor window delivered twice, no boundary duplicate, no value
-  mismatch), and the table holds exactly the last verified rows plus the rows
-  that run wrote;
+* the failed run's own verification proved its rows right on every check
+  that can prove an append's rows. This is an allow-list, never a deny-list:
+  the sample compare ran and passed with no value mismatch, the row-count
+  identity was measured and held (the destination grew by exactly the rows
+  the source sent, less declared hold-outs), the destination could be read
+  back, and no row inside the cursor window or at the boundary landed twice.
+  A check that is missing, unknown or failed refuses adoption; and the table
+  holds exactly the last verified rows plus the rows that run wrote;
 * the run adopting it is a NEW job. A same-job automatic retry never adopts
   the rows its own failed attempt kept, and never builds on a baseline adopted
   from them: otherwise the retry turns a genuinely failed job green.
+
+Fingerprint window: the writer commits on its own connection and the
+fingerprint is an engine digest taken afterwards, so they cannot share one
+transaction or snapshot. A write from outside the pipeline in that window is
+caught when it changes the row count: the fingerprint's count must equal both
+the count Gate-8 read right after the commit and the last verified rows plus
+the rows the run wrote, or adoption is refused. An outside in-place UPDATE in
+that window that leaves the count unchanged is not detectable here.
 
 Adoption is audited (``append_continuity.kept_write_adopted``). Rows proven
 wrong are refused with that reason; the operator removes them and accepts the
@@ -53,17 +65,57 @@ class KeptWrite:
     columns: Any
     defect: str
     rows_written: int
+    #: ``"wrong"`` when a check proved the rows wrong, ``"unproven"`` when no check proved them right.
+    defect_kind: str = "wrong"
+
+
+#: Records written before the allow-list carry no verdict and are never adopted.
+VERDICT_VERSION = 2
+#: Marks a reason that is a missing proof rather than a failed check.
+_UNPROVEN = "unproven:"
+
+
+def _int(value: Any) -> int | None:
+    try:
+        return None if value is None or isinstance(value, bool) else int(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def _defect(recon: dict[str, Any] | None) -> str:
-    """Why the failed run's own verification proved its rows wrong, or ``""``."""
-    recon = recon if isinstance(recon, dict) else {}
+    """Why the failed run's verification does not prove its rows right, or ``""``.
+
+    An allow-list: adoption needs positive proof from every check, so a check
+    that is missing, unknown or failed is a reason to refuse.
+    """
+    if not isinstance(recon, dict) or not recon:
+        return _UNPROVEN + "its verification left no record"
+    if recon.get("verification_unavailable") or recon.get("unproven"):
+        return _UNPROVEN + "its verification could not read the destination back"
     if recon.get("window_duplicates"):
         return "rows inside its cursor window are at the destination more than once"
     if recon.get("boundary_duplicates"):
         return "the watermark boundary row was appended twice"
-    if recon.get("mismatches"):
-        return "its rows differ from the source"
+    sample = recon.get("sample_compare")
+    sample = sample if isinstance(sample, dict) else {}
+    if recon.get("mismatches") or sample.get("mismatches"):
+        return "its rows differ from the source (Gate-8 value mismatch)"
+    if sample.get("passed") is not True or not _int(sample.get("rows_compared") or sample.get("compared")):
+        return _UNPROVEN + "its Gate-8 sample compare did not pass, so its values were not compared"
+    layers = (recon.get("verification_ladder") or {}).get("layers") if isinstance(
+        recon.get("verification_ladder"), dict) else None
+    l1 = (layers or {}).get("L1") if isinstance(layers, dict) else None
+    l1 = l1 if isinstance(l1, dict) else {}
+    details = l1.get("details") if isinstance(l1.get("details"), dict) else {}
+    delta, expected = _int(details.get("dest_delta")), _int(details.get("expected_rows"))
+    if l1.get("passed") is False or recon.get("row_count_match") is False:
+        return (
+            "its row count did not match: the destination grew by "
+            f"{delta if delta is not None else 'an unmeasured number of'} row(s), "
+            f"not the {expected if expected is not None else 'expected'} the source sent"
+        )
+    if delta is None or expected is None or delta != expected or details.get("skipped"):
+        return _UNPROVEN + "its row-count identity was not measured, so no row is proven not lost"
     return ""
 
 
@@ -116,11 +168,25 @@ def _record(request: Any, summary: dict[str, Any], recon: Any) -> bool:
             f"{int(baseline.get('rows') or 0):,} the last verified run left plus the "
             f"{written:,} it wrote"
         )
+    committed = _int(recon_d.get("target_rows"))
+    if not defect and committed != int(fp["rows"]):
+        # The fingerprint is taken after the commit, outside its transaction
+        # (module docstring): a count that moved in between is an outside write.
+        defect = (
+            f"the table held {committed if committed is not None else 'an unmeasured number of'} "
+            f"row(s) right after its commit but {int(fp['rows']):,} when its state was "
+            "recorded, so something else wrote in between"
+        )
     save_baseline(
         KEPT_WRITE_PREFIX + target.key,
         {**fp, "algo": fp.get("algo") or baseline.get("algo") or LEGACY_ALGO},
         job_id,
-        extra={"defect": defect, "rows_written": written},
+        extra={
+            "defect": defect.removeprefix(_UNPROVEN),
+            "defect_kind": "unproven" if defect.startswith(_UNPROVEN) else "wrong",
+            "rows_written": written,
+            "verdict": VERDICT_VERSION,
+        },
     )
     return True
 
@@ -137,8 +203,15 @@ def kept_write(target: Any) -> KeptWrite | None:
         checksum=str(entry.get("checksum") or ""),
         algo=str(entry.get("algo") or LEGACY_ALGO),
         columns=entry.get("columns"),
-        defect=str(entry.get("defect") or ""),
+        defect=str(entry.get("defect") or "") or (
+            "" if _int(entry.get("verdict")) == VERDICT_VERSION
+            else "it was recorded before every verification check was required"
+        ),
         rows_written=int(entry.get("rows_written") or 0),
+        defect_kind=(
+            str(entry.get("defect_kind") or "wrong")
+            if _int(entry.get("verdict")) == VERDICT_VERSION else "unproven"
+        ),
     )
 
 
@@ -199,26 +272,34 @@ def matches(kept: KeptWrite, current: dict[str, Any] | None) -> bool:
     )
 
 
-def judge(target: Any, baseline: dict[str, Any], current: dict[str, Any] | None, *, job_id: str):
-    """``(adopt, violation)`` for a destination that differs from its baseline.
+def verdict(target: Any, baseline: dict[str, Any], current: dict[str, Any] | None,
+            *, job_id: str | None):
+    """``(adopt, violation)`` — the one rule Execute and Validate share (R8).
 
-    ``(False, None)`` means no kept write explains the difference: the caller's
-    own "changed outside this pipeline" verdict stands.
+    ``job_id=None`` is Validate asking for the next new run. ``(False, None)``
+    means no kept write explains the difference: the caller's own "changed
+    outside this pipeline" verdict stands.
     """
     kept = kept_write(target)
     if kept is None or not matches(kept, current):
         return False, None
     found = int((current or {}).get("rows") or 0)
     if kept.defect:
-        why = f"its own verification proved them wrong ({kept.defect}), so they are not adopted as the baseline"
+        how = "did not prove them right" if kept.defect_kind == "unproven" else "proved them wrong"
+        why = f"its own verification {how} ({kept.defect}), so they are not adopted as the baseline"
         return False, _violation(target, baseline, kept, why, found)
-    if not job_id or job_id == kept.job_id:
+    if job_id is not None and (not job_id or job_id == kept.job_id):
         why = (
             "a retry of that same job never adopts the rows its own failed attempt kept; "
             "the next new run adopts them"
         )
         return False, _violation(target, baseline, kept, why, found)
     return True, None
+
+
+def judge(target: Any, baseline: dict[str, Any], current: dict[str, Any] | None, *, job_id: str):
+    """Execute's verdict for the run ``job_id`` (see :func:`verdict`)."""
+    return verdict(target, baseline, current, job_id=str(job_id or ""))
 
 
 def adopt(target: Any, baseline: dict[str, Any], current: dict[str, Any], *, job_id: str) -> None:
@@ -274,15 +355,36 @@ def own_adopted_baseline(target: Any, baseline: dict[str, Any], *, job_id: str):
 
 
 def preflight_view(target: Any, baseline: dict[str, Any], found: int | None) -> tuple[str, str] | None:
-    """Validate's count-only view: ``("pass"|"block", message)`` when a kept write explains ``found``."""
+    """Validate's verdict when a kept write may explain ``found``: ``("pass"|"block", message)``.
+
+    The same :func:`verdict` Execute applies, on the same full value digest, so
+    Validate never reports ready for a run Execute refuses (R8). The digest is
+    only read when the count already matches the kept write.
+    """
+    from services.append_continuity import REBASELINE_REMEDY, fingerprint
+
     kept = kept_write(target)
     if kept is None or found is None or found != kept.rows:
         return None
-    if kept.defect:
-        why = f"its own verification proved them wrong ({kept.defect}), so they are not adopted as the baseline"
-        return "block", _violation(target, baseline, kept, why, found).message
+    try:
+        current = fingerprint(target, kept.algo)
+    except Exception:  # noqa: BLE001 - an unread digest proves nothing
+        logger.warning("kept-write digest unread for %s", target.table, exc_info=True)
+        current = None
+    adopt, refusal = verdict(target, baseline, current, job_id=None)
+    if refusal is not None:
+        return "block", refusal.message
+    if not adopt:
+        return "block", (
+            f"Verification failed for table '{target.table}': it holds {found:,} row(s), as "
+            f"many as job {kept.job_id} kept when it failed verification, but their values "
+            "are not the rows that job left, so they changed outside this pipeline. Nothing "
+            f"will be written. To recover: accept the destination as it is ({REBASELINE_REMEDY}; "
+            "audited, a reason is required), or re-run with full_refresh_overwrite to "
+            "rebuild it from the source."
+        )
     return "pass", (
-        f"'{target.table}' holds the {found:,} row(s) job {kept.job_id} kept when it failed "
-        "verification. A new run adopts them as the baseline once Execute re-verifies "
-        "their full value digest."
+        f"'{target.table}' holds exactly the {found:,} row(s) job {kept.job_id} kept when it "
+        "failed verification, and that run's own checks proved them right. The next new "
+        "run adopts them as the baseline (audited)."
     )
