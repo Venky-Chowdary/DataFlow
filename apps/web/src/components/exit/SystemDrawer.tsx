@@ -20,6 +20,7 @@ import {
   dueText,
   engineLabel,
   exitErrorMessage,
+  extractTargetText,
   formatBytes,
   formatDate,
   formatDuration,
@@ -244,6 +245,10 @@ export function SystemDrawer({
               <div>
                 <dt>Extract format</dt>
                 <dd>{shown.extract_format.toUpperCase()}</dd>
+              </div>
+              <div>
+                <dt>Extract destination</dt>
+                <dd>{extractTargetText(shown.extract_target)}</dd>
               </div>
               <div>
                 <dt>Sign-off roles</dt>

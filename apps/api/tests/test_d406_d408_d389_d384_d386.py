@@ -249,12 +249,13 @@ def test_cloud_extract_states_the_refusal(monkeypatch):
             object(),
         )
     # The rehearsal's own refusal (start() raises it first): it names why no
-    # table can be extracted and both remedies, since a rehearsal cannot pick
-    # another destination. The whole sentence, so a vaguer one fails.
+    # table can be extracted and every remedy, now including picking an extract
+    # destination for the system (D384 AC-1). The whole sentence, so a vaguer one fails.
     assert str(raised.value) == (
-        "Exit rehearsals on Datawrap Cloud write each table's extract to this "
-        "deployment's private export bucket, and none is configured, so no table "
-        "can be extracted. An administrator can set the export bucket "
+        "Exit rehearsals on Datawrap Cloud need somewhere to write each table's extract, and this "
+        "system has no extract destination and this deployment has no export bucket, so no table can be "
+        "extracted. Pick an extract destination for the system (a saved S3-compatible bucket connection "
+        "in this workspace: S3, MinIO or R2), or an administrator can set the export bucket "
         "(DATAWRAP_EXPORT_BUCKET and its DATAWRAP_EXPORT_S3_ settings), or run the "
         "rehearsal on Datawrap self-hosted, where DATAWRAP_LOCAL_FILE_DESTINATIONS=on "
         "keeps extracts on disk."

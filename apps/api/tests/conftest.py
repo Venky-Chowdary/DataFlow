@@ -1119,6 +1119,26 @@ def _guard_no_test_writes_dev_data_dir():
 
 
 @pytest.fixture(autouse=True)
+def _isolate_cdc_pipeline_metrics():
+    """Every test starts and ends with no CDC pipeline series.
+
+    ``services.ops_metrics`` keeps the per-pipeline lag, poll and heartbeat
+    state process-wide, so one test's polls aged into a later test's
+    freshness view (heartbeat stale after 300 s, filling the 50-alert cap).
+    The module's supported reset, only when it is already loaded.
+    """
+    import sys
+
+    metrics = sys.modules.get("services.ops_metrics")
+    if metrics is not None:
+        metrics.reset_pipeline_metrics()
+    yield
+    metrics = sys.modules.get("services.ops_metrics")
+    if metrics is not None:
+        metrics.reset_pipeline_metrics()
+
+
+@pytest.fixture(autouse=True)
 def _isolated_console_outbox():
     """Every test starts with an empty console outbox and no mail in flight.
 

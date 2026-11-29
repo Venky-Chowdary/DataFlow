@@ -153,9 +153,13 @@ def export_part_size() -> int:
 
 
 def exports_use_object_store() -> bool:
-    """Does a file export in this process go to the export bucket? Env reads only."""
+    """Does a file export in this process go to a bucket? Env reads, plus the bucket
+    the running job picked (``services.export_target``, D384)."""
+    from services.export_target import bound_export_target
     from services.local_file_policy import local_file_destinations_allowed
 
+    if bound_export_target() is not None:
+        return True
     return export_bucket_configured() and not local_file_destinations_allowed()
 
 
@@ -338,6 +342,7 @@ def upload_export_stream(
     part_size: int | None = None,
     tee: BinaryIO | None = None,
     client: Any = None,
+    bucket: str | None = None,
 ) -> StoredExport:
     """Upload ``stream`` to the export bucket in one pass, hashing as it goes.
 
@@ -347,7 +352,7 @@ def upload_export_stream(
     bytes (the staged copy reconciliation reads back).
     """
     client = client or export_client()
-    bucket = export_bucket()
+    bucket = bucket or export_bucket()
     size = part_size or export_part_size()
     digest = hashlib.sha256()
     total = 0
@@ -414,25 +419,39 @@ def store_job_export(
     deletes it when the job ends. Raises ``ValueError`` when the upload fails
     (the job fails; nothing is served from a local disk).
     """
+    from services.export_target import bound_export_target, target_client, target_object_key
+
     _reap_stale_staging()
     workspace_id = _job_workspace(job_id)
     filename = export_filename(destination, export_name, job_id)
-    key = export_object_key(workspace_id, job_id, filename)
+    target = bound_export_target()
+    key = target_object_key(target, job_id, filename) if target else export_object_key(workspace_id, job_id, filename)
+    where = f"the bucket of {target.connector_name or target.connector_id}" if target else "the export bucket"
     content_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
     staged = _staging_dir(job_id) / filename
     staged.parent.mkdir(parents=True, exist_ok=True)
     try:
         with open(staged, "wb") as tee:
             stored = upload_export_stream(
-                io.BytesIO(export_bytes), key, content_type=content_type, tee=tee
+                io.BytesIO(export_bytes), key, content_type=content_type, tee=tee,
+                client=target_client(target) if target else None, bucket=target.bucket if target else None,
             )
     except Exception as exc:
         discard_staged_export(job_id)
-        logger.warning("Export upload to the export bucket failed for job %s", job_id, exc_info=True)
+        logger.warning("Export upload to %s failed for job %s", where, job_id, exc_info=True)
+        fix = "that connection's bucket and credentials" if target else "the export bucket settings"
         raise ValueError(
-            f"The export could not be stored in the export bucket ({type(exc).__name__}); "
-            "nothing was published. Check the export bucket settings and retry."
+            f"The export could not be stored in {where} ({type(exc).__name__}); "
+            f"nothing was published. Check {fix} and retry."
         ) from exc
+    if target is not None:
+        # The workspace's own bucket: no Datawrap retention, no Datawrap download link.
+        return {
+            "storage": STORAGE_OBJECT, "filename": filename, "path": str(staged), "object_key": stored.key,
+            "size_bytes": stored.size_bytes, "sha256": stored.sha256, "upload_parts": stored.parts,
+            "content_type": content_type, "uploaded_at": _iso(datetime.now(timezone.utc)),
+            "export_target": {**target.describe(), "workspace_id": target.workspace_id},
+        }
     uploaded = datetime.now(timezone.utc)
     hours = export_retention_hours()
     return {
@@ -491,6 +510,8 @@ def stored_export(job: dict[str, Any]) -> dict[str, Any] | None:
     ds = job.get("destination_summary") if isinstance(job, dict) else None
     if not isinstance(ds, dict) or ds.get("storage") != STORAGE_OBJECT or not ds.get("object_key"):
         return None
+    if ds.get("export_target"):
+        return None  # in the workspace's own bucket (services.export_target), not the export bucket
     return ds
 
 

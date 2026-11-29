@@ -2,6 +2,7 @@ import type { TransferJob } from "./types";
 import { destProvenCount } from "./conservationLedger";
 import type { JobHistory } from "./jobHistory";
 import { jobFilterCounts } from "./jobHistory";
+import { isJobSuccess } from "./uiUtils";
 
 export interface DayThroughput {
   label: string;
@@ -16,8 +17,7 @@ export interface JobStatusSlice {
   color: string;
 }
 
-export function buildThroughputSeries(jobs: TransferJob[], days = 7): DayThroughput[] {
-  const now = new Date();
+export function buildThroughputSeries(jobs: TransferJob[], days = 7, now: Date = new Date()): DayThroughput[] {
   const buckets: DayThroughput[] = [];
 
   for (let i = days - 1; i >= 0; i--) {
@@ -31,7 +31,8 @@ export function buildThroughputSeries(jobs: TransferJob[], days = 7): DayThrough
       const t = new Date(j.created_at).getTime();
       return t >= d.getTime() && t < next.getTime();
     });
-    const completed = dayJobs.filter((j) => j.status === "completed" || j.status === "completed_with_quarantine");
+    // The statuses the jobs list's "completed" filter returns (D415: the badge and the chart count the same runs).
+    const completed = dayJobs.filter((j) => isJobSuccess(j.status));
     const rows = completed.reduce((s, j) => {
       const dest = destProvenCount(j);
       return dest == null ? s : s + dest;

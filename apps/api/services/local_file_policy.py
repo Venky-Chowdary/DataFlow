@@ -541,8 +541,11 @@ def local_destination_refusal(endpoint_or_type: Any, cfg: Any = None) -> str | N
         return None
     if kind == "file_export":
         from services.export_object_store import export_bucket_configured
+        from services.export_target import bound_export_target
 
-        if export_bucket_configured():  # the export goes to the private export bucket
+        # The export goes to the private export bucket, or to the bucket the
+        # running job picked (services.export_target, D384).
+        if export_bucket_configured() or bound_export_target() is not None:
             return None
     return local_destination_message(kind)
 

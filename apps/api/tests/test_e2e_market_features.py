@@ -282,12 +282,15 @@ def test_e2e_stream_write_hubspot(mock_req: MagicMock, _describe: MagicMock) -> 
     assert summary["driver"] == "hubspot"
 
 
-def test_e2e_ops_freshness_and_dlq_api() -> None:
+def test_e2e_ops_freshness_and_dlq_api(monkeypatch) -> None:
     from fastapi.testclient import TestClient
 
     from services.ops_metrics import record_cdc_poll
     from services.quarantine_dlq import append_dlq_event
     from src.main import app
+    from tests.cdc_live_jobs import seed_running_cdc_job
+
+    seed_running_cdc_job(monkeypatch, "job-e2e")  # freshness counts live CDC runs only (D411)
 
     record_cdc_poll(lag_seconds=42.0, job_id="job-e2e", stream="orders", schedule_id="s1")
     append_dlq_event(job_id="job-e2e", action="quarantine.replay_failed", rows=3)

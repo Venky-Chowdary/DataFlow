@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from services.ops_metrics import freshness_summary, record_cdc_poll, snapshot
+from tests.cdc_live_jobs import seed_running_cdc_job
 from services.reverse_etl import plan_activation, supported_activation_kinds
 from src.transfer.connector_capabilities import (
     enrich_catalog_entry,
@@ -242,36 +243,10 @@ def test_hubspot_writer_upsert(mock_req: MagicMock) -> None:
     assert result.rows_written == 2
 
 
-@pytest.fixture
-def isolated_ops_metrics():
-    """Start from no CDC pipelines: ops_metrics is process-global, and the
-    pipelines earlier CDC tests in the same shard polled go critical (heartbeat
-    stale) after 300s, filling the 50-alert cap ahead of this test's warn row."""
-    from services import ops_metrics as om
-
-    with om._lock:
-        saved = (
-            dict(om._gauges),
-            {k: dict(v) for k, v in om._labeled_gauges.items()},
-            dict(om._pipeline_heartbeat),
-            dict(om._pipeline_workspace),
-        )
-        for series in om._labeled_gauges.values():
-            series.clear()
-        om._pipeline_heartbeat.clear()
-        om._pipeline_workspace.clear()
-    yield
-    with om._lock:
-        for store, before in zip(
-            (om._gauges, om._labeled_gauges, om._pipeline_heartbeat, om._pipeline_workspace),
-            saved,
-        ):
-            store.clear()
-            store.update(before)
-
-
-@pytest.mark.usefixtures("isolated_ops_metrics")
-def test_ops_freshness_labeled_lag() -> None:
+def test_ops_freshness_labeled_lag(monkeypatch) -> None:
+    # A clean CDC pipeline state comes from tests/conftest.py (_isolate_cdc_pipeline_metrics).
+    for job_id in ("j1", "j2"):
+        seed_running_cdc_job(monkeypatch, job_id)
     record_cdc_poll(lag_seconds=12.5, job_id="j1", stream="orders", schedule_id="sched-a")
     record_cdc_poll(lag_seconds=3.0, job_id="j2", stream="users", schedule_id="sched-b")
     snap = snapshot()
@@ -287,8 +262,8 @@ def test_ops_freshness_labeled_lag() -> None:
     assert summary["critical_threshold_seconds"] >= 10
 
 
-@pytest.mark.usefixtures("isolated_ops_metrics")
-def test_ops_freshness_critical_alert() -> None:
+def test_ops_freshness_critical_alert(monkeypatch) -> None:
+    seed_running_cdc_job(monkeypatch, "j-crit")
     record_cdc_poll(lag_seconds=400.0, job_id="j-crit", stream="orders", schedule_id="sched-crit")
     summary = freshness_summary(max_lag_warn_seconds=60.0, max_lag_critical_seconds=120.0)
     assert summary["slo_status"] == "critical"

@@ -29,7 +29,7 @@ async def get_risk_contract_upgrade_report(request: Request) -> dict[str, Any]:
 
 
 @router.get("/freshness")
-async def get_freshness(
+def get_freshness(
     request: Request,
     warn_seconds: float = Query(60.0, ge=1.0, le=86400.0),
     critical_seconds: float | None = Query(None, ge=1.0, le=86400.0),
@@ -39,7 +39,9 @@ async def get_freshness(
 
     ``stale_count`` / ``alerts`` / ``worst_lag_seconds`` are one workspace's:
     the ``X-Workspace-Id`` workspace, else the caller's own. Only a platform
-    admin without a header gets the process-wide view (D154).
+    admin without a header gets the process-wide view (D154). Only live CDC
+    pipelines count (D411); deciding that reads the job and schedule stores,
+    so this is a plain ``def`` and runs on the thread pool, off the loop.
     """
     from services.ops_metrics import freshness_summary
     from services.workspace_access import tenant_scope

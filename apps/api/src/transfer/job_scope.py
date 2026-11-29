@@ -43,13 +43,19 @@ def start_refusal(request: Any) -> str | None:
       it will dial now, so a connector moved to another region after the job
       was created does not carry the earlier answer.
     * the local-disk policy for file destinations (D276).
+    * a file export into a bucket the workspace picked that no longer resolves
+      (``services.export_target``, D384).
     * a multi-stream run into a file export, which would write only the first
       stream (``services.multi_stream_targets.file_export_refusal``).
     """
     from services.data_residency import residency_refusal
+    from services.export_target import export_target_refusal
     from services.local_file_policy import local_destination_refusal
     from services.multi_stream_targets import file_export_refusal
 
+    picked = export_target_refusal(request)
+    if picked:
+        return picked
     workspace_id = str(getattr(request, "workspace_id", "") or "")
     out_of_region = residency_refusal(workspace_id, request.destination)
     if out_of_region:
@@ -66,6 +72,7 @@ def tracked_job_scope(request: Any, job_id: str, *, store: Callable[[], Any]) ->
     from services.egress_guard import egress_workspace
     from services.endpoint_session import endpoint_session_scope
     from services.export_object_store import export_job_scope
+    from services.export_target import bind_export_target
     from services.keyed_write_witness import keyed_write_witness_scope
     from services.pii_hash_keys import transfer_job_scope
     from services.run_clock import run_clock_scope
@@ -93,7 +100,9 @@ def tracked_job_scope(request: Any, job_id: str, *, store: Callable[[], Any]) ->
             engines=("sftp", "mysql", "mariadb")
         ), transfer_job_scope(
             request, job_id, store=store
-        ), export_job_scope(job_id, str(request.workspace_id or "")), run_clock_scope(
+        ), export_job_scope(job_id, str(request.workspace_id or "")), bind_export_target(
+            getattr(request, "destination", None), str(request.workspace_id or "")
+        ), run_clock_scope(
             job_id, store=store
         ):
             yield

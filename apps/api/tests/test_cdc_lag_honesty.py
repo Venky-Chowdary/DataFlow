@@ -112,7 +112,9 @@ def test_freshness_summary_byte_lag_warns_without_seconds(monkeypatch):
     ops_metrics._labeled_gauges["dataflow_pipeline_lag_seconds"] = {}
     ops_metrics._labeled_gauges["dataflow_pipeline_lag_bytes"] = {}
     ops_metrics._pipeline_heartbeat.clear()
+    from tests.cdc_live_jobs import seed_running_cdc_job
 
+    seed_running_cdc_job(monkeypatch, "j1")
     ops_metrics.record_cdc_poll(
         lag_seconds=None,
         lag_bytes=BYTE_WARN + 1000,
