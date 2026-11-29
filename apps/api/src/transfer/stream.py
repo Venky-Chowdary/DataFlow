@@ -188,23 +188,8 @@ def _source_name(source: EndpointConfig) -> str:
 # Per-source read dispatch lives in ``batch_readers``; kept importable here for
 # the historical ``stream._read_batch_impl`` surface.
 from .batch_readers import _read_batch_impl  # noqa: E402
-
-
-def _first_page_message(run: Any) -> str:
-    """``Reading from the source (MySQL · sales) ...``.
-
-    UX-34: the line lands in the event log users read and share, so it names
-    the engine and database, never the host and port.
-    """
-    from services.engine_names import engine_display_name
-
-    cfg = run.cfg.src_cfg if isinstance(run.cfg.src_cfg, dict) else {}
-    where = str(cfg.get("database") or "")
-    label = " · ".join(p for p in (engine_display_name(str(run.cfg.src_type or "")), where) if p)
-    return (
-        f"Reading from the source ({label or 'source'}) - waiting for it to "
-        "answer; rows are counted as they arrive…"
-    )
+from .run_wait_messages import first_page_message as _first_page_message  # noqa: E402
+from .run_wait_messages import first_write_message as _first_write_message  # noqa: E402
 
 
 @failure_side("source", "read")
@@ -1427,8 +1412,9 @@ def _stream_database_transfer_impl(
 
         # D19: the first page can take minutes (the source runs its query);
         # the job says so, and keeps pulsing, instead of a frozen
-        # "Connecting to destination..." that blamed the wrong system.
-        with blocking_step(_first_page_message(run)):
+        # "Connecting to destination..." that blamed the wrong system. Once it
+        # answers the job names the destination wait instead (D407).
+        with blocking_step(_first_page_message(run), then=_first_write_message(run)):
             probe, run.cur.ddb_cursor = _unwrap_read(
                 _read_batch(
                     run.cfg.src_read_type, run.cfg.src_cfg, run.cfg.table, None, 0, _batch_limit(run, 0), database=run.cfg.src_db,
