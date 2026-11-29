@@ -4,7 +4,7 @@
  * the EU Data Act switching window). The API checks every field again (422).
  */
 
-import { connectorNameWithEngine } from "../../lib/connectorTypes";
+import { connectorNameWithEngine, resolveDriverType } from "../../lib/connectorTypes";
 import { useEffect, useId, useState } from "react";
 import { DtIcon } from "../DtIcon";
 import { Button } from "../ui/Button";
@@ -71,6 +71,9 @@ export function SystemFormDrawer({
   const set = <K extends keyof SystemDraft>(key: K, value: SystemDraft[K]) => setDraft((d) => ({ ...d, [key]: value }));
   const sources = connectors.filter((c) => (c.role || "both") !== "destination");
   const connectorMissing = Boolean(draft.connectorId) && !sources.some((c) => c.id === draft.connectorId);
+  // D384: extracts may go to a saved S3-compatible bucket of this workspace (what Datawrap Cloud allows).
+  const buckets = connectors.filter((c) => resolveDriverType(c.type) === "s3");
+  const targetMissing = Boolean(draft.extractTargetId) && !buckets.some((c) => c.id === draft.extractTargetId);
   // D410: an unread list offers no choices; say why instead of an empty picker.
   const connectorsKnown = connectorListKnown({ connectorsLoading, connectorsError });
 
@@ -252,6 +255,25 @@ export function SystemFormDrawer({
                 <option value="jsonl">JSON Lines</option>
                 <option value="csv">CSV</option>
               </select>
+            </div>
+          </div>
+          <div className="df2-exit-form-row">
+            <div className="df2-field">
+              <label className="df2-label" htmlFor={f("target")}>Extract destination</label>
+              <select id={f("target")} className="df2-select" value={draft.extractTargetId} onChange={(e) => set("extractTargetId", e.target.value)} aria-describedby={`${f("target")}-hint`}>
+                <option value="">This deployment's default</option>
+                {targetMissing && <option value={draft.extractTargetId}>{system?.extract_target?.connector_name || draft.extractTargetId}</option>}
+                {buckets.map((c) => (
+                  <option key={c.id} value={c.id}>{connectorNameWithEngine(c.name || c.id, c.type)}</option>
+                ))}
+              </select>
+              <p id={`${f("target")}-hint`} className="df2-parity-muted">
+                Datawrap Cloud writes extracts to a bucket. Pick a saved S3, MinIO or R2 connection, unless an administrator has set an export bucket.
+              </p>
+            </div>
+            <div className="df2-field">
+              <label className="df2-label" htmlFor={f("prefix")}>Folder in the bucket (optional)</label>
+              <input id={f("prefix")} className="df2-input df2-mono" value={draft.extractTargetPrefix} maxLength={200} placeholder="datawrap-exit" disabled={!draft.extractTargetId} onChange={(e) => set("extractTargetPrefix", e.target.value)} />
             </div>
           </div>
           <div className="df2-exit-form-row">

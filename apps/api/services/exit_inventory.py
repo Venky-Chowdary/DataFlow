@@ -28,6 +28,7 @@ _TABLE_NAME = re.compile(r"^[^\x00-\x1f;'\"`]{1,256}$")
 _WRITABLE = (
     "name", "description", "criticality", "source", "tables", "exit_window_hours", "window_basis",
     "regulatory_dates", "rehearsal_every_days", "rehearsal_schedule", "extract_format", "required_roles",
+    "extract_target",
 )
 
 
@@ -192,6 +193,7 @@ def validate(body: dict[str, Any], *, partial: bool = False) -> dict[str, Any]:
         "extract_format": lambda v: _choice(v or "jsonl", FORMATS, "extract_format"),
         "required_roles": _roles,
         "source": _source,
+        "extract_target": _extract_target,
     }
     for name in present:
         out[name] = checks[name](body.get(name))
@@ -209,6 +211,32 @@ def _source(raw: Any) -> dict[str, Any]:
     if not isinstance(raw, dict) or not str(raw.get("connector_id") or "").strip():
         raise ExitInvalid("source.connector_id names the saved connection to take the data from.")
     return {"connector_id": str(raw["connector_id"]).strip()}
+
+
+def _extract_target(raw: Any) -> dict[str, Any] | None:
+    """Where the extracts are written: a saved S3-compatible connection, or None for
+    the deployment's default (its export bucket, or the exports folder self-hosted)."""
+    if raw in (None, "", {}):
+        return None
+    if not isinstance(raw, dict):
+        raise ExitInvalid("extract_target names a saved S3-compatible connection: {\"connector_id\": ...}.")
+    connector_id = str(raw.get("connector_id") or "").strip()
+    if not connector_id:
+        return None
+    return {"connector_id": connector_id, "prefix": _text(raw.get("prefix"), "extract_target.prefix", limit=200)}
+
+
+def resolve_extract_target(target: dict[str, Any] | None, workspace_id: str) -> dict[str, Any] | None:
+    """The picked bucket connection, in the system's workspace (else 422 with the reason, D384)."""
+    if not target:
+        return None
+    from services.export_target import resolve_export_target
+
+    try:
+        found = resolve_export_target(target["connector_id"], workspace_id, target.get("prefix"))
+    except ValueError as exc:
+        raise ExitInvalid(str(exc)) from exc
+    return found.describe()
 
 
 def resolve_source(source: dict[str, Any], workspace_id: str) -> dict[str, Any]:
@@ -247,6 +275,7 @@ def audit(action: str, *, system: dict[str, Any], actor: str, details: dict[str,
 def declare(body: dict[str, Any], *, workspace_id: str, actor: str) -> dict[str, Any]:
     fields = validate(body)
     fields["source"] = resolve_source(fields["source"], workspace_id)
+    fields["extract_target"] = resolve_extract_target(fields.get("extract_target"), workspace_id)
     fields.setdefault("description", "")
     fields.setdefault("criticality", "standard")
     fields.setdefault("window_basis", "")
@@ -279,6 +308,8 @@ def update(system_id: str, body: dict[str, Any], *, actor: str, expected_version
     fields = validate(body, partial=True)
     if "source" in fields:
         fields["source"] = resolve_source(fields["source"], str(system.get("workspace_id") or ""))
+    if "extract_target" in fields:
+        fields["extract_target"] = resolve_extract_target(fields["extract_target"], str(system.get("workspace_id") or ""))
     if not fields:
         raise ExitInvalid("Nothing to change.")
 

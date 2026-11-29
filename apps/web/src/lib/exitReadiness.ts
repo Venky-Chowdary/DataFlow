@@ -82,6 +82,8 @@ export interface ExitSystem {
   rehearsal_every_days: number;
   rehearsal_schedule: { cron: string; timezone: string } | null;
   extract_format: "jsonl" | "csv";
+  /** The saved S3-compatible connection the extracts are written to (D384); null is the deployment's default. */
+  extract_target?: ExtractTarget | null;
   required_roles: string[];
   running_rehearsal_id?: string | null;
   /**
@@ -96,6 +98,20 @@ export interface ExitSystem {
   updated_at: string;
   updated_by: string;
   readiness: SystemReadiness;
+}
+
+/** Where a system's extracts are written: a saved bucket connection of its workspace (D384). */
+export interface ExtractTarget {
+  connector_id: string;
+  connector_name: string;
+  bucket: string;
+  prefix: string;
+}
+
+/** The extract destination as one line: the connection, then the bucket folder. */
+export function extractTargetText(target: ExtractTarget | null | undefined): string {
+  if (!target) return "This deployment's default (its export bucket, or the exports folder when self-hosted)";
+  return `${target.connector_name || target.connector_id} · ${target.bucket}/${target.prefix}`;
 }
 
 /** A table's columns the PII gate held, with the categories it found in each (contract 12.1). */
@@ -134,6 +150,8 @@ export interface ExitSystemInput {
   rehearsal_every_days: number;
   rehearsal_schedule: { cron: string; timezone: string } | null;
   extract_format: "jsonl" | "csv";
+  /** A saved S3-compatible connection for the extracts; null clears it (the deployment's default). */
+  extract_target?: { connector_id: string; prefix: string } | null;
   required_roles: string[];
 }
 
@@ -908,6 +926,8 @@ export interface SystemDraft {
   scheduleCron: string;
   scheduleTimezone: string;
   extractFormat: "jsonl" | "csv";
+  extractTargetId: string;
+  extractTargetPrefix: string;
   requiredRoles: string[];
 }
 
@@ -926,6 +946,8 @@ export function emptyDraft(): SystemDraft {
     scheduleCron: "",
     scheduleTimezone: "UTC",
     extractFormat: "jsonl",
+    extractTargetId: "",
+    extractTargetPrefix: "",
     requiredRoles: [...DEFAULT_REQUIRED_ROLES],
   };
 }
@@ -949,6 +971,8 @@ export function draftFromSystem(system: ExitSystem): SystemDraft {
     scheduleCron: system.rehearsal_schedule?.cron || "",
     scheduleTimezone: system.rehearsal_schedule?.timezone || "UTC",
     extractFormat: system.extract_format,
+    extractTargetId: system.extract_target?.connector_id || "",
+    extractTargetPrefix: system.extract_target?.prefix || "",
     requiredRoles: [...system.required_roles],
   };
 }
@@ -1015,6 +1039,9 @@ export function validateDraft(draft: SystemDraft): { errors: Record<string, stri
       rehearsal_every_days: every,
       rehearsal_schedule: cron ? { cron, timezone: draft.scheduleTimezone.trim() || "UTC" } : null,
       extract_format: draft.extractFormat,
+      extract_target: draft.extractTargetId
+        ? { connector_id: draft.extractTargetId, prefix: draft.extractTargetPrefix.trim() }
+        : null,
       required_roles: [...draft.requiredRoles],
     },
   };

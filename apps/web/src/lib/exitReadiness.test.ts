@@ -42,6 +42,7 @@ import {
   stageStatusPresentation,
   tableStatusPresentation,
   validateDraft,
+  extractTargetText,
   valueMethodPresentation,
   windowRatio,
   STALE_TEXT,
@@ -333,8 +334,21 @@ describe("the declare form", () => {
       rehearsal_every_days: 90,
       rehearsal_schedule: { cron: "0 2 1 * *", timezone: "UTC" },
       extract_format: "jsonl",
+      extract_target: null,
       required_roles: ["engineering", "data_owner", "compliance"],
     });
+  });
+
+  it("D384: sends the picked extract destination, and null to clear it", () => {
+    const base = { ...emptyDraft(), name: "x", connectorId: "c", tables: [{ name: "t", schema: "", keys: "" }] };
+    const picked = validateDraft({ ...base, extractTargetId: "s3-exit", extractTargetPrefix: " exits/core " }).input;
+    assert.deepEqual(picked?.extract_target, { connector_id: "s3-exit", prefix: "exits/core" });
+    assert.equal(validateDraft(base).input?.extract_target, null);
+    assert.equal(
+      extractTargetText({ connector_id: "s3-exit", connector_name: "Exit bucket", bucket: "acme-exit", prefix: "datawrap-exit" }),
+      "Exit bucket · acme-exit/datawrap-exit",
+    );
+    assert.match(extractTargetText(null), /export bucket/);
   });
 
   it("refuses a bad cron, a dateless label and no sign-off roles", () => {

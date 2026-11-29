@@ -535,6 +535,23 @@ describe("Exit pages actions (jsdom)", () => {
     assert.match(t, /Choose the saved connection/);
     assert.match(t, /Declare at least one table/);
   });
+
+  it("D384: the extract destination offers this workspace's S3-compatible buckets and sends the pick", async () => {
+    const connectors = [
+      { id: "pg-1", name: "Ledger", type: "postgresql" },
+      { id: "s3-1", name: "Exit bucket", type: "s3" },
+      { id: "minio-1", name: "Lab store", type: "minio" },
+    ] as never;
+    await mount(
+      <SystemFormDrawer open system={null} connectors={connectors} onClose={noop} onSubmit={async () => {}} />,
+    );
+    const target = document.body.querySelector<HTMLSelectElement>("select[aria-describedby$='-target-hint']");
+    assert.ok(target);
+    assert.equal(target!.options[0].textContent, "This deployment's default");
+    assert.match(target!.options[1].textContent || "", /^Exit bucket/);
+    assert.deepEqual([...target!.options].map((o) => o.value), ["", "s3-1", "minio-1"]);
+    assert.match(document.body.textContent || "", /Pick a saved S3, MinIO or R2 connection/);
+  });
 });
 
 describe("contract 11: what the second review fixes changed on screen", () => {
