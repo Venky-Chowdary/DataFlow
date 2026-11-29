@@ -991,9 +991,10 @@ jobs:
             echo "DATAFLOW_SQLSERVER_PASSWORD=${pw}"
           } >> "$GITHUB_ENV"
 
-      - name: Start MySQL, Postgres (logical CDC) and SQL Server (Agent on, CT + CDC init)
+      - name: Start MySQL, Postgres (logical CDC), MongoDB and SQL Server (Agent on, CT + CDC init)
         run: |
-          bash .github/scripts/start_ci_databases.sh mysql postgres-cdc sqlserver
+          # MongoDB is the source of the D349 Mongo -> SQL Server route.
+          bash .github/scripts/start_ci_databases.sh mysql postgres-cdc mongo sqlserver
 
       # Python setup runs even when an engine failed to start (PR 424 CI: the
       # start step failed, setup was skipped, and the `!cancelled()` pytest
@@ -1072,6 +1073,7 @@ jobs:
             tests/test_d335_boundary_sqlserver_live.py \
             tests/test_d419_scd2_sqlserver_live.py \
             tests/test_d416_sqlserver_string_transform_live.py \
+            tests/test_p2_d349_mongo_to_sqlserver_route.py \
             -v --tb=short -rs \
             --junitxml="$RUNNER_TEMP/live-junit/sqlserver-cdc.xml"
 
