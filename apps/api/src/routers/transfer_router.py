@@ -1158,6 +1158,12 @@ class PlanPreflightRequest(BaseModel):
     # Approved pre-load transform recipe. Execute shapes rows on the read, so the
     # gates have to judge the transformed image, not the raw source.
     shape_recipe: dict[str, Any] | None = None
+    # The pinned library recipe (D400). Validate compiles this version against
+    # the plan's source columns, as Execute will run it.
+    transform_recipe_id: str = ""
+    transform_recipe_version: int = 0
+    transform_recipe_version_mode: str = "pin"
+    transform_recipe_params: dict[str, Any] | None = None
     # Studio Validate of a stored 1M-row upload must not occupy the HTTP
     # worker. When true the handler returns 202 and GET /preflight polls.
     async_run: bool = False
@@ -1202,6 +1208,12 @@ async def preflight_transfer_plan(
         raise HTTPException(
             status_code=400, detail=redact_log_text(str(e))
         ) from e
+    from services.transform_binding import compile_plan_recipe
+
+    try:
+        await asyncio.to_thread(compile_plan_recipe, plan_id, payload)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=redact_log_text(str(e))) from e
 
     if payload.async_run:
         job = await asyncio.to_thread(
