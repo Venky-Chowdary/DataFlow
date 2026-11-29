@@ -1255,37 +1255,58 @@ def _load_raw() -> list[PipelineSchedule]:
 
 
 def _load_all() -> list[PipelineSchedule]:
-    """Every schedule; one created before R6 gets its origin once (R6)."""
-    from services.schedule_policy_upgrade import audit, is_legacy, mongo_conditional_stamp, stamp
+    """Every schedule; one created before R6 gets its origin (R6).
+
+    A schedule that ran as an upsert (keyed incremental_append, no policy) is
+    grandfathered and that stamp is written once, audited. Every other one gets
+    ``mode_default`` in memory only: a read never rewrites the store for it,
+    and the origin is saved with the schedule's next write (an edit included,
+    so an edit to keyed incremental_append is never mistaken for pre-R6).
+    """
+    from services.schedule_policy_upgrade import (
+        audit,
+        is_legacy,
+        mongo_conditional_stamp,
+        needs_stamp,
+        stamp,
+    )
 
     rows = _load_raw()
-    if not any(is_legacy(s) for s in rows):
+    if not any(needs_stamp(s) for s in rows):
+        for sched in rows:
+            if is_legacy(sched):
+                stamp(sched)  # mode_default, in memory
         return rows
     with _CLAIM_LOCK:
         rows = _load_raw()
-        due = [s for s in rows if is_legacy(s)]
+        judged = {s.id: {"sync_mode": s.sync_mode, "primary_key": s.primary_key}
+                  for s in rows if needs_stamp(s)}
+        entries = [(s, stamp(s)) for s in rows if is_legacy(s)]
+        due = [s for s, entry in entries if entry is not None]
         if not due:
             return rows
-        judged = {s.id: {"sync_mode": s.sync_mode, "primary_key": s.primary_key} for s in due}
-        entries = [(s, stamp(s)) for s in due]
         svc = _mongo_backend()
         try:
             if svc:
                 # Conditional per document: a concurrent edit wins, and only the
                 # write that landed is audited.
                 coll = svc.get_database()["pipeline_schedules"]
-                landed = {s.id for s, _e in entries if mongo_conditional_stamp(coll, s, judged[s.id])}
+                landed = {s.id for s in due if mongo_conditional_stamp(coll, s, judged[s.id])}
             else:
                 _save_all(rows, touched=[s.id for s in due])
                 landed = {s.id for s in due}
         except Exception:  # noqa: BLE001 - the in-memory stamp still governs this read
-            logger.warning("R6 duplicate_policy origin not saved; retried on the next read",
+            logger.warning("R6 duplicate_policy stamp not saved; retried on the next read",
                            exc_info=True)
             return rows
         for sched, entry in entries:
             if entry is not None and sched.id in landed:
                 audit(sched, entry)
-        return _load_raw()
+        fresh = _load_raw()
+        for sched in fresh:
+            if is_legacy(sched):
+                stamp(sched)
+        return fresh
 
 
 def _save_all(
