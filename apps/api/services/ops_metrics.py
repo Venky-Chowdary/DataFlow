@@ -47,6 +47,13 @@ _pipeline_heartbeat: dict[str, float] = {}
 # parallel stamp so Overview / Pipelines can withhold another tenant's lag
 # without rewriting the scrape series.
 _pipeline_workspace: dict[str, str] = {}
+#: When each series was first classified retired (D411); a poll or a live classification clears it.
+_pipeline_retired_at: dict[str, float] = {}
+#: CDC schedules this process saw paused, and when it then saw each resumed.
+_schedule_paused_seen: set[str] = set()
+_schedule_resumed_at: dict[str, float] = {}
+#: The heartbeat table starts empty here: a schedule with no poll since is "no heartbeat since start".
+_PROCESS_STARTED_AT = time.time()
 
 
 def _inc(name: str, amount: float = 1.0) -> None:
@@ -145,6 +152,7 @@ def record_cdc_poll(
             float(_labeled_counters["dataflow_pipeline_cdc_polls_total"].get(key, 0.0)) + 1.0
         )
         _pipeline_heartbeat[key] = time.time()
+        _pipeline_retired_at.pop(key, None)
         if ws:
             _pipeline_workspace[key] = ws
         # Only stamp second-lag gauge when proven (not heartbeat invent).
@@ -260,32 +268,118 @@ def reset_pipeline_metrics() -> None:
             series.clear()
         _pipeline_heartbeat.clear()
         _pipeline_workspace.clear()
+        _pipeline_retired_at.clear()
+        _schedule_paused_seen.clear()
+        _schedule_resumed_at.clear()
         _gauges["dataflow_cdc_lag_seconds"] = 0.0
         _gauges["dataflow_cdc_lag_bytes"] = 0.0
 
 
 #: A retired pipeline's series (a finished or paused run, a paused or deleted
-#: schedule, an older run, a purged record) is forgotten once its heartbeat is
-#: this old. The newest heartbeat of an enabled schedule, a running run and an
-#: unverified poll are never retired.
+#: schedule, an older run, a purged record) is forgotten once it has been
+#: classified retired on every read for this long, timed from the first read
+#: that found it retired, never from its heartbeat's age: a brief pause of a
+#: schedule that has been failing for days, or one read that missed the
+#: schedule, must not drop it from freshness for good. The newest heartbeat
+#: of an enabled schedule, a running run and an unverified poll never retire.
 RETIRE_AFTER_SECONDS = 24 * 3600.0
 
 
 def _retire(liveness: dict[str, Any], beats: dict[str, float], now: float) -> None:
     from services.cdc_pipeline_liveness import RETIRED_STATES
 
-    old = [key for key, live in liveness.items()
-           if live.state in RETIRED_STATES and beats.get(key) is not None
-           and now - float(beats[key]) > RETIRE_AFTER_SECONDS]
-    if not old:
-        return
     with _lock:
+        old = []
+        for key, live in liveness.items():
+            if live.state not in RETIRED_STATES or _pipeline_heartbeat.get(key) != beats.get(key):
+                # Live again, or it polled since this read: retired continuously no more.
+                _pipeline_retired_at.pop(key, None)
+            elif now - _pipeline_retired_at.setdefault(key, now) > RETIRE_AFTER_SECONDS:
+                old.append(key)
         for key in old:
             for table in (_labeled_gauges, _labeled_counters):
                 for series in table.values():
                     series.pop(key, None)
             _pipeline_heartbeat.pop(key, None)
             _pipeline_workspace.pop(key, None)
+            _pipeline_retired_at.pop(key, None)
+
+
+def _observe_resumes(schedules: dict[str, Any] | None, polled: set[str], now: float) -> dict[str, float]:
+    """Note schedules seen paused and then enabled; {schedule_id: resumed at} of those not polled since."""
+    if schedules is None:
+        return {}
+    with _lock:
+        for sid in set(_schedule_resumed_at) - set(schedules):
+            _schedule_resumed_at.pop(sid, None)
+        _schedule_paused_seen.intersection_update(schedules)
+        for sid, sched in schedules.items():
+            if not bool(getattr(sched, "enabled", False)):
+                _schedule_paused_seen.add(sid)
+                _schedule_resumed_at.pop(sid, None)
+            elif sid in _schedule_paused_seen:
+                _schedule_paused_seen.discard(sid)
+                _schedule_resumed_at[sid] = now
+            if sid in polled:
+                _schedule_resumed_at.pop(sid, None)
+        return dict(_schedule_resumed_at)
+
+
+def _unpolled_rows(
+    schedules: dict[str, Any] | None, keys: set[str], liveness: dict[str, Any], workspace_filter: WorkspaceFilter,
+    *, now: float, stale_after: float,
+) -> list[dict[str, Any]]:
+    """Rows for enabled CDC schedules no heartbeat names that missed their poll (D411).
+
+    Seeded from the schedules this read already loaded. A schedule within its
+    first slot and the threshold is not listed: nothing is late yet.
+    """
+    from services.cdc_lag_honesty import BYTE_CRITICAL, BYTE_WARN
+    from services.cdc_pipeline_liveness import unpolled_overdue, unpolled_schedules
+
+    polled = {live.schedule_id for live in liveness.values() if live.schedule_id}
+    polled |= {_series_parts(key).get("schedule_id", "") for key in keys} - {"", "_"}
+    resumed = _observe_resumes(schedules, polled, now)
+    seeds = unpolled_schedules(
+        schedules, polled, resumed_at=resumed, started_at=_PROCESS_STARTED_AT,
+        in_scope=lambda ws: workspace_filter.is_everything or workspace_filter.matches(ws),
+    )
+    rows = []
+    for sid, live in seeds.items():
+        if not unpolled_overdue(live, now=now, stale_after=stale_after):
+            continue
+        sched = schedules[sid]
+        rows.append({
+            "schedule_id": sid, "schedule_name": live.schedule_name or None, "stream": "_",
+            "job_id": str(getattr(sched, "last_job_id", "") or "") or "_",
+            "workspace_id": str(getattr(sched, "workspace_id", "") or "") or None,
+            "active": True, "liveness": live.state, "inactive_reason": None,
+            "due_at": live.due_at, "missed_slot_at": live.slot_after_beat,
+            "schedule_failing": live.failing, "schedule_last_status": live.last_status or None,
+            "heartbeat_basis": live.heartbeat_basis, "no_heartbeat_since": live.unpolled_since,
+            "lag_seconds": None, "lag_bytes": None, "lag_basis": None, "polls_total": 0.0,
+            "heartbeat_at": None, "heartbeat_age_seconds": None, "heartbeat_stale": True,
+            "stale": True, "severity": "critical",
+            "byte_warn_threshold": BYTE_WARN, "byte_critical_threshold": BYTE_CRITICAL,
+        })
+    return rows
+
+
+_UNPOLLED_TITLE = {
+    "since_resume": ("No CDC heartbeat since resume", "the schedule was resumed"),
+    "since_created": ("No CDC heartbeat since the schedule was created", "the schedule was created"),
+    "since_start": ("No CDC heartbeat since start", "Datawrap started"),
+}
+
+
+def _unpolled_alert_text(p: dict[str, Any], *, stale_after: float, now: float) -> tuple[str, str]:
+    title, since = _UNPOLLED_TITLE[p["heartbeat_basis"]]
+    if p.get("schedule_failing"):
+        why = f"the schedule's latest run {p.get('schedule_last_status') or 'failed'}."
+    else:
+        late = max(0.0, now - float(p.get("due_at") or p.get("missed_slot_at") or now))
+        why = f"a run was due {late:.0f}s ago and has not polled (threshold {stale_after:.0f}s)."
+    return title, f"No CDC poll heartbeat since {since}: {why}"
 
 
 #: Labels of the one figure an alert's headline and detail both name (D411 AC-3).
@@ -330,7 +424,9 @@ def _freshness_alert(
     on = f" on {stream}" if stream not in {"", "_"} else ""
     figure: float | None = None
     label: str | None = None
-    if p["severity"] == "unknown":
+    if p.get("heartbeat_basis") in _UNPOLLED_TITLE:
+        title, detail = _unpolled_alert_text(p, stale_after=stale_after, now=now)
+    elif p["severity"] == "unknown":
         title = "CDC lag unknown"
         detail = (
             f"No proven commit lag or WAL/binlog byte probe{on} — "
@@ -401,7 +497,11 @@ def freshness_summary(
     with ``active: false`` and never counts toward critical, stale or the
     worst lag. Every alert names one figure (``lag_figure_seconds`` with its
     label), and ``headline_lag_seconds`` is the worst alert's figure, so the
-    headline and the detail agree.
+    headline and the detail agree. An enabled CDC schedule no heartbeat names
+    (no poll since it was created or resumed, or since the API started) is
+    seeded from the schedules this read loads, and listed when its latest
+    run failed or its first slot is late (``heartbeat_basis``). A retired
+    series is forgotten only after a day of being retired on every read.
 
     ``workspace_id`` scopes alerts / stale_count / worst lag to that
     workspace. Empty keeps the process-wide scrape (Prometheus / unscoped GET).
@@ -410,7 +510,7 @@ def freshness_summary(
     stores: call it off the event loop.
     """
     from services.cdc_lag_honesty import BYTE_CRITICAL, BYTE_WARN
-    from services.cdc_pipeline_liveness import classify_pipelines, heartbeat_overdue
+    from services.cdc_pipeline_liveness import classify_pipelines, heartbeat_overdue, read_schedules
 
     snap = snapshot()
     critical_floor = float(
@@ -432,7 +532,8 @@ def freshness_summary(
         parts = _series_parts(key)
         if _pipeline_in_freshness_scope(key, parts, workspace_filter):
             in_scope[key] = parts
-    liveness = classify_pipelines(in_scope, beats)
+    schedules = read_schedules()
+    liveness = classify_pipelines(in_scope, beats, schedules=schedules)
     pipelines: list[dict[str, Any]] = []
     worst: float | None = None
     for key, parts in in_scope.items():
@@ -463,6 +564,8 @@ def freshness_summary(
             "missed_slot_at": live.slot_after_beat,
             "schedule_failing": live.failing,
             "schedule_last_status": live.last_status or None,
+            "heartbeat_basis": "polled",
+            "no_heartbeat_since": None,
             "lag_seconds": lag_f,
             "lag_bytes": byte_f,
             "lag_basis": obs.get("cdc_lag_basis") if lag_f is None else (
@@ -478,6 +581,8 @@ def freshness_summary(
             "byte_critical_threshold": BYTE_CRITICAL,
         })
 
+    pipelines += _unpolled_rows(schedules, keys, liveness, workspace_filter, now=now,
+                                stale_after=float(heartbeat_stale_seconds))
     _retire(liveness, beats, now)
     rank = {"critical": 0, "warn": 1, "ok": 2, "unknown": 3}
 

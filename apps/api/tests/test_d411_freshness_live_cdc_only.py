@@ -37,12 +37,14 @@ def schedules(monkeypatch):
 
     def add(sid: str, *, enabled: bool, next_run_in: float | None = 3600.0, workspace_id: str = "ws-a",
             interval: str = "hourly", cron: str = "", last_status: str | None = None, last_job_id: str = "",
-            running_job_id: str = "", last_run_ago: float | None = None) -> None:
+            running_job_id: str = "", last_run_ago: float | None = None, sync_mode: str = "",
+            created_ago: float = 86400.0) -> None:
         rows[sid] = SimpleNamespace(
             id=sid, name=f"{sid} pipeline", enabled=enabled, workspace_id=workspace_id,
-            next_run_at=None if next_run_in is None else _iso(next_run_in), created_at=_iso(-86400),
+            next_run_at=None if next_run_in is None else _iso(next_run_in), created_at=_iso(-created_ago),
             interval=interval, cron=cron, timezone="UTC", last_status=last_status, last_job_id=last_job_id,
             running_job_id=running_job_id, last_run_at=None if last_run_ago is None else _iso(-last_run_ago),
+            sync_mode=sync_mode, stream_contracts=[],
         )
 
     return add
@@ -306,8 +308,24 @@ def test_a_schedule_store_outage_never_hides_a_stall(monkeypatch, schedules):
     assert _only_alert(out)["schedule_id"] == "sched-x"
 
 
-def test_retired_heartbeats_are_forgotten_but_never_a_live_pipelines(monkeypatch, schedules):
-    """The heartbeat table no longer grows for the life of the process (review: cost)."""
+def _age_retired_marks(seconds: float) -> None:
+    """As if every series now marked retired had been retired ``seconds`` longer."""
+    marks = getattr(ops_metrics, "_pipeline_retired_at", {})
+    for key in list(marks):
+        marks[key] -= seconds
+
+
+def _kept_jobs() -> set[str]:
+    return {key.rsplit("job_id=", 1)[1] for key in ops_metrics.snapshot()["pipeline_heartbeat_at"]}
+
+
+def test_retired_heartbeats_are_forgotten_after_a_day_retired_but_never_a_live_pipelines(monkeypatch, schedules):
+    """The heartbeat table no longer grows for the life of the process (review: cost).
+
+    Re-review of 2836fdcfb (HIGH): retirement was timed from the heartbeat's
+    age, so a series older than a day went at the first read that found it
+    retired. It is now timed from that first read.
+    """
     day = ops_metrics.RETIRE_AFTER_SECONDS
     schedules("sched-live", enabled=True, next_run_in=-2 * day, last_job_id="live-newest")
     schedules("sched-paused", enabled=False)
@@ -316,19 +334,177 @@ def test_retired_heartbeats_are_forgotten_but_never_a_live_pipelines(monkeypatch
     seed_running_cdc_job(monkeypatch, "done", status="completed", workspace_id="ws-a")
     seed_running_cdc_job(monkeypatch, "paused-run", status="completed", workspace_id="ws-a")
     seed_running_cdc_job(monkeypatch, "still-running", workspace_id="ws-a")
-    seed_running_cdc_job(monkeypatch, "recent-done", status="completed", workspace_id="ws-a")
+    seed_running_cdc_job(monkeypatch, "polls-again", status="completed", workspace_id="ws-a")
     _poll("live-old", schedule_id="sched-live", age=3 * day)
     _poll("live-newest", schedule_id="sched-live", age=day + 3600)
-    _poll("done", stream="done", age=day + 60)
-    _poll("paused-run", schedule_id="sched-paused", stream="p", age=day + 60)
+    _poll("done", stream="done", age=3 * day)
+    _poll("paused-run", schedule_id="sched-paused", stream="p", age=3 * day)
     _poll("still-running", stream="r", age=day + 60)
-    _poll("recent-done", stream="recent", age=day - 600)
+    _poll("polls-again", stream="again", age=3 * day)
 
+    every = {"live-old", "live-newest", "done", "paused-run", "still-running", "polls-again"}
     first = _summary()
-    assert {p["job_id"] for p in first["pipelines"]} == {
-        "live-old", "live-newest", "done", "paused-run", "still-running", "recent-done"}
-    kept = {key.rsplit("job_id=", 1)[1] for key in ops_metrics.snapshot()["pipeline_heartbeat_at"]}
-    assert kept == {"live-newest", "still-running", "recent-done"}
+    assert {p["job_id"] for p in first["pipelines"]} == every
+    assert _kept_jobs() == every, "a day-old heartbeat is not a day retired"
+    _age_retired_marks(day - 600)
+    _summary()
+    assert _kept_jobs() == every, "retired for less than the window"
+    _poll("polls-again", stream="again", age=0)  # it polled again: no longer retired
+    _age_retired_marks(1200)
+    _summary()
+    assert _kept_jobs() == {"live-newest", "still-running", "polls-again"}
     assert ops_metrics.snapshot()["pipeline_lag_seconds"].keys() == ops_metrics.snapshot()["pipeline_heartbeat_at"].keys()
+    assert set(getattr(ops_metrics, "_pipeline_retired_at", {})) <= set(ops_metrics.snapshot()["pipeline_heartbeat_at"])
     second = _summary()
     assert {a["job_id"] for a in second["alerts"]} == {"live-newest", "still-running"}
+
+
+# --- Re-review of 2836fdcfb: a short pause, a missed read or a restart never hides a failing route ---
+
+
+def test_a_brief_pause_of_a_schedule_failing_for_days_keeps_it_in_freshness(monkeypatch, schedules):
+    """It failed before polling for over a day; paused for one read, resumed, still failing: critical."""
+    schedules("sched-flaky", enabled=True, next_run_in=1800, last_status="failed", last_job_id="run-fail",
+              last_run_ago=60, sync_mode="cdc")
+    seed_running_cdc_job(monkeypatch, "run-ok", status="completed", workspace_id="ws-a")
+    _poll("run-ok", schedule_id="sched-flaky", lag=1.0, age=30 * 3600)
+    assert _only_alert(_summary())["schedule_id"] == "sched-flaky"
+
+    schedules("sched-flaky", enabled=False, next_run_in=None, last_status="failed", last_job_id="run-fail",
+              last_run_ago=60, sync_mode="cdc")
+    paused = _summary()
+    assert paused["slo_status"] == "n_a"
+    assert [p["liveness"] for p in paused["pipelines"]] == ["schedule_paused"]
+    assert _kept_jobs() == {"run-ok"}, "a paused schedule's heartbeat was deleted at once"
+
+    schedules("sched-flaky", enabled=True, next_run_in=1800, last_status="failed", last_job_id="run-fail-2",
+              last_run_ago=30, sync_mode="cdc")
+    alert = _only_alert(_summary())
+    assert (alert["schedule_id"], alert["job_id"]) == ("sched-flaky", "run-ok")
+    assert "the schedule's latest run failed before it polled" in alert["detail"]
+
+
+def test_one_read_that_misses_the_schedule_never_deletes_its_heartbeat(monkeypatch, schedules):
+    """list_schedules() left the enabled schedule out once (it read as deleted): the entry stays."""
+    schedules("sched-blip", enabled=True, next_run_in=1800, last_status="failed", last_job_id="run-fail",
+              last_run_ago=60)
+    seed_running_cdc_job(monkeypatch, "run-ok", status="completed", workspace_id="ws-a")
+    _poll("run-ok", schedule_id="sched-blip", lag=1.0, age=30 * 3600)
+    listed = schedule_store.list_schedules
+    monkeypatch.setattr(schedule_store, "list_schedules", lambda *a, **k: [])
+    missed = _summary()
+    assert [p["liveness"] for p in missed["pipelines"]] == ["schedule_deleted"]
+    assert _kept_jobs() == {"run-ok"}
+    monkeypatch.setattr(schedule_store, "list_schedules", listed)
+    assert _only_alert(_summary())["schedule_id"] == "sched-blip"
+
+
+def test_a_schedule_paused_past_the_window_alarms_on_resume_with_no_heartbeat_since_resume(monkeypatch, schedules):
+    day = ops_metrics.RETIRE_AFTER_SECONDS
+    schedules("sched-long", enabled=False, next_run_in=None, last_status="failed", last_job_id="run-fail",
+              sync_mode="cdc")
+    seed_running_cdc_job(monkeypatch, "run-ok", status="completed", workspace_id="ws-a")
+    _poll("run-ok", schedule_id="sched-long", lag=1.0, age=3 * day)
+    _summary()
+    _age_retired_marks(day + 60)
+    assert _summary()["slo_status"] == "n_a" and _kept_jobs() == set(), "retired a full day: forgotten"
+
+    schedules("sched-long", enabled=True, next_run_in=1800, last_status="failed", last_job_id="run-fail",
+              sync_mode="cdc")
+    out = _summary()
+    alert = _only_alert(out)
+    assert (alert["title"], alert["schedule_id"]) == ("No CDC heartbeat since resume", "sched-long")
+    assert alert["detail"] == "No CDC poll heartbeat since the schedule was resumed: the schedule's latest run failed."
+    (row,) = out["pipelines"]
+    assert (row["heartbeat_basis"], row["active"], row["heartbeat_at"]) == ("since_resume", True, None)
+
+
+def test_after_a_restart_an_enabled_failing_cdc_schedule_is_critical(monkeypatch, schedules):
+    """The heartbeat table is empty after an API restart; the schedule store still knows the route fails."""
+    schedules("sched-down", enabled=True, next_run_in=1800, last_status="failed", last_job_id="run-fail",
+              last_run_ago=120, sync_mode="cdc")
+    schedules("sched-batch", enabled=True, next_run_in=1800, last_status="failed", sync_mode="full_refresh_overwrite")
+    schedules("sched-paused", enabled=False, next_run_in=None, last_status="failed", sync_mode="cdc")
+    schedules("sched-other-ws", enabled=True, last_status="failed", sync_mode="cdc", workspace_id="ws-b")
+    assert ops_metrics.snapshot()["pipeline_heartbeat_at"] == {}
+
+    out = _summary(workspace_id="ws-a")
+    alert = _only_alert(out)
+    assert (alert["title"], alert["schedule_id"], alert["schedule_name"], alert["job_id"]) == (
+        "No CDC heartbeat since start", "sched-down", "sched-down pipeline", "run-fail")
+    assert alert["detail"] == "No CDC poll heartbeat since Datawrap started: the schedule's latest run failed."
+    assert alert["lag_figure_seconds"] is None and out["headline_lag_seconds"] is None
+    assert (out["critical_count"], out["active_count"]) == (1, 1)
+    assert [p["heartbeat_basis"] for p in out["pipelines"]] == ["since_start"]
+
+
+def test_a_new_cdc_schedule_whose_first_slot_is_late_without_a_poll_is_critical(monkeypatch, schedules):
+    monkeypatch.setattr(ops_metrics, "_PROCESS_STARTED_AT", time.time() - 3 * 86400, raising=False)
+    schedules("sched-new", enabled=True, next_run_in=-900, created_ago=7200, sync_mode="cdc")
+    alert = _only_alert(_summary())
+    assert alert["title"] == "No CDC heartbeat since the schedule was created"
+    assert alert["detail"].startswith("No CDC poll heartbeat since the schedule was created: a run was due 9")
+    assert "has not polled (threshold 300s)." in alert["detail"]
+
+
+def test_a_new_cdc_schedule_within_its_first_slot_stays_ok(monkeypatch, schedules):
+    monkeypatch.setattr(ops_metrics, "_PROCESS_STARTED_AT", time.time() - 3 * 86400, raising=False)
+    schedules("sched-ok", enabled=True, next_run_in=600, last_status="completed", last_job_id="run-ok",
+              last_run_ago=2900, sync_mode="cdc")
+    seed_running_cdc_job(monkeypatch, "run-ok", status="completed", workspace_id="ws-a")
+    _poll("run-ok", schedule_id="sched-ok", lag=1.0, age=3000)
+    schedules("sched-brand-new", enabled=True, next_run_in=3540, created_ago=60, sync_mode="cdc")
+    schedules("sched-just-due", enabled=True, next_run_in=-120, created_ago=3720, sync_mode="cdc")
+    schedules("sched-first-run-going", enabled=True, next_run_in=-1800, created_ago=7200, sync_mode="cdc",
+              running_job_id="run-first")
+    out = _summary()
+    assert out["slo_status"] == "ok" and out["alerts"] == [], out["alerts"]
+    assert [p["schedule_id"] for p in out["pipelines"]] == ["sched-ok"]
+
+
+def test_a_healthy_cdc_schedule_stays_ok_polled_or_after_a_restart(monkeypatch, schedules):
+    schedules("sched-polled", enabled=True, next_run_in=600, last_status="completed", last_job_id="run-1",
+              last_run_ago=2900, sync_mode="cdc")
+    seed_running_cdc_job(monkeypatch, "run-1", status="completed", workspace_id="ws-a")
+    _poll("run-1", schedule_id="sched-polled", lag=1.0, age=3000)
+    schedules("sched-restarted", enabled=True, next_run_in=1200, last_status="completed", last_job_id="run-9",
+              last_run_ago=2400, sync_mode="cdc")
+    out = _summary()
+    assert out["slo_status"] == "ok" and out["alerts"] == []
+    assert out["pipelines"][0].get("heartbeat_basis", "polled") == "polled"
+
+
+def _resync_job(monkeypatch, job_id: str, request: dict) -> None:
+    from services.mongodb_service import get_mongodb_service
+
+    seed_running_cdc_job(monkeypatch, job_id, status="completed", workspace_id="ws-a")
+    get_mongodb_service()._jobs[job_id]["transfer_request"] = request
+
+
+@pytest.mark.parametrize("request_shape", [
+    {"sync_mode": "full_refresh_overwrite", "historical_resync": True},
+    {"sync_mode": "incremental_append"},
+], ids=["full-resync", "non-cdc-pass"])
+def test_a_run_that_does_not_poll_by_design_keeps_its_slot(monkeypatch, schedules, request_shape):
+    """Review LOW: the newest run was a full resync (no poll); rule (b) alarmed until the next CDC run polled."""
+    schedules("sched-resynced", enabled=True, next_run_in=600, last_status="completed", last_job_id="run-resync",
+              last_run_ago=3000, sync_mode="cdc")
+    seed_running_cdc_job(monkeypatch, "run-cdc", status="completed", workspace_id="ws-a")
+    _resync_job(monkeypatch, "run-resync", request_shape)
+    _poll("run-cdc", schedule_id="sched-resynced", lag=1.0, age=2 * 3600)
+    out = _summary()
+    assert out["slo_status"] == "ok" and out["alerts"] == [], out["alerts"]
+
+
+def test_after_a_resync_a_missed_cdc_slot_or_a_cdc_run_that_never_polled_still_alarms(monkeypatch, schedules):
+    seed_running_cdc_job(monkeypatch, "run-cdc", status="completed", workspace_id="ws-a")
+    _resync_job(monkeypatch, "run-resync", {"sync_mode": "full_refresh_overwrite", "historical_resync": True})
+    schedules("sched-resynced", enabled=True, next_run_in=-900, last_status="completed", last_job_id="run-resync",
+              last_run_ago=4500, sync_mode="cdc")
+    _poll("run-cdc", schedule_id="sched-resynced", lag=1.0, age=2 * 3600)
+    assert "its scheduled run was due" in _only_alert(_summary())["detail"]
+
+    _resync_job(monkeypatch, "run-cdc-2", {"sync_mode": "cdc"})
+    schedules("sched-resynced", enabled=True, next_run_in=600, last_status="completed", last_job_id="run-cdc-2",
+              last_run_ago=3000, sync_mode="cdc")
+    assert _only_alert(_summary())["schedule_id"] == "sched-resynced"
