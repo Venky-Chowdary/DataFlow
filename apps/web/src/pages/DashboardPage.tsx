@@ -113,6 +113,8 @@ export function DashboardPage({
     stale_count?: number;
     critical_count?: number;
     worst_lag_seconds?: number | null;
+    headline_lag_seconds?: number | null;
+    headline_lag_label?: string | null;
     alerts?: FreshnessAlert[];
   } | null>(null);
 
@@ -128,6 +130,8 @@ export function DashboardPage({
             stale_count: f.stale_count,
             critical_count: f.critical_count,
             worst_lag_seconds: f.worst_lag_seconds,
+            headline_lag_seconds: f.headline_lag_seconds,
+            headline_lag_label: f.headline_lag_label,
             alerts: f.alerts,
           });
         })
@@ -172,14 +176,16 @@ export function DashboardPage({
       ? "Loading connections…"
       : "Connections unavailable";
   const enabledPipelines = schedules.filter((s) => s.enabled).length;
+  // D411: only a run that is still going has a CDC lag to alarm on; a finished
+  // run's last lag is history.
   const cdcLagSeconds = useMemo(() => {
-    const lags = [...running, ...completed]
+    const lags = running
       .map((j) => j.cdc_lag_seconds)
       .filter((v): v is number => typeof v === "number" && Number.isFinite(v));
     const fromJobs = lags.length ? Math.max(...lags) : null;
     if (opsLagSeconds != null && fromJobs != null) return Math.max(opsLagSeconds, fromJobs);
     return opsLagSeconds ?? fromJobs;
-  }, [running, completed, opsLagSeconds]);
+  }, [running, opsLagSeconds]);
 
   const throughputSeries = useMemo(() => buildThroughputSeries(jobs), [jobs]);
   const statusSlices = useMemo(
@@ -308,6 +314,8 @@ export function DashboardPage({
           warnSeconds={freshness?.warn_threshold_seconds}
           criticalSeconds={freshness?.critical_threshold_seconds}
           worstLagSeconds={freshness?.worst_lag_seconds ?? opsLagSeconds}
+          headlineLagSeconds={freshness?.headline_lag_seconds}
+          headlineLagLabel={freshness?.headline_lag_label}
           staleCount={freshness?.stale_count}
           criticalCount={freshness?.critical_count}
           alerts={freshness?.alerts}

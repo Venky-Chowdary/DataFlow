@@ -1,0 +1,224 @@
+"""D411: freshness and the Overview alarm only on live CDC pipelines.
+
+QA (rounds 53-75) saw "CDC lag critical · 39 critical · 39 stale" with no
+enabled CDC schedule: every finished one-shot run, and every run of a paused
+or deleted schedule, kept its in-process heartbeat, which aged past 300 s into
+"CDC heartbeat stale". The alerts also had no schedule (the engine never
+passed a schedule run's id to the CDC poll), and the headline's "worst 151.5s"
+was a measured lag while the detail named a 27952 s heartbeat age.
+"""
+
+from __future__ import annotations
+
+import time
+from collections import Counter
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+
+import pytest
+from fastapi.testclient import TestClient
+
+from services import ops_metrics, schedule_store
+from tests.cdc_live_jobs import seed_running_cdc_job
+
+AGED = 27952.0
+
+
+def _iso(seconds_from_now: float) -> str:
+    return (datetime.now(timezone.utc) + timedelta(seconds=seconds_from_now)).isoformat()
+
+
+@pytest.fixture
+def schedules(monkeypatch):
+    """The schedule store's rows for this test: {id: schedule}."""
+    rows: dict[str, SimpleNamespace] = {}
+    monkeypatch.setattr(schedule_store, "list_schedules", lambda *a, **k: list(rows.values()))
+    monkeypatch.setattr(schedule_store, "get_schedule", lambda sid: rows.get(sid))
+
+    def add(sid: str, *, enabled: bool, next_run_in: float | None = 3600.0, workspace_id: str = "ws-a") -> None:
+        rows[sid] = SimpleNamespace(
+            id=sid, name=f"{sid} pipeline", enabled=enabled, workspace_id=workspace_id,
+            next_run_at=None if next_run_in is None else _iso(next_run_in), created_at=_iso(-86400),
+        )
+
+    return add
+
+
+def _poll(job_id: str, *, schedule_id: str = "", stream: str = "orders", lag: float | None = 151.5,
+          age: float = AGED, workspace_id: str = "ws-a") -> None:
+    ops_metrics.record_cdc_poll(lag_seconds=lag, job_id=job_id, schedule_id=schedule_id, stream=stream,
+                                workspace_id=workspace_id)
+    key = ops_metrics._label_key(schedule_id=schedule_id, stream=stream, job_id=job_id)
+    ops_metrics._pipeline_heartbeat[key] = time.time() - age
+
+
+def _summary(**kw):
+    return ops_metrics.freshness_summary(max_lag_warn_seconds=60.0, **kw)
+
+
+def test_finished_paused_and_deleted_runs_never_alarm(monkeypatch, schedules):
+    """AC-1 + AC-4: the QA workspace shape: finished runs of paused, deleted and one-shot schedules."""
+    schedules("sched-paused", enabled=False)
+    for i in range(12):
+        seed_running_cdc_job(monkeypatch, f"r50-{i}", status="completed", workspace_id="ws-a")
+        _poll(f"r50-{i}", schedule_id="sched-deleted", stream=f"r50_cdc_ms_{i}")
+        seed_running_cdc_job(monkeypatch, f"r47-{i}", status="completed", workspace_id="ws-a")
+        _poll(f"r47-{i}", schedule_id="sched-paused", stream=f"r47_cdc_ms_{i}")
+        seed_running_cdc_job(monkeypatch, f"oneshot-{i}", status="failed", workspace_id="ws-a")
+        _poll(f"oneshot-{i}", stream=f"r52_cdc_ms2_{i}")
+    seed_running_cdc_job(monkeypatch, "paused-run", status="paused", workspace_id="ws-a")
+    _poll("paused-run", stream="r51_cdc_ms2")
+
+    out = _summary()
+    assert out["slo_status"] == "n_a"
+    assert (out["critical_count"], out["stale_count"], out["alerts"]) == (0, 0, [])
+    assert out["worst_lag_seconds"] is None and out["headline_lag_seconds"] is None
+    assert out["active_count"] == 0 and out["inactive_count"] == 37
+    reasons = Counter((p["liveness"], p["inactive_reason"]) for p in out["pipelines"])
+    assert reasons == {
+        ("schedule_deleted", "Its schedule was deleted."): 12,
+        ("schedule_paused", "Its schedule is paused."): 12,
+        ("finished", "The run failed."): 12,
+        ("paused_run", "The run is paused."): 1,
+    }
+    assert all(p["severity"] == "inactive" and not p["stale"] and not p["active"] for p in out["pipelines"])
+    scoped = _summary(workspace_id="ws-a")
+    assert scoped["slo_status"] == "n_a" and scoped["alerts"] == []
+
+
+def test_paused_run_is_inactive(monkeypatch, schedules):
+    seed_running_cdc_job(monkeypatch, "j-paused", status="paused")
+    _poll("j-paused")
+    (row,) = _summary()["pipelines"]
+    assert (row["active"], row["inactive_reason"]) == (False, "The run is paused.")
+
+
+def test_stalled_running_run_alarms_with_its_schedule_and_one_figure(monkeypatch, schedules):
+    """AC-2 + AC-3: a live stall names its schedule, and headline and detail use one figure."""
+    schedules("sched-live", enabled=True)
+    schedules("sched-old", enabled=False)
+    seed_running_cdc_job(monkeypatch, "j-live", workspace_id="ws-a")
+    _poll("j-live", schedule_id="sched-live", stream="orders_live")
+    seed_running_cdc_job(monkeypatch, "j-done", status="completed", workspace_id="ws-a")
+    _poll("j-done", schedule_id="sched-old", stream="orders_old")
+
+    out = _summary()
+    assert out["slo_status"] == "critical"
+    assert (out["critical_count"], out["stale_count"]) == (1, 1)
+    (alert,) = out["alerts"]
+    assert alert["title"] == "CDC heartbeat stale"
+    assert (alert["schedule_id"], alert["schedule_name"], alert["job_id"]) == (
+        "sched-live", "sched-live pipeline", "j-live")
+    assert alert["lag_figure_label"] == "heartbeat age"
+    figure = alert["lag_figure_seconds"]
+    assert figure == pytest.approx(AGED, abs=5)
+    assert f"No CDC poll heartbeat for {figure:.0f}s on orders_live" in alert["detail"]
+    assert (out["headline_lag_seconds"], out["headline_lag_label"]) == (figure, "heartbeat age")
+
+
+def test_schedule_id_comes_from_the_job_when_the_poll_had_none(monkeypatch, schedules):
+    """Polls stamped before the engine passed the schedule still link it (QA: schedule_id null)."""
+    schedules("sched-x", enabled=True)
+    seed_running_cdc_job(monkeypatch, "j-x", workspace_id="ws-a")
+    from services.mongodb_service import get_mongodb_service
+
+    get_mongodb_service()._jobs["j-x"]["transfer_request"] = {"source": {"extra": {"schedule_id": "sched-x"}}}
+    _poll("j-x")
+    (alert,) = _summary()["alerts"]
+    assert (alert["schedule_id"], alert["schedule_name"]) == ("sched-x", "sched-x pipeline")
+
+
+def test_enabled_schedule_between_runs_is_live_but_not_stale(monkeypatch, schedules):
+    schedules("sched-hourly", enabled=True, next_run_in=1800)
+    seed_running_cdc_job(monkeypatch, "run-1", status="completed", workspace_id="ws-a")
+    seed_running_cdc_job(monkeypatch, "run-2", status="completed", workspace_id="ws-a")
+    _poll("run-1", schedule_id="sched-hourly", lag=5.0, age=AGED)
+    _poll("run-2", schedule_id="sched-hourly", lag=4.0, age=1800)
+
+    out = _summary()
+    assert out["slo_status"] == "ok" and out["alerts"] == []
+    by_job = {p["job_id"]: p for p in out["pipelines"]}
+    assert by_job["run-2"]["liveness"] == "scheduled" and by_job["run-2"]["active"]
+    assert by_job["run-1"]["liveness"] == "superseded" and not by_job["run-1"]["active"]
+    assert out["worst_lag_seconds"] == 4.0
+
+
+def test_overdue_scheduled_run_alarms(monkeypatch, schedules):
+    schedules("sched-late", enabled=True, next_run_in=-1200)
+    seed_running_cdc_job(monkeypatch, "run-late", status="completed", workspace_id="ws-a")
+    _poll("run-late", schedule_id="sched-late", lag=2.0, age=5000)
+    (alert,) = _summary()["alerts"]
+    assert alert["title"] == "CDC heartbeat stale" and alert["schedule_id"] == "sched-late"
+    assert "its scheduled run was due" in alert["detail"]
+
+
+def test_resumed_schedule_alarms_only_after_a_missed_heartbeat(monkeypatch, schedules):
+    """Paused for hours, then resumed: its next run is still ahead, so no alarm yet."""
+    schedules("sched-resumed", enabled=True, next_run_in=600)
+    seed_running_cdc_job(monkeypatch, "run-before-pause", status="completed", workspace_id="ws-a")
+    _poll("run-before-pause", schedule_id="sched-resumed", lag=1.0, age=AGED)
+    out = _summary()
+    assert out["slo_status"] == "ok" and out["alerts"] == [] and out["active_count"] == 1
+
+
+def test_schedule_deleted_while_its_last_run_still_runs(monkeypatch, schedules):
+    """Edge case: the run is still going, so its stall is real and links the job."""
+    seed_running_cdc_job(monkeypatch, "j-orphan", workspace_id="ws-a")
+    _poll("j-orphan", schedule_id="sched-gone")
+    (alert,) = _summary()["alerts"]
+    assert alert["job_id"] == "j-orphan" and alert["severity"] == "critical"
+
+
+def test_only_this_workspace_counts(monkeypatch, schedules):
+    seed_running_cdc_job(monkeypatch, "j-b", workspace_id="ws-b")
+    _poll("j-b", workspace_id="ws-b")
+    out = _summary(workspace_id="ws-a")
+    assert out["slo_status"] == "n_a" and out["pipelines"] == []
+
+
+def test_an_unreadable_job_store_never_hides_a_stall(monkeypatch, schedules):
+    from services.mongodb_service import get_mongodb_service
+
+    store = get_mongodb_service()
+
+    def down(*_a, **_k):
+        raise ConnectionError("job store unreachable")
+
+    monkeypatch.setattr(store, "get_database", down)
+    _poll("j-unknown")
+    out = _summary()
+    assert out["slo_status"] == "critical"
+    assert out["pipelines"][0]["liveness"] == "unverified"
+
+
+def test_http_freshness_counts_live_pipelines_only(monkeypatch, schedules):
+    from src.main import app
+
+    schedules("sched-paused", enabled=False)
+    seed_running_cdc_job(monkeypatch, "j-old", status="completed")
+    _poll("j-old", schedule_id="sched-paused", workspace_id="")
+    body = TestClient(app).get("/api/v1/ops/freshness?warn_seconds=60").json()
+    assert body["slo_status"] == "n_a"
+    assert body["alerts"] == [] and body["stale_count"] == 0
+    assert body["pipelines"][0]["inactive_reason"] == "Its schedule is paused."
+
+
+def test_a_schedule_run_stamps_its_schedule_on_every_cdc_poll(monkeypatch):
+    """Root cause of schedule_id null: the engine read a request field that does not exist."""
+    from src.transfer import cdc_transfer
+    from src.transfer.models import EndpointConfig
+
+    seen: dict[str, str] = {}
+
+    def single(*_a, **kw):
+        seen["schedule_id"] = kw["schedule_id"]
+        return 0, [], {}, []
+
+    monkeypatch.setattr(cdc_transfer, "_run_cdc_single_stream", single)
+    source = EndpointConfig(kind="database", format="postgresql", extra={"schedule_id": "sched-7"})
+    cdc_transfer.run_cdc_database_transfer(source, EndpointConfig(kind="database", format="mysql"), [], None,
+                                           schedule_id="")
+    assert seen["schedule_id"] == "sched-7"
+    cdc_transfer.run_cdc_database_transfer(source, EndpointConfig(kind="database", format="mysql"), [], None,
+                                           schedule_id="explicit")
+    assert seen["schedule_id"] == "explicit"

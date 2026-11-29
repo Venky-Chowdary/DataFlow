@@ -19,6 +19,7 @@ if str(_API_ROOT) not in sys.path:
 
 from services import ops_metrics
 from src.main import app
+from tests.cdc_live_jobs import seed_running_cdc_job
 
 
 @pytest.fixture
@@ -41,7 +42,10 @@ def client(isolated_freshness):
     return TestClient(app)
 
 
-def test_freshness_summary_is_workspace_scoped(isolated_freshness):
+def test_freshness_summary_is_workspace_scoped(isolated_freshness, monkeypatch):
+    seed_running_cdc_job(monkeypatch, "job-a", workspace_id="ws-a")
+    seed_running_cdc_job(monkeypatch, "job-b", workspace_id="ws-b")
+    seed_running_cdc_job(monkeypatch, "job-legacy")
     ops_metrics.record_cdc_poll(
         lag_seconds=400.0,
         job_id="job-a",
@@ -86,7 +90,8 @@ def test_freshness_summary_is_workspace_scoped(isolated_freshness):
     assert only_b["stale_count"] == 0
 
 
-def test_scoped_freshness_does_not_inherit_sibling_global_lag(isolated_freshness):
+def test_scoped_freshness_does_not_inherit_sibling_global_lag(isolated_freshness, monkeypatch):
+    seed_running_cdc_job(monkeypatch, "job-foreign", workspace_id="ws-foreign")
     ops_metrics.record_cdc_poll(
         lag_seconds=400.0,
         job_id="job-foreign",
@@ -101,7 +106,9 @@ def test_scoped_freshness_does_not_inherit_sibling_global_lag(isolated_freshness
     assert empty["slo_status"] == "n_a"
 
 
-def test_http_freshness_does_not_name_sibling_workspace(client):
+def test_http_freshness_does_not_name_sibling_workspace(client, monkeypatch):
+    seed_running_cdc_job(monkeypatch, "job-a", workspace_id="ws-a")
+    seed_running_cdc_job(monkeypatch, "job-b", workspace_id="ws-b")
     ops_metrics.record_cdc_poll(
         lag_seconds=400.0,
         job_id="job-a",
@@ -141,7 +148,8 @@ def test_isolation_on_without_header_no_longer_400s(client, monkeypatch):
     assert missing.json()["workspace_id"] is None
 
 
-def test_unscoped_get_stays_platform_wide(client):
+def test_unscoped_get_stays_platform_wide(client, monkeypatch):
+    seed_running_cdc_job(monkeypatch, "job-e2e", workspace_id="ws-a")
     ops_metrics.record_cdc_poll(
         lag_seconds=42.0,
         job_id="job-e2e",

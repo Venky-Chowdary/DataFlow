@@ -3006,6 +3006,9 @@ export async function fetchPlatformStatus(): Promise<{
 
 export async function fetchOpsFreshness(warnSeconds = 60): Promise<{
   worst_lag_seconds: number | null;
+  /** The worst alert's own figure, so the headline and the detail agree (D411). */
+  headline_lag_seconds?: number | null;
+  headline_lag_label?: string | null;
   warn_threshold_seconds: number;
   critical_threshold_seconds?: number;
   heartbeat_stale_seconds?: number;
@@ -3020,8 +3023,11 @@ export async function fetchOpsFreshness(warnSeconds = 60): Promise<{
     schedule_id?: string | null;
     job_id?: string | null;
     stream?: string | null;
+    schedule_name?: string | null;
     lag_seconds?: number | null;
     lag_bytes?: number | null;
+    lag_figure_seconds?: number | null;
+    lag_figure_label?: string | null;
   }>;
   workspace_id?: string | null;
   pipelines: Array<{
@@ -3037,6 +3043,9 @@ export async function fetchOpsFreshness(warnSeconds = 60): Promise<{
     heartbeat_age_seconds?: number | null;
     stale: boolean;
     severity?: string;
+    /** False for a finished or paused run, or one of a paused or deleted schedule (D411). */
+    active?: boolean;
+    inactive_reason?: string | null;
   }>;
   counters: Record<string, number>;
   gauges: Record<string, number>;

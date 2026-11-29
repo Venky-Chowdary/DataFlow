@@ -11,8 +11,12 @@ export type FreshnessAlert = {
   schedule_id?: string | null;
   job_id?: string | null;
   stream?: string | null;
+  schedule_name?: string | null;
   lag_seconds?: number | null;
   lag_bytes?: number | null;
+  /** The one figure the alert's detail names, and what it measures (D411). */
+  lag_figure_seconds?: number | null;
+  lag_figure_label?: string | null;
 };
 
 interface FreshnessSloPanelProps {
@@ -20,12 +24,21 @@ interface FreshnessSloPanelProps {
   warnSeconds?: number;
   criticalSeconds?: number;
   worstLagSeconds?: number | null;
+  /** The worst alert's own figure and label: the headline then matches its detail. */
+  headlineLagSeconds?: number | null;
+  headlineLagLabel?: string | null;
   staleCount?: number;
   criticalCount?: number;
   alerts?: FreshnessAlert[];
   scheduleNames?: Record<string, string>;
   onOpenPipeline?: (scheduleId: string) => void;
   onOpenJob?: (jobId: string) => void;
+}
+
+/** A lag figure as the server's detail writes it: whole seconds for a heartbeat age. */
+export function formatLagFigure(seconds: number, label?: string | null): string {
+  const digits = label === "heartbeat age" ? 0 : 1;
+  return `${label ? `${label} ` : ""}${seconds.toFixed(digits)}s`;
 }
 
 function formatLagBytes(n: number): string {
@@ -46,6 +59,8 @@ export function FreshnessSloPanel({
   warnSeconds = 60,
   criticalSeconds,
   worstLagSeconds,
+  headlineLagSeconds,
+  headlineLagLabel,
   staleCount = 0,
   criticalCount = 0,
   alerts = [],
@@ -121,14 +136,19 @@ export function FreshnessSloPanel({
         <p>
           Warn {warnSeconds}s
           {criticalSeconds != null ? ` · critical ${criticalSeconds.toFixed(0)}s` : ""}
-          {worstLagSeconds != null ? ` · worst ${worstLagSeconds.toFixed(1)}s` : ""}.
+          {headlineLagSeconds != null
+            ? ` · worst ${formatLagFigure(headlineLagSeconds, headlineLagLabel)}`
+            : worstLagSeconds != null
+              ? ` · worst ${formatLagFigure(worstLagSeconds, "measured lag")}`
+              : ""}.
           Open the schedule or job, then check lease / quarantine if the consumer stalled.
         </p>
         {top.length > 0 && (
           <ul className="df2-freshness-slo-list">
             {top.map((a, i) => {
               const name =
-                (a.schedule_id && scheduleNames[a.schedule_id])
+                a.schedule_name
+                || (a.schedule_id && scheduleNames[a.schedule_id])
                 || a.stream
                 || a.schedule_id
                 || a.job_id
@@ -141,7 +161,11 @@ export function FreshnessSloPanel({
                     </em>
                     {" · "}
                     {name}
-                    {a.lag_seconds != null ? ` · ${a.lag_seconds.toFixed(1)}s` : ""}
+                    {a.lag_figure_seconds != null
+                      ? ` · ${formatLagFigure(a.lag_figure_seconds, a.lag_figure_label)}`
+                      : a.lag_figure_label === undefined && a.lag_seconds != null
+                        ? ` · ${formatLagFigure(a.lag_seconds, "measured lag")}`
+                        : ""}
                     {a.lag_bytes != null ? ` · ${formatLagBytes(Number(a.lag_bytes))}` : ""}
                   </span>
                   <span className="df2-freshness-slo-actions">
