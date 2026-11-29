@@ -97,7 +97,7 @@ def test_the_shaped_carrier_is_the_one_execute_creates() -> None:
     shaped = runner.records([dict(r) for r in _SAMPLE])
     shaped.extend(runner.drain())
     execute_types = shaped_schema(runner, shaped, declared)
-    assert plan_types["name"] == execute_types["name"] == "NVARCHAR(200)"  # lower: ×2
+    assert plan_types["name"] == execute_types["name"] == "NVARCHAR(100)"  # sql_lower is 1:1
     assert plan_types["note"] == execute_types["note"] == "NVARCHAR(200)"  # default:NA keeps 200
     assert plan_types["id"] == execute_types["id"] == "INT"
 
@@ -241,7 +241,7 @@ def test_run_two_into_the_table_run_one_created_is_not_reviewed(key) -> None:
     chains = {"code": ["trim", "upper"], "note": ["trim", "default:NA"]}
     source = {"code": "NVARCHAR(40)", "note": "NVARCHAR(200)"}
     first = {m["source"]: _created(m) for m in _plan_create(chains, source)}
-    assert first == {"code": "NVARCHAR(120)", "note": "NVARCHAR(200)"}, first
+    assert first == {"code": "NVARCHAR(40)", "note": "NVARCHAR(200)"}, first
     _no_review(_into_existing(chains, source, first, key=key))
 
 
@@ -267,6 +267,18 @@ def test_trim_into_an_operators_existing_nvarchar_50_keeps_the_width() -> None:
                               {"name": "NVARCHAR(50)"}, {"name": "NVARCHAR(50)"}))
 
 
+def test_trim_lower_into_an_existing_nvarchar_100_is_not_reviewed() -> None:
+    """The QA chain itself: sql_lower maps one code point to one, so (trim, lower)
+    on NVARCHAR(100) stays NVARCHAR(100) and the operator's table is not reviewed."""
+    assert _image({"name": ["trim", "lower"]}, {"name": "NVARCHAR(100)"}) == {
+        "name": "NVARCHAR(100)"
+    }
+    _no_review(_into_existing({"name": ["trim", "lower"]},
+                              {"name": "NVARCHAR(100)"}, {"name": "NVARCHAR(100)"}))
+    _no_review(_into_existing({"name": ["strip_controls", "trim", "upper"]},
+                              {"name": "NVARCHAR(100)"}, {"name": "NVARCHAR(100)"}))
+
+
 def test_a_key_column_keeps_its_width_so_the_key_rule_is_unchanged() -> None:
     """trim on a NVARCHAR(450) key stays 450: the key is never re-opened to MAX."""
     assert _image({"code": ["trim"]}, {"code": "NVARCHAR(450)"}) == {"code": "NVARCHAR(450)"}
@@ -278,9 +290,9 @@ def test_a_key_column_keeps_its_width_so_the_key_rule_is_unchanged() -> None:
     ("chain", "declared", "expected"),
     [
         (["trim", "default:a much longer default literal"], "NVARCHAR(2)", "NVARCHAR(29)"),
-        (["trim", "lower"], "NVARCHAR(100)", "NVARCHAR(200)"),   # 'İ' → 'i̇'
-        (["trim", "upper"], "NVARCHAR(10)", "NVARCHAR(30)"),     # 'ΐ' → three units
-        (["trim", "lower"], "NVARCHAR(300)", "NVARCHAR(MAX)"),   # past the widest key
+        (["trim", "lower"], "NVARCHAR(100)", "NVARCHAR(100)"),   # sql_lower: 'İ' → 'i'
+        (["trim", "upper"], "NVARCHAR(10)", "NVARCHAR(10)"),     # sql_upper: one to one
+        (["trim", "lower"], "NVARCHAR(600)", "NVARCHAR(600)"),   # not lengthened: kept
         (["trim"], "NCHAR(40)", "NVARCHAR(40)"),                 # never re-padded
         (["trim", "upper"], "NVARCHAR(MAX)", "NVARCHAR(MAX)"),
     ],
