@@ -144,8 +144,10 @@ def _assert_csv_rows(text: str) -> None:
     for i in range(1, _ROWS + 1):
         row = by_id[i]
         assert row["name"] == f"row {i}"
-        assert Decimal(row["amount"]) == Decimal(f"{i * 3}.{i % 100:02d}")
-        assert float(row["ratio"]) == pytest.approx(i / 7.0, rel=1e-12)
+        # NUMERIC(12,2): the exact text, scale included ("3.10", never "3.1").
+        assert row["amount"] == f"{i * 3}.{i % 100:02d}", row["amount"]
+        # DOUBLE PRECISION round-trips exactly through its shortest repr.
+        assert float(row["ratio"]) == i / 7.0, row["ratio"]
         assert json.loads(row["payload"]) == {"k": i, "tags": ["a", "b"], "nested": {"x": i / 2}}
         day, minute = (i % 27) + 1, i % 60
         ts = datetime.fromisoformat(row["ts"].replace(" ", "T"))

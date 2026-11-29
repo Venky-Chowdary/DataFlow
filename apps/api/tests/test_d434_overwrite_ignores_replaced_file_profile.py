@@ -152,3 +152,31 @@ def test_g19_never_reads_a_file_profile_as_a_declared_carrier() -> None:
         source_db_type="postgresql",
     )
     assert gate["status"] == "skip", gate
+
+
+def test_gate8_read_back_of_an_s3_compatible_object_dials_its_endpoint(monkeypatch) -> None:
+    """The Gate-8 digest of a MinIO / custom-endpoint export read the object at
+    ``http://<region label>:<port>``: the listing failed, checksum_match read false.
+    The read-back takes the connector's endpoint_url / path_style, like the writer."""
+    import services.dest_precount as dest_precount
+    from services.reconciliation import verify_target
+
+    seen: dict = {}
+
+    def _checksum(kind, cfg, **_kw):
+        seen.update(cfg)
+        return 3, "digest"
+
+    monkeypatch.setattr(dest_precount, "checksum_object_store", _checksum)
+    dest = {
+        "type": "s3", "host": "us-east-1", "port": 9100, "database": "bucket",
+        "username": "k", "password": "s", "ssl": False,
+        "endpoint_url": "http://localhost:9100", "path_style": True,
+    }
+    rows, digest = verify_target(
+        "s3", dest, schema="", table_name="exports/a.csv", fallback_rows=-1,
+        fallback_checksum="", target_columns=["id"],
+    )
+    assert (rows, digest) == (3, "digest")
+    assert seen.get("endpoint_url") == "http://localhost:9100", seen
+    assert seen.get("path_style") is True, seen

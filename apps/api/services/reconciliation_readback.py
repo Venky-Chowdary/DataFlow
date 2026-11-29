@@ -294,6 +294,8 @@ def verify_s3_object(
     dest_types: dict[str, str] | None = None,
     file_format: str = "",
     tsv_null: str = "",
+    endpoint_url: str = "",
+    path_style: bool = False,
 ) -> tuple[int, str]:
     """Gate-8 cell checksum of S3 GET streams. Never JSON-fallback empty.
 
@@ -318,6 +320,10 @@ def verify_s3_object(
                 "database": bucket,
                 "file_format": file_format,
                 "tsv_null": tsv_null,
+                # An S3-compatible store is dialled through these: without
+                # them the read-back went to the region label in ``host``.
+                **({"endpoint_url": endpoint_url} if endpoint_url else {}),
+                **({"path_style": True} if path_style else {}),
             },
             table_name=key,
             columns=target_columns,
