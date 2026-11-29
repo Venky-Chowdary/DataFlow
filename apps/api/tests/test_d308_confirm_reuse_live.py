@@ -106,7 +106,9 @@ def _reused(payload: dict) -> bool:
 
 
 @pytest.mark.parametrize(
-    "route", [("mysql", "postgresql"), ("postgresql", "mysql")], indirect=True
+    "route",
+    [("mysql", "postgresql"), ("postgresql", "mysql"), ("postgresql", "postgresql")],
+    indirect=True,
 )
 @pytest.mark.parametrize("expired", [False, True], ids=["fresh", "expired"])
 def test_unchanged_confirm_reuses_and_takes_no_preflight_login(route, monkeypatch, expired):
@@ -197,3 +199,16 @@ def test_a_change_between_stage_and_confirm_misses(route, change):
         payload["mappings"] = [m for m in payload.get("mappings") or [] if m.get("source") != "amount"]
         assert payload["mappings"], payload
     assert _reused(payload) is (change == "none"), change
+
+
+@pytest.mark.parametrize(
+    "route", [("postgresql", "mysql"), ("postgresql", "postgresql")], indirect=True
+)
+def test_a_second_job_with_the_staged_run_id_runs_the_gates(route):
+    """D308/D407: a retry, re-run or schedule replay copies the saved request,
+    ``preflight_run_id`` included. Only the job Confirm started reuses the
+    staged check; any later job runs the gates, inside the ten minutes too."""
+    staged = _stage(route)
+    payload = _ack_payload(staged.output["ack_id"])
+    assert _reused(payload) is True
+    assert _reused(payload) is False

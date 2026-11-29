@@ -88,6 +88,7 @@ def tracked_job_scope(request: Any, job_id: str, *, store: Callable[[], Any]) ->
             str(getattr(request, "preflight_run_id", "") or ""),
             request_preflight_fingerprint(request),
             lambda: bounded_destination_schema_version(getattr(request, "destination", None)),
+            job_id=str(job_id or ""),
         ), endpoint_session_scope(
             engines=("sftp", "mysql", "mariadb")
         ), transfer_job_scope(
