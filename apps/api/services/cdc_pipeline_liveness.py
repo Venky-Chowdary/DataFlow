@@ -65,6 +65,10 @@ class PipelineLiveness:
     heartbeat_basis: str = ""
     #: Epoch seconds of that resume, creation or API start (seeded pipelines only).
     unpolled_since: float | None = None
+    #: Seeded: a run of the schedule was recorded at or after ``unpolled_since``.
+    ran_since: bool = False
+    #: Seeded, a run in progress: its job's last sign of life (heartbeat, progress, else start), epoch seconds.
+    run_seen_at: float | None = None
 
     @property
     def active(self) -> bool:
@@ -92,7 +96,7 @@ def _blank(value: str | None) -> str:
     return "" if text == "_" else text
 
 
-def _read_jobs(job_ids: list[str]) -> dict[str, dict[str, Any]] | None:
+def read_jobs(job_ids: list[str]) -> dict[str, dict[str, Any]] | None:
     """{job_id: job} from the job store, or None when the store cannot be read."""
     if not job_ids:
         return {}
@@ -220,26 +224,42 @@ def _scheduled(sched: Any, heartbeat: float | None, base: dict[str, Any], job_id
 _UNREAD: Any = object()
 
 
+def job_ids_to_read(parts_by_key: dict[str, dict[str, str]], schedules: dict[str, Any] | None) -> list[str]:
+    """Every job one freshness read needs, for a single job-store read.
+
+    The run of each polled series; the newest run of each labelled schedule
+    (a resync keeps its slot); and the newest and the in-progress run of
+    each enabled CDC schedule (:func:`unpolled_schedules`).
+    """
+    ids = {_blank(p.get("job_id")) for p in parts_by_key.values()}
+    for sid in {_blank(p.get("schedule_id")) for p in parts_by_key.values()} - {""}:
+        ids.add(_blank(getattr((schedules or {}).get(sid), "last_job_id", "")))
+    for sched in (schedules or {}).values():
+        if bool(getattr(sched, "enabled", False)) and is_cdc_schedule(sched):
+            ids.add(_blank(getattr(sched, "last_job_id", "")))
+            ids.add(_blank(getattr(sched, "running_job_id", "")))
+    return sorted(ids - {""})
+
+
 def classify_pipelines(
     parts_by_key: dict[str, dict[str, str]],
     heartbeat_at: dict[str, float],
     *,
     schedules: dict[str, Any] | None = _UNREAD,
+    jobs: dict[str, dict[str, Any]] | None = _UNREAD,
 ) -> dict[str, PipelineLiveness]:
     """Liveness of every labelled CDC series (``parts_by_key``: key -> its labels).
 
-    ``schedules`` is :func:`read_schedules`' answer when the caller already
-    has it (None: the store could not be read).
+    ``schedules`` and ``jobs`` are :func:`read_schedules` and :func:`read_jobs`
+    answers when the caller already has them (None: that store could not be
+    read; ``jobs`` must cover :func:`job_ids_to_read`).
     """
     from services.job_list_view import schedule_id_from_job
 
     if schedules is _UNREAD:
         schedules = read_schedules()
-    job_ids = {_blank(p.get("job_id")) for p in parts_by_key.values()}
-    # The newest run of each labelled schedule, in the same read: a resync keeps its slot.
-    for sid in {_blank(p.get("schedule_id")) for p in parts_by_key.values()} - {""}:
-        job_ids.add(_blank(getattr((schedules or {}).get(sid), "last_job_id", "")))
-    jobs = _read_jobs(sorted(job_ids - {""}))
+    if jobs is _UNREAD:
+        jobs = read_jobs(job_ids_to_read(parts_by_key, schedules))
     out: dict[str, PipelineLiveness] = {}
     for key, parts in parts_by_key.items():
         jid = _blank(parts.get("job_id"))
@@ -349,6 +369,24 @@ SINCE_CREATED = "since_created"
 SINCE_START = "since_start"
 
 
+#: How long a schedule's run may go without a poll and without any sign of
+#: life on its job record before it reads as hung (a first run that stops
+#: before polling). The first poll of a CDC run waits for its initial
+#: snapshot; a snapshot that keeps its job heartbeat never trips this.
+#: No engine-wide snapshot or first-poll budget exists to reuse.
+SNAPSHOT_ALLOWANCE_SECONDS = 2 * 3600.0
+
+
+def _run_seen_at(sched: Any, jobs: dict[str, dict[str, Any]] | None) -> float | None:
+    job = (jobs or {}).get(_blank(getattr(sched, "running_job_id", "")))
+    for value in ((job or {}).get("heartbeat_at"), (job or {}).get("last_progress_at"),
+                  (job or {}).get("started_at"), getattr(sched, "running_started_at", None)):
+        seen = _epoch(value)
+        if seen is not None:
+            return seen
+    return None
+
+
 def unpolled_schedules(
     schedules: dict[str, Any] | None,
     polled: set[str],
@@ -356,16 +394,17 @@ def unpolled_schedules(
     in_scope: Any,
     resumed_at: dict[str, float],
     started_at: float,
+    jobs: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, PipelineLiveness]:
     """{schedule_id: liveness} of each enabled CDC schedule in scope that no heartbeat names.
 
     The heartbeat table is in-process and only a poll writes it, so a route
     that fails before its first poll since it was created, resumed or the
     API restarted had no row and freshness read n_a. Seeded from the
-    schedules already read (``polled``: the schedule ids any heartbeat
-    names; ``in_scope``: the caller's workspace test). ``resumed_at`` is
-    when this process saw the schedule resumed; ``started_at`` when it
-    started.
+    schedules and jobs already read (``polled``: the schedule ids any
+    heartbeat names; ``in_scope``: the caller's workspace test).
+    ``resumed_at`` is when this process saw the schedule resumed;
+    ``started_at`` when it started.
     """
     out: dict[str, PipelineLiveness] = {}
     for sid, sched in (schedules or {}).items():
@@ -380,29 +419,54 @@ def unpolled_schedules(
         else:
             basis, since = SINCE_START, started_at
         last = str(getattr(sched, "last_status", "") or "").strip().lower()
-        running = str(getattr(sched, "running_job_id", "") or "").strip()
+        last_run = _epoch(getattr(sched, "last_run_at", None))
+        running = bool(_blank(getattr(sched, "running_job_id", "")) or getattr(sched, "running", False))
+        # As the heartbeat path: no poll since ``since`` stands for the last poll; a resync keeps its slot.
+        anchor, anchor_job = _anchor(sched, since, "", jobs)
         out[sid] = PipelineLiveness(
             SCHEDULED, schedule_id=sid, schedule_name=str(getattr(sched, "name", "") or ""),
-            job_status="running" if running or getattr(sched, "running", False) else "",
+            job_status="running" if running else "",
             due_at=_epoch(getattr(sched, "next_run_at", None)),
-            slot_after_beat=_slot_after(sched, created if basis == SINCE_CREATED else since),
+            slot_after_beat=_slot_after(sched, anchor),
             failing=_failed(last), last_status=last, heartbeat_basis=basis, unpolled_since=since,
+            dispatched_since=_dispatched_since(sched, anchor_job, anchor),
+            ran_since=last_run is not None and last_run >= since,
+            run_seen_at=_run_seen_at(sched, jobs) if running else None,
         )
     return out
 
 
-def unpolled_overdue(live: PipelineLiveness, *, now: float, stale_after: float) -> bool:
-    """Whether a seeded schedule (no heartbeat since ``live.unpolled_since``) missed its poll.
+#: Why a seeded schedule is stale (:func:`unpolled_verdict`).
+UNPOLLED_FAILED = "failed"
+UNPOLLED_HUNG = "hung"
+UNPOLLED_SLOT = "slot"
+UNPOLLED_DUE = "due"
 
-    Its latest run failed (nothing has polled since, and the run did not
-    poll either); or no run is in progress and its first slot (``next_run_at``,
-    else the first cadence slot after the creation or resume) is more than
-    ``stale_after`` late. A new schedule within its first slot and threshold
-    stays ok.
+
+def unpolled_verdict(live: PipelineLiveness, *, now: float, stale_after: float) -> str | None:
+    """Why a seeded schedule (no heartbeat since ``live.unpolled_since``) missed its poll, or None.
+
+    * ``failed``: its latest run failed, and that run came after the resume,
+      creation or start, or the first cadence slot since then is more than
+      ``stale_after`` late. A failure from before a resume stays quiet for
+      one slot; one from before a restart alarms once that slot is missed.
+    * ``hung``: a run is in progress and its job has shown no sign of life
+      for more than ``max(stale_after, SNAPSHOT_ALLOWANCE_SECONDS)``.
+    * ``slot``: a run that should have polled (not a resync) was recorded
+      since, and the first slot since then is more than ``stale_after`` late.
+      ``next_run_at`` is no measure here: the scheduler moves it on every claim.
+    * ``due``: no run since, and the run promised at ``next_run_at`` is more
+      than ``stale_after`` late (a scheduler that does not dispatch).
+
+    A new schedule within its first slot and threshold stays ok.
     """
-    if live.failing:
-        return True
+    slot_missed = live.slot_after_beat is not None and now - live.slot_after_beat > stale_after
+    if live.failing and (live.ran_since or slot_missed):
+        return UNPOLLED_FAILED
     if live.job_status == "running":
-        return False
-    first_slot = live.due_at if live.due_at is not None else live.slot_after_beat
-    return first_slot is not None and now - first_slot > stale_after
+        silent = live.run_seen_at is not None and now - live.run_seen_at > max(stale_after, SNAPSHOT_ALLOWANCE_SECONDS)
+        return UNPOLLED_HUNG if silent else None
+    if live.dispatched_since:
+        return UNPOLLED_SLOT if slot_missed else None
+    due = live.due_at if live.due_at is not None else live.slot_after_beat
+    return UNPOLLED_DUE if due is not None and now - due > stale_after else None

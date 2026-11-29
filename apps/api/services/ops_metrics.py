@@ -326,27 +326,28 @@ def _observe_resumes(schedules: dict[str, Any] | None, polled: set[str], now: fl
 
 
 def _unpolled_rows(
-    schedules: dict[str, Any] | None, keys: set[str], liveness: dict[str, Any], workspace_filter: WorkspaceFilter,
-    *, now: float, stale_after: float,
+    schedules: dict[str, Any] | None, jobs: dict[str, dict[str, Any]] | None, keys: set[str],
+    liveness: dict[str, Any], workspace_filter: WorkspaceFilter, *, now: float, stale_after: float,
 ) -> list[dict[str, Any]]:
     """Rows for enabled CDC schedules no heartbeat names that missed their poll (D411).
 
-    Seeded from the schedules this read already loaded. A schedule within its
+    Seeded from the schedules and jobs this read already loaded. A schedule within its
     first slot and the threshold is not listed: nothing is late yet.
     """
     from services.cdc_lag_honesty import BYTE_CRITICAL, BYTE_WARN
-    from services.cdc_pipeline_liveness import unpolled_overdue, unpolled_schedules
+    from services.cdc_pipeline_liveness import unpolled_schedules, unpolled_verdict
 
     polled = {live.schedule_id for live in liveness.values() if live.schedule_id}
     polled |= {_series_parts(key).get("schedule_id", "") for key in keys} - {"", "_"}
     resumed = _observe_resumes(schedules, polled, now)
     seeds = unpolled_schedules(
-        schedules, polled, resumed_at=resumed, started_at=_PROCESS_STARTED_AT,
+        schedules, polled, resumed_at=resumed, started_at=_PROCESS_STARTED_AT, jobs=jobs,
         in_scope=lambda ws: workspace_filter.is_everything or workspace_filter.matches(ws),
     )
     rows = []
     for sid, live in seeds.items():
-        if not unpolled_overdue(live, now=now, stale_after=stale_after):
+        verdict = unpolled_verdict(live, now=now, stale_after=stale_after)
+        if verdict is None:
             continue
         sched = schedules[sid]
         rows.append({
@@ -357,6 +358,7 @@ def _unpolled_rows(
             "due_at": live.due_at, "missed_slot_at": live.slot_after_beat,
             "schedule_failing": live.failing, "schedule_last_status": live.last_status or None,
             "heartbeat_basis": live.heartbeat_basis, "no_heartbeat_since": live.unpolled_since,
+            "unpolled_reason": verdict, "run_seen_at": live.run_seen_at,
             "lag_seconds": None, "lag_bytes": None, "lag_basis": None, "polls_total": 0.0,
             "heartbeat_at": None, "heartbeat_age_seconds": None, "heartbeat_stale": True,
             "stale": True, "severity": "critical",
@@ -373,11 +375,20 @@ _UNPOLLED_TITLE = {
 
 
 def _unpolled_alert_text(p: dict[str, Any], *, stale_after: float, now: float) -> tuple[str, str]:
+    from services.cdc_pipeline_liveness import SNAPSHOT_ALLOWANCE_SECONDS
+
     title, since = _UNPOLLED_TITLE[p["heartbeat_basis"]]
-    if p.get("schedule_failing"):
+    reason = p.get("unpolled_reason")
+    if reason == "failed":
         why = f"the schedule's latest run {p.get('schedule_last_status') or 'failed'}."
+    elif reason == "hung":
+        silent = max(0.0, now - float(p.get("run_seen_at") or now))
+        allowance = max(stale_after, SNAPSHOT_ALLOWANCE_SECONDS)
+        why = (f"its run in progress has shown no sign of life for {silent:.0f}s and has not polled "
+               f"(allowance {allowance:.0f}s).")
     else:
-        late = max(0.0, now - float(p.get("due_at") or p.get("missed_slot_at") or now))
+        slot = p.get("missed_slot_at") if reason == "slot" else (p.get("due_at") or p.get("missed_slot_at"))
+        late = max(0.0, now - float(slot or now))
         why = f"a run was due {late:.0f}s ago and has not polled (threshold {stale_after:.0f}s)."
     return title, f"No CDC poll heartbeat since {since}: {why}"
 
@@ -510,7 +521,13 @@ def freshness_summary(
     stores: call it off the event loop.
     """
     from services.cdc_lag_honesty import BYTE_CRITICAL, BYTE_WARN
-    from services.cdc_pipeline_liveness import classify_pipelines, heartbeat_overdue, read_schedules
+    from services.cdc_pipeline_liveness import (
+        classify_pipelines,
+        heartbeat_overdue,
+        job_ids_to_read,
+        read_jobs,
+        read_schedules,
+    )
 
     snap = snapshot()
     critical_floor = float(
@@ -533,7 +550,8 @@ def freshness_summary(
         if _pipeline_in_freshness_scope(key, parts, workspace_filter):
             in_scope[key] = parts
     schedules = read_schedules()
-    liveness = classify_pipelines(in_scope, beats, schedules=schedules)
+    jobs = read_jobs(job_ids_to_read(in_scope, schedules))
+    liveness = classify_pipelines(in_scope, beats, schedules=schedules, jobs=jobs)
     pipelines: list[dict[str, Any]] = []
     worst: float | None = None
     for key, parts in in_scope.items():
@@ -581,7 +599,7 @@ def freshness_summary(
             "byte_critical_threshold": BYTE_CRITICAL,
         })
 
-    pipelines += _unpolled_rows(schedules, keys, liveness, workspace_filter, now=now,
+    pipelines += _unpolled_rows(schedules, jobs, keys, liveness, workspace_filter, now=now,
                                 stale_after=float(heartbeat_stale_seconds))
     _retire(liveness, beats, now)
     rank = {"critical": 0, "warn": 1, "ok": 2, "unknown": 3}
