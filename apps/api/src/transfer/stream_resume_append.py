@@ -194,19 +194,27 @@ def ledger_batch_keys(dest_type: str, cfg: dict[str, Any], job_id: str, prefix: 
                             "WHERE table_schema = DATABASE() AND table_name = %s", (LEDGER_TABLE,))
                         if not int(cur.fetchone()[0]):
                             return set()
+                        from connectors.sql_identifiers import quote_sql_identifier
+
                         cur.execute(
-                            f"SELECT batch_key FROM `{LEDGER_TABLE}` "  # nosec B608 - module constant
-                            "WHERE job_id = %s AND batch_key LIKE %s", (job_id, like))
+                            "SELECT batch_key FROM " + quote_sql_identifier(LEDGER_TABLE, "`")
+                            + " WHERE job_id = %s AND batch_key LIKE %s", (job_id, like))
                     else:
                         from services.dialect_profiles import default_schema_for
 
                         schema = cfg.get("schema") or default_schema_for(dest) or "public"
-                        cur.execute("SELECT to_regclass(%s)", (f'"{schema}"."{LEDGER_TABLE}"',))
+                        from connectors.sql_identifiers import pg_regclass_literal
+
+                        cur.execute("SELECT to_regclass(%s)",
+                                    (pg_regclass_literal(str(schema), LEDGER_TABLE),))
                         if cur.fetchone()[0] is None:
                             return set()
+                        from psycopg2 import sql
+
                         cur.execute(
-                            f'SELECT batch_key FROM "{schema}"."{LEDGER_TABLE}" '  # nosec B608
-                            "WHERE job_id = %s AND batch_key LIKE %s", (job_id, like))
+                            sql.SQL("SELECT batch_key FROM {}.{} WHERE job_id = %s AND batch_key LIKE %s")
+                            .format(sql.Identifier(str(schema)), sql.Identifier(LEDGER_TABLE)),
+                            (job_id, like))
                     return {str(r[0]) for r in cur.fetchall()}
             finally:
                 from connectors.write_resilience import close_quietly
