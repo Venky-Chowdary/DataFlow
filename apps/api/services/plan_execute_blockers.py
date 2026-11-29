@@ -252,11 +252,8 @@ def kafka_cursor_refusal(
 
     if kafka_family_name(str(source_format or "")) != "kafka":
         return ""
-    from services.sync_cursor import (
-        contract_cursor_field,
-        requires_incremental,
-        resolve_effective_sync_mode,
-    )
+    from services.preflight_cursor_gate import MODES_REQUIRING_CURSOR
+    from services.sync_cursor import contract_cursor_field, resolve_effective_sync_mode
     from src.transfer.engine_kafka import kafka_unpageable_cursor
 
     selected = [
