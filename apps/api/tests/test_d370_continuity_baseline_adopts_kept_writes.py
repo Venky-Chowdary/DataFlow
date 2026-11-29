@@ -219,6 +219,39 @@ def _no_sample(out: dict) -> dict:
     return {k: v for k, v in out.items() if k != "sample_compare"}
 
 
+def _layer(out: dict, name: str, layer: dict) -> dict:
+    ladder = dict(out.get("verification_ladder") or {})
+    layers = {**dict(ladder.get("layers") or {}), name: {"layer": name, **layer}}
+    return {**out, "verification_ladder": {**ladder, "layers": layers}}
+
+
+def _l3_digest_fail(out: dict) -> dict:
+    return _layer(out, "L3", {"passed": False, "population_proof": True,
+                              "details": {"source_checksum": "aa", "target_checksum": "bb"}})
+
+
+def _l2_aggregate_fail(out: dict) -> dict:
+    return _layer(out, "L2", {"passed": False, "details": {"mismatched_columns": ["v"]}})
+
+
+def _layer_skipped_unknown(out: dict) -> dict:
+    return _layer(out, "L2", {"passed": True, "details": {"skipped": True, "reason": "budget"}})
+
+
+def _g21_fail(out: dict) -> dict:
+    return {**out, "g21_control_totals": {"id": "g21_control_totals", "status": "fail",
+                                          "passed": False}}
+
+
+def _null_marker_leak(out: dict) -> dict:
+    return {**out, "null_marker_check": {**dict(out.get("null_marker_check") or {}),
+                                         "status": "failed", "leaked": True}}
+
+
+def _value_compare_fail(out: dict) -> dict:
+    return {**out, "value_compare": {"ran": True, "method": "key_census", "passed": False}}
+
+
 @pytest.mark.parametrize(
     ("mutate", "why"),
     [
@@ -226,9 +259,17 @@ def _no_sample(out: dict) -> dict:
         (_count_mismatch, "row count did not match"),
         (_unavailable, "could not read the destination back"),
         (_no_sample, "sample compare did not pass"),
+        # Re-review: every ladder layer, G21, the null-marker probe, the value compare.
+        (_l3_digest_fail, "verification layer L3 failed"),
+        (_l2_aggregate_fail, "verification layer L2 failed"),
+        (_layer_skipped_unknown, "layer L2 was skipped (budget)"),
+        (_g21_fail, "control totals (G21)"),
+        (_null_marker_leak, "null-marker check found the marker"),
+        (_value_compare_fail, "value compare found rows"),
     ],
     ids=["gate8_value_mismatch", "row_count_mismatch", "verification_unavailable",
-         "sample_missing"],
+         "sample_missing", "l3_digest", "l2_aggregate", "layer_skip_unknown", "g21",
+         "null_marker_leak", "value_compare"],
 )
 def test_rows_not_proven_right_are_not_adopted_by_a_new_job(route, mutate, why):
     """Only positive proof on every check adopts; Validate and Execute agree."""
@@ -252,8 +293,12 @@ def test_rows_not_proven_right_are_not_adopted_by_a_new_job(route, mutate, why):
 
 
 def test_an_outside_write_before_the_state_is_recorded_is_not_adopted(route, monkeypatch):
-    """The fingerprint follows the commit outside its transaction; a count that
-    moved in between is an outside write, never adopted."""
+    """Guard, not a fail-first test: it passes on ed8af78ed too, where the
+    "last verified rows plus rows written" count check already refused it.
+
+    The fingerprint follows the commit outside its transaction; a count that
+    moved in between is an outside write, never adopted. It pins that both the
+    old count check and the commit-count check keep refusing it."""
     import services.continuity_kept_write as kept_mod
 
     real = kept_mod._record

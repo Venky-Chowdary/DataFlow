@@ -116,6 +116,60 @@ def _defect(recon: dict[str, Any] | None) -> str:
         )
     if delta is None or expected is None or delta != expected or details.get("skipped"):
         return _UNPROVEN + "its row-count identity was not measured, so no row is proven not lost"
+    return _ladder_defect(layers) or _check_defect(recon)
+
+
+#: Ladder layers skipped for a documented reason that is not a missing proof:
+#: the population the layer would compare is not this append's batch, or the
+#: route has nothing for it to compare (services.verification_ladder,
+#: src.transfer.reconcile_step). Any other skip is unknown, so it refuses.
+BENIGN_LAYER_SKIPS = frozenset({
+    "whole_table_not_comparable", "empty_population", "source_reread_is_pre_transform",
+    "dest_population_is_not_this_batch", "source_includes_rows_that_did_not_land",
+    "coerced_nulls_follow_the_checksum_not_the_raw_source", "file_destination",
+    "file_source", "callable_source", "pk_column_required",
+})
+
+
+def _ladder_defect(layers: Any) -> str:
+    """Every ladder layer passed, or was skipped for a benign documented reason."""
+    for name, layer in sorted((layers or {}).items()):
+        if not isinstance(layer, dict):
+            return _UNPROVEN + f"its verification layer {name} left no verdict"
+        if layer.get("passed") is False:
+            return f"its verification layer {name} failed"
+        if layer.get("passed") is not True:
+            return _UNPROVEN + f"its verification layer {name} left no verdict"
+        details = layer.get("details") if isinstance(layer.get("details"), dict) else {}
+        reason = str(details.get("reason") or "")
+        if details.get("skipped") and reason not in BENIGN_LAYER_SKIPS:
+            return _UNPROVEN + (
+                f"its verification layer {name} was skipped ({reason or 'no reason given'})"
+            )
+    return ""
+
+
+def _failed(check: Any) -> bool:
+    return isinstance(check, dict) and (
+        check.get("passed") is False
+        or str(check.get("status") or "").strip().lower() in {"fail", "failed", "block", "blocked"}
+    )
+
+
+def _check_defect(recon: dict[str, Any]) -> str:
+    """G21 control totals, the null-marker probe and the value compare."""
+    if _failed(recon.get("g21_control_totals")) or _failed(recon.get("control_totals")):
+        return "its control totals (G21) did not match the source"
+    marker = recon.get("null_marker_check")
+    if not isinstance(marker, dict):
+        return _UNPROVEN + "its null-marker check did not run"
+    if marker.get("leaked") is not False or _failed(marker):
+        return (
+            "its null-marker check found the marker text in the destination"
+            if marker.get("leaked") else _UNPROVEN + "its null-marker check did not finish"
+        )
+    if _failed(recon.get("value_compare")):
+        return "its value compare found rows that differ from the source"
     return ""
 
 
