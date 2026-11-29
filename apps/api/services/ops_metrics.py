@@ -264,6 +264,30 @@ def reset_pipeline_metrics() -> None:
         _gauges["dataflow_cdc_lag_bytes"] = 0.0
 
 
+#: A retired pipeline's series (a finished or paused run, a paused or deleted
+#: schedule, an older run, a purged record) is forgotten once its heartbeat is
+#: this old. The newest heartbeat of an enabled schedule, a running run and an
+#: unverified poll are never retired.
+RETIRE_AFTER_SECONDS = 24 * 3600.0
+
+
+def _retire(liveness: dict[str, Any], beats: dict[str, float], now: float) -> None:
+    from services.cdc_pipeline_liveness import RETIRED_STATES
+
+    old = [key for key, live in liveness.items()
+           if live.state in RETIRED_STATES and beats.get(key) is not None
+           and now - float(beats[key]) > RETIRE_AFTER_SECONDS]
+    if not old:
+        return
+    with _lock:
+        for key in old:
+            for table in (_labeled_gauges, _labeled_counters):
+                for series in table.values():
+                    series.pop(key, None)
+            _pipeline_heartbeat.pop(key, None)
+            _pipeline_workspace.pop(key, None)
+
+
 #: Labels of the one figure an alert's headline and detail both name (D411 AC-3).
 HEARTBEAT_AGE = "heartbeat age"
 MEASURED_LAG = "measured lag"
@@ -315,8 +339,13 @@ def _freshness_alert(
     elif p.get("heartbeat_stale"):
         figure, label = float(p["heartbeat_age_seconds"]), HEARTBEAT_AGE
         title = "CDC heartbeat stale"
-        if p.get("liveness") == "scheduled" and p.get("due_at") is not None:
-            late = max(0.0, now - float(p["due_at"]))
+        if p.get("liveness") == "scheduled" and p.get("schedule_failing"):
+            detail = (
+                f"No CDC poll heartbeat for {figure:.0f}s{on}: the schedule's latest run "
+                f"{p.get('schedule_last_status') or 'failed'} before it polled (threshold {stale_after:.0f}s)."
+            )
+        elif p.get("liveness") == "scheduled" and (p.get("missed_slot_at") or p.get("due_at")) is not None:
+            late = max(0.0, now - float(p.get("missed_slot_at") or p["due_at"]))
             detail = (
                 f"No CDC poll heartbeat for {figure:.0f}s{on}: its scheduled run was due "
                 f"{late:.0f}s ago and has not polled (threshold {stale_after:.0f}s)."
@@ -431,6 +460,9 @@ def freshness_summary(
             "liveness": live.state,
             "inactive_reason": None if live.active else live.reason,
             "due_at": live.due_at,
+            "missed_slot_at": live.slot_after_beat,
+            "schedule_failing": live.failing,
+            "schedule_last_status": live.last_status or None,
             "lag_seconds": lag_f,
             "lag_bytes": byte_f,
             "lag_basis": obs.get("cdc_lag_basis") if lag_f is None else (
@@ -446,6 +478,7 @@ def freshness_summary(
             "byte_critical_threshold": BYTE_CRITICAL,
         })
 
+    _retire(liveness, beats, now)
     rank = {"critical": 0, "warn": 1, "ok": 2, "unknown": 3}
 
     def _sort_key(p: dict[str, Any]) -> tuple:

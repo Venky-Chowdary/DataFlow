@@ -35,10 +35,14 @@ def schedules(monkeypatch):
     monkeypatch.setattr(schedule_store, "list_schedules", lambda *a, **k: list(rows.values()))
     monkeypatch.setattr(schedule_store, "get_schedule", lambda sid: rows.get(sid))
 
-    def add(sid: str, *, enabled: bool, next_run_in: float | None = 3600.0, workspace_id: str = "ws-a") -> None:
+    def add(sid: str, *, enabled: bool, next_run_in: float | None = 3600.0, workspace_id: str = "ws-a",
+            interval: str = "hourly", cron: str = "", last_status: str | None = None, last_job_id: str = "",
+            running_job_id: str = "", last_run_ago: float | None = None) -> None:
         rows[sid] = SimpleNamespace(
             id=sid, name=f"{sid} pipeline", enabled=enabled, workspace_id=workspace_id,
             next_run_at=None if next_run_in is None else _iso(next_run_in), created_at=_iso(-86400),
+            interval=interval, cron=cron, timezone="UTC", last_status=last_status, last_job_id=last_job_id,
+            running_job_id=running_job_id, last_run_at=None if last_run_ago is None else _iso(-last_run_ago),
         )
 
     return add
@@ -222,3 +226,109 @@ def test_a_schedule_run_stamps_its_schedule_on_every_cdc_poll(monkeypatch):
     cdc_transfer.run_cdc_database_transfer(source, EndpointConfig(kind="database", format="mysql"), [], None,
                                            schedule_id="explicit")
     assert seen["schedule_id"] == "explicit"
+
+
+
+# --- Review round: a scheduled route whose runs keep failing is a real stall -----------------
+
+
+def _only_alert(out):
+    assert out["slo_status"] == "critical", out["pipelines"]
+    (alert,) = out["alerts"]
+    return alert
+
+
+def test_a_schedule_whose_runs_keep_failing_before_polling_is_critical(monkeypatch, schedules):
+    """The source is down: every run fails before its first poll, and next_run_at keeps moving ahead."""
+    schedules("sched-down", enabled=True, next_run_in=1800, last_status="failed", last_job_id="run-fail-9",
+              last_run_ago=60)
+    seed_running_cdc_job(monkeypatch, "run-ok", status="completed", workspace_id="ws-a")
+    _poll("run-ok", schedule_id="sched-down", lag=1.0, age=6 * 3600)
+    alert = _only_alert(_summary())
+    assert alert["title"] == "CDC heartbeat stale" and alert["schedule_id"] == "sched-down"
+    assert "the schedule's latest run failed before it polled" in alert["detail"]
+
+
+def test_a_transient_backoff_is_critical_once_the_heartbeat_is_older_than_the_threshold(monkeypatch, schedules):
+    schedules("sched-backoff", enabled=True, next_run_in=7200, last_status="failed", last_job_id="run-retry",
+              last_run_ago=30)
+    seed_running_cdc_job(monkeypatch, "run-before", status="completed", workspace_id="ws-a")
+    _poll("run-before", schedule_id="sched-backoff", lag=1.0, age=900)
+    assert _only_alert(_summary())["schedule_id"] == "sched-backoff"
+
+
+def test_a_run_started_after_the_last_poll_that_never_polls_is_critical(monkeypatch, schedules):
+    """The run claimed for the next slot hangs before polling; its slot is an hour late."""
+    schedules("sched-hung", enabled=True, next_run_in=1800, last_status="completed", last_job_id="run-1",
+              running_job_id="run-2")
+    seed_running_cdc_job(monkeypatch, "run-1", status="completed", workspace_id="ws-a")
+    _poll("run-1", schedule_id="sched-hung", lag=1.0, age=2 * 3600)
+    alert = _only_alert(_summary())
+    assert "its scheduled run was due" in alert["detail"]
+
+
+def test_a_healthy_schedule_that_polled_on_its_last_slot_stays_ok(monkeypatch, schedules):
+    schedules("sched-ok", enabled=True, next_run_in=600, last_status="completed", last_job_id="run-ok",
+              last_run_ago=2900)
+    seed_running_cdc_job(monkeypatch, "run-ok", status="completed", workspace_id="ws-a")
+    _poll("run-ok", schedule_id="sched-ok", lag=1.0, age=3000)
+    out = _summary()
+    assert out["slo_status"] == "ok" and out["alerts"] == []
+
+
+def test_a_healthy_schedule_whose_next_run_just_started_stays_ok(monkeypatch, schedules):
+    schedules("sched-next", enabled=True, next_run_in=3540, last_status="completed", last_job_id="run-1",
+              running_job_id="run-2")
+    seed_running_cdc_job(monkeypatch, "run-1", status="completed", workspace_id="ws-a")
+    _poll("run-1", schedule_id="sched-next", lag=1.0, age=3500)
+    out = _summary()
+    assert out["slo_status"] == "ok" and out["alerts"] == []
+
+
+def test_a_purged_newest_run_of_an_overdue_enabled_schedule_still_alarms(monkeypatch, schedules):
+    """Retention purged the run's record; the schedule is enabled and long overdue."""
+    schedules("sched-purged", enabled=True, next_run_in=-3 * 3600, last_job_id="run-purged", last_status="completed")
+    _poll("run-purged", schedule_id="sched-purged", lag=1.0, age=5 * 3600)
+    out = _summary()
+    assert out["pipelines"][0]["liveness"] == "scheduled"
+    assert _only_alert(out)["schedule_id"] == "sched-purged"
+
+
+def test_a_schedule_store_outage_never_hides_a_stall(monkeypatch, schedules):
+    def down(*_a, **_k):
+        raise RuntimeError("schedule store unreachable")
+
+    monkeypatch.setattr(schedule_store, "list_schedules", down)
+    seed_running_cdc_job(monkeypatch, "run-x", status="completed", workspace_id="ws-a")
+    _poll("run-x", schedule_id="sched-x", lag=1.0, age=6 * 3600)
+    out = _summary()
+    assert out["pipelines"][0]["liveness"] == "unverified"
+    assert _only_alert(out)["schedule_id"] == "sched-x"
+
+
+def test_retired_heartbeats_are_forgotten_but_never_a_live_pipelines(monkeypatch, schedules):
+    """The heartbeat table no longer grows for the life of the process (review: cost)."""
+    day = ops_metrics.RETIRE_AFTER_SECONDS
+    schedules("sched-live", enabled=True, next_run_in=-2 * day, last_job_id="live-newest")
+    schedules("sched-paused", enabled=False)
+    seed_running_cdc_job(monkeypatch, "live-old", status="completed", workspace_id="ws-a")
+    seed_running_cdc_job(monkeypatch, "live-newest", status="completed", workspace_id="ws-a")
+    seed_running_cdc_job(monkeypatch, "done", status="completed", workspace_id="ws-a")
+    seed_running_cdc_job(monkeypatch, "paused-run", status="completed", workspace_id="ws-a")
+    seed_running_cdc_job(monkeypatch, "still-running", workspace_id="ws-a")
+    seed_running_cdc_job(monkeypatch, "recent-done", status="completed", workspace_id="ws-a")
+    _poll("live-old", schedule_id="sched-live", age=3 * day)
+    _poll("live-newest", schedule_id="sched-live", age=day + 3600)
+    _poll("done", stream="done", age=day + 60)
+    _poll("paused-run", schedule_id="sched-paused", stream="p", age=day + 60)
+    _poll("still-running", stream="r", age=day + 60)
+    _poll("recent-done", stream="recent", age=day - 600)
+
+    first = _summary()
+    assert {p["job_id"] for p in first["pipelines"]} == {
+        "live-old", "live-newest", "done", "paused-run", "still-running", "recent-done"}
+    kept = {key.rsplit("job_id=", 1)[1] for key in ops_metrics.snapshot()["pipeline_heartbeat_at"]}
+    assert kept == {"live-newest", "still-running", "recent-done"}
+    assert ops_metrics.snapshot()["pipeline_lag_seconds"].keys() == ops_metrics.snapshot()["pipeline_heartbeat_at"].keys()
+    second = _summary()
+    assert {a["job_id"] for a in second["alerts"]} == {"live-newest", "still-running"}
