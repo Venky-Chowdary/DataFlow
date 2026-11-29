@@ -10,7 +10,13 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { JobHistory, JobHistoryQuery } from "./jobHistory";
 import type { TransferJob } from "./types";
-import { THROUGHPUT_MAX_PAGES, readThroughputRuns, throughputWindow, windowDateFrom } from "./throughputWindow";
+import {
+  THROUGHPUT_MAX_PAGES,
+  readThroughputRuns,
+  throughputPartialNote,
+  throughputWindow,
+  windowDateFrom,
+} from "./throughputWindow";
 
 const NOW = new Date(2026, 10, 25, 15, 0, 0); // local time, mid-afternoon
 
@@ -82,5 +88,14 @@ describe("throughput window", () => {
     const got = await readThroughputRuns(read, NOW);
     assert.equal(got.partial, true);
     assert.equal(got.jobs.length, THROUGHPUT_MAX_PAGES * 100);
+  });
+
+  it("words the partial note by what was counted", () => {
+    const unread = throughputWindow([job("a", 0, 1)], { now: NOW, partialReason: "unread" });
+    assert.match(throughputPartialNote(unread), /could not be read, so this counts only the 1 most recent runs shown/);
+    assert.doesNotMatch(throughputPartialNote(unread), /week/);
+    const truncated = throughputWindow([job("a", 0, 1)], { now: NOW, partialReason: "truncated" });
+    assert.equal(throughputPartialNote(truncated), "Partial: counts the newest 1 completed runs of the week only.");
+    assert.equal(throughputPartialNote(throughputWindow([], { now: NOW })), "");
   });
 });

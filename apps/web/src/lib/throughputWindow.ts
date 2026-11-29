@@ -25,16 +25,39 @@ export interface ThroughputWindow {
   total: number;
   /** True when the read stopped before the window's last run (or fell back to the recent page). */
   partial: boolean;
+  /** Why it is partial: the week holds more runs than one read takes, or the history could not be read. */
+  partialReason: "truncated" | "unread" | null;
   /** Runs read for the window. */
   runs: number;
 }
 
 export function throughputWindow(
   jobs: TransferJob[],
-  { partial = false, now = new Date(), days = THROUGHPUT_DAYS }: { partial?: boolean; now?: Date; days?: number } = {},
+  {
+    partialReason = null,
+    now = new Date(),
+    days = THROUGHPUT_DAYS,
+  }: { partialReason?: ThroughputWindow["partialReason"]; now?: Date; days?: number } = {},
 ): ThroughputWindow {
   const series = buildThroughputSeries(jobs, days, now);
-  return { series, total: series.reduce((sum, d) => sum + d.rows, 0), partial, runs: jobs.length };
+  return {
+    series,
+    total: series.reduce((sum, d) => sum + d.rows, 0),
+    partial: partialReason != null,
+    partialReason,
+    runs: jobs.length,
+  };
+}
+
+/** The card's note when the count is partial, in words that match what was counted. */
+export function throughputPartialNote(window: ThroughputWindow): string {
+  if (window.partialReason === "unread") {
+    return `Partial: the job history could not be read, so this counts only the ${window.runs.toLocaleString()} most recent runs shown on this page.`;
+  }
+  if (window.partialReason === "truncated") {
+    return `Partial: counts the newest ${window.runs.toLocaleString()} completed runs of the week only.`;
+  }
+  return "";
 }
 
 /** The first local day of the window, as the UTC date the server filters on (a day early, so no zone loses runs). */
@@ -90,7 +113,7 @@ export function useThroughputWindow(
       live = false;
     };
   }, [refreshKey, readPage]);
-  if (read && read !== "failed") return throughputWindow(read.jobs, { partial: read.partial });
+  if (read && read !== "failed") return throughputWindow(read.jobs, { partialReason: read.partial ? "truncated" : null });
   // Still reading: the recent page stands in. Unreadable: the same, said on the card.
-  return throughputWindow(recent, { partial: read === "failed" });
+  return throughputWindow(recent, { partialReason: read === "failed" ? "unread" : null });
 }

@@ -13,7 +13,7 @@ import {
   overviewRecentMigrationsState,
 } from "../lib/overviewAnalytics";
 import { formatJobRowMetric } from "../lib/conservationLedger";
-import { useThroughputWindow } from "../lib/throughputWindow";
+import { throughputPartialNote, useThroughputWindow } from "../lib/throughputWindow";
 import { formatJobRoute, formatStreamNames, readJobStreamNames } from "../lib/jobEvidence";
 import { isJobSuccess, jobStatusBadgeClass, jobStatusLabel } from "../lib/uiUtils";
 import { DtIcon } from "../components/DtIcon";
@@ -333,9 +333,7 @@ export function DashboardPage({
                 <h2 className="df2-overview-v3-card-title">Throughput</h2>
                 <p className="df2-overview-v3-card-sub">Conserved dest rows per day · append dest Δ, not dest after · unmeasured omitted</p>
                 {throughput.partial && (
-                  <p className="df2-overview-v3-card-sub" role="note">
-                    Partial: counts the newest {throughput.runs.toLocaleString()} completed runs of the week only.
-                  </p>
+                  <p className="df2-overview-v3-card-sub" role="note">{throughputPartialNote(throughput)}</p>
                 )}
               </div>
               <span className="df2-overview-v3-card-badge">{throughput.total.toLocaleString()} conserved</span>

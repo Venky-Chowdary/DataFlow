@@ -120,7 +120,9 @@ describe("Overview throughput card (D415)", () => {
       const { badge, plotted, text } = card(view.host);
       assert.equal(badge, "12 conserved");
       assert.equal(plotted.reduce((s, n) => s + n, 0), 12);
-      assert.match(text, /Partial: counts the newest 1 completed runs of the week only\./);
+      // The note says what was counted: the recent page, not the week (review round).
+      assert.match(text, /Partial: the job history could not be read, so this counts only the 1 most recent runs shown on this page\./);
+      assert.doesNotMatch(text, /of the week/);
     } finally {
       await view.unmount();
     }
