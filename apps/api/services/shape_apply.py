@@ -515,6 +515,10 @@ def recipe_output_schema(
         if column in nested:
             declared = "JSON"
         cast = cast_steps.get(column)
+        if cast is None and column not in nested and column not in propagated:
+            declared = _keep_national_text(
+                declared, prior.get(column) or prior.get(origin, "")
+            )
         if cast is not None:
             declared = _cast_carrier(
                 cast, declared, prior.get(column, "") or prior.get(str(cast.column or ""), "")
@@ -595,6 +599,37 @@ def _cast_carrier(step: Any, declared: str, prior: str) -> str:
     if to_type == "text":
         return _text_carrier(prior)
     return _CAST_DEFAULT_CARRIER[to_type]
+
+
+def _keep_national_text(declared: str, prior: str) -> str:
+    """A text step keeps the source's Unicode repertoire (D416).
+
+    ``trim`` / ``lower`` / ``default`` on a SQL Server ``NVARCHAR(100)`` left
+    text, and inference spelled it bare ``VARCHAR``. On a code-page engine
+    that reads as a single-byte declaration, so the plan graded the column's
+    own ``NVARCHAR`` as a national invent (lossy, confidence 0.7) and Execute
+    refused a same-engine copy. The national family is kept; the width is
+    opened, because a step may lengthen the text (``default``, ``upper``).
+    """
+    from services.type_system import (
+        is_national_string_carrier,
+        is_unlimited_string_carrier,
+        normalize_logical_type,
+    )
+
+    if not prior or not is_national_string_carrier(prior):
+        return declared
+    if is_national_string_carrier(declared):
+        return declared
+    try:
+        logical = normalize_logical_type(declared)
+    except (TypeError, ValueError):
+        return declared
+    if logical not in {"string", "text"}:
+        return declared
+    if is_unlimited_string_carrier(prior):
+        return str(prior)
+    return "NVARCHAR(MAX)"
 
 
 def _text_carrier(prior: str) -> str:

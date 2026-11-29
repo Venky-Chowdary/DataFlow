@@ -789,7 +789,11 @@ def assert_mappings_executable(
     Validate cannot fail Execute solely because the FE still held drafts.
     When ``mappings`` is a list, it is updated in place with signed contracts.
     """
-    from preflight.risk_contract import mapping_review_cleared
+    from preflight.risk_contract import (
+        mapping_is_structural_review,
+        mapping_requires_risk_contract,
+        mapping_review_cleared,
+    )
     from services.migration_risk_contract import (
         hydrate_mappings_risk_contracts,
         lossy_mappings_missing_risk_contracts,
@@ -804,6 +808,7 @@ def assert_mappings_executable(
     work = hydrated
 
     pending: list[str] = []
+    needs_contract = False
     for m in work:
         if not m.get("requires_review"):
             continue
@@ -813,6 +818,9 @@ def assert_mappings_executable(
         src = str(m.get("source") or "?")
         tgt = str(m.get("target") or "?")
         pending.append(f"{src} → {tgt}")
+        needs_contract = needs_contract or (
+            mapping_requires_risk_contract(m) or mapping_is_structural_review(m)
+        )
     refused = [str(m.get("source") or "?") for m in work
                if isinstance(m, dict) and m.get("risk_contract_refused")]
     reapprove = (
@@ -822,8 +830,20 @@ def assert_mappings_executable(
     if pending:
         sample = "; ".join(pending[:8])
         more = f" (+{len(pending) - 8} more)" if len(pending) > 8 else ""
+        # D416: name the override that clears a fidelity review. user_override
+        # clears an ambiguous match only; a lossy or narrowing one needs a
+        # signed contract, and saying nothing left the operator retrying it.
+        remedy = (
+            " A lossy or narrowing mapping is cleared by a signed Migration Risk "
+            "Contract (risk_acceptance on plan_transfer / start_transfer / "
+            "retry_job), not by user_override alone; or remap the column to a "
+            "type that keeps its values."
+            if needs_contract
+            else ""
+        )
         raise ValueError(
-            f"{len(pending)} mapping(s) require review before Execute: {sample}{more}{reapprove}"
+            f"{len(pending)} mapping(s) require review before Execute: {sample}{more}"
+            f"{remedy}{reapprove}"
         )
 
     missing_contracts = lossy_mappings_missing_risk_contracts(work)
