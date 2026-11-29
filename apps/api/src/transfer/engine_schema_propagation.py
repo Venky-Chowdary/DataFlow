@@ -83,6 +83,7 @@ def _record_schema_propagation(
             record=lambda found: mongo.update_job_status(
                 job_id, "running", added_column_stale_rows=found
             ),
+            job_id=job_id,
         )
     from services.flatten_protection import coverage_lineage
 

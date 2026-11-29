@@ -126,11 +126,20 @@ def _write_success_status(mongo: Any, job_id: str, status: str, **fields: Any) -
     warnings = (fields.get("destination_summary") or {}).get("post_commit_warnings")
     if warnings and "post_commit_warnings" not in fields:
         fields["post_commit_warnings"] = list(warnings)  # e.g. a backup left behind
+    from services.added_column_stale_rows import pop_unmeasured_note
+
+    unmeasured = pop_unmeasured_note(job_id)  # D438: never a silent green
+    if unmeasured:
+        fields["post_commit_warnings"] = [*(fields.get("post_commit_warnings") or []), unmeasured]
+        fields["message"] = f"{fields.get('message') or ''} {unmeasured}".strip()
     if shortfall:
         status = "failed"
         fields.update(error=shortfall, message=shortfall, phase="failed")
-    elif status == "completed" and _boundary_duplicates_accepted(fields.get("destination_summary")):
-        # D335: a route that accepted possible boundary duplicates never reads green.
+    elif status == "completed" and (
+        unmeasured or _boundary_duplicates_accepted(fields.get("destination_summary"))
+    ):
+        # D335: a route that accepted possible boundary duplicates never reads green;
+        # nor does one whose added column was not measured on copied rows (D438).
         status = "completed_with_warnings"
     written = mongo.update_job_status(job_id, status, **fields)
     if written is not False:

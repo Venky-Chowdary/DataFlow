@@ -67,8 +67,13 @@ def run_transfer_policy_gates(
     destination_table: str = "",
     destination_columns: Any = None,
     destination_config: dict[str, Any] | None = None,
+    added_column_context: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Validate enterprise run policy that sits above source/destination probes."""
+    """Validate enterprise run policy that sits above source/destination probes.
+
+    ``added_column_context`` (``columns``, ``table``, ``config``) gives the D438
+    gate the destination a caller probed without passing it to the other gates.
+    """
 
     from services.preflight_service import (
         _policy_source_config,
@@ -143,6 +148,22 @@ def run_transfer_policy_gates(
         continuity_gate = None
     if continuity_gate is not None:
         gates.append(continuity_gate)
+    stale_gate = _gate_or_unchecked(
+        "g_added_column_stale_rows",
+        "Values in added source columns on rows earlier runs copied",
+        lambda: _added_column_gate(
+            sync=sync, contracts=contracts, mappings=mappings,
+            destination_columns=destination_columns
+            or (added_column_context or {}).get("columns"),
+            destination_table=destination_table or str((added_column_context or {}).get("table") or "")
+            or _endpoint_table(destination_endpoint), source_config=source_config,
+            source_kind=kind, source_type=src, source_table=source_table, read_scope=read_scope,
+            dest=dest, destination_config=destination_config
+            or (added_column_context or {}).get("config"), resume=resume,
+        ),
+    )
+    if stale_gate is not None:
+        gates.append(stale_gate)
 
     schema_issues: list[str] = []
     from services.schema_drift import SCHEMA_POLICIES as allowed_schema
@@ -527,6 +548,42 @@ def run_transfer_policy_gates(
     )
 
     return gates
+
+
+def _added_column_gate(*, sync: str, contracts: list[dict[str, Any]], mappings: Any,
+                       destination_columns: Any, destination_table: str, source_config: Any,
+                       source_kind: str, source_type: str, source_table: str, read_scope: Any,
+                       dest: str, destination_config: Any, resume: bool) -> dict[str, Any] | None:
+    """D438 at Validate: the same assessment Execute makes before it writes (R8)."""
+    if resume or not destination_columns or not mappings:
+        return None
+    from collections.abc import Mapping
+
+    from services.added_column_stale_rows import preflight_gate
+
+    source_config = dict(source_config) if isinstance(source_config, Mapping) else None
+    destination_config = (
+        dict(destination_config) if isinstance(destination_config, Mapping) else None
+    )
+
+    if read_scope is None:
+        from services.preflight_cursor_gate import resolve_read_scope
+
+        read_scope = resolve_read_scope(
+            sync_mode=sync, stream_contracts=contracts, source_format=source_type,
+            source_config=source_config,
+            source_table=source_table, destination_db_type=dest,
+            destination_config=destination_config,
+            destination_table=destination_table,
+        )
+    return preflight_gate(
+        sync=sync, contracts=contracts, mappings=list(mappings or []),
+        destination_columns=destination_columns, destination_table=destination_table,
+        source_config=source_config,
+        source_kind=source_kind, source_table=source_table, read_scope=read_scope,
+        pass_status=GateStatus.PASS.value, block_status=GateStatus.BLOCK.value,
+        warn_status=GateStatus.WARN.value,
+    )
 
 
 def _legacy_probe_object(destination_table: str, destination: Any, source: Any) -> str:

@@ -182,3 +182,138 @@ def test_mysql_to_pg_schedule_back_fills_on_its_next_run(client):  # noqa: F811
     finally:
         r.mysql_execute("mysql", f"DROP TABLE IF EXISTS `{src}`")
         live.drop_pg(dst)
+
+
+# --- Review of ed8af78ed: never a silent green, and the plan predicts Execute ----
+
+
+def _keyed(src: str, dst: str):
+    contract = {"cursor_field": "updated_at", "cursor_semantics": "modification_timestamp"}
+    return live.run(live.ep_pg(src), live.ep_pg(dst), "incremental_upsert", key="id",
+                    contract_extra=contract, extra_req=_PROPAGATE)
+
+
+def test_stale_rows_beyond_the_scan_cap_are_still_counted(isolated, monkeypatch):
+    """The copied rows sit behind more in-window rows than the old scan read
+    (cap hit with 0 stale rows counted: the run went green with tier NULL)."""
+    import services.added_column_stale_rows as mod
+
+    monkeypatch.setattr(mod, "COUNT_CAP", 5000)
+    u = live.uid()
+    src, dst = f"d438cs_{u}", f"d438cd_{u}"
+    try:
+        _seed_pg(src)
+        assert _keyed(src, dst).success
+        live.pg(f"INSERT INTO public.\"{src}\" SELECT g, 'n' || g, "
+                "timestamp '2026-03-01' + g * interval '1 second' FROM generate_series(100, 6099) g")
+        live.pg(f'UPDATE public."{src}" SET v = v WHERE id <= 10')  # copied rows move behind
+        live.pg(f'ALTER TABLE public."{src}" ADD COLUMN tier int DEFAULT 1')
+        run = _keyed(src, dst)
+        assert not run.success
+        assert "tier" in str(run.error) and "9 row(s)" in str(run.error), run.error
+        assert not _pg_has(dst, "tier")
+    finally:
+        live.drop_pg(src, dst)
+
+
+def _break_the_count(monkeypatch):
+    """A driver error on the stale-row count only (the run's own reads still work)."""
+    import sys
+
+    import connectors.generic_sql as gsql
+
+    real = gsql._engine
+
+    def engine(cfg, *a, **k):
+        if sys._getframe(1).f_globals.get("__name__") == "services.added_column_stale_rows":
+            raise RuntimeError("driver error while counting")
+        return real(cfg, *a, **k)
+
+    monkeypatch.setattr(gsql, "_engine", engine)
+
+
+def test_a_failed_count_refuses_a_keyed_incremental_upsert(isolated, monkeypatch):
+    u = live.uid()
+    src, dst = f"d438fs_{u}", f"d438fd_{u}"
+    try:
+        _seed_pg(src)
+        assert _keyed(src, dst).success
+        live.pg(f'ALTER TABLE public."{src}" ADD COLUMN tier int DEFAULT 1')
+        live.pg(f"INSERT INTO public.\"{src}\" (id, v, updated_at) VALUES "
+                "(11, 'v11', timestamp '2026-03-02')")
+        _break_the_count(monkeypatch)
+        run = _keyed(src, dst)  # was: green, a log line, tier NULL on 10 copied rows
+        assert not run.success
+        text = str(run.error)
+        assert "tier" in text and "could not be measured" in text, text
+        assert "full pass" in text, text
+        assert not _pg_has(dst, "tier")
+    finally:
+        live.drop_pg(src, dst)
+
+
+def test_a_failed_count_on_an_append_is_recorded_unmeasured(isolated, monkeypatch):
+    from services.mongodb_service import get_mongodb_service
+
+    u = live.uid()
+    src, dst = f"d438us_{u}", f"d438ud_{u}"
+    contract = {"cursor_field": "updated_at", "cursor_semantics": "insert_only"}
+
+    def run():
+        return live.run(live.ep_pg(src), live.ep_pg(dst), "incremental_append",
+                        contract_extra=contract, extra_req=_PROPAGATE)
+
+    try:
+        _seed_pg(src)
+        assert run().success
+        live.pg(f'ALTER TABLE public."{src}" ADD COLUMN tier int DEFAULT 1')
+        live.pg(f"INSERT INTO public.\"{src}\" (id, v, updated_at) VALUES "
+                "(11, 'v11', timestamp '2026-03-02')")
+        _break_the_count(monkeypatch)
+        res = run()
+        assert res.success, res.error
+        job = get_mongodb_service().get_job(res.job_id) or {}
+        found = job.get("added_column_stale_rows") or {}
+        assert found.get("measured") is False and found.get("columns") == ["tier"], found
+        assert job.get("status") == "completed_with_warnings", job.get("status")
+        assert "not measured" in str(job.get("message")), job.get("message")
+        assert any("tier" in w for w in job.get("post_commit_warnings") or []), job
+    finally:
+        live.drop_pg(src, dst)
+
+
+def test_validate_names_the_column_and_the_back_fill_before_execute(isolated):
+    """R8: the plan's policy gates run the same assessment Execute refuses on."""
+    from services.preflight_transfer_policy import run_transfer_policy_gates
+    from src.transfer.adapters import resolve_connector_config
+
+    u = live.uid()
+    src, dst = f"d438vs_{u}", f"d438vd_{u}"
+    contracts = [{"name": src, "selected": True, "sync_mode": "incremental_upsert",
+                  "primary_key": "id", "cursor_field": "updated_at",
+                  "cursor_semantics": "modification_timestamp"}]
+    try:
+        _seed_pg(src)
+        assert _keyed(src, dst).success
+        live.pg(f'ALTER TABLE public."{src}" ADD COLUMN tier int DEFAULT 1')
+        dest_cfg = dict(resolve_connector_config(live.ep_pg(dst)))
+        src_cfg = dict(resolve_connector_config(live.ep_pg(src)))
+        maps = [{"source": c, "target": c} for c in ("id", "v", "updated_at", "tier")]
+        gates = run_transfer_policy_gates(
+            sync_mode="incremental_upsert", schema_policy="propagate_columns",
+            stream_contracts=contracts, source_columns=["id", "v", "updated_at", "tier"],
+            dest_type="postgresql", source_type="postgresql", source_kind="database",
+            source_endpoint=src_cfg, source_config=src_cfg, source_table=src,
+            mappings=maps, destination_endpoint={"format": "postgresql", "table": dst},
+            destination_table=dst, destination_columns=["id", "v", "updated_at"],
+            destination_config=dest_cfg,
+        )
+        gate = next((g for g in gates if g.get("id") == "g_added_column_stale_rows"), None)
+        assert gate is not None, [g.get("id") for g in gates]
+        assert gate["status"] == "block", gate
+        assert "tier" in gate["message"] and "9 row(s)" in gate["message"], gate["message"]
+        assert "full pass" in gate["message"], gate["message"]
+        refused = _keyed(src, dst)  # Execute refuses with the same words
+        assert not refused.success and gate["message"] in str(refused.error), refused.error
+    finally:
+        live.drop_pg(src, dst)

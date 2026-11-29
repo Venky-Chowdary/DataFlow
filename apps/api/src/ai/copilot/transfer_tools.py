@@ -2561,6 +2561,11 @@ def _run_preflight(
             source_endpoint=source_config,
             source_config=source_config if isinstance(source_config, dict) else None,
             destination_endpoint=dst_conn,
+            # D438: the plan names an added column holding values on copied rows.
+            added_column_context={
+                "columns": list((dest_probe.get("column_types") or {}).keys()),
+                "table": dst_table, "config": dest_probe.get("_probe_cfg") or None,
+            } if dest_probe.get("connected") else None,
         )
         # These must mirror ``UniversalTransferEngine`` exactly. The source
         # config and table are what enable the live coercion probe; without
