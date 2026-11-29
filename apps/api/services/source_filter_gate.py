@@ -116,6 +116,7 @@ def route_request_gates(
     stream_contracts: Iterable[Any] | None = None, mappings: Iterable[Any] | None = None,
     destination_config: Mapping[str, Any] | None = None,
     destination_table_exists: bool | None = None, destination_table: str = "",
+    destination_db_type: str = "",
 ) -> list[dict[str, Any]]:
     """Every up-front plan blocker Execute re-checks in :func:`request_refusal` (R8)."""
     from services.dest_namespace import dest_namespace_gate
@@ -125,7 +126,7 @@ def route_request_gates(
         route_request_gate(shape_recipe, sync_mode, source_filter, stream_contracts),
         dest_schema_unread_gate(mappings),
         # D418: a key / cursor column the Map omits.
-        omitted_key_gate(mappings, stream_contracts),
+        omitted_key_gate(mappings, stream_contracts, sync_mode, destination_db_type),
         # D431 AC-3: a configured schema the server does not have (Oracle owner).
         dest_namespace_gate(destination_config, destination_table_exists, destination_table),
     ]

@@ -104,57 +104,90 @@ def dest_schema_unread_gate(mappings: Iterable[Any] | None) -> dict[str, Any] | 
     }
 
 
-def omitted_key_columns(
-    mappings: Iterable[Any] | None, stream_contracts: Iterable[Any] | None
-) -> list[str]:
-    """Key / cursor columns of a selected stream that the Map declares omitted (D418)."""
-    from services.mapping_constraints import is_intentional_omit
-    from services.sync_cursor import contract_cursor_field, resolve_sync_contract
+def _split_names(raw: Any) -> list[str]:
+    """``"a,b"`` / ``["a", "b"]`` → ``["a", "b"]`` (a composite key or cursor)."""
+    items = raw if isinstance(raw, (list, tuple)) else str(raw or "").replace(";", ",").split(",")
+    return [str(i).strip() for i in items if str(i or "").strip()]
 
-    omitted = {
-        str(m.get("source") or "").strip().casefold()
-        for m in (_as_dict(r) for r in (mappings or []))
-        if m and is_intentional_omit(dict(m)) and str(m.get("source") or "").strip()
-    }
-    if not omitted:
-        return []
+
+def _stream_key_columns(contract: Mapping[str, Any], sync_mode: str | None) -> list[str]:
+    """The columns this stream's run identifies or orders rows by."""
+    from services.preflight_cursor_gate import MODES_REQUIRING_CURSOR
+    from services.sync_cursor import contract_cursor_field, resolve_effective_sync_mode
+
+    names = _split_names(contract.get("primary_key") or contract.get("primary_keys"))
+    names += _split_names(contract.get("dedupe_key"))
+    # A cursor a full refresh never reads is not this run's to protect.
+    mode = resolve_effective_sync_mode(sync_mode, str(contract.get("sync_mode") or ""))
+    if mode in MODES_REQUIRING_CURSOR:
+        names += _split_names(contract_cursor_field(contract))
+    return names
+
+
+def omitted_key_columns(
+    mappings: Iterable[Any] | None,
+    stream_contracts: Iterable[Any] | None,
+    sync_mode: str | None = None,
+) -> list[str]:
+    """Key / cursor columns a selected stream's own Map rows declare omitted (D418).
+
+    Each stream is judged on the rows it writes (its own ``mappings`` when it
+    carries them, else the request's) against its own contract only: stream A
+    omitting ``id`` says nothing about stream B keyed on ``id``.
+    """
+    from services.mapping_constraints import is_intentional_omit
+
+    def _omitted(rows: Iterable[Any] | None) -> set[str]:
+        return {
+            str(m.get("source") or "").strip().casefold()
+            for m in (_as_dict(r) for r in (rows or []))
+            if m and is_intentional_omit(dict(m)) and str(m.get("source") or "").strip()
+        }
+
+    shared = list(mappings or [])
     out: list[str] = []
     for raw in stream_contracts or []:
         c = _as_dict(raw)
         if not c or not c.get("selected", True):
             continue
-        contract = resolve_sync_contract([dict(c)])
-        names = list(contract.primary_key_columns()) if contract is not None else []
-        names += [contract_cursor_field(c), str(c.get("dedupe_key") or "")]
-        for name in names:
-            name = str(name or "").strip()
-            if name and name.casefold() in omitted and name not in out:
+        own = c.get("mappings")
+        omitted = _omitted(own if isinstance(own, list) and own else shared)
+        for name in _stream_key_columns(c, sync_mode):
+            if name.casefold() in omitted and name not in out:
                 out.append(name)
     return out
 
 
 def omitted_key_refusal(
-    mappings: Iterable[Any] | None, stream_contracts: Iterable[Any] | None
+    mappings: Iterable[Any] | None,
+    stream_contracts: Iterable[Any] | None,
+    sync_mode: str | None = None,
+    destination_db_type: str = "",
 ) -> str:
     """Why a run that omits its own key or cursor cannot start, or ``""``."""
-    cols = omitted_key_columns(mappings, stream_contracts)
+    cols = omitted_key_columns(mappings, stream_contracts, sync_mode)
     if not cols:
         return ""
+    from services.engine_names import engine_display_name
+
     named = ", ".join(cols)
+    where = engine_display_name(destination_db_type) or "the destination"
     return (
-        f"{named} is declared omit, but this run uses it as its key or cursor: a "
-        "row without it cannot be identified or ordered, so Kafka would get a null "
-        "message key and a table a row it cannot match. Nothing was written. Stop "
-        f"omitting {named}, or choose another key or cursor, then plan the "
-        "transfer again."
+        f"{named} is declared omit, but this run uses it as its key or cursor: "
+        f"without it {where} gets rows it cannot identify or order. Nothing was "
+        f"written. Stop omitting {named}, or choose another key or cursor, then "
+        "plan the transfer again."
     )
 
 
 def omitted_key_gate(
-    mappings: Iterable[Any] | None, stream_contracts: Iterable[Any] | None
+    mappings: Iterable[Any] | None,
+    stream_contracts: Iterable[Any] | None,
+    sync_mode: str | None = None,
+    destination_db_type: str = "",
 ) -> dict[str, Any] | None:
     """Preflight gate: block a plan that omits the column it keys or pages on."""
-    refusal = omitted_key_refusal(mappings, stream_contracts)
+    refusal = omitted_key_refusal(mappings, stream_contracts, sync_mode, destination_db_type)
     if not refusal:
         return None
     return {
@@ -164,7 +197,7 @@ def omitted_key_gate(
         "duration_ms": 0,
         "details": {
             "kind": "omitted_key",
-            "columns": omitted_key_columns(mappings, stream_contracts),
+            "columns": omitted_key_columns(mappings, stream_contracts, sync_mode),
         },
     }
 
@@ -272,9 +305,16 @@ def execute_plan_refusal(request: Any) -> str:
         unread = dest_schema_unread_refusal(rows)
         if unread:
             return BlockerRefusal(unread, DEST_SCHEMA_UNREAD_GATE_ID)
-        omitted = omitted_key_refusal(rows, getattr(request, "stream_contracts", None))
-        if omitted:
-            return BlockerRefusal(omitted, OMITTED_KEY_GATE_ID)
+
+    # Each stream against its own contract (the plan's function, same inputs).
+    omitted = omitted_key_refusal(
+        getattr(request, "mappings", None),
+        getattr(request, "stream_contracts", None),
+        getattr(request, "sync_mode", None),
+        str(getattr(getattr(request, "destination", None), "format", "") or ""),
+    )
+    if omitted:
+        return BlockerRefusal(omitted, OMITTED_KEY_GATE_ID)
     missing = _destination_namespace_refusal(getattr(request, "destination", None))
     if missing:
         from services.dest_namespace import MISSING_NAMESPACE_GATE_ID

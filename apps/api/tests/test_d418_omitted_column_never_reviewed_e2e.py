@@ -279,3 +279,70 @@ def test_every_review_owner_reads_an_omit_the_same_way(omit) -> None:
             "confidence": 0.95}
     assert lossy_mappings_missing_risk_contracts([tstz, kept]) == []
     assert_mappings_executable([tstz, kept])
+
+
+# ---------------------------------------------------------------- g_omitted_key rules
+
+def _request(mappings, contracts, *, sync_mode="full_refresh_append", dest="kafka"):
+    from src.transfer.models import EndpointConfig, TransferRequest
+
+    return TransferRequest(
+        source=EndpointConfig(kind="database", format="postgresql", table="orders"),
+        destination=EndpointConfig(kind="database", format=dest, table="t"),
+        sync_mode=sync_mode,
+        mappings=list(mappings),
+        stream_contracts=list(contracts),
+    )
+
+
+def test_each_stream_is_judged_on_its_own_contract_by_plan_and_execute() -> None:
+    """Stream A (keyed on order_id) omits id; stream B is keyed on id and writes it."""
+    from services.plan_execute_blockers import execute_plan_refusal, omitted_key_gate
+
+    contracts = [
+        {"name": "orders", "primary_key": "order_id", "selected": True,
+         "mappings": [{"source": "order_id", "target": "order_id"},
+                      {"source": "id", "target": "id", "transform": "omit"}]},
+        {"name": "customers", "primary_key": "id", "selected": True,
+         "mappings": [{"source": "id", "target": "id"}, {"source": "name", "target": "name"}]},
+    ]
+    assert omitted_key_gate([], contracts, "full_refresh_append", "kafka") is None
+    assert execute_plan_refusal(_request([], contracts)) == ""
+    # The same omit on the stream that keys on it is refused by both.
+    contracts[1]["mappings"][0]["transform"] = "omit"
+    gate = omitted_key_gate([], contracts, "full_refresh_append", "kafka")
+    assert gate is not None and gate["details"]["columns"] == ["id"]
+    assert getattr(execute_plan_refusal(_request([], contracts)), "gate_id", "") == "g_omitted_key"
+
+
+def test_a_cursor_a_full_refresh_never_reads_may_be_omitted() -> None:
+    from services.plan_execute_blockers import omitted_key_columns
+
+    rows = [{"source": "id", "target": "id"}, {"source": "updated_at", "target": "updated_at",
+                                              "transform": "omit"}]
+    contract = {"name": "t", "cursor_field": "updated_at", "selected": True}
+    assert omitted_key_columns(rows, [contract], "full_refresh_overwrite") == []
+    assert omitted_key_columns(rows, [contract], "incremental_append") == ["updated_at"]
+
+
+def test_a_composite_key_cursor_or_dedupe_key_is_split() -> None:
+    from services.plan_execute_blockers import omitted_key_columns
+
+    rows = [{"source": c, "target": c, **({"transform": "omit"} if c in {"b", "d", "f"} else {})}
+            for c in "abcdef"]
+    contract = {"name": "t", "primary_key": "a,b", "dedupe_key": "c, d",
+                "cursor_field": "e,f", "selected": True}
+    assert omitted_key_columns(rows, [contract], "incremental_append") == ["b", "d", "f"]
+
+
+@pytest.mark.parametrize(("dest", "label"), [("kafka", "Kafka"), ("sqlserver", "SQL Server"),
+                                             ("postgresql", "PostgreSQL")])
+def test_the_refusal_names_the_actual_destination(dest, label) -> None:
+    from services.plan_execute_blockers import execute_plan_refusal, omitted_key_refusal
+
+    rows = [{"source": "id", "target": "id", "transform": "omit"}, {"source": "n", "target": "n"}]
+    contract = [{"name": "t", "primary_key": "id", "selected": True}]
+    text = omitted_key_refusal(rows, contract, "incremental_upsert", dest)
+    assert label in text and (dest == "kafka" or "Kafka" not in text), text
+    assert str(execute_plan_refusal(_request(rows, contract, sync_mode="incremental_upsert",
+                                             dest=dest))) == text
