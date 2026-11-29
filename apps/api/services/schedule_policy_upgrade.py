@@ -17,7 +17,6 @@ and now visible. A schedule created after the change carries
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -57,8 +56,10 @@ def needs_stamp(sched: Any) -> bool:
 
 def stamp(sched: Any) -> dict[str, Any]:
     """Make the implicit upsert explicit on ``sched`` (in memory); returns the history entry."""
+    from services.schedule_clock import utc_now
+
     entry = {
-        "at": datetime.now(timezone.utc).isoformat(),
+        "at": utc_now().isoformat(),
         "field": "duplicate_policy",
         "from": "",
         "to": "upsert",
