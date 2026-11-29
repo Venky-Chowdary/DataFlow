@@ -97,8 +97,8 @@ def test_the_shaped_carrier_is_the_one_execute_creates() -> None:
     shaped = runner.records([dict(r) for r in _SAMPLE])
     shaped.extend(runner.drain())
     execute_types = shaped_schema(runner, shaped, declared)
-    assert plan_types["name"] == execute_types["name"] == "NVARCHAR(MAX)"
-    assert plan_types["note"] == execute_types["note"] == "NVARCHAR(MAX)"
+    assert plan_types["name"] == execute_types["name"] == "NVARCHAR(200)"  # lower: ×2
+    assert plan_types["note"] == execute_types["note"] == "NVARCHAR(200)"  # default:NA keeps 200
     assert plan_types["id"] == execute_types["id"] == "INT"
 
 
@@ -187,3 +187,124 @@ def test_an_ambiguous_review_keeps_its_plain_refusal() -> None:
     with pytest.raises(ValueError) as refused:
         assert_mappings_executable([ambiguous])
     assert "risk_acceptance" not in str(refused.value)
+
+
+# ------------------------------------------------- widths: run 2, existing tables, lengthening
+
+
+def _image(chains: dict, types: dict[str, str]) -> dict[str, str]:
+    from services.column_transform_chain import compile_column_chains
+    from services.shape_preflight import shaped_preflight_image
+
+    recipe, refusal = compile_column_chains(chains, list(types))
+    assert not refusal, refusal
+    return dict(shaped_preflight_image(
+        recipe, columns=list(types), column_types=types,
+        sample_rows=[{c: "x" for c in types}], typed_values=True,
+    ).column_types)
+
+
+def _into_existing(chains: dict, source: dict[str, str], dest: dict[str, str],
+                   key: str = "") -> list[dict]:
+    from services.mapping_pipeline import run_mapping_pipeline
+
+    shaped = _image(chains, source)
+    out = run_mapping_pipeline(
+        list(shaped), list(dest),
+        source_schemas=[{"name": c, "inferred_type": t, "samples": ["x"]} for c, t in shaped.items()],
+        target_schemas=[{"name": c, "inferred_type": t, "samples": [],
+                         **({"is_primary_key": True} if c == key else {})} for c, t in dest.items()],
+        source_samples={c: ["x"] for c in shaped},
+        validation_mode="strict", destination_db_type="sqlserver", source_db_type="sqlserver",
+        sync_mode="full_refresh_overwrite", destination_table_exists=True,
+        source_types_authoritative=True, use_llm=False,
+    )
+    return list(out["mappings"])
+
+
+def _no_review(mappings: list[dict]) -> None:
+    from services.mapping_pipeline import assert_mappings_executable
+
+    for m in mappings:
+        assert not m.get("requires_review"), m
+        assert m.get("fidelity") != "lossy_cast", m
+    assert_mappings_executable(mappings)
+
+
+def _created(mapping: dict) -> str:
+    return str(mapping["target_type"]).split(" COLLATE ")[0]
+
+
+@pytest.mark.parametrize("key", ["", "code"])
+def test_run_two_into_the_table_run_one_created_is_not_reviewed(key) -> None:
+    """Run 1 creates the carrier from the shaped type; run 2 plans onto exactly that."""
+    chains = {"code": ["trim", "upper"], "note": ["trim", "default:NA"]}
+    source = {"code": "NVARCHAR(40)", "note": "NVARCHAR(200)"}
+    first = {m["source"]: _created(m) for m in _plan_create(chains, source)}
+    assert first == {"code": "NVARCHAR(120)", "note": "NVARCHAR(200)"}, first
+    _no_review(_into_existing(chains, source, first, key=key))
+
+
+def _plan_create(chains: dict, source: dict[str, str]) -> list[dict]:
+    from services.mapping_pipeline import run_mapping_pipeline
+
+    shaped = _image(chains, source)
+    return list(run_mapping_pipeline(
+        list(shaped), [],
+        source_schemas=[{"name": c, "inferred_type": t, "samples": ["x"]} for c, t in shaped.items()],
+        target_schemas=[], source_samples={c: ["x"] for c in shaped},
+        validation_mode="strict", destination_db_type="sqlserver", source_db_type="sqlserver",
+        sync_mode="full_refresh_overwrite", destination_table_exists=False,
+        source_types_authoritative=True, use_llm=False,
+    )["mappings"])
+
+
+def test_trim_into_an_operators_existing_nvarchar_50_keeps_the_width() -> None:
+    assert _image({"name": ["strip_controls", "trim"]}, {"name": "NVARCHAR(50)"}) == {
+        "name": "NVARCHAR(50)"
+    }
+    _no_review(_into_existing({"name": ["strip_controls", "trim"]},
+                              {"name": "NVARCHAR(50)"}, {"name": "NVARCHAR(50)"}))
+
+
+def test_a_key_column_keeps_its_width_so_the_key_rule_is_unchanged() -> None:
+    """trim on a NVARCHAR(450) key stays 450: the key is never re-opened to MAX."""
+    assert _image({"code": ["trim"]}, {"code": "NVARCHAR(450)"}) == {"code": "NVARCHAR(450)"}
+    _no_review(_into_existing({"code": ["trim"]}, {"code": "NVARCHAR(450)"},
+                              {"code": "NVARCHAR(450)"}, key="code"))
+
+
+@pytest.mark.parametrize(
+    ("chain", "declared", "expected"),
+    [
+        (["trim", "default:a much longer default literal"], "NVARCHAR(2)", "NVARCHAR(29)"),
+        (["trim", "lower"], "NVARCHAR(100)", "NVARCHAR(200)"),   # 'İ' → 'i̇'
+        (["trim", "upper"], "NVARCHAR(10)", "NVARCHAR(30)"),     # 'ΐ' → three units
+        (["trim", "lower"], "NVARCHAR(300)", "NVARCHAR(MAX)"),   # past the widest key
+        (["trim"], "NCHAR(40)", "NVARCHAR(40)"),                 # never re-padded
+        (["trim", "upper"], "NVARCHAR(MAX)", "NVARCHAR(MAX)"),
+    ],
+)
+def test_a_lengthening_step_widens_to_its_bound(chain, declared, expected) -> None:
+    assert _image({"c": chain}, {"c": declared}) == {"c": expected}
+
+
+def test_the_lengthened_value_fits_the_widened_carrier() -> None:
+    """The bound is real: the worst-case values land within it."""
+    from services.shape_apply import build_shape_runner
+
+    recipe_types = {"lo": "NVARCHAR(3)", "up": "NVARCHAR(2)", "df": "NVARCHAR(2)"}
+    from services.column_transform_chain import compile_column_chains
+
+    recipe, _ = compile_column_chains(
+        {"lo": ["lower"], "up": ["upper"], "df": ["default:a much longer default literal"]},
+        list(recipe_types),
+    )
+    widths = {c: int(t[len("NVARCHAR("):-1]) for c, t in _image(
+        {"lo": ["lower"], "up": ["upper"], "df": ["default:a much longer default literal"]},
+        recipe_types).items()}
+    runner = build_shape_runner(recipe, source_columns=list(recipe_types),
+                                source_types=recipe_types, typed_values=True)
+    rows = runner.records([{"lo": "İİİ", "up": "ΐΐ", "df": None}])
+    for col, value in rows[0].items():
+        assert len(value.encode("utf-16-le")) // 2 <= widths[col], (col, value, widths)

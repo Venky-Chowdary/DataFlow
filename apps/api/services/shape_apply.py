@@ -517,7 +517,9 @@ def recipe_output_schema(
         cast = cast_steps.get(column)
         if cast is None and column not in nested and column not in propagated:
             declared = _keep_national_text(
-                declared, prior.get(column) or prior.get(origin, "")
+                declared,
+                prior.get(column) or prior.get(origin, ""),
+                _steps_writing(recipe, column, origin),
             )
         if cast is not None:
             declared = _cast_carrier(
@@ -601,20 +603,78 @@ def _cast_carrier(step: Any, declared: str, prior: str) -> str:
     return _CAST_DEFAULT_CARRIER[to_type]
 
 
-def _keep_national_text(declared: str, prior: str) -> str:
-    """A text step keeps the source's Unicode repertoire (D416).
+def _steps_writing(recipe: ShapeRecipe, column: str, origin: str = "") -> list[Any]:
+    """The enabled steps that write ``column`` (or its pre-rename ``origin``), in order."""
+    names = {c for c in (column, origin) if c}
+    return [
+        st for st in recipe.enabled_steps
+        if st.op != "rename_column" and names & set(st.writes)
+    ]
+
+
+#: Worst-case growth of a value, in UTF-16 units (the unit NVARCHAR(n) counts),
+#: under Python's full Unicode case mapping: lower() grows only U+0130 (×2);
+#: upper()/title() grow 'ΐ' to three units (×3). Measured over every code point.
+_CASE_GROWTH = {"lower": 2, "upper": 3}
+#: A bounded national carrier above this width is left unbounded: the widest
+#: full-value SQL Server key is NVARCHAR(450) (upsert_identity), and an
+#: unbounded key is what the writer's key-width rule (unbounded_key_widths)
+#: sizes. Below it the declared width is the column's contract on every run.
+_BOUNDED_NATIONAL_LIMIT = 450
+
+
+def _utf16_len(text: Any) -> int:
+    return len(str(text or "").encode("utf-16-le")) // 2
+
+
+def _text_width_after(width: int, steps: list[Any]) -> int | None:
+    """The widest value ``steps`` can leave from text at most ``width`` long, or None.
+
+    trim / collapse_whitespace / strip_characters never lengthen; ``case`` grows
+    by the Unicode bound above; ``default`` and ``pad`` reach their literal;
+    a literal ``replace`` that is not longer than what it replaces keeps the
+    width. Anything else is unbounded.
+    """
+    out = width
+    for st in steps:
+        op, options = st.op, (st.options or {})
+        if op in {"trim", "collapse_whitespace", "strip_characters"}:
+            continue
+        if op == "case":
+            out *= _CASE_GROWTH.get(str(options.get("mode") or ""), 3)
+        elif op == "default_if_null":
+            out = max(out, _utf16_len(options.get("value")))
+        elif op == "pad":
+            try:
+                out = max(out, int(options.get("width") or 0))
+            except (TypeError, ValueError):
+                return None
+        elif op == "replace" and not options.get("regex"):
+            if _utf16_len(options.get("replacement")) > _utf16_len(options.get("search")):
+                return None
+        else:
+            return None
+    return out
+
+
+def _keep_national_text(declared: str, prior: str, steps: list[Any] | None = None) -> str:
+    """A text step keeps the source's Unicode repertoire, and its width when it can (D416).
 
     ``trim`` / ``lower`` / ``default`` on a SQL Server ``NVARCHAR(100)`` left
     text, and inference spelled it bare ``VARCHAR``. On a code-page engine
     that reads as a single-byte declaration, so the plan graded the column's
-    own ``NVARCHAR`` as a national invent (lossy, confidence 0.7) and Execute
-    refused a same-engine copy. The national family is kept; the width is
-    opened, because a step may lengthen the text (``default``, ``upper``).
+    own ``NVARCHAR`` as a national invent and Execute refused a same-engine
+    copy. The national family is kept. The width is the source's when no step
+    can lengthen the text (``trim``: run 2 into run 1's table, or into an
+    operator's ``NVARCHAR(50)``, is the same carrier), grown to the steps'
+    bound otherwise (``default`` with a longer literal), and unbounded only
+    when the bound is unknown or past the widest full-value key.
     """
     from services.type_system import (
         is_national_string_carrier,
         is_unlimited_string_carrier,
         normalize_logical_type,
+        parse_string_carrier_width,
     )
 
     if not prior or not is_national_string_carrier(prior):
@@ -629,7 +689,12 @@ def _keep_national_text(declared: str, prior: str) -> str:
         return declared
     if is_unlimited_string_carrier(prior):
         return str(prior)
-    return "NVARCHAR(MAX)"
+    width = parse_string_carrier_width(prior)
+    bound = _text_width_after(width, list(steps or [])) if width else None
+    if bound is None or bound > max(width or 0, _BOUNDED_NATIONAL_LIMIT):
+        return "NVARCHAR(MAX)"
+    # NCHAR pads to its width: a trimmed value must not be re-padded.
+    return f"NVARCHAR({bound})"
 
 
 def _text_carrier(prior: str) -> str:
