@@ -466,6 +466,18 @@ def test_after_a_restart_an_enabled_failing_cdc_schedule_is_critical(monkeypatch
     assert [p["heartbeat_basis"] for p in out["pipelines"]] == ["since_start"]
 
 
+def test_a_failure_from_before_a_restart_alarms_at_once(monkeypatch, schedules):
+    """A restart a minute ago does not buy a failing route a quiet slot: the
+    failure is still its current state (unlike a resume, a person's choice)."""
+    monkeypatch.setattr(ops_metrics, "_PROCESS_STARTED_AT", time.time() - 60, raising=False)
+    schedules("sched-down", enabled=True, next_run_in=86000, last_status="failed", last_job_id="run-fail",
+              last_run_ago=3 * 3600, sync_mode="cdc")
+    out = _summary(workspace_id="ws-a")
+    alert = _only_alert(out)
+    assert (alert["title"], alert["schedule_id"]) == ("No CDC heartbeat since start", "sched-down")
+    assert out["critical_count"] == 1
+
+
 def test_a_new_cdc_schedule_whose_first_slot_is_late_without_a_poll_is_critical(monkeypatch, schedules):
     monkeypatch.setattr(ops_metrics, "_PROCESS_STARTED_AT", time.time() - 3 * 86400, raising=False)
     schedules("sched-new", enabled=True, next_run_in=-900, created_ago=7200, sync_mode="cdc")
@@ -538,13 +550,16 @@ def test_after_a_resync_a_missed_cdc_slot_or_a_cdc_run_that_never_polled_still_a
     assert _only_alert(_summary())["schedule_id"] == "sched-resynced"
 
 
-def test_an_old_failure_stays_quiet_until_the_first_slot_but_a_new_failure_alarms(monkeypatch, schedules):
-    """Restarted ten minutes ago; the failure is from before: quiet for one slot. A failure since: critical."""
+def test_after_a_restart_an_old_failure_and_a_new_failure_both_alarm(monkeypatch, schedules):
+    """Restarted ten minutes ago. A failure from before the restart is still the
+    route's state and alarms at once (only a resume waits one slot); so does a
+    failure since."""
     monkeypatch.setattr(ops_metrics, "_PROCESS_STARTED_AT", time.time() - 600, raising=False)
     schedules("sched-old-failure", enabled=True, next_run_in=1800, last_status="failed", last_job_id="run-fail",
               last_run_ago=3 * 3600, sync_mode="cdc")
     out = _summary()
-    assert out["slo_status"] == "n_a" and out["alerts"] == []
+    assert out["slo_status"] == "critical"
+    assert _only_alert(out)["detail"] == "No CDC poll heartbeat since Datawrap started: the schedule's latest run failed."
     schedules("sched-old-failure", enabled=True, next_run_in=1800, last_status="failed", last_job_id="run-fail-2",
               last_run_ago=60, sync_mode="cdc")
     alert = _only_alert(_summary())

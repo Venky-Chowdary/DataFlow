@@ -449,7 +449,7 @@ def unpolled_verdict(live: PipelineLiveness, *, now: float, stale_after: float) 
     * ``failed``: its latest run failed, and that run came after the resume,
       creation or start, or the first cadence slot since then is more than
       ``stale_after`` late. A failure from before a resume stays quiet for
-      one slot; one from before a restart alarms once that slot is missed.
+      one slot; one from before a restart alarms at once.
     * ``hung``: a run is in progress and its job has shown no sign of life
       for more than ``max(stale_after, SNAPSHOT_ALLOWANCE_SECONDS)``.
     * ``slot``: a run that should have polled (not a resync) was recorded
@@ -461,7 +461,9 @@ def unpolled_verdict(live: PipelineLiveness, *, now: float, stale_after: float) 
     A new schedule within its first slot and threshold stays ok.
     """
     slot_missed = live.slot_after_beat is not None and now - live.slot_after_beat > stale_after
-    if live.failing and (live.ran_since or slot_missed):
+    # After a restart the failure is still the route's current state: alarm at
+    # once. Only a resume (a person's choice) or a new schedule waits one slot.
+    if live.failing and (live.heartbeat_basis == SINCE_START or live.ran_since or slot_missed):
         return UNPOLLED_FAILED
     if live.job_status == "running":
         silent = live.run_seen_at is not None and now - live.run_seen_at > max(stale_after, SNAPSHOT_ALLOWANCE_SECONDS)
