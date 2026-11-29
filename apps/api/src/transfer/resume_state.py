@@ -167,7 +167,12 @@ def note_resumed_replay_seed(cfg: Any, checkpoint: Any) -> None:
     if (
         seed is None
         or write_pass_complete(checkpoint)
-        or str(getattr(cfg, "write_mode", "") or "") != "upsert"
+        or (
+            str(getattr(cfg, "write_mode", "") or "") != "upsert"
+            # R6: a resumed append on a table without a unique key re-applies
+            # through the write ledger instead, and counts them the same way.
+            and not getattr(cfg, "resume_ledger_only", False)
+        )
         or not getattr(cfg, "pk_target_cols", None)
     ):
         return

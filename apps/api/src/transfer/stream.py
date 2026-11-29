@@ -272,6 +272,7 @@ def _unwrap_read(result):
 from .stream_catalog import (  # noqa: E402
     declared_destination_key_columns as _declared_destination_key_columns,
 )
+from .stream_resume_append import resume_insert_keeps_versions  # noqa: E402
 
 
 def stream_database_transfer(
@@ -955,9 +956,10 @@ def _stream_database_transfer_impl(
                 resolve_dest_table(run.cfg.dest_type, run.cfg.destination, _source_name(run.cfg.source)),
                 run.cfg.mappings,
             )
-        if run.cfg.pk_target_cols:
+        if run.cfg.pk_target_cols and not resume_insert_keeps_versions(run, resolve_dest_table(
+                run.cfg.dest_type, run.cfg.destination, _source_name(run.cfg.source))):
             run.cfg.write_mode = "upsert"
-        else:
+        elif not run.cfg.pk_target_cols:
             raise ValueError(
                 "Cannot resume a streaming insert without a primary key. "
                 "Re-run this transfer with Full refresh · Overwrite to reload it "

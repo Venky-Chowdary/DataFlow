@@ -1816,9 +1816,14 @@ def stream_file_to_database(
     # db stream). Without this, re-processed file chunks append duplicates.
     resuming = bool(checkpoint and getattr(checkpoint, "chunk_index", 0) > 0)
     if resuming and write_mode == "insert" and not object_store:
-        if pk_target_cols:
+        from .stream_resume_append import ledger_only_resume
+
+        if pk_target_cols and not ledger_only_resume(  # R6: never merge an append's versions
+            effective_sync=effective_sync, dest_type=dest_type, dest_cfg=dest_cfg,
+            table=dest_table, key_cols=pk_target_cols, job_id=job_id,
+        ):
             write_mode = "upsert"
-        else:
+        elif not pk_target_cols:
             raise ValueError(
                 "Cannot resume a streaming insert without a primary key. "
                 "Re-run this transfer with Full refresh · Overwrite to reload it "
