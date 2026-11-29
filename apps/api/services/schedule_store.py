@@ -353,8 +353,11 @@ class PipelineSchedule:
     #: upsert when first read (``services.schedule_policy_upgrade``). An explicit
     #: append keeps full_refresh_append as insert (2N).
     duplicate_policy: str = ""
-    #: ``mode_default`` (created after R6), ``grandfathered_upsert`` (an older
-    #: schedule's implicit upsert made explicit), or "" (created before R6).
+    #: ``mode_default`` (created after R6, or older and not keyed incremental_append
+    #: when first read), ``grandfathered_upsert`` (an older keyed incremental_append
+    #: schedule's implicit upsert made explicit on first read; a later edit of its
+    #: mode or key resets it to ``mode_default``), ``explicit`` (the user set the
+    #: policy in an edit of a grandfathered one), or "" (not read since R6).
     duplicate_policy_origin: str = ""
     #: Changes the system made to this schedule's write policy, with the reason.
     policy_history: list[dict] = field(default_factory=list)
@@ -1252,26 +1255,36 @@ def _load_raw() -> list[PipelineSchedule]:
 
 
 def _load_all() -> list[PipelineSchedule]:
-    """Every schedule; an older keyed incremental_append is stamped once (R6)."""
-    from services.schedule_policy_upgrade import audit, needs_stamp, stamp
+    """Every schedule; one created before R6 gets its origin once (R6)."""
+    from services.schedule_policy_upgrade import audit, is_legacy, mongo_conditional_stamp, stamp
 
     rows = _load_raw()
-    if not any(needs_stamp(s) for s in rows):
+    if not any(is_legacy(s) for s in rows):
         return rows
     with _CLAIM_LOCK:
         rows = _load_raw()
-        due = [s for s in rows if needs_stamp(s)]
+        due = [s for s in rows if is_legacy(s)]
         if not due:
             return rows
+        judged = {s.id: {"sync_mode": s.sync_mode, "primary_key": s.primary_key} for s in due}
         entries = [(s, stamp(s)) for s in due]
+        svc = _mongo_backend()
         try:
-            _save_all(rows, touched=[s.id for s in due])
+            if svc:
+                # Conditional per document: a concurrent edit wins, and only the
+                # write that landed is audited.
+                coll = svc.get_database()["pipeline_schedules"]
+                landed = {s.id for s, _e in entries if mongo_conditional_stamp(coll, s, judged[s.id])}
+            else:
+                _save_all(rows, touched=[s.id for s in due])
+                landed = {s.id for s in due}
         except Exception:  # noqa: BLE001 - the in-memory stamp still governs this read
-            logger.warning("R6 duplicate_policy stamp not saved; retried on the next read",
+            logger.warning("R6 duplicate_policy origin not saved; retried on the next read",
                            exc_info=True)
             return rows
         for sched, entry in entries:
-            audit(sched, entry)
+            if entry is not None and sched.id in landed:
+                audit(sched, entry)
         return _load_raw()
 
 
@@ -2398,6 +2411,9 @@ def _update_schedule_locked(
         # No edit goes on without that record.
         record_schedule(s, trusted_rows=True, strict=True)
         merged = {**s.to_dict(), **data, "id": schedule_id}
+        from services.schedule_policy_upgrade import reset_on_edit
+
+        reset_on_edit(s, merged, data)  # R6: a mode or key edit ends a grandfathered upsert
         if "dedupe_key" in data:
             from services.dedupe_equality import refuse_dedupe_key_edit
 

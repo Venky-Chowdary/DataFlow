@@ -275,3 +275,95 @@ def test_a_grandfathered_schedule_keeps_merging_on_postgres(tmp_path, isolated):
         assert rows == [(1, "v1"), (2, "changed"), (3, "v3"), (4, "v4"), (5, "v5")], rows
     finally:
         live.drop_pg(src, dst)
+
+
+# --- Re-review: grandfathering reaches only what ran as an upsert at first read ----
+
+
+def test_a_legacy_schedule_edited_to_keyed_incremental_append_is_not_grandfathered(
+    tmp_path, isolated, monkeypatch
+):
+    import services.audit_log as audit_log
+
+    events: list[dict] = []
+    monkeypatch.setattr(audit_log, "append_audit_event", lambda **kw: events.append(kw))
+    legacy = {**_sched_dict("full_refresh_overwrite", origin=""), "id": "r6-ow", "name": "ow"}
+    legacy.pop("duplicate_policy_origin")
+    _write_store(store.STORE_PATH, legacy)
+    first = store.get_schedule("r6-ow")  # first read: an origin, but no upsert stamp
+    assert first.duplicate_policy_origin == "mode_default" and first.duplicate_policy == ""
+    assert not first.policy_history and not events
+    store.update_schedule("r6-ow", {"sync_mode": "incremental_append"})
+    edited = store.get_schedule("r6-ow")
+    # Was: an empty origin stayed "pre-R6" forever, so this edit was stamped upsert
+    # with a false "behaviour unchanged" reason.
+    assert edited.duplicate_policy == "" and edited.duplicate_policy_origin == "mode_default"
+    assert not events
+    db = {"type": "sqlite", "database": str(tmp_path / "x.sqlite")}
+    req = runner.build_schedule_request(edited, db, db)
+    assert not (req.destination.extra or {}).get("duplicate_policy")
+
+
+def test_an_edit_of_mode_or_key_ends_a_grandfathered_upsert(tmp_path, isolated, monkeypatch):
+    import services.audit_log as audit_log
+
+    monkeypatch.setattr(audit_log, "append_audit_event", lambda **kw: None)
+    legacy = _sched_dict("incremental_append", origin="")
+    legacy.pop("duplicate_policy_origin")
+    other = {**legacy, "id": "r6-explicit", "name": "explicit"}
+    _write_store(store.STORE_PATH, legacy, other)
+    assert store.get_schedule(legacy["id"]).duplicate_policy == "upsert"  # grandfathered
+
+    store.update_schedule(legacy["id"], {"primary_key": "id,v"})
+    reset = store.get_schedule(legacy["id"])
+    assert reset.duplicate_policy == "" and reset.duplicate_policy_origin == "mode_default"
+    assert reset.policy_history[-1]["to"] == "" and "key changed" in reset.policy_history[-1]["reason"]
+
+    store.update_schedule("r6-explicit", {"sync_mode": "incremental_append",
+                                          "duplicate_policy": "upsert", "primary_key": "id,v"})
+    kept = store.get_schedule("r6-explicit")  # the user's own policy is never reset
+    assert kept.duplicate_policy == "upsert" and kept.duplicate_policy_origin == "explicit"
+
+
+class _Coll:
+    def __init__(self, docs, landed: bool):
+        self.docs, self.landed, self.queries = docs, landed, []
+
+    def find(self, _q):
+        return [dict(d) for d in self.docs]
+
+    def find_one(self, q):
+        return next((dict(d) for d in self.docs if d["_id"] == q.get("_id")), None)
+
+    def update_one(self, query, update):
+        from types import SimpleNamespace
+
+        self.queries.append(query)
+        if self.landed:
+            for d in self.docs:
+                if d["_id"] == query["_id"]:
+                    d.update(update["$set"])
+        return SimpleNamespace(modified_count=1 if self.landed else 0)
+
+
+@pytest.mark.parametrize("landed", [True, False], ids=["written", "concurrent_edit_won"])
+def test_the_mongo_stamp_is_conditional_and_audited_only_when_written(monkeypatch, landed):
+    import services.audit_log as audit_log
+
+    events: list[dict] = []
+    monkeypatch.setattr(audit_log, "append_audit_event", lambda **kw: events.append(kw))
+    doc = _sched_dict("incremental_append", origin="")
+    doc.pop("duplicate_policy_origin")
+    coll = _Coll([{**doc, "_id": doc["id"], "version": 1}], landed)
+
+    class _Svc:
+        def get_database(self):
+            return {"pipeline_schedules": coll, "schedule_store": coll}
+
+    monkeypatch.setattr(store, "_mongo_backend", lambda: _Svc())
+    store.list_schedules()
+    query = coll.queries[0]
+    unset = {"$in": ["", None]}
+    assert query["duplicate_policy_origin"] == unset and query["duplicate_policy"] == unset
+    assert query["sync_mode"] == "incremental_append" and query["primary_key"] == "id"
+    assert len(events) == (1 if landed else 0)

@@ -37,7 +37,7 @@ STAMP_REASON = (
 
 
 def is_legacy(sched: Any) -> bool:
-    """Created before R6: no origin recorded."""
+    """Created before R6 and not read since: no origin recorded."""
     return not str(getattr(sched, "duplicate_policy_origin", "") or "").strip()
 
 
@@ -54,24 +54,84 @@ def needs_stamp(sched: Any) -> bool:
     )
 
 
-def stamp(sched: Any) -> dict[str, Any]:
-    """Make the implicit upsert explicit on ``sched`` (in memory); returns the history entry."""
+def _entry(frm: str, to: str, reason: str) -> dict[str, Any]:
     from services.schedule_clock import utc_now
 
-    entry = {
-        "at": utc_now().isoformat(),
-        "field": "duplicate_policy",
-        "from": "",
-        "to": "upsert",
-        "actor": "system",
-        "reason": STAMP_REASON,
-        "rule": "R6",
-    }
-    sched.duplicate_policy = "upsert"
-    sched.duplicate_policy_origin = ORIGIN_GRANDFATHERED
-    history = [*list(getattr(sched, "policy_history", None) or []), entry]
-    sched.policy_history = history[-POLICY_HISTORY_LIMIT:]
-    return entry
+    return {"at": utc_now().isoformat(), "field": "duplicate_policy", "from": frm, "to": to,
+            "actor": "system", "reason": reason, "rule": "R6"}
+
+
+def stamp(sched: Any) -> dict[str, Any] | None:
+    """Give a schedule created before R6 its origin, once (in memory).
+
+    Only one that is keyed incremental_append with no policy *at this moment*
+    ran as an upsert: it is grandfathered with an explicit upsert and the
+    history entry is returned. Every other one gets ``mode_default`` (its empty
+    policy already followed its mode) and ``None`` is returned. A schedule that
+    becomes keyed incremental_append later is never stamped "behaviour unchanged".
+    """
+    if needs_stamp(sched):
+        entry = _entry("", "upsert", STAMP_REASON)
+        sched.duplicate_policy = "upsert"
+        sched.duplicate_policy_origin = ORIGIN_GRANDFATHERED
+        history = [*list(getattr(sched, "policy_history", None) or []), entry]
+        sched.policy_history = history[-POLICY_HISTORY_LIMIT:]
+        return entry
+    sched.duplicate_policy_origin = ORIGIN_MODE_DEFAULT
+    return None
+
+
+def mongo_conditional_stamp(coll: Any, sched: Any, before: dict[str, Any]) -> bool:
+    """Write the stamp only if the stored document is still what it was judged on.
+
+    ``sched`` carries the stamp (from :func:`stamp`); ``before`` the fields it
+    was judged on. A concurrent edit that set a policy, changed the mode or the
+    key, or stamped first, leaves the document alone; the next read judges again.
+    Returns whether this call wrote it (the audit follows only then).
+    """
+    unset = {"$in": ["", None]}
+    query: dict[str, Any] = {"_id": sched.id, "duplicate_policy_origin": unset}
+    if sched.duplicate_policy_origin == ORIGIN_GRANDFATHERED:
+        query.update(duplicate_policy=unset, sync_mode=before.get("sync_mode"),
+                     primary_key=before.get("primary_key"))
+    fields: dict[str, Any] = {"duplicate_policy_origin": sched.duplicate_policy_origin}
+    if sched.duplicate_policy_origin == ORIGIN_GRANDFATHERED:
+        fields.update(duplicate_policy=sched.duplicate_policy,
+                      policy_history=list(sched.policy_history or []))
+    result = coll.update_one(query, {"$set": fields, "$inc": {"version": 1}})
+    return int(getattr(result, "modified_count", 0) or 0) == 1
+
+
+RESET_REASON = (
+    "Reset to the sync mode's own default: the {what} changed after this schedule's "
+    "implicit upsert was made explicit (R6), so that stamp no longer describes it. "
+    "Set duplicate_policy to upsert to keep one row per key."
+)
+
+
+def reset_on_edit(current: Any, merged: dict[str, Any], data: dict[str, Any]) -> None:
+    """An edit of the sync mode or the key ends a grandfathered upsert (R6).
+
+    Unless the same edit sets a policy, the schedule follows its new mode
+    (``mode_default``), recorded in its history. A policy the user set is never
+    touched.
+    """
+    if str(getattr(current, "duplicate_policy_origin", "") or "") != ORIGIN_GRANDFATHERED:
+        return
+    if "duplicate_policy" in data:
+        merged["duplicate_policy_origin"] = "explicit"
+        return
+    changed = [k for k in ("sync_mode", "primary_key")
+               if k in data and str(data.get(k) or "") != str(getattr(current, k, "") or "")]
+    if not changed:
+        return
+    what = " and ".join("sync mode" if k == "sync_mode" else "key" for k in changed)
+    merged["duplicate_policy"] = ""
+    merged["duplicate_policy_origin"] = ORIGIN_MODE_DEFAULT
+    merged["policy_history"] = [
+        *list(merged.get("policy_history") or []),
+        _entry(str(current.duplicate_policy or ""), "", RESET_REASON.format(what=what)),
+    ][-POLICY_HISTORY_LIMIT:]
 
 
 def audit(sched: Any, entry: dict[str, Any]) -> None:
