@@ -435,10 +435,14 @@ def build_schedule_request(
         str(getattr(sched, "duplicate_policy", "") or "")
     )
     schedule_pk = str(getattr(sched, "primary_key", "") or "").strip()
-    if not policy and schedule_pk:
-        # A keyed schedule defaults to upsert. A one-shot transfer that never
-        # sets duplicate_policy still inserts (2N). This default is the schedule.
-        policy = "upsert"
+    if not policy:
+        # A keyed schedule defaults to upsert, except an append mode: append
+        # keeps every version (R6), as the same route run once does (D396).
+        from services.duplicate_policy import schedule_default_duplicate_policy
+
+        policy = schedule_default_duplicate_policy(
+            _normalize_sync_mode(sched.sync_mode, schedule_pk), schedule_pk
+        )
     src_extra["duplicate_policy"] = policy
     in_file = str(getattr(sched, "in_file_dedupe", "") or "block").strip().lower()
     src_extra["in_file_dedupe"] = in_file

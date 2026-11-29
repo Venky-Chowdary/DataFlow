@@ -185,7 +185,9 @@ def occupied_pk_range_action(
 class _CreateScope:
     """Source catalog handed to a fast path, and the certificate it earned."""
 
-    __slots__ = ("catalog", "mappings", "dest_table", "pending", "report", "sync_mode")
+    __slots__ = (
+        "catalog", "mappings", "dest_table", "pending", "report", "sync_mode", "withhold_keys",
+    )
 
     def __init__(
         self,
@@ -193,6 +195,7 @@ class _CreateScope:
         mappings: list[dict[str, Any]] | None,
         dest_table: str = "",
         sync_mode: str = "",
+        destination: Any = None,
     ) -> None:
         self.catalog = catalog
         self.mappings = list(mappings or [])
@@ -200,6 +203,7 @@ class _CreateScope:
         self.sync_mode = str(sync_mode or "")
         self.pending: FastPathCreate | None = None
         self.report: dict[str, Any] | None = None
+        self.withhold_keys = create_withholds_keys(self.sync_mode, destination)
 
     def owns(self, table: str) -> bool:
         """Whether ``table`` is the destination this scope certifies.
@@ -228,6 +232,42 @@ class _CreateScope:
                     f"catalog. Would have: {item.reason}"
                 )
         return self.pending.plan.report.to_dict()
+
+
+def create_withholds_keys(sync_mode: str, destination: Any = None) -> bool:
+    """Whether a create-new for this run leaves the key unenforced — the row path's rule.
+
+    Every append (full_refresh_append and incremental_append) keeps each
+    version of a key (R6), so neither the source key nor the declared one is
+    enforced, unless an explicit merge policy is in force or a MySQL server
+    requires a PRIMARY KEY (``duplicate_policy.create_allows_repeated_keys``).
+    The fast path once carried the source key on incremental_append, so run 2
+    refused every changed key ("Destination already stores these keys").
+    """
+    from services.duplicate_policy import create_allows_repeated_keys, resolve_duplicate_policy
+
+    extra = dict(getattr(destination, "extra", None) or {})
+    cfg: dict[str, Any] = {}
+    dest_type = str(getattr(destination, "format", "") or "")
+    if destination is not None:
+        try:
+            from src.transfer.adapters import resolve_connector_config
+
+            cfg = dict(resolve_connector_config(destination) or {})
+            dest_type = str(cfg.get("type") or dest_type)
+        except Exception:  # noqa: BLE001 - an unresolved config keeps the mode's own rule
+            cfg = {}
+    try:
+        decided = resolve_duplicate_policy(
+            duplicate_policy=str(extra.get("duplicate_policy") or ""),
+            allow_duplicates=bool(extra.get("allow_duplicates")),
+            sync_mode=sync_mode,
+            business_key=True,
+            write_mode="insert",
+        )
+    except Exception:  # noqa: BLE001 - an unknown policy is refused by the row path
+        return False
+    return create_allows_repeated_keys(decided, dest_type, cfg)
 
 
 _CREATE_SCOPE: ContextVar[_CreateScope | None] = ContextVar(
@@ -270,6 +310,7 @@ def begin_fast_path_create_scope(
     mappings: list[dict[str, Any]] | None,
     dest_table: str = "",
     sync_mode: str = "",
+    destination: Any = None,
 ) -> tuple[Token, _CreateScope]:
     """Make the source catalog visible to any CREATE a fast path renders.
 
@@ -279,7 +320,7 @@ def begin_fast_path_create_scope(
     carries the catalog in and the settled certificate out, so ``stream``
     stamps it on the summary.
     """
-    scope = _CreateScope(source_schema_catalog, mappings, dest_table, sync_mode)
+    scope = _CreateScope(source_schema_catalog, mappings, dest_table, sync_mode, destination)
     return _CREATE_SCOPE.set(scope), scope
 
 
@@ -329,14 +370,13 @@ def plan_fast_path_create(
     if scope is None or scope.catalog is None or not scope.owns(dest_table):
         return FastPathCreate(primary_key=given)
     from services.schema_fidelity import (
-        plain_append_sync,
         resolve_create_fidelity_plan,
         withhold_append_key_constraints,
     )
 
     # Append create-new does not copy the source business key. A second run
     # of the same ids must insert another copy, not update the first (D395).
-    append_create = plain_append_sync(getattr(scope, "sync_mode", ""))
+    append_create = bool(getattr(scope, "withhold_keys", False))
     mappings = scope.mappings or [{"source": s, "target": t} for s, t in pairs]
     plan = resolve_create_fidelity_plan(
         source_schema_catalog=scope.catalog,

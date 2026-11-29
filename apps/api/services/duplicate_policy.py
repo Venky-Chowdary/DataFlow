@@ -642,13 +642,14 @@ def resolve_duplicate_policy(
         )
     from services.sync_cursor import is_append_sync
 
-    # Not incremental_append: its next run merges on the declared key (the
-    # watermark overlap), so that CREATE must keep the key (d334).
-    append_sync = (
-        caller != "upsert"
-        and is_append_sync(sync_mode or "")
-        and "incremental" not in str(sync_mode or "").lower()
-    )
+    # incremental_append is an append too (R6: it keeps every version of a
+    # key). Its watermark overlap is dropped against the destination before the
+    # write (the boundary-peer drop), never merged on the key, so its CREATE
+    # leaves the declared key unenforced like every append (D396). It once kept
+    # the key because a keyed schedule silently defaulted it to upsert, which
+    # needs a unique key (d334); that default now follows the mode
+    # (:func:`schedule_default_duplicate_policy`).
+    append_sync = caller != "upsert" and is_append_sync(sync_mode or "")
     return DuplicateDecision(
         "append" if caller != "upsert" else "upsert",
         caller or "insert",
@@ -656,6 +657,26 @@ def resolve_duplicate_policy(
         False,
         APPEND_SYNC_REASON if append_sync else "",
     )
+
+
+def schedule_default_duplicate_policy(sync_mode: str, primary_key: str) -> str:
+    """The duplicate policy a schedule runs with when it names none.
+
+    A keyed schedule merges on its key (upsert) — unless its sync mode is an
+    append. An append keeps every version of a key (R6); defaulting it to
+    upsert silently turned an incremental_append schedule into a merge, and
+    made its CREATE enforce the key, so the same route run once refused
+    run 2 ("Destination already stores these keys"). A schedule that wants one
+    row per key says so: an upsert / incremental_deduped mode, or
+    ``duplicate_policy`` upsert.
+    """
+    if not str(primary_key or "").strip():
+        return ""
+    from services.sync_cursor import is_append_sync
+
+    if is_append_sync(sync_mode or ""):
+        return ""
+    return "upsert"
 
 
 #: The implicit decision of an append sync mode: each run inserts its rows
