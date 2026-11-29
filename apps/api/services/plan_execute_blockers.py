@@ -32,6 +32,7 @@ from __future__ import annotations
 from typing import Any, Iterable, Mapping
 
 SHAPE_ROUTE_GATE_ID = "g_shape_route"
+OMITTED_KEY_GATE_ID = "g_omitted_key"
 SYNC_CONTRACT_GATE_ID = "g9_sync_contract"
 DEST_SCHEMA_UNREAD_GATE_ID = "g_dest_schema_unread"
 PENDING_DEST_SCHEMA = "pending_dest_schema"
@@ -99,6 +100,71 @@ def dest_schema_unread_gate(mappings: Iterable[Any] | None) -> dict[str, Any] | 
             "kind": "destination_schema_unread",
             "columns": pending_dest_schema_columns(mappings)[:20],
             "retriable": True,
+        },
+    }
+
+
+def omitted_key_columns(
+    mappings: Iterable[Any] | None, stream_contracts: Iterable[Any] | None
+) -> list[str]:
+    """Key / cursor columns of a selected stream that the Map declares omitted (D418)."""
+    from services.mapping_constraints import is_intentional_omit
+    from services.sync_cursor import contract_cursor_field, resolve_sync_contract
+
+    omitted = {
+        str(m.get("source") or "").strip().casefold()
+        for m in (_as_dict(r) for r in (mappings or []))
+        if m and is_intentional_omit(dict(m)) and str(m.get("source") or "").strip()
+    }
+    if not omitted:
+        return []
+    out: list[str] = []
+    for raw in stream_contracts or []:
+        c = _as_dict(raw)
+        if not c or not c.get("selected", True):
+            continue
+        contract = resolve_sync_contract([dict(c)])
+        names = list(contract.primary_key_columns()) if contract is not None else []
+        names += [contract_cursor_field(c), str(c.get("dedupe_key") or "")]
+        for name in names:
+            name = str(name or "").strip()
+            if name and name.casefold() in omitted and name not in out:
+                out.append(name)
+    return out
+
+
+def omitted_key_refusal(
+    mappings: Iterable[Any] | None, stream_contracts: Iterable[Any] | None
+) -> str:
+    """Why a run that omits its own key or cursor cannot start, or ``""``."""
+    cols = omitted_key_columns(mappings, stream_contracts)
+    if not cols:
+        return ""
+    named = ", ".join(cols)
+    return (
+        f"{named} is declared omit, but this run uses it as its key or cursor: a "
+        "row without it cannot be identified or ordered, so Kafka would get a null "
+        "message key and a table a row it cannot match. Nothing was written. Stop "
+        f"omitting {named}, or choose another key or cursor, then plan the "
+        "transfer again."
+    )
+
+
+def omitted_key_gate(
+    mappings: Iterable[Any] | None, stream_contracts: Iterable[Any] | None
+) -> dict[str, Any] | None:
+    """Preflight gate: block a plan that omits the column it keys or pages on."""
+    refusal = omitted_key_refusal(mappings, stream_contracts)
+    if not refusal:
+        return None
+    return {
+        "id": OMITTED_KEY_GATE_ID,
+        "status": "block",
+        "message": refusal,
+        "duration_ms": 0,
+        "details": {
+            "kind": "omitted_key",
+            "columns": omitted_key_columns(mappings, stream_contracts),
         },
     }
 
@@ -206,6 +272,9 @@ def execute_plan_refusal(request: Any) -> str:
         unread = dest_schema_unread_refusal(rows)
         if unread:
             return BlockerRefusal(unread, DEST_SCHEMA_UNREAD_GATE_ID)
+        omitted = omitted_key_refusal(rows, getattr(request, "stream_contracts", None))
+        if omitted:
+            return BlockerRefusal(omitted, OMITTED_KEY_GATE_ID)
     missing = _destination_namespace_refusal(getattr(request, "destination", None))
     if missing:
         from services.dest_namespace import MISSING_NAMESPACE_GATE_ID

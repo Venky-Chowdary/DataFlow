@@ -807,9 +807,13 @@ def assert_mappings_executable(
         return
     work = hydrated
 
+    from services.mapping_constraints import write_mappings
+
     pending: list[str] = []
     needs_contract = False
-    for m in work:
+    # An omitted column is not written: its review cannot apply (D418), the
+    # same scope G4 reads.
+    for m in write_mappings(work):
         if not m.get("requires_review"):
             continue
         # Same clearance owner G4 uses, so a green Validate cannot fail here.

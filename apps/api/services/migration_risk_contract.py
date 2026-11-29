@@ -714,11 +714,15 @@ def lossy_mappings_missing_risk_contracts(
     transforms (email/trim/case/phone) are excluded unless risk_acknowledged.
     """
 
+    from services.mapping_constraints import is_intentional_omit
+
     def _needs(m: Any) -> bool:
         if requires_contract is not None:
             return bool(requires_contract(m))
         if isinstance(m, dict):
-            if m.get("intentional_omit") or m.get("intentionalOmit"):
+            # An omitted column is not written, so nothing is cast (D418): the
+            # omit may arrive as the flag or as transform "omit"/"drop".
+            if is_intentional_omit(m):
                 return False
             # Explicit boolean ack without contract is always incomplete.
             if m.get("risk_acknowledged") or m.get("riskAcknowledged"):
@@ -729,7 +733,9 @@ def lossy_mappings_missing_risk_contracts(
             if fidelity in {"lossy_cast", "mutate", "cast"}:
                 return True
             return bool(m.get("type_narrowing") or m.get("typeNarrowing"))
-        if getattr(m, "intentional_omit", False):
+        if getattr(m, "intentional_omit", False) or str(
+            getattr(m, "transform", "") or ""
+        ).strip().lower() in {"omit", "intentional_omit", "drop", "exclude"}:
             return False
         if getattr(m, "risk_acknowledged", False):
             return True
