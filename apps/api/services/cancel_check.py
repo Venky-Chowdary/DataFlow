@@ -361,7 +361,9 @@ def _blocking_step_bound_seconds() -> float:
 
 
 @contextlib.contextmanager
-def blocking_step(message: str, *, phase: str = "reading") -> Iterator[None]:
+def blocking_step(
+    message: str, *, phase: str = "reading", then: str = "", then_phase: str = "writing"
+) -> Iterator[None]:
     """Say what the run is waiting on, and keep the job's heartbeat moving.
 
     Between the engine's last phase message and the first committed batch the
@@ -376,6 +378,10 @@ def blocking_step(message: str, *, phase: str = "reading") -> Iterator[None]:
     readiness bound it says the source has not answered. A no-op outside a
     run, for a cancelled job (the status fence refuses it) and for a
     superseded attempt; it also stops as soon as the attempt is superseded.
+
+    ``then`` names the wait that follows once the step returns with nothing
+    committed yet (the first page read, then the destination taking it): the
+    step's own message must not outlive the step (D407).
     """
     meter = _meter.get()
     if meter is None:
@@ -406,6 +412,18 @@ def blocking_step(message: str, *, phase: str = "reading") -> Iterator[None]:
         bound_seconds=_blocking_step_bound_seconds(),
     ):
         yield
+    if then and meter.mark() <= rows_at_entry:
+        _name_next_wait(mongo, job_id, then, then_phase)
+
+
+def _name_next_wait(mongo: Any, job_id: str, message: str, phase: str) -> None:
+    """Replace a finished wait's message with the one now in progress (best effort)."""
+    try:
+        job = _read_job(mongo, job_id) or {}
+        if str(job.get("status") or "") == "running" and not _is_superseded(job):
+            mongo.update_job_status(job_id, "running", phase=phase, message=message)
+    except Exception as exc:  # noqa: BLE001 - a status line must never fail the run
+        logger.debug("next-wait message skipped for %s: %s", job_id, exc)
 
 
 @contextlib.contextmanager

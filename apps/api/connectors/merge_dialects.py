@@ -81,6 +81,34 @@ def _stage_insert_compiled(
     return sa.table(sa.sql.quoted_name(name, quote=True), *columns).insert()
 
 
+_MSSQL_TEMP_STAGE = re.compile(r"^\s*INSERT\s+INTO\s+(#[A-Za-z0-9_]+)\s*\(", re.IGNORECASE)
+
+
+def _stage_insert_many_values(
+    table_obj: sa.Table, stage_insert_sql: str, target_cols: list[str]
+) -> Any:
+    """A SQL Server ``#temp`` stage as a Core INSERT, typed by the target columns.
+
+    The stage used to be loaded one ``execute`` per row: 1,024 round trips for
+    every batch of an upsert. Over a WAN link (QA: about 150 ms per round trip)
+    a batch took 2-3 minutes while the source sat idle in transaction and the
+    job read "waiting for the source" (D407: a 40k-row retry crawled to 2,048
+    rows in 13 minutes). A Core INSERT executed with the whole batch lets
+    SQLAlchemy pack the rows into multi-row ``VALUES`` statements
+    (insertmanyvalues, within SQL Server's 1,000-row and 2,100-parameter
+    limits): two round trips per batch, with the same per-column bind types
+    as the typed ``text()`` insert. ``None`` for any other stage.
+    """
+    match = _MSSQL_TEMP_STAGE.match(stage_insert_sql or "")
+    if not match:
+        return None
+    columns = [
+        sa.column(c, table_obj.c[c].type if c in table_obj.c else None)
+        for c in target_cols
+    ]
+    return sa.table(match.group(1), *columns).insert()
+
+
 def _stage_rows(
     conn: Any,
     table_obj: sa.Table,
@@ -88,12 +116,23 @@ def _stage_rows(
     rows: list[dict[str, Any]],
     target_cols: list[str],
 ) -> None:
-    """Load ``rows`` into a staging table with type-carrying binds."""
+    """Load ``rows`` into a staging table with type-carrying binds.
+
+    SQL Server's ``#temp`` stage is one ``execute`` with every row, packed into
+    multi-row statements (:func:`_stage_insert_many_values`). Other stages keep
+    a call per row.
+    """
+    params = [{c: row.get(c) for c in target_cols} for row in rows]
+    packed = _stage_insert_many_values(table_obj, stage_insert_sql, target_cols)
+    if packed is not None:
+        if params:
+            conn.execute(packed, params)
+        return
     insert_sql = _stage_insert_compiled(conn, table_obj, stage_insert_sql, target_cols)
     if insert_sql is None:
         insert_sql = _stage_insert(table_obj, stage_insert_sql, target_cols)
-    for row in rows:
-        conn.execute(insert_sql, {c: row.get(c) for c in target_cols})
+    for one in params:
+        conn.execute(insert_sql, one)
 
 
 def _duckdb_quote(ident: str) -> str:
