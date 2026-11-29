@@ -49,6 +49,32 @@ def destination_schema_is_sampled(db_type: str | None) -> bool:
     return destination_carriers_are_inferred(db_type)
 
 
+def overwrite_replaces_sampled_profile(db_type: str | None, sync_mode: str | None) -> bool:
+    """True when this run's overwrite replaces the object the profile was read from.
+
+    D434: the probe of a CSV/Parquet object (SFTP, S3 …) or of a collection an
+    overwrite renames aside reads back a page of the previous run's own output.
+    The overwrite replaces that object, so its sampled types carry no
+    authority over the new write: the plan types the columns from the source,
+    as run 1 did. A Kafka topic, a Redis keyspace or a DynamoDB table keeps
+    its contents on overwrite, so their profile still describes the
+    destination the rows land in.
+    """
+    from services.sync_cursor import is_overwrite_sync
+
+    if not is_overwrite_sync(str(sync_mode or "")):
+        return False
+    if not destination_schema_is_sampled(db_type):
+        return False
+    from services.type_system import destination_is_file_export
+
+    if destination_is_file_export(db_type):
+        return True
+    from services.db_type_utils import dest_schema_is_recreated_on_overwrite
+
+    return dest_schema_is_recreated_on_overwrite(db_type)
+
+
 def default_column_authority(db_type: str | None) -> str:
     """Engine-level default when the probe did not stamp per-column authority."""
     if destination_schema_is_sampled(db_type):

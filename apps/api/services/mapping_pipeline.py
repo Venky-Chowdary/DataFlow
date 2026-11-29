@@ -1048,6 +1048,7 @@ def run_mapping_pipeline(
         ORIGIN_SAMPLED,
         column_carrier_authority,
         default_column_authority,
+        overwrite_replaces_sampled_profile,
         widen_sampled_dest_carrier,
     )
 
@@ -1382,6 +1383,12 @@ def run_mapping_pipeline(
     self_describing_source = is_self_describing_source(source_db_type or "")
     text_declared_by_source = source_types_authoritative or self_describing_source
 
+    # D434: an overwrite that replaces the profiled object (a CSV on SFTP/S3,
+    # a collection renamed aside) types its columns from the source.
+    replaces_sampled_profile = overwrite_replaces_sampled_profile(
+        destination_db_type, sync_mode
+    )
+
     enriched_mappings = []
     for m in pruned:
         enrichment = enrichments.get(m["source"], "")
@@ -1443,7 +1450,15 @@ def run_mapping_pipeline(
             and destination_table_exists is True
             and col_auth == CARRIER_SAMPLED
         )
-        if sampled_stamp and src_type and tgt_type:
+        replaced_profile = sampled_stamp and replaces_sampled_profile
+        if replaced_profile:
+            # The overwrite replaces the object these types were read back
+            # from (usually run 1's own CSV). They are not the destination
+            # this run writes, so the column is typed as run 1 typed it.
+            tgt_type = ""
+            sampled_stamp = False
+            intentional_create = True
+        elif sampled_stamp and src_type and tgt_type:
             tgt_type = widen_sampled_dest_carrier(
                 src_type, str(tgt_type), destination_db_type or ""
             )
@@ -1715,6 +1730,13 @@ def run_mapping_pipeline(
                 tgt_type = refuse_create_new_numeric_collapse(
                     src_type, tgt_type, destination_db_type or ""
                 )
+
+        if replaced_profile:
+            replaced_name = str(m.get("target") or "").strip()
+            if replaced_name and tgt_type:
+                declared_target_types[replaced_name] = str(tgt_type)
+            elif replaced_name:
+                declared_target_types.pop(replaced_name, None)
 
         enriched_mappings.append(
             {
