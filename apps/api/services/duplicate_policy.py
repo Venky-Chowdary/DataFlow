@@ -658,23 +658,30 @@ def resolve_duplicate_policy(
     )
 
 
-def schedule_default_duplicate_policy(sync_mode: str, primary_key: str) -> str:
+def schedule_default_duplicate_policy(
+    sync_mode: str, primary_key: str, *, created_before_r6: bool = False
+) -> str:
     """The duplicate policy a schedule runs with when it names none.
 
-    A keyed schedule merges on its key (upsert) — but not an incremental_append:
-    an append never merges (R6). Defaulting it to upsert silently turned a keyed
-    incremental_append schedule into a merge, while the same route run once
-    refuses a changed key loudly ("Destination already stores these keys",
-    D395). A schedule that wants one row per key says so: an upsert /
-    incremental_deduped mode, or ``duplicate_policy`` upsert. (A keyed
-    full_refresh_append schedule keeps its upsert default; changing it would
-    land a full copy per beat on existing schedules.)
+    A keyed schedule merges on its key (upsert) — but not an incremental_append
+    created from R6 on: an append never merges. Defaulting it to upsert silently
+    turned a keyed incremental_append schedule into a merge, while the same
+    route run once refuses a changed key loudly ("Destination already stores
+    these keys", D395). A schedule that wants one row per key says so: an
+    upsert / incremental_deduped mode, or ``duplicate_policy`` upsert.
+
+    ``created_before_r6``: a keyed incremental_append schedule that existed
+    before R6 ran as upsert and keeps doing so (owner decision: existing
+    schedules must not break). The store stamps it with an explicit upsert on
+    first read (``services.schedule_policy_upgrade``); this default covers a copy
+    read before that stamp was saved. (A keyed full_refresh_append schedule
+    keeps its upsert default; changing it would land a full copy per beat.)
     """
     if not str(primary_key or "").strip():
         return ""
     from services.sync_cursor import normalize_sync_mode
 
-    if normalize_sync_mode(sync_mode or "", default="") == "incremental_append":
+    if normalize_sync_mode(sync_mode or "", default="") == "incremental_append" and not created_before_r6:
         return ""
     return "upsert"
 

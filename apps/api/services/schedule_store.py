@@ -345,11 +345,19 @@ class PipelineSchedule:
     compliance_acknowledged: bool = False
     #: Seconds to wait for a glob/prefix file that is not in the bucket yet.
     file_wait_seconds: int = 0
-    #: upsert (default when a key is set) | skip_duplicates | append.
-    #: Empty on a keyed schedule is upsert at run time. An explicit append
-    #: keeps full_refresh_append as insert (2N). This does not rewrite a
-    #: one-shot transfer that never set the field.
+    #: upsert | skip_duplicates | append. Empty means the sync mode's own
+    #: default at run time (``duplicate_policy.schedule_default_duplicate_policy``):
+    #: upsert on a keyed schedule, except incremental_append, which keeps every
+    #: version and refuses a repeated key (R6). A keyed incremental_append
+    #: schedule created before R6 ran as upsert; it is stamped with an explicit
+    #: upsert when first read (``services.schedule_policy_upgrade``). An explicit
+    #: append keeps full_refresh_append as insert (2N).
     duplicate_policy: str = ""
+    #: ``mode_default`` (created after R6), ``grandfathered_upsert`` (an older
+    #: schedule's implicit upsert made explicit), or "" (created before R6).
+    duplicate_policy_origin: str = ""
+    #: Changes the system made to this schedule's write policy, with the reason.
+    policy_history: list[dict] = field(default_factory=list)
     #: In-file duplicate keys: ``block`` refuses the load, ``keep_last``
     #: writes the last row for each key.
     in_file_dedupe: str = "block"
@@ -536,6 +544,10 @@ class PipelineSchedule:
             compliance_acknowledged=bool(data.get("compliance_acknowledged", False)),
             file_wait_seconds=max(0, int(data.get("file_wait_seconds") or 0)),
             duplicate_policy=str(data.get("duplicate_policy") or "").strip().lower(),
+            duplicate_policy_origin=str(data.get("duplicate_policy_origin") or "").strip(),
+            policy_history=[
+                dict(h) for h in (data.get("policy_history") or []) if isinstance(h, Mapping)
+            ],
             in_file_dedupe=(
                 "keep_last"
                 if str(data.get("in_file_dedupe") or "block").strip().lower().replace("-", "_")
@@ -1232,11 +1244,35 @@ def _save_mongo(
         )
 
 
-def _load_all() -> list[PipelineSchedule]:
+def _load_raw() -> list[PipelineSchedule]:
     svc = _mongo_backend()
     if svc:
         return _load_mongo(svc)
     return _load_schedules_from_file(STORE_PATH)
+
+
+def _load_all() -> list[PipelineSchedule]:
+    """Every schedule; an older keyed incremental_append is stamped once (R6)."""
+    from services.schedule_policy_upgrade import audit, needs_stamp, stamp
+
+    rows = _load_raw()
+    if not any(needs_stamp(s) for s in rows):
+        return rows
+    with _CLAIM_LOCK:
+        rows = _load_raw()
+        due = [s for s in rows if needs_stamp(s)]
+        if not due:
+            return rows
+        entries = [(s, stamp(s)) for s in due]
+        try:
+            _save_all(rows, touched=[s.id for s in due])
+        except Exception:  # noqa: BLE001 - the in-memory stamp still governs this read
+            logger.warning("R6 duplicate_policy stamp not saved; retried on the next read",
+                           exc_info=True)
+            return rows
+        for sched, entry in entries:
+            audit(sched, entry)
+        return _load_raw()
 
 
 def _save_all(
@@ -1996,8 +2032,13 @@ def create_schedule(
     with _NAME_LOCK:
         _assert_unique_schedule_name_locked(str(payload.get("name") or ""))
         schedules = _load_all()
+        from services.schedule_policy_upgrade import ORIGIN_MODE_DEFAULT
+
         created_payload = {
             **payload,
+            # R6: an empty duplicate_policy follows the sync mode from now on.
+            "duplicate_policy_origin": str(payload.get("duplicate_policy_origin") or "")
+            or ORIGIN_MODE_DEFAULT,
             "id": str(uuid.uuid4()),
             "interval": interval,
             "cron": cron,

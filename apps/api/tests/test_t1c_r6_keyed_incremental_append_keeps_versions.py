@@ -16,9 +16,15 @@ operator who wants one row per key says so (incremental_upsert, or
 ``duplicate_policy`` upsert). test_d334's scheduled incremental_append still
 lands its new key on run 2.
 
-Not changed here (reported as an open decision): whether an incremental_append
-CREATE should enforce the declared key at all. R6 says append keeps every
-version; D395, PR #433 and the identity matrix pin the loud refusal.
+Review of ed8af78ed (lead decision for the owner): no silent mode change for
+NEW schedules, and EXISTING keyed incremental_append schedules that relied on
+the implicit upsert must not break. They are stamped once, when the store first
+reads them, with an explicit ``duplicate_policy = "upsert"``, recorded in the
+schedule's ``policy_history`` and the audit log
+(``services.schedule_policy_upgrade``). Only a schedule created after the change
+(``duplicate_policy_origin = "mode_default"``) gets the R6 default, and its
+refusal names the key and the remedy (incremental_upsert, or duplicate_policy
+upsert).
 """
 
 from __future__ import annotations
@@ -48,14 +54,16 @@ def test_schedule_default_policy_follows_the_mode():
     assert default("full_refresh_overwrite", "id") == "upsert"
     assert default("full_refresh_append", "id") == "upsert"  # unchanged
     assert default("incremental_deduped", "") == ""
+    # An existing (pre-R6) keyed incremental_append schedule keeps its upsert.
+    assert default("incremental_append", "id", created_before_r6=True) == "upsert"
 
 
-def _sched(mode: str, policy: str = "") -> store.PipelineSchedule:
-    return store.PipelineSchedule.from_dict({
+def _sched_dict(mode: str, policy: str = "", origin: str = "mode_default") -> dict:
+    return {
         "id": "r6-" + mode, "name": "r6 " + mode, "source_connector_id": "s",
         "source_table": "t", "dest_connector_id": "d", "dest_table": "t",
         "interval": "hourly", "sync_mode": mode, "primary_key": "id",
-        "duplicate_policy": policy,
+        "duplicate_policy": policy, "duplicate_policy_origin": origin,
         "stream_contracts": [{"name": "t", "selected": True, "primary_key": ["id"],
                               "sync_mode": mode, "cursor_field": "u",
                               "cursor_semantics": "modification_timestamp"}],
@@ -64,7 +72,12 @@ def _sched(mode: str, policy: str = "") -> store.PipelineSchedule:
              "source_type": t, "target_type": t, "transform": "none"}
             for c, t in (("id", "INTEGER"), ("v", "TEXT"), ("u", "INTEGER"))
         ],
-    })
+    }
+
+
+def _sched(mode: str, policy: str = "", origin: str = "mode_default") -> store.PipelineSchedule:
+    """A schedule created after R6 unless ``origin`` is "" (created before it)."""
+    return store.PipelineSchedule.from_dict(_sched_dict(mode, policy, origin))
 
 
 def test_keyed_incremental_append_schedule_request_carries_no_merge(tmp_path):
@@ -77,6 +90,10 @@ def test_keyed_incremental_append_schedule_request_carries_no_merge(tmp_path):
     assert policy("incremental_append") == ""
     assert policy("incremental_deduped") == "upsert"
     assert policy("incremental_append", "upsert") == "upsert"  # asked for, and visible
+
+    # A pre-R6 copy read before its stamp was saved still runs as it always did.
+    legacy = runner.build_schedule_request(_sched("incremental_append", origin=""), db, db)
+    assert (legacy.destination.extra or {}).get("duplicate_policy") == "upsert"
 
 
 @pytest.fixture()
@@ -137,4 +154,96 @@ def test_scheduled_keyed_incremental_append_refuses_a_changed_key_and_never_merg
     assert not second.success
     text = str(second.error)
     assert "Destination already stores these keys" in text and " on id" in text, text
+    # Review: the refusal gives the remedy, not only the cause.
+    assert "keeps every version and refuses a repeated key on id" in text, text
+    assert "incremental_upsert" in text and "duplicate_policy to upsert" in text, text
     assert _rows(dst) == landed
+
+
+# --- Existing schedules are grandfathered with an explicit upsert ------------------
+
+
+def _write_store(path: Path, *docs: dict) -> None:
+    import json
+
+    path.write_text(json.dumps({"schedules": list(docs)}), encoding="utf-8")
+
+
+def test_an_existing_keyed_incremental_append_schedule_is_stamped_upsert_once(
+    tmp_path, isolated, monkeypatch
+):
+    import json
+
+    import services.audit_log as audit_log
+
+    events: list[dict] = []
+    monkeypatch.setattr(audit_log, "append_audit_event", lambda **kw: events.append(kw))
+    legacy = _sched_dict("incremental_append", origin="")
+    legacy.pop("duplicate_policy_origin")  # stored by a release before R6
+    other = {**_sched_dict("incremental_deduped", origin=""), "id": "r6-other", "name": "o"}
+    other.pop("duplicate_policy_origin")
+    _write_store(store.STORE_PATH, legacy, other)
+
+    sched = store.get_schedule(legacy["id"])
+    assert sched.duplicate_policy == "upsert"  # explicit, not an implicit default
+    assert sched.duplicate_policy_origin == "grandfathered_upsert"
+    assert [h["to"] for h in sched.policy_history] == ["upsert"]
+    assert "behaviour is unchanged" in sched.policy_history[0]["reason"]
+    stored = json.loads(store.STORE_PATH.read_text())["schedules"]
+    assert {d["id"]: d["duplicate_policy"] for d in stored} == {legacy["id"]: "upsert", "r6-other": ""}
+    assert [e["action"] for e in events] == ["schedule.duplicate_policy.grandfathered"]
+
+    store.list_schedules()  # once: no second stamp, no second audit event
+    assert len(store.get_schedule(legacy["id"]).policy_history) == 1
+    assert len(events) == 1
+    db = {"type": "sqlite", "database": str(tmp_path / "x.sqlite")}
+    req = runner.build_schedule_request(store.get_schedule(legacy["id"]), db, db)
+    assert (req.destination.extra or {}).get("duplicate_policy") == "upsert"
+
+
+def test_a_new_keyed_incremental_append_schedule_gets_the_r6_default(tmp_path, isolated):
+    created = store.create_schedule({
+        k: v for k, v in _sched_dict("incremental_append").items()
+        if k not in ("id", "duplicate_policy_origin")
+    })
+    assert created.duplicate_policy == "" and created.duplicate_policy_origin == "mode_default"
+    again = store.get_schedule(created.id)  # never stamped
+    assert again.duplicate_policy == "" and not again.policy_history
+    db = {"type": "sqlite", "database": str(tmp_path / "x.sqlite")}
+    req = runner.build_schedule_request(again, db, db)
+    assert not (req.destination.extra or {}).get("duplicate_policy")
+
+
+def test_a_grandfathered_schedule_keeps_merging_on_postgres(tmp_path, isolated):
+    """Behaviour unchanged: the stamped schedule still runs as an upsert (PG -> PG)."""
+    from tests import r11_pg_writer_route as r
+    from tests import w2dat_live as live
+
+    live.need_pg()
+    u = live.uid()
+    src, dst = f"r6gs_{u}", f"r6gd_{u}"
+    legacy = {**_sched_dict("incremental_append", origin=""), "source_table": src,
+              "dest_table": dst}
+    legacy.pop("duplicate_policy_origin")
+    legacy["stream_contracts"] = [{**legacy["stream_contracts"][0], "name": src}]
+    _write_store(store.STORE_PATH, legacy)
+    live.pg(f'CREATE TABLE public."{src}" (id int PRIMARY KEY, v text, u int NOT NULL)')
+    live.pg(f"INSERT INTO public.\"{src}\" SELECT g, 'v' || g, g FROM generate_series(1, 5) g")
+    cfg = {**r.pg_cfg(), "schema": "public"}
+
+    def beat():
+        request = runner.build_schedule_request(store.get_schedule(legacy["id"]), cfg, cfg)
+        job_id = "r6g" + uuid.uuid4().hex[:16]
+        isolated.update_job_status(job_id, "pending", transfer_request={})
+        return UniversalTransferEngine().execute_tracked(request, job_id)
+
+    try:
+        assert beat().success
+        live.pg(f"UPDATE public.\"{src}\" SET v = 'changed', u = 10 WHERE id = 2")
+        second = beat()
+        assert second.success, second.error
+        assert store.get_schedule(legacy["id"]).duplicate_policy == "upsert"
+        rows = live.pg(f'SELECT id, v FROM public."{dst}" ORDER BY id')
+        assert rows == [(1, "v1"), (2, "changed"), (3, "v3"), (4, "v4"), (5, "v5")], rows
+    finally:
+        live.drop_pg(src, dst)

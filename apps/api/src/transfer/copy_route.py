@@ -751,6 +751,16 @@ def _try_copy_fast_path(
 
     merge_upsert = mode == "upsert"
     insert_copy = is_overwrite_sync(effective_sync) or is_append_sync(effective_sync)
+    declared_policy = str(
+        (getattr(destination, "extra", None) or {}).get("duplicate_policy")
+        or (dest_cfg or {}).get("duplicate_policy") or ""
+    ).strip().lower()
+    if is_append_sync(effective_sync) and declared_policy == "upsert":
+        # An append with duplicate_policy upsert keeps one row per key: a
+        # server-side COPY only inserts, so a changed key would collide. The row
+        # path merges on the key (the remedy the R6 refusal names).
+        note_copy_decline("duplicate_policy upsert merges on the key; the row path owns it")
+        return None
     if not insert_copy and not merge_upsert and not incremental_copy:
         note_copy_decline(
             f"sync mode {effective_sync!r} is not identity COPY (append/overwrite/upsert/incremental)"
