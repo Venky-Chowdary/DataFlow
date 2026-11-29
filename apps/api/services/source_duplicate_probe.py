@@ -257,7 +257,15 @@ def _sql_duplicates(
     )
 
     with engine.connect() as conn:
-        rows = conn.execute(stmt).fetchall()
+        if source_filter:
+            # The repeats the run reads (R3): re-judge each candidate group with
+            # the run's own filter, as the NULL-key count does (D420).
+            rows = _filtered_duplicate_groups(
+                conn, tbl, pk_cols, filter_cols, filter_stored, source_filter,
+                stmt=stmt.limit(None), limit=limit, engine=str(cfg.get("type") or ""),
+            )
+        else:
+            rows = conn.execute(stmt).fetchall()
         if null_counts is not None:
             # D46: a NULL key passed this probe (one NULL is no duplicate) and
             # then failed the keyed write with a misleading error.
@@ -289,6 +297,72 @@ def _sql_duplicates(
             }
         )
     return out
+
+
+def _filtered_duplicate_groups(
+    conn: Any,
+    tbl: Any,
+    pk_cols: list[Any],
+    filter_cols: list[str],
+    filter_stored: list[str],
+    source_filter: dict[str, Any],
+    *,
+    stmt: Any,
+    limit: int,
+    engine: str,
+    batch: int = 200,
+) -> list[tuple]:
+    """Key groups that still repeat among the rows the run's source filter keeps.
+
+    ``stmt`` is the unfiltered ``GROUP BY key HAVING count(*) > 1`` (no limit):
+    a group whose copies the filter removes is not a repeat the run reads, and
+    a ``LIMIT`` on the unfiltered groups could hide every real one behind them.
+    Each batch of candidate groups is read back with the filter's columns and
+    passed through the reader's predicate (``row_filter`` on wire cells).
+    Returns ``(key..., count)`` rows like the unfiltered query.
+    """
+    import sqlalchemy as sa
+
+    from services.row_filter import iter_filtered_rows
+    from services.value_serializer import driver_cell_to_string
+
+    n = len(pk_cols)
+    found: list[tuple] = []
+    result = conn.execute(stmt)
+    while len(found) < limit:
+        groups = [tuple(r[:n]) for r in result.fetchmany(batch)]
+        if not groups:
+            break
+
+        def _match(vals: tuple) -> Any:
+            return sa.and_(*[c.is_(None) if v is None else c == v for c, v in zip(pk_cols, vals)])
+
+        cols = [*pk_cols, *[sa.column(sa.sql.quoted_name(str(c), True)) for c in filter_stored]]
+
+        def _kept_rows(where: Any) -> list[tuple]:
+            out = []
+            for row in conn.execute(sa.select(*cols).select_from(tbl).where(where)).fetchall():
+                record = {name: driver_cell_to_string(row[n + i]) for i, name in enumerate(filter_cols)}
+                if any(True for _ in iter_filtered_rows([record], source_filter, engine=engine)):
+                    out.append(tuple(row[:n]))
+            return out
+
+        kept: dict[tuple, int] = {}
+        rows = _kept_rows(sa.or_(*[_match(g) for g in groups]))
+        group_set = set(groups)
+        if any(key not in group_set for key in rows):
+            # The engine's key equality (case / pad insensitive collation) put
+            # another spelling in a group: count each group on its own.
+            kept = {g: len(_kept_rows(_match(g))) for g in groups}
+        else:
+            for key in rows:
+                kept[key] = kept.get(key, 0) + 1
+        for group in groups:
+            count = kept.get(group, 0)
+            if count > 1 and len(found) < limit:
+                found.append((*group, count))
+    result.close()
+    return found
 
 
 def _filtered_null_key_rows(
