@@ -906,7 +906,7 @@ class UniversalTransferEngine:
             baseline_before_success, check_before_write, record_after_run_once,
         )
 
-        violation = check_before_write(request, resume=resume)
+        violation = check_before_write(request, resume=resume, job_id=job_id)
         if violation is not None:
             try:
                 _job_store().update_job_status(

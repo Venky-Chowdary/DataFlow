@@ -338,6 +338,10 @@ def _note_failed_batch_undo(
     )
     if not isinstance(dest_summary, dict):
         return out
+    from services.continuity_kept_write import record_kept_write
+
+    # D370: the rows this failed incremental append kept, for the next run's baseline.
+    record_kept_write(request, dest_summary=dest_summary, recon=recon)
     qt = str(dest_summary.get("dest_quarantine_table") or "")
     if qt:
         note = (
