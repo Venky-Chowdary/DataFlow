@@ -184,13 +184,24 @@ def child_protection(
 
 def _text_carrier(row: dict[str, Any], column_types: Mapping[str, str] | None) -> None:
     """A redacted / masked / hashed child is text: never a numeric carrier."""
-    from services.type_system import LOGICAL_TEXT, normalize_logical_type
+    from services.type_system import (
+        LOGICAL_TEXT,
+        is_national_string_carrier,
+        is_unlimited_string_carrier,
+        normalize_logical_type,
+    )
 
     target = str(row.get("target_type") or "").strip()
-    if _is_structured(row, column_types) or (
-        target and normalize_logical_type(target) == LOGICAL_TEXT
-    ):
+    if _is_structured(row, column_types):
         return
+    if target:
+        if normalize_logical_type(target) == LOGICAL_TEXT or is_unlimited_string_carrier(target):
+            return  # already holds any token (e.g. SQL Server NVARCHAR(MAX)) and keeps its charset
+        if is_national_string_carrier(target):
+            # A bounded NVARCHAR(n) is widened but stays national: bare TEXT is
+            # code-page on SQL Server and would collapse a Unicode source.
+            row["target_type"] = "NVARCHAR(MAX)"
+            return
     row["target_type"] = "TEXT"
 
 
