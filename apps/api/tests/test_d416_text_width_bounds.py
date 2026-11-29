@@ -276,3 +276,80 @@ def test_random_chains_over_blank_samples_never_write_past_the_declared_width() 
         for out in _run(steps, declared, values):
             if planned is not None and out is not None:
                 assert _units(str(out)) <= planned, (steps, samples, out, planned)
+
+
+# ------------------------------------------------------------------ non-national carriers (review 3)
+# The same carry on a code-page / character type: VARCHAR(3) + a 21-character
+# default over ["   ", None] was declared VARCHAR(3) (truncation, or a refused
+# write on a strict engine). The unit of VARCHAR(n) is not in the type string
+# (characters on PostgreSQL / MySQL, bytes on SQL Server / Oracle BYTE), so a
+# step that can lengthen opens it to bare VARCHAR, which every writer creates
+# unbounded; deletion-only chains keep the exact type.
+
+
+@pytest.mark.parametrize("declared", ["character varying(3)", "varchar(3)", "VARCHAR(3)",
+                                      "CHAR(3)", "VARCHAR2(3 BYTE)", "TINYTEXT"])
+@pytest.mark.parametrize("samples", [["   ", None], [None, None], [""], []])
+def test_a_carried_text_carrier_the_steps_outgrow_opens(declared, samples) -> None:
+    assert _declared([_LONG], declared, samples=samples) == "VARCHAR"
+    assert _run([_LONG], declared, [None]) == ["a much longer literal"]
+
+
+@pytest.mark.parametrize("dest", ["postgresql", "mysql"])
+def test_the_opened_carrier_is_created_unbounded(dest) -> None:
+    from services.mapping_pipeline import run_mapping_pipeline
+
+    source = "character varying(3)" if dest == "postgresql" else "varchar(3)"
+    shaped = _declared([_LONG], source, samples=["   ", None])
+    out = run_mapping_pipeline(
+        ["c"], [], source_schemas=[{"name": "c", "inferred_type": shaped, "samples": ["   "]}],
+        target_schemas=[], source_samples={"c": ["   "]}, validation_mode="strict",
+        destination_db_type=dest, source_db_type=dest, sync_mode="full_refresh_overwrite",
+        destination_table_exists=False, source_types_authoritative=True, use_llm=False,
+    )
+    target = str(out["mappings"][0]["target_type"]).upper()
+    assert target.startswith("TEXT"), target
+
+
+def test_a_deletion_only_chain_keeps_the_carried_type() -> None:
+    for declared in ("character varying(3)", "CHAR(3)", "VARCHAR2(3 BYTE)"):
+        chain = [{"op": "trim"}, {"op": "strip_characters", "options": {"characters": "digits"}}]
+        assert _declared(chain, declared, samples=["   ", None]) == declared
+
+
+def test_an_unwritten_text_column_keeps_its_exact_type() -> None:
+    from services.shape_preflight import shaped_preflight_image
+
+    types = {"c": "varchar(3)", "k": "character varying(3)", "b": "VARCHAR2(3 BYTE)",
+             "t": "TINYTEXT", "x": "CHAR(2)"}
+    image = shaped_preflight_image(
+        {"steps": [{"column": "c", **_LONG}]}, columns=list(types), column_types=types,
+        sample_rows=[{c: "  " for c in types}, {c: None for c in types}], typed_values=True,
+    )
+    assert dict(image.column_types) == {**types, "c": "VARCHAR"}
+
+
+def _fits_every_unit(text: str, width: int) -> bool:
+    return len(text) <= width and len(text.encode("utf-8")) <= width
+
+
+def test_random_chains_on_text_carriers_over_blank_samples_fit_in_every_unit() -> None:
+    """A bounded declared width holds the real value in characters and in UTF-8 bytes."""
+    from services.type_system import parse_string_carrier_width
+
+    rng = random.Random(4163)
+    blanks = [None, "", " ", "   ", "\t"]
+    kinds = ["VARCHAR({})", "character varying({})", "varchar({})", "CHAR({})", "VARCHAR2({} BYTE)"]
+    for _ in range(200):
+        width = rng.randint(1, 12)
+        declared = rng.choice(kinds).format(width)
+        steps = [_random_step(rng) for _ in range(rng.randint(1, 4))]
+        samples = [rng.choice(blanks) for _ in range(rng.randint(0, 4))]
+        carrier = _declared(steps, declared, samples=samples)
+        planned = parse_string_carrier_width(carrier)
+        # Source values that fit the type whatever its unit (bytes are the strictest).
+        values = samples + [v for v in (_random_value(rng, width) for _ in range(30))
+                            if v is None or _fits_every_unit(v, width)]
+        for out in _run(steps, declared, values):
+            if planned is not None and out is not None:
+                assert _fits_every_unit(str(out), planned), (steps, declared, out, carrier)

@@ -142,3 +142,36 @@ def text_width_after(width: int, steps: list[Any]) -> int | None:
         else:
             return None
     return out
+
+
+def open_carried_text(declared: str, steps: list[Any]) -> str:
+    """A bounded non-national text carrier the steps may outgrow opens to ``VARCHAR``.
+
+    A blank / whitespace / NULL sample (or none) leaves a step-written column on
+    the source's own ``VARCHAR(n)``, which describes the values before the
+    steps: VARCHAR(3) + a 21-character default was declared VARCHAR(3). The
+    width's unit is not in the type string (``VARCHAR(n)`` counts characters on
+    PostgreSQL / MySQL, bytes on SQL Server and Oracle's default), so it is
+    kept only when every step only deletes characters, which never grows a
+    value in any unit; otherwise the carrier is bare ``VARCHAR``, what the same
+    chain plans from a measured sample and every writer creates unbounded
+    (TEXT / CLOB / NVARCHAR(MAX)).
+    """
+    from services.type_system import (
+        is_national_string_carrier,
+        is_unlimited_string_carrier,
+        normalize_logical_type,
+        parse_string_carrier_width,
+    )
+
+    if not steps or is_national_string_carrier(declared) or is_unlimited_string_carrier(declared):
+        return declared
+    try:
+        logical = normalize_logical_type(declared)
+    except (TypeError, ValueError):
+        return declared
+    if logical not in {"string", "text"} or parse_string_carrier_width(declared) is None:
+        return declared
+    if all(st.op in _NEVER_LENGTHEN for st in steps):
+        return declared
+    return "VARCHAR"

@@ -454,6 +454,7 @@ def recipe_output_schema(
     values that no longer exist.
     """
     from services.schema_inference import infer_schema_map
+    from services.shape_text_width import open_carried_text
 
     prior = dict(prior_schema or {})
     ceilings = _scale_ceilings(recipe)
@@ -516,11 +517,11 @@ def recipe_output_schema(
             declared = "JSON"
         cast = cast_steps.get(column)
         if cast is None and column not in nested and column not in propagated:
+            writing = _steps_writing(recipe, column, origin)
             declared = _keep_national_text(
-                declared,
-                prior.get(column) or prior.get(origin, ""),
-                _steps_writing(recipe, column, origin),
+                declared, prior.get(column) or prior.get(origin, ""), writing
             )
+            declared = open_carried_text(declared, writing)
         if cast is not None:
             declared = _cast_carrier(
                 cast, declared, prior.get(column, "") or prior.get(str(cast.column or ""), "")
