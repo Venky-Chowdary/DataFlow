@@ -13,6 +13,8 @@ rules against those functions over every code point and over real values.
 
 from __future__ import annotations
 
+from datetime import date, datetime, time
+from decimal import Decimal
 from typing import Any
 
 #: Worst-case growth, in UTF-16 units, of the ``case`` step's modes.
@@ -33,8 +35,12 @@ TITLE_CASE_GROWTH = 3
 BOUNDED_NATIONAL_LIMIT = 450
 
 #: Steps that only delete or squeeze characters: ``str.strip``, whitespace runs
-#: to one space, a character class removed. None can add a unit.
-_NEVER_LENGTHEN = frozenset({"trim", "collapse_whitespace", "strip_characters"})
+#: to one space, a character class removed, a sentinel set to NULL. None can
+#: add a unit.
+_NEVER_LENGTHEN = frozenset({"trim", "collapse_whitespace", "strip_characters", "null_if"})
+#: Steps whose output is text when their input is: a chain of only these on a
+#: national column leaves a national column, whatever its sample reads as.
+TEXT_STEPS = _NEVER_LENGTHEN | {"case", "pad", "replace", "default_if_null", "normalize_unicode"}
 
 
 def utf16_len(text: Any) -> int:
@@ -47,13 +53,21 @@ def _max_char_units(text: str) -> int:
     return max((utf16_len(ch) for ch in text), default=1)
 
 
+#: The longest text an engine writes for a value of this kind, whatever Python
+#: prints: SQL Server's float conversion runs to ~24 characters (30 is the
+#: conservative bound), DATETIMEOFFSET text to 34.
+_TEXT_FORM_CEILING = {float: 30, datetime: 34, date: 34, time: 34}
+
+
 def literal_units(value: Any) -> int | None:
     """Units of a literal the step writes as it is, however the writer spells it.
 
     ``default_if_null`` passes its value through unchanged: ``False`` reaches
-    the writer as a bool, stored as text ``False`` / ``false``. A scalar is
-    measured as the widest of ``str()`` and the expression library's text; a
-    structured value has no fixed text width (None: unbounded).
+    the writer as a bool, stored as text ``False`` / ``false``. An int, bool or
+    decimal is the widest of ``str()`` and the expression library's text; a
+    float or date/time also at least its kind's engine text ceiling, since the
+    writer's conversion, not Python's, spells it. Anything else (a structured
+    value) has no fixed text width (None: unbounded).
     """
     from services.shape_expr import _as_text
 
@@ -61,9 +75,11 @@ def literal_units(value: Any) -> int | None:
         return 0
     if isinstance(value, str):
         return utf16_len(value)
-    if isinstance(value, (list, tuple, dict, set)):
+    if not isinstance(value, (int, float, Decimal, datetime, date, time)):
         return None
-    return max(utf16_len(str(value)), utf16_len(_as_text(value) or ""))
+    spelled = max(utf16_len(str(value)), utf16_len(_as_text(value) or ""))
+    ceiling = next((n for kind, n in _TEXT_FORM_CEILING.items() if isinstance(value, kind)), 0)
+    return max(spelled, ceiling)
 
 
 def pad_units(width: int, options: dict[str, Any]) -> int | None:
@@ -92,7 +108,7 @@ def pad_units(width: int, options: dict[str, Any]) -> int | None:
 def text_width_after(width: int, steps: list[Any]) -> int | None:
     """The widest value ``steps`` can leave from text at most ``width`` units long, or None.
 
-    trim / collapse_whitespace / strip_characters never lengthen; ``case``
+    trim / collapse_whitespace / strip_characters / null_if never lengthen; ``case``
     grows by :data:`CASE_GROWTH`; ``default_if_null`` reaches its literal;
     ``pad`` reaches :func:`pad_units`; a literal ``replace`` whose replacement
     is not wider than what it replaces keeps the width. Anything else (a regex

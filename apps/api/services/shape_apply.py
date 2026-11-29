@@ -626,7 +626,7 @@ def _keep_national_text(declared: str, prior: str, steps: list[Any] | None = Non
     when the bound is unknown, or exceeds both the source width and the widest
     full-value key (``bound > max(width, 450)``, :mod:`services.shape_text_width`).
     """
-    from services.shape_text_width import BOUNDED_NATIONAL_LIMIT, text_width_after
+    from services.shape_text_width import BOUNDED_NATIONAL_LIMIT, TEXT_STEPS, text_width_after
     from services.type_system import (
         is_national_string_carrier,
         is_unlimited_string_carrier,
@@ -636,14 +636,18 @@ def _keep_national_text(declared: str, prior: str, steps: list[Any] | None = Non
 
     if not prior or not is_national_string_carrier(prior):
         return declared
-    if is_national_string_carrier(declared):
-        return declared
-    try:
-        logical = normalize_logical_type(declared)
-    except (TypeError, ValueError):
-        return declared
-    if logical not in {"string", "text"}:
-        return declared
+    # A national ``declared`` here is the source's own carrier carried over (a
+    # blank / whitespace / NULL sample, or nothing measured): it describes the
+    # values before the steps, so it is bounded like any other text result.
+    if not is_national_string_carrier(declared):
+        try:
+            logical = normalize_logical_type(declared)
+        except (TypeError, ValueError):
+            logical = ""
+        # Text steps leave text: a trimmed '42' is still a string, not INTEGER.
+        text_only = bool(steps) and all(st.op in TEXT_STEPS for st in steps)
+        if logical not in {"string", "text"} and not text_only:
+            return declared
     if is_unlimited_string_carrier(prior):
         return str(prior)
     width = parse_string_carrier_width(prior)

@@ -28,13 +28,15 @@ def _units(text: str) -> int:
     return len(text.encode("utf-16-le")) // 2
 
 
-def _declared(steps: list[dict], declared: str, sample: str = "x") -> str:
+def _declared(steps: list[dict], declared: str, sample: str = "x",
+              samples: list | None = None) -> str:
     from services.shape_preflight import shaped_preflight_image
 
+    rows = [{"c": v} for v in (samples if samples is not None else [sample])]
     image = shaped_preflight_image(
         {"steps": [{"column": "c", **st} for st in steps]},
         columns=["c"], column_types={"c": declared},
-        sample_rows=[{"c": sample}], typed_values=True,
+        sample_rows=rows, typed_values=True,
     )
     return str(image.column_types["c"])
 
@@ -209,3 +211,68 @@ def test_random_chains_never_write_past_the_declared_width() -> None:
         for out in _run(steps, declared, values):
             if planned is not None and out is not None:
                 assert _units(str(out)) <= planned, (steps, out, planned)
+
+
+# ------------------------------------------------------------------ carried carriers (review 2)
+# A blank / whitespace / NULL sample (or none) left the column on the source's
+# own NVARCHAR(n) and the national rule returned early, skipping the bound:
+# NVARCHAR(3) + default "a much longer literal" was declared NVARCHAR(3).
+
+_LONG = {"op": "default_if_null", "options": {"value": "a much longer literal"}}
+
+
+@pytest.mark.parametrize("samples", [["   ", None], [None, None], [""], ["  ", "\t"], []])
+def test_a_carried_national_carrier_is_still_bounded(samples) -> None:
+    assert _declared([_LONG], "NVARCHAR(3)", samples=samples) == "NVARCHAR(21)"
+    out = _run([_LONG], "NVARCHAR(3)", [None])
+    assert out == ["a much longer literal"] and _units(out[0]) == 21
+
+
+def test_text_steps_on_numeric_looking_text_leave_national_text() -> None:
+    """A trimmed '42' is a string: retyping it INTEGER from the sample loses '007'."""
+    assert _declared([{"op": "trim"}], "NVARCHAR(10)", samples=["42", " 7 "]) == "NVARCHAR(10)"
+    assert _declared([{"op": "trim"}], "NVARCHAR(10)", samples=["2026-01-01"]) == "NVARCHAR(10)"
+    # A step that makes a number still does.
+    assert not _declared([{"op": "parse_number"}], "NVARCHAR(10)", samples=["42"]).startswith("NVARCHAR")
+
+
+def test_a_column_no_step_writes_keeps_its_exact_source_type() -> None:
+    from services.shape_preflight import shaped_preflight_image
+
+    types = {"c": "NVARCHAR(3)", "k": "NCHAR(40)", "u": "NVARCHAR(3)", "n": "INT"}
+    image = shaped_preflight_image(
+        {"steps": [{"column": "c", **_LONG}]}, columns=list(types), column_types=types,
+        sample_rows=[{"c": "   ", "k": "   ", "u": None, "n": None}], typed_values=True,
+    )
+    assert dict(image.column_types) == {**types, "c": "NVARCHAR(21)"}
+
+
+def test_a_non_string_default_takes_the_engine_text_ceiling() -> None:
+    from datetime import datetime, timezone
+
+    from services.shape_text_width import literal_units
+
+    assert literal_units(1.5) == 30 and literal_units(1e300) == 30
+    assert literal_units(datetime(2026, 1, 1, tzinfo=timezone.utc)) == 34
+    assert literal_units(False) == 5 and literal_units(object()) is None
+
+
+def test_random_chains_over_blank_samples_never_write_past_the_declared_width() -> None:
+    from services.shape_text_width import TEXT_STEPS
+
+    rng = random.Random(4162)
+    blanks = [None, "", " ", "   ", "\t", " \n "]
+    for _ in range(200):
+        width = rng.randint(1, 12)
+        steps = [_random_step(rng) for _ in range(rng.randint(1, 4))]
+        declared = f"NVARCHAR({width})"
+        pool = [v for v in blanks + ["42", "007"] if v is None or _units(v) <= width]
+        samples = [rng.choice(pool) for _ in range(rng.randint(0, 4))]
+        carrier = _declared(steps, declared, samples=samples)
+        if all(st["op"] in TEXT_STEPS for st in steps):
+            assert carrier.upper().startswith("NVARCHAR("), (steps, samples, carrier)
+        planned = _width(carrier) if carrier.upper().startswith("NVARCHAR(") else None
+        values = samples + [_random_value(rng, width) for _ in range(30)]
+        for out in _run(steps, declared, values):
+            if planned is not None and out is not None:
+                assert _units(str(out)) <= planned, (steps, samples, out, planned)
