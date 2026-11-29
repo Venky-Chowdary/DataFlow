@@ -198,7 +198,7 @@ def test_stale_rows_beyond_the_scan_cap_are_still_counted(isolated, monkeypatch)
     (cap hit with 0 stale rows counted: the run went green with tier NULL)."""
     import services.added_column_stale_rows as mod
 
-    monkeypatch.setattr(mod, "COUNT_CAP", 5000)
+    monkeypatch.setattr(mod, "COUNT_CAP", 5000, raising=False)  # the old scan cap (now none)
     u = live.uid()
     src, dst = f"d438cs_{u}", f"d438cd_{u}"
     try:
@@ -317,3 +317,112 @@ def test_validate_names_the_column_and_the_back_fill_before_execute(isolated):
         assert not refused.success and gate["message"] in str(refused.error), refused.error
     finally:
         live.drop_pg(src, dst)
+
+
+# --- Re-review of 5da8ac46b: a bounded count, and the run's own cursor ordering ----
+
+
+def test_a_count_that_does_not_finish_in_its_budget_is_unmeasured(isolated, monkeypatch):
+    """Inside a plan step the count gets the plan probes' budget; a timeout is
+    unmeasured (a keyed incremental upsert is refused), never green."""
+    import src.ai.copilot.tool_deadline as deadline
+    from src.ai.copilot.tool_deadline import StepResult
+
+    u = live.uid()
+    src, dst = f"d438ts_{u}", f"d438td_{u}"
+    try:
+        _seed_pg(src)
+        assert _keyed(src, dst).success
+        live.pg(f'ALTER TABLE public."{src}" ADD COLUMN tier int DEFAULT 1')
+        real = deadline.bounded_step
+        monkeypatch.setattr(deadline, "bounded_step", lambda label, fn, **kw: (
+            StepResult(timed_out=True) if label.startswith("counting copied rows")
+            else real(label, fn, **kw)))
+        run = _keyed(src, dst)
+        assert not run.success
+        assert "did not finish within 8s" in str(run.error) and "tier" in str(run.error), run.error
+        assert not _pg_has(dst, "tier")
+    finally:
+        live.drop_pg(src, dst)
+
+
+def test_a_timed_out_statement_is_unmeasured(monkeypatch):
+    import services.added_column_stale_rows as mod
+    import services.null_marker_probe as nmp
+
+    class _Conn:
+        dialect = type("D", (), {"name": "postgresql"})()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def execute(self, *a, **k):
+            raise RuntimeError("canceling statement due to statement timeout")
+
+    class _Engine:
+        dialect = type("D", (), {"name": "postgresql",
+                                 "identifier_preparer": None})()
+
+        def connect(self):
+            return _Conn()
+
+    import sqlalchemy as sa
+
+    monkeypatch.setattr(nmp, "statement_timeout",
+                        lambda *a, **k: __import__("contextlib").nullcontext(True))
+    cols = [sa.column("u", sa.Integer()), sa.column("tier", sa.Integer())]
+    with pytest.raises(mod.Unmeasured, match="did not finish within"):
+        mod._sql_count(_Engine(), sa.table("t"), cols, "5", True)
+
+
+def test_a_text_cursor_holding_numbers_is_counted_in_the_reads_order(isolated, monkeypatch):
+    """PG compares a TEXT cursor as text, the same as the run's read: '15' < '5'.
+    A numeric comparison would count rows the read itself treats as new."""
+    import services.added_column_stale_rows as mod
+    from src.transfer.adapters import resolve_connector_config
+
+    u = live.uid()
+    src = f"d438tx_{u}"
+    try:
+        live.pg(f'CREATE TABLE public."{src}" (id int PRIMARY KEY, cur text, tier int)')
+        live.pg(f"INSERT INTO public.\"{src}\" VALUES (1, '15', 1), (2, '4', 1), (3, '6', 1), "
+                "(4, '50', 1)")
+        cfg = dict(resolve_connector_config(live.ep_pg(src)))
+        got = mod.measure(source_cfg=cfg, source_table=src, cursor="cur", watermark="5",
+                          added_sources=["tier"], keyed=True)
+        # As text: '15' < '5' and '4' < '5' are copied; '6' and '50' sort after '5'.
+        assert got == ({"tier": 2}, 2), got
+        # When the engine cannot count, no other ordering stands in for it. Was:
+        # a client-side scan compared the cursor as numbers and counted 1 row.
+        monkeypatch.setattr(mod, "_sql_count", lambda *a, **k: (_ for _ in ()).throw(
+            RuntimeError("cannot compare")))
+        with pytest.raises(mod.Unmeasured, match="the count failed in the source"):
+            mod.measure(source_cfg=cfg, source_table=src, cursor="cur", watermark="5",
+                        added_sources=["tier"], keyed=True)
+    finally:
+        live.drop_pg(src)
+
+
+def test_a_multi_table_job_keeps_every_tables_unmeasured_note(monkeypatch):
+    """Was one note per job: the second table's sentence replaced the first's."""
+    from types import SimpleNamespace
+
+    import services.added_column_stale_rows as mod
+
+    monkeypatch.setattr(mod, "measure", lambda **k: (_ for _ in ()).throw(
+        mod.Unmeasured("driver error")))
+    monkeypatch.setattr("services.preflight_cursor_gate.read_scope_for_transfer_request",
+                        lambda r: SimpleNamespace(cursor_column="u", watermark="5"))
+    for table in ("orders", "items"):
+        request = SimpleNamespace(
+            sync_mode="incremental_append", stream_contracts=[],
+            source=SimpleNamespace(kind="database", table=table, format="postgresql", extra={}),
+            destination=SimpleNamespace(table=table))
+        monkeypatch.setattr(mod, "_request_source_cfg", lambda r: {"type": "postgresql"})
+        mod.judge_added_columns(request, ["tier"], job_id="multi-job")
+    note = mod.pop_unmeasured_note("multi-job")
+    assert "'orders'" in note and "'items'" in note, note
+    assert mod.pop_unmeasured_note("multi-job") == ""

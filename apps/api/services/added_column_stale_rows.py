@@ -14,16 +14,18 @@ run would add are counted in the source engine:
 ``COUNT(*) … WHERE cursor < seed AND (col IS NOT NULL …)`` (``<=`` for an
 append, which drops the watermark's tie group as already delivered). The count
 has no cap, so a large table is never passed for want of reading far enough.
-When the engine cannot compare the cursor in SQL, a bounded row scan is tried;
-a scan that stops at its cap is not a count.
+It compares the cursor with the run's own typed bind, so it agrees with the
+read's ordering, and runs under a statement timeout (and, inside a plan tool
+call, the plan probes' step budget). A count that fails or times out is not a
+count: it is reported unmeasured.
 
 * Stale rows found: a keyed incremental upsert is refused before any write,
   naming the column(s) and the count, with the back-fill action (one full
   pass). A schedule's next run after a failed run is that full pass (D210).
   An incremental append keeps every version as written (R6): it is not
   refused, and the job records the column and the count.
-* Not measured (the count failed, the column is derived or renamed in the
-  map, the source is not SQL): a keyed incremental upsert is refused, because
+* Not measured (the count failed or timed out, the column is derived or
+  renamed in the map, the source is not SQL): a keyed incremental upsert is refused, because
   an added column with values on copied rows is certain to leave them wrong
   and nothing proved it has none; an append records ``measured: false`` on the
   job and ends ``completed_with_warnings`` with that sentence. Never a silent
@@ -45,8 +47,6 @@ from src.transfer.engine_schema_propagation import SchemaPropagationRefused
 
 logger = logging.getLogger(__name__)
 
-#: Rows the fallback scan reads before it reports the count as not measured.
-COUNT_CAP = 1_000_000
 
 BACKFILL_REMEDY = (
     "Back-fill them with one full pass: retry or re-run this job (retry_job / "
@@ -74,8 +74,8 @@ class AddedColumnStaleRows(SchemaPropagationRefused):
 
 
 UNMEASURED_RULE = "schema_evolution.added_column_stale_rows_unmeasured"
-#: job_id -> the sentence an unmeasured append's success must carry (popped at success).
-_PENDING_NOTES: dict[str, str] = {}
+#: job_id -> {table: sentence} an unmeasured append's success must carry (popped at success).
+_PENDING_NOTES: dict[str, dict[str, str]] = {}
 
 
 class Unmeasured(Exception):
@@ -133,7 +133,8 @@ def _target_sql(cfg: dict[str, Any], source_table: str, cursor: str, added: list
             "(derived or renamed in the map), so their values on copied rows cannot be counted"
         )
     stored = [ident.columns.get(c, c) for c in [cursor, *added]]
-    cols = [sa.column(sa.sql.quoted_name(str(c), True)) for c in stored]
+    types = dict(getattr(ident, "column_types", None) or {})
+    cols = [sa.column(sa.sql.quoted_name(str(c), True), types.get(c)) for c in stored]
     tbl = sa.table(
         sa.sql.quoted_name(ident.table, True),
         schema=sa.sql.quoted_name(ident.schema, True) if ident.schema else None,
@@ -142,12 +143,21 @@ def _target_sql(cfg: dict[str, Any], source_table: str, cursor: str, added: list
 
 
 def _sql_count(engine: Any, tbl: Any, cols: list[Any], seed: str, keyed: bool):
-    """Exact counts in the source engine, no cap."""
+    """Exact counts in the source engine, no cap, under a statement timeout.
+
+    The cursor is compared exactly as the run's own read compares it: the
+    reader's typed bind (``connectors.cursor_bind.sa_cursor_bind``), so a TEXT
+    cursor holding numbers orders as text in both, and SQLite's mixed ISO
+    spellings through the reader's operand.
+    """
     import sqlalchemy as sa
 
+    from services.null_marker_probe import statement_timeout, timed_out
+
     cursor = cols[0]
-    value: Any = seed
-    if engine.dialect.name == "sqlite":
+    dialect = engine.dialect.name
+    bound: Any
+    if dialect == "sqlite":
         from services.copy_incremental import (
             sqlite_cursor_operand,
             sqlite_normalize_cursor_watermark,
@@ -155,58 +165,45 @@ def _sql_count(engine: Any, tbl: Any, cols: list[Any], seed: str, keyed: bool):
 
         quoted = engine.dialect.identifier_preparer.quote(cursor.name)
         operand = sqlite_cursor_operand(quoted, seed)
+        value: Any = seed
         if operand != quoted:
             cursor = sa.literal_column(operand)
             value = sqlite_normalize_cursor_watermark(seed)
-    bound = sa.bindparam("seed", value)
+        bound = sa.bindparam("seed", value)
+    else:
+        from connectors.cursor_bind import sa_cursor_bind
+
+        bound = sa_cursor_bind(cursor, seed, dialect=dialect)
     copied = cursor < bound if keyed else cursor <= bound
     stmt = (
         sa.select(sa.func.count(), *[sa.func.count(c) for c in cols[1:]])
         .select_from(tbl)
         .where(copied, sa.or_(*[c.isnot(None) for c in cols[1:]]))
     )
+    seconds = _count_seconds()
     with engine.connect() as conn:
-        row = conn.execute(stmt).one()
+        with statement_timeout(conn, dialect, seconds):
+            try:
+                row = conn.execute(stmt).one()
+            except Exception as exc:
+                if timed_out(exc):
+                    raise Unmeasured(f"the count did not finish within {seconds:g}s") from exc
+                raise
     return int(row[0] or 0), [int(n or 0) for n in row[1:]]
 
 
-def _scan_count(engine: Any, tbl: Any, cols: list[Any], seed: str, keyed: bool):
-    """Fallback when the engine cannot compare the cursor in SQL: a bounded scan."""
-    import sqlalchemy as sa
+#: Server-side limit on the count at Execute. Inside a plan tool call the step
+#: budget (``tool_deadline``) is shorter and wins.
+EXECUTE_COUNT_SECONDS = 120.0
+#: The plan probes' step budget (the append key-collision probe's).
+PLAN_COUNT_SECONDS = 8.0
 
-    from services.sync_cursor import compare_cursor_values
-    from services.value_serializer import driver_cell_to_string, present_cell_text
 
-    stmt = sa.select(*cols).select_from(tbl).where(sa.or_(*[c.isnot(None) for c in cols[1:]]))
-    per = [0] * (len(cols) - 1)
-    rows = read = 0
-    with engine.connect() as conn:
-        result = conn.execute(stmt)
-        try:
-            while True:
-                chunk = result.fetchmany(5000)
-                if not chunk:
-                    break
-                read += len(chunk)
-                if read > COUNT_CAP:
-                    raise Unmeasured(
-                        f"the source cursor could not be compared in SQL and more than "
-                        f"{COUNT_CAP:,} rows hold a value in the new column(s)"
-                    )
-                for row in chunk:
-                    text = present_cell_text(driver_cell_to_string(row[0]))
-                    if text is None:
-                        continue  # no cursor: not judged as copied
-                    order = compare_cursor_values(text, seed)
-                    if order > 0 or (keyed and order == 0):
-                        continue  # this run reads and writes it, with its value
-                    rows += 1
-                    for i in range(1, len(cols)):
-                        if row[i] is not None:
-                            per[i - 1] += 1
-        finally:
-            result.close()
-    return rows, per
+def _count_seconds() -> float:
+    from src.ai.copilot.tool_deadline import statement_timeout_seconds
+
+    left = statement_timeout_seconds()
+    return min(EXECUTE_COUNT_SECONDS, left) if left is not None else EXECUTE_COUNT_SECONDS
 
 
 def measure(
@@ -235,17 +232,22 @@ def measure(
     if target is None:
         return None
     engine, tbl, cols = target
-    try:
-        rows, per = _sql_count(engine, tbl, cols, seed, keyed)
-    except Exception:  # noqa: BLE001 - the bounded scan is the second way to count
-        logger.warning("added-column stale-row SQL count failed; scanning", exc_info=True)
-        try:
-            rows, per = _scan_count(engine, tbl, cols, seed, keyed)
-        except Unmeasured:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("added-column stale-row scan failed", exc_info=True)
-            raise Unmeasured(f"the count failed in the source ({type(exc).__name__})") from exc
+    from src.ai.copilot.tool_deadline import bounded_step
+
+    step = bounded_step(
+        "counting copied rows that hold values in the added column(s)",
+        lambda: _sql_count(engine, tbl, cols, seed, keyed),
+        seconds=PLAN_COUNT_SECONDS, conn=dict(source_cfg), role="source",
+    )
+    if step.timed_out:
+        raise Unmeasured(f"the count did not finish within {PLAN_COUNT_SECONDS:g}s")
+    if step.error is not None:
+        if isinstance(step.error, Unmeasured):
+            raise step.error
+        logger.warning("added-column stale-row count failed", exc_info=step.error)
+        raise Unmeasured(
+            f"the count failed in the source ({type(step.error).__name__})") from step.error
+    rows, per = step.value
     return {c: n for c, n in zip(added_sources, per) if n}, rows
 
 
@@ -352,7 +354,8 @@ def judge_added_columns(request: Any, added_sources: list[str], record: Any = No
         if found.get("measured") is False and job_id:
             if len(_PENDING_NOTES) > 512:
                 _PENDING_NOTES.pop(next(iter(_PENDING_NOTES)))
-            _PENDING_NOTES[job_id] = sentence
+            # One sentence per table: a multi-table job keeps every table's note.
+            _PENDING_NOTES.setdefault(job_id, {})[table] = sentence
         return
     if callable(record):
         record(found)
@@ -364,7 +367,7 @@ def judge_added_columns(request: Any, added_sources: list[str], record: Any = No
 
 def pop_unmeasured_note(job_id: str) -> str:
     """The unmeasured sentence a successful append must carry, or ``""``."""
-    return _PENDING_NOTES.pop(str(job_id or ""), "")
+    return " ".join(_PENDING_NOTES.pop(str(job_id or ""), {}).values())
 
 
 def preflight_gate(
