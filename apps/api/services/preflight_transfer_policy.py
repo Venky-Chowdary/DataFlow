@@ -510,6 +510,12 @@ def run_transfer_policy_gates(
     )
     if name_gate:
         gates.append(name_gate)
+    twin_gate = _case_twin_gate(
+        dest, destination_table or _endpoint_table(destination_endpoint),
+        destination_config or (added_column_context or {}).get("config") or destination_endpoint,
+    )
+    if twin_gate:
+        gates.append(twin_gate)
     # G11 / Document Modeler PR1: each destination's own naming rule (Mongo
     # field paths, SQL engine length limits, BigQuery case), refused here
     # rather than renamed or cut by the writer; an existing table's legacy
@@ -548,6 +554,21 @@ def run_transfer_policy_gates(
     )
 
     return gates
+
+
+def _case_twin_gate(dest: str, table: str, cfg: Any) -> dict[str, Any] | None:
+    """A PG destination named in another case than an existing table (Plan = Execute)."""
+    from services.pg_case_twin import case_twin_gate
+
+    if cfg is not None and not isinstance(cfg, dict) and hasattr(cfg, "kind"):
+        try:  # Execute passes the EndpointConfig
+            from src.transfer.adapters import resolve_connector_config
+
+            cfg = resolve_connector_config(cfg)
+        except Exception:  # noqa: BLE001 - no connection, no probe
+            logger.debug("case-twin probe: destination config unread", exc_info=True)
+            return None
+    return case_twin_gate(dest, table, cfg, block_status=GateStatus.BLOCK.value)
 
 
 def _added_column_gate(*, sync: str, contracts: list[dict[str, Any]], mappings: Any,

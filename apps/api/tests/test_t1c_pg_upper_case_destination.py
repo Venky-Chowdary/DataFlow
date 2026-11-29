@@ -76,3 +76,47 @@ def test_upper_case_postgresql_destination_lands_and_verifies(mode):
         assert rows == [(i, f"v{i}") for i in range(1, 7)], rows
     finally:
         live.drop_pg(src, dst, dst.lower())
+
+
+@pytest.mark.parametrize("mode", ["full_refresh_overwrite", "incremental_append"])
+def test_a_case_folded_twin_is_refused_naming_both_tables(mode):
+    """Review of ed8af78ed: an existing unquoted ``rvud_x`` addressed as ``RVUD_X``
+    used to create a case-exact twin and go green (on base: "already exists")."""
+    from services.preflight_transfer_policy import run_transfer_policy_gates
+    from src.transfer.adapters import resolve_connector_config
+
+    live.need_pg()
+    u = live.uid()
+    src, existing = f"t1c_tws_{u}", f"rvud_{u}"
+    named = existing.upper()
+    extra = (
+        {"cursor_field": "updated_at", "cursor_semantics": "monotonic_sequence"}
+        if mode.startswith("incremental") else {}
+    )
+    try:
+        live.pg(f"CREATE TABLE public.\"{src}\" (id int PRIMARY KEY, v text, "
+                "updated_at timestamp NOT NULL)")
+        live.pg(f"INSERT INTO public.\"{src}\" VALUES (1, 'v1', timestamp '2026-01-01')")
+        live.pg(f"CREATE TABLE public.{named} (id int, v text, updated_at timestamp)")  # unquoted
+        live.pg(f"INSERT INTO public.{existing} VALUES (7, 'kept', timestamp '2025-01-01')")
+
+        gates = run_transfer_policy_gates(
+            sync_mode=mode, dest_type="postgresql", source_type="postgresql",
+            source_kind="database", destination_table=named,
+            destination_endpoint={"format": "postgresql", "table": named},
+            destination_config=dict(resolve_connector_config(live.ep_pg(named))),
+        )
+        gate = next((g for g in gates if g.get("id") == "g_destination_case_twin"), None)
+        assert gate is not None and gate["status"] == "block", [g.get("id") for g in gates]
+        assert f"'{named}'" in gate["message"] and f"'{existing}'" in gate["message"], gate
+
+        res = live.run(live.ep_pg(src), live.ep_pg(named), mode, key="id", contract_extra=extra)
+        assert not res.success
+        assert f"'{existing}'" in str(res.error) and f"'{named}'" in str(res.error), res.error
+        names = live.pg(
+            "SELECT table_name FROM information_schema.tables "
+            "WHERE table_schema = 'public' AND lower(table_name) = %s", (existing,))
+        assert names == [(existing,)], names  # no twin created
+        assert live.pg(f"SELECT id, v FROM public.{existing}") == [(7, "kept")]
+    finally:
+        live.drop_pg(src, existing, named)
