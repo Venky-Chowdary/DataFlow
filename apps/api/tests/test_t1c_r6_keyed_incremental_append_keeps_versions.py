@@ -273,6 +273,10 @@ def test_a_grandfathered_schedule_keeps_merging_on_postgres(tmp_path, isolated):
         assert store.get_schedule(legacy["id"]).duplicate_policy == "upsert"
         rows = live.pg(f'SELECT id, v FROM public."{dst}" ORDER BY id')
         assert rows == [(1, "v1"), (2, "changed"), (3, "v3"), (4, "v4"), (5, "v5")], rows
+        # Re-review: no performance cliff — the merge runs as COPY's staged MERGE.
+        summary = second.destination_summary or {}
+        assert summary.get("copy_fast_path") == "used", summary.get("copy_fast_path_decline")
+        assert "incremental_deduped" in str(summary.get("load_method")), summary.get("load_method")
     finally:
         live.drop_pg(src, dst)
 

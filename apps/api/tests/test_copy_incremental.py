@@ -1028,6 +1028,12 @@ def test_mysql_mysql_incremental_append_copy_delta_and_watermark():
         conn.close()
 
 
+def _bookmark(cursor: str, key: int) -> str:
+    from services.keyset_pagination import KEYSET_SEP
+
+    return f"{cursor}{KEYSET_SEP}{key}"
+
+
 def _assert_version_and_key_index(kind: str, conn, table: str, key: str = "id") -> None:
     """Owner decision R6: id 1 is stored twice, and ``key`` is indexed, not enforced."""
     if kind == "sqlite":
@@ -2188,7 +2194,8 @@ def test_sqlite_pg_datetime_incremental_append_copy_delta_and_watermark(tmp_path
         with pg.cursor() as cur:
             cur.execute(f'SELECT COUNT(*) FROM "{dst}"')
             assert int(cur.fetchone()[0]) == 4
-        assert get_watermark(str(summary2.get("cursor_key") or "")) not in (None, "", stored)
+        # The watermark advances to the new version (cursor 2024-10-01T20:00:00, tie-break key 1).
+        assert get_watermark(str(summary2.get("cursor_key") or "")) == _bookmark("2024-10-01T20:00:00", 1)
         _assert_version_and_key_index("postgresql", pg, dst)
     finally:
         conn.close()
@@ -2840,7 +2847,8 @@ def test_sqlite_sqlite_incremental_append_copy_delta_and_watermark(tmp_path):
             assert int(dest.execute(f'SELECT COUNT(*) FROM "{dst}"').fetchone()[0]) == 4
         finally:
             dest.close()
-        assert get_watermark(str(summary2.get("cursor_key") or "")) not in (None, "", stored)
+        # The watermark advances to the new version (cursor 2025-03-02 20:00:00, tie-break key 1).
+        assert get_watermark(str(summary2.get("cursor_key") or "")) == _bookmark("2025-03-02 20:00:00", 1)
         _assert_version_and_key_index("sqlite", dst_path, dst)
     finally:
         conn.close()
@@ -3083,7 +3091,8 @@ def test_sqlite_mysql_date_incremental_append_copy_delta_and_watermark(tmp_path)
         with my.cursor() as cur:
             cur.execute(f"SELECT COUNT(*) FROM `{dst}`")
             assert int(cur.fetchone()[0]) == 4
-        assert get_watermark(str(summary2.get("cursor_key") or "")) not in (None, "", stored)
+        # The watermark advances to the new version (cursor 2026-04-03, tie-break key 1).
+        assert get_watermark(str(summary2.get("cursor_key") or "")) == _bookmark("2026-04-03", 1)
         _assert_version_and_key_index("mysql", my, dst)
     finally:
         conn.close()
@@ -3208,7 +3217,8 @@ def test_sqlite_pg_date_incremental_append_copy_delta_and_watermark(tmp_path):
         with pg.cursor() as cur:
             cur.execute(f'SELECT COUNT(*) FROM "{dst}"')
             assert int(cur.fetchone()[0]) == 4
-        assert get_watermark(str(summary2.get("cursor_key") or "")) not in (None, "", stored)
+        # The watermark advances to the new version (cursor 2026-05-03, tie-break key 1).
+        assert get_watermark(str(summary2.get("cursor_key") or "")) == _bookmark("2026-05-03", 1)
         _assert_version_and_key_index("postgresql", pg, dst)
     finally:
         conn.close()
@@ -3439,7 +3449,8 @@ def test_sqlite_pg_integer_incremental_append_copy_nine_then_ten(tmp_path):
         with pg.cursor() as cur:
             cur.execute(f'SELECT COUNT(*) FROM "{dst}"')
             assert int(cur.fetchone()[0]) == 4
-        assert get_watermark(str(summary2.get("cursor_key") or "")) not in (None, "", stored)
+        # The watermark advances to the new version (cursor 11, tie-break key 1).
+        assert get_watermark(str(summary2.get("cursor_key") or "")) == _bookmark("11", 1)
         _assert_version_and_key_index("postgresql", pg, dst)
     finally:
         conn.close()
@@ -3852,7 +3863,8 @@ def test_sqlite_mysql_integer_incremental_append_copy_nine_then_ten(tmp_path):
         with my.cursor() as cur:
             cur.execute(f"SELECT COUNT(*) FROM `{dst}`")
             assert int(cur.fetchone()[0]) == 4
-        assert get_watermark(str(summary2.get("cursor_key") or "")) not in (None, "", stored)
+        # The watermark advances to the new version (cursor 11, tie-break key 1).
+        assert get_watermark(str(summary2.get("cursor_key") or "")) == _bookmark("11", 1)
         _assert_version_and_key_index("mysql", my, dst)
     finally:
         conn.close()
@@ -4376,7 +4388,8 @@ def test_mysql_pg_integer_incremental_append_copy_nine_then_ten():
         with pg.cursor() as cur:
             cur.execute(f'SELECT COUNT(*) FROM "{dst}"')
             assert int(cur.fetchone()[0]) == 4
-        assert get_watermark(str(summary2.get("cursor_key") or "")) not in (None, "", stored)
+        # The watermark advances to the new version (cursor 11, tie-break key 1).
+        assert get_watermark(str(summary2.get("cursor_key") or "")) == _bookmark("11", 1)
         _assert_version_and_key_index("postgresql", pg, dst)
     finally:
         with my.cursor() as cur:
