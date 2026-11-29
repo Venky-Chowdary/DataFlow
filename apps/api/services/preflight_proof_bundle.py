@@ -299,11 +299,12 @@ def build_preflight_proof_bundle(
     # min_confidence for evidence only — never invent a sibling "confidence too
     # low" blocker that duplicates g4_mapping_confidence.
     effective_threshold = max(0.55, float(confidence_threshold or 0.85))
+    from services.mapping_constraints import write_mappings
     from services.migration_risk_contract import mapping_has_clearing_risk_contract
 
     confidences = [
         float(m.get("confidence", 0))
-        for m in mappings
+        for m in write_mappings(mappings)
         if m.get("confidence") is not None
         and not m.get("user_override")
         and not mapping_has_clearing_risk_contract(m)

@@ -2981,6 +2981,8 @@ def verify_target(
             dest_types=dest_types,
             file_format=str(dest.get("file_format") or ""),
             tsv_null=str(dest.get("tsv_null") or ""),
+            endpoint_url=str(dest.get("endpoint_url") or ""),
+            path_style=bool(dest.get("path_style")),
         )
     elif db_type == "gcs":
         count, chk = verify_gcs_blob(

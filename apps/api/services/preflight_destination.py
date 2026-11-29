@@ -489,6 +489,8 @@ def inspect_destination_for_preflight(
                             "anonymous",
                             "endpoint",
                             "endpoint_url",
+                            "path_style",
+                            "region",
                         )
                         if cfg.get(key) not in (None, "")
                     },
