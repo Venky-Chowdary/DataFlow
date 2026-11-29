@@ -288,7 +288,9 @@ def _request(mappings, contracts, *, sync_mode="full_refresh_append", dest="kafk
 
     return TransferRequest(
         source=EndpointConfig(kind="database", format="postgresql", table="orders"),
-        destination=EndpointConfig(kind="database", format=dest, table="t"),
+        destination=EndpointConfig(
+            kind="file_export" if dest in {"csv", "parquet"} else "database", format=dest, table="t"
+        ),
         sync_mode=sync_mode,
         mappings=list(mappings),
         stream_contracts=list(contracts),
@@ -325,6 +327,25 @@ def test_a_cursor_a_full_refresh_never_reads_may_be_omitted() -> None:
     assert omitted_key_columns(rows, [contract], "incremental_append") == ["updated_at"]
 
 
+@pytest.mark.parametrize("where", ["request", "contract"])
+def test_an_scd2_stream_omitting_its_cursor_is_refused_by_plan_and_execute(where) -> None:
+    """scd2 reads from a watermark (sync_cursor.INCREMENTAL_MODES): its cursor is protected."""
+    from services.plan_execute_blockers import execute_plan_refusal, omitted_key_gate
+
+    rows = [{"source": "id", "target": "id"},
+            {"source": "updated_at", "target": "updated_at", "transform": "omit"}]
+    contract = {"name": "t", "primary_key": "id", "cursor_field": "updated_at", "selected": True}
+    request_mode = "scd2"
+    if where == "contract":
+        contract["sync_mode"], request_mode = "scd2", "full_refresh_append"
+    gate = omitted_key_gate(rows, [contract], request_mode, "postgresql")
+    assert gate is not None and gate["details"]["columns"] == ["updated_at"], gate
+    refusal = execute_plan_refusal(_request(rows, [contract], sync_mode=request_mode,
+                                            dest="postgresql"))
+    assert getattr(refusal, "gate_id", "") == "g_omitted_key"
+    assert str(refusal) == gate["message"]
+
+
 def test_a_composite_key_cursor_or_dedupe_key_is_split() -> None:
     from services.plan_execute_blockers import omitted_key_columns
 
@@ -336,7 +357,9 @@ def test_a_composite_key_cursor_or_dedupe_key_is_split() -> None:
 
 
 @pytest.mark.parametrize(("dest", "label"), [("kafka", "Kafka"), ("sqlserver", "SQL Server"),
-                                             ("postgresql", "PostgreSQL")])
+                                             ("postgresql", "PostgreSQL"),
+                                             ("csv", "the CSV file gets rows"),
+                                             ("parquet", "the Parquet file gets rows")])
 def test_the_refusal_names_the_actual_destination(dest, label) -> None:
     from services.plan_execute_blockers import execute_plan_refusal, omitted_key_refusal
 

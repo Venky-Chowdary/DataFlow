@@ -112,14 +112,18 @@ def _split_names(raw: Any) -> list[str]:
 
 def _stream_key_columns(contract: Mapping[str, Any], sync_mode: str | None) -> list[str]:
     """The columns this stream's run identifies or orders rows by."""
-    from services.preflight_cursor_gate import MODES_REQUIRING_CURSOR
-    from services.sync_cursor import contract_cursor_field, resolve_effective_sync_mode
+    from services.sync_cursor import (
+        contract_cursor_field,
+        requires_incremental,
+        resolve_effective_sync_mode,
+    )
 
     names = _split_names(contract.get("primary_key") or contract.get("primary_keys"))
     names += _split_names(contract.get("dedupe_key"))
-    # A cursor a full refresh never reads is not this run's to protect.
+    # A cursor a full refresh never reads is not this run's to protect. Every
+    # mode that reads from a watermark does (scd2 included: INCREMENTAL_MODES).
     mode = resolve_effective_sync_mode(sync_mode, str(contract.get("sync_mode") or ""))
-    if mode in MODES_REQUIRING_CURSOR:
+    if requires_incremental(mode):
         names += _split_names(contract_cursor_field(contract))
     return names
 
@@ -168,10 +172,10 @@ def omitted_key_refusal(
     cols = omitted_key_columns(mappings, stream_contracts, sync_mode)
     if not cols:
         return ""
-    from services.engine_names import engine_display_name
+    from services.engine_names import destination_phrase
 
     named = ", ".join(cols)
-    where = engine_display_name(destination_db_type) or "the destination"
+    where = destination_phrase(destination_db_type)
     return (
         f"{named} is declared omit, but this run uses it as its key or cursor: "
         f"without it {where} gets rows it cannot identify or order. Nothing was "
@@ -248,8 +252,11 @@ def kafka_cursor_refusal(
 
     if kafka_family_name(str(source_format or "")) != "kafka":
         return ""
-    from services.preflight_cursor_gate import MODES_REQUIRING_CURSOR
-    from services.sync_cursor import contract_cursor_field, resolve_effective_sync_mode
+    from services.sync_cursor import (
+        contract_cursor_field,
+        requires_incremental,
+        resolve_effective_sync_mode,
+    )
     from src.transfer.engine_kafka import kafka_unpageable_cursor
 
     selected = [
