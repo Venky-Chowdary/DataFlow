@@ -1,152 +1,140 @@
-"""R6 (from D396): a keyed incremental_append keeps every version of a key.
+"""R6 (from D396): a keyed incremental_append schedule never silently merges.
 
-What was wrong:
+What was wrong: a keyed schedule defaulted ``duplicate_policy`` to upsert
+whatever its sync mode (``schedule_runner.build_schedule_request``), so a keyed
+incremental_append schedule ran as a merge — a silent append -> merge mode
+change (R6) — and the same route behaved differently run once and scheduled:
+run once, a changed key is refused before any write ("Destination already
+stores these keys", because an incremental_append CREATE keeps the declared
+key: d334 / MYSQL-DEF-1, D395); scheduled, it ran as an upsert (on SQLite it
+failed mid-write with "A row repeats a key value").
 
-* A keyed schedule defaulted ``duplicate_policy`` to upsert whatever its sync
-  mode (``schedule_runner.build_schedule_request``), so a keyed
-  incremental_append schedule merged changed keys in place instead of
-  appending a new version: a silent append -> merge mode change (R6).
-* To let that upsert find a unique key, MYSQL-DEF-1 (87c5ea7a0, for test_d334's
-  scheduled incremental_append run 2) made an incremental_append CREATE
-  enforce the declared key, and the PG -> PG COPY create carried the source
-  key on incremental_append. So the same route run once (no policy) refused
-  run 2: "Destination already stores these keys ... enforces uniqueness".
+Fix: the schedule default follows the mode
+(``duplicate_policy.schedule_default_duplicate_policy``): incremental_append
+gets no upsert default, so a schedule behaves exactly as the same run once. An
+operator who wants one row per key says so (incremental_upsert, or
+``duplicate_policy`` upsert). test_d334's scheduled incremental_append still
+lands its new key on run 2.
 
-Fix: the schedule default follows the mode (an append gets no upsert default,
-``duplicate_policy.schedule_default_duplicate_policy``), and every append's
-create-new leaves the key unenforced (the row path's
-``create_allows_repeated_keys`` and the fast path's ``create_withholds_keys``
-share one rule). The watermark overlap is dropped against the destination by
-the boundary-peer drop, not merged on a key. An explicit upsert policy still
-creates and uses the key; a MySQL server that requires a PRIMARY KEY still
-gets one. test_d334's scheduled incremental_append (PG -> MySQL) still lands
-run 2.
+Not changed here (reported as an open decision): whether an incremental_append
+CREATE should enforce the declared key at all. R6 says append keeps every
+version; D395, PR #433 and the identity matrix pin the loud refusal.
 """
 
 from __future__ import annotations
 
+import os
+import sqlite3
+import uuid
+from pathlib import Path
+
 import pytest
 
-from tests import w2dat_live as live
+os.environ.setdefault("DATAFLOW_JOB_STORE", "memory")
+os.environ.setdefault("DATAFLOW_DISABLE_OBJECT_STORE", "1")
 
-pytestmark = pytest.mark.timeout(600)
+import services.schedule_runner as runner  # noqa: E402
+import services.schedule_store as store  # noqa: E402
+import src.transfer.engine as engine_mod  # noqa: E402
+from src.transfer.engine import UniversalTransferEngine  # noqa: E402
 
 
 def test_schedule_default_policy_follows_the_mode():
     from services.duplicate_policy import schedule_default_duplicate_policy as default
 
     assert default("incremental_append", "id") == ""
-    assert default("full_refresh_append", "id") == ""
     assert default("incremental_deduped", "id") == "upsert"
     assert default("incremental_upsert", "id") == "upsert"
     assert default("full_refresh_overwrite", "id") == "upsert"
+    assert default("full_refresh_append", "id") == "upsert"  # unchanged
     assert default("incremental_deduped", "") == ""
 
 
-def test_keyed_incremental_append_schedule_request_appends(tmp_path):
-    import services.schedule_runner as runner
-    import services.schedule_store as store
-
-    def request(mode: str, policy: str = ""):
-        sched = store.PipelineSchedule.from_dict({
-            "id": "r6-" + mode, "name": "r6 " + mode, "source_connector_id": "s",
-            "source_table": "t", "dest_connector_id": "d", "dest_table": "t",
-            "interval": "hourly", "sync_mode": mode, "primary_key": "id",
-            "duplicate_policy": policy,
-            "stream_contracts": [{"name": "t", "selected": True, "primary_key": ["id"],
-                                  "sync_mode": mode, "cursor_field": "u"}],
-            "mappings": [
-                {"source": c, "target": c, "confidence": 0.95, "create_new": True,
-                 "source_type": "INTEGER", "target_type": "INTEGER", "transform": "none"}
-                for c in ("id", "u")
-            ],
-        })
-        db = {"type": "sqlite", "database": str(tmp_path / "x.sqlite")}
-        return runner.build_schedule_request(sched, db, db)
-
-    assert not (request("incremental_append").destination.extra or {}).get("duplicate_policy")
-    assert (request("incremental_deduped").destination.extra or {}).get("duplicate_policy") == "upsert"
-    # An operator who asks for a merge still gets one, and says so.
-    explicit = request("incremental_append", "upsert")
-    assert (explicit.destination.extra or {}).get("duplicate_policy") == "upsert"
+def _sched(mode: str, policy: str = "") -> store.PipelineSchedule:
+    return store.PipelineSchedule.from_dict({
+        "id": "r6-" + mode, "name": "r6 " + mode, "source_connector_id": "s",
+        "source_table": "t", "dest_connector_id": "d", "dest_table": "t",
+        "interval": "hourly", "sync_mode": mode, "primary_key": "id",
+        "duplicate_policy": policy,
+        "stream_contracts": [{"name": "t", "selected": True, "primary_key": ["id"],
+                              "sync_mode": mode, "cursor_field": "u",
+                              "cursor_semantics": "modification_timestamp"}],
+        "mappings": [
+            {"source": c, "target": c, "confidence": 0.95, "create_new": True,
+             "source_type": t, "target_type": t, "transform": "none"}
+            for c, t in (("id", "INTEGER"), ("v", "TEXT"), ("u", "INTEGER"))
+        ],
+    })
 
 
-def test_every_append_create_leaves_the_key_unenforced(monkeypatch):
-    from types import SimpleNamespace
+def test_keyed_incremental_append_schedule_request_carries_no_merge(tmp_path):
+    db = {"type": "sqlite", "database": str(tmp_path / "x.sqlite")}
 
-    from services import duplicate_policy as dp
-    from services.copy_fast_path import create_withholds_keys
+    def policy(mode: str, explicit: str = "") -> str:
+        req = runner.build_schedule_request(_sched(mode, explicit), db, db)
+        return str((req.destination.extra or {}).get("duplicate_policy") or "")
 
-    for mode in ("incremental_append", "full_refresh_append"):
-        decided = dp.resolve_duplicate_policy(sync_mode=mode, business_key=True, write_mode="insert")
-        assert dp.create_allows_repeated_keys(decided, "postgresql", {}), mode
-        assert create_withholds_keys(mode), mode
-    upsert = SimpleNamespace(format="postgresql", extra={"duplicate_policy": "upsert"})
-    monkeypatch.setattr(
-        "src.transfer.adapters.resolve_connector_config", lambda ep: {"type": "postgresql"}
-    )
-    assert not create_withholds_keys("incremental_append", upsert)
-    assert not create_withholds_keys("incremental_deduped")
-    assert not create_withholds_keys("full_refresh_overwrite")
+    assert policy("incremental_append") == ""
+    assert policy("incremental_deduped") == "upsert"
+    assert policy("incremental_append", "upsert") == "upsert"  # asked for, and visible
 
 
-def _pk(table: str) -> list[tuple]:
-    return live.pg(
-        "SELECT a.attname FROM pg_index i JOIN pg_attribute a ON a.attrelid = i.indrelid "
-        "AND a.attnum = ANY(i.indkey) WHERE i.indrelid = %s::regclass AND i.indisunique",
-        (f'public."{table}"',),
-    )
+@pytest.fixture()
+def isolated(tmp_path: Path, monkeypatch):
+    from tests.test_property2_golden_path_never_blocked import _FakeMongo
+
+    import services.sync_cursor as sc
+
+    fake = _FakeMongo()
+    monkeypatch.setattr(engine_mod, "get_mongodb_service", lambda: fake)
+    monkeypatch.setattr(sc, "STORE_PATH", tmp_path / "sync_cursors.json")
+    monkeypatch.setattr(sc, "_mongo_cursors", lambda: None)
+    monkeypatch.setattr(store, "STORE_PATH", tmp_path / "schedules.json")
+    monkeypatch.setattr(store, "_mongo_backend", lambda: None)
+    return fake
 
 
-@pytest.mark.parametrize("dest", ["postgresql", "mysql"])
-def test_keyed_incremental_append_appends_a_version_per_changed_key(dest):
-    live.need_pg()
-    if dest == "mysql":
-        live.need_mysql()
-    u = live.uid()
-    src, dst = f"t1c_r6s_{u}", f"t1c_r6d_{u}"
-    ep = live.ep_pg(dst) if dest == "postgresql" else live.ep_my(dst)
-    contract = {"cursor_field": "updated_at", "cursor_semantics": "modification_timestamp"}
-
-    def run() -> None:
-        res = live.run(live.ep_pg(src), ep, "incremental_append", key="id",
-                       contract_extra=contract)
-        assert res.success, res.error
-
-    def landed() -> list[tuple]:
-        sql = f'SELECT id, v FROM public."{dst}"' if dest == "postgresql" else (
-            f"SELECT id, v FROM `{dst}`")
-        reader = live.pg if dest == "postgresql" else live.my
-        return sorted((int(i), str(v)) for i, v in reader(sql))
-
+def _exec(path: Path, sql: str, rows=None) -> None:
+    conn = sqlite3.connect(str(path))
     try:
-        live.pg(
-            f'CREATE TABLE public."{src}" (id int PRIMARY KEY, v text, '
-            "updated_at timestamp NOT NULL)"
-        )
-        live.pg(
-            f"INSERT INTO public.\"{src}\" SELECT g, 'v1-' || g, "
-            "timestamp '2026-01-01' + g * interval '1 minute' FROM generate_series(1, 5) g"
-        )
-        run()
-        if dest == "postgresql":
-            assert _pk(dst) == [], "an append CREATE must not enforce the key"
-        live.pg(f"UPDATE public.\"{src}\" SET v = 'v2-' || id, "
-                "updated_at = timestamp '2026-02-01' + id * interval '1 minute' WHERE id IN (3, 5)")
-        live.pg(f"INSERT INTO public.\"{src}\" VALUES (6, 'v1-6', timestamp '2026-02-02')")
-        run()  # QA: "Destination already stores these keys" here
-        live.pg(f"UPDATE public.\"{src}\" SET v = 'v3-3', updated_at = timestamp '2026-03-01' "
-                "WHERE id = 3")
-        run()
-        run()  # quiet: the boundary row is not appended twice
-        expected = sorted(
-            [(i, f"v1-{i}") for i in range(1, 7)]
-            + [(3, "v2-3"), (5, "v2-5"), (3, "v3-3")]
-        )
-        assert landed() == expected
+        with conn:
+            conn.executemany(sql, rows) if rows is not None else conn.execute(sql)
     finally:
-        live.drop_pg(src)
-        if dest == "postgresql":
-            live.drop_pg(dst)
-        else:
-            live.drop_my(dst)
+        conn.close()
+
+
+def _rows(path: Path) -> list[tuple]:
+    conn = sqlite3.connect(str(path))
+    try:
+        return list(conn.execute("SELECT id, v FROM t ORDER BY id, v").fetchall())
+    finally:
+        conn.close()
+
+
+def test_scheduled_keyed_incremental_append_refuses_a_changed_key_and_never_merges(
+    tmp_path, isolated
+):
+    src, dst = tmp_path / "src.sqlite", tmp_path / "dst.sqlite"
+    _exec(src, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT, u INTEGER NOT NULL)")
+    _exec(src, "INSERT INTO t VALUES (?, ?, ?)", [(i, f"v{i}", i) for i in range(1, 6)])
+    sched = _sched("incremental_append")
+    src_conn, dst_conn = {"type": "sqlite", "database": str(src)}, {"type": "sqlite", "database": str(dst)}
+
+    def beat():
+        request = runner.build_schedule_request(sched, src_conn, dst_conn)
+        job_id = "r6" + uuid.uuid4().hex[:16]
+        isolated.update_job_status(job_id, "pending", transfer_request={})
+        return UniversalTransferEngine().execute_tracked(request, job_id)
+
+    first = beat()
+    assert first.success, first.error
+    landed = _rows(dst)
+    _exec(src, "UPDATE t SET v = 'changed', u = 10 WHERE id = 2")
+    second = beat()
+    # Was: run as an upsert, failing mid-write with "A row repeats a key value"
+    # instead of the plan's refusal. Now the same pre-write collision gate a
+    # one-off run gets names the stored key, and nothing is written.
+    assert not second.success
+    text = str(second.error)
+    assert "Destination already stores these keys" in text and " on id" in text, text
+    assert _rows(dst) == landed

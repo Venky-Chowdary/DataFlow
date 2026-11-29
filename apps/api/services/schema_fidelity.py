@@ -538,6 +538,13 @@ def catalog_to_payload(catalog: SourceSchemaCatalog) -> dict[str, Any]:
     return asdict(catalog)
 
 
+def plain_append_sync(mode: str | None) -> bool:
+    """full_refresh_append and its aliases. Not incremental_append (that keeps the key)."""
+    from services.sync_cursor import normalize_sync_mode
+
+    return normalize_sync_mode(mode or "", default="") == "full_refresh_append"
+
+
 def append_existing_key_disclosure(
     *,
     sync_mode: str | None,

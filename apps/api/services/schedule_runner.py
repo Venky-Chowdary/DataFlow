@@ -436,8 +436,8 @@ def build_schedule_request(
     )
     schedule_pk = str(getattr(sched, "primary_key", "") or "").strip()
     if not policy:
-        # A keyed schedule defaults to upsert, except an append mode: append
-        # keeps every version (R6), as the same route run once does (D396).
+        # A keyed schedule defaults to upsert, except incremental_append: an
+        # append never merges (R6); the same route run once does not either.
         from services.duplicate_policy import schedule_default_duplicate_policy
 
         policy = schedule_default_duplicate_policy(

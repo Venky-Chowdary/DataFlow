@@ -642,14 +642,13 @@ def resolve_duplicate_policy(
         )
     from services.sync_cursor import is_append_sync
 
-    # incremental_append is an append too (R6: it keeps every version of a
-    # key). Its watermark overlap is dropped against the destination before the
-    # write (the boundary-peer drop), never merged on the key, so its CREATE
-    # leaves the declared key unenforced like every append (D396). It once kept
-    # the key because a keyed schedule silently defaulted it to upsert, which
-    # needs a unique key (d334); that default now follows the mode
-    # (:func:`schedule_default_duplicate_policy`).
-    append_sync = caller != "upsert" and is_append_sync(sync_mode or "")
+    # Not incremental_append: its CREATE keeps the declared key (d334,
+    # D395), so a changed key is refused loudly at the write, never merged.
+    append_sync = (
+        caller != "upsert"
+        and is_append_sync(sync_mode or "")
+        and "incremental" not in str(sync_mode or "").lower()
+    )
     return DuplicateDecision(
         "append" if caller != "upsert" else "upsert",
         caller or "insert",
@@ -662,19 +661,20 @@ def resolve_duplicate_policy(
 def schedule_default_duplicate_policy(sync_mode: str, primary_key: str) -> str:
     """The duplicate policy a schedule runs with when it names none.
 
-    A keyed schedule merges on its key (upsert) — unless its sync mode is an
-    append. An append keeps every version of a key (R6); defaulting it to
-    upsert silently turned an incremental_append schedule into a merge, and
-    made its CREATE enforce the key, so the same route run once refused
-    run 2 ("Destination already stores these keys"). A schedule that wants one
-    row per key says so: an upsert / incremental_deduped mode, or
-    ``duplicate_policy`` upsert.
+    A keyed schedule merges on its key (upsert) — but not an incremental_append:
+    an append never merges (R6). Defaulting it to upsert silently turned a keyed
+    incremental_append schedule into a merge, while the same route run once
+    refuses a changed key loudly ("Destination already stores these keys",
+    D395). A schedule that wants one row per key says so: an upsert /
+    incremental_deduped mode, or ``duplicate_policy`` upsert. (A keyed
+    full_refresh_append schedule keeps its upsert default; changing it would
+    land a full copy per beat on existing schedules.)
     """
     if not str(primary_key or "").strip():
         return ""
-    from services.sync_cursor import is_append_sync
+    from services.sync_cursor import normalize_sync_mode
 
-    if is_append_sync(sync_mode or ""):
+    if normalize_sync_mode(sync_mode or "", default="") == "incremental_append":
         return ""
     return "upsert"
 
