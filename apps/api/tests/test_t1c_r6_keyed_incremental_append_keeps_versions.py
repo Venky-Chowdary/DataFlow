@@ -371,3 +371,45 @@ def test_the_mongo_stamp_is_conditional_and_audited_only_when_written(monkeypatc
     assert query["duplicate_policy_origin"] == unset and query["duplicate_policy"] == unset
     assert query["sync_mode"] == "incremental_append" and query["primary_key"] == "id"
     assert len(events) == (1 if landed else 0)
+
+
+def test_the_copy_merge_needs_the_source_key_to_be_the_declared_key(tmp_path, monkeypatch):
+    """Re-review of 8881e09c9: the COPY MERGE keys on the source table's own PK.
+    A source keyed on row_id with declared key id must take the row path, which
+    merges on id: one row per id (was: the first COPY run landed two rows for id 2)."""
+    from tests import w2dat_live as live
+    from tests.r4_route_harness import isolate
+
+    isolate(tmp_path, monkeypatch)
+    live.need_pg()
+    u = live.uid()
+    src, dst = f"r6mg_s_{u}", f"r6mg_d_{u}"
+    contract = {"cursor_field": "updated_at", "cursor_semantics": "modification_timestamp"}
+
+    def dest():
+        ep = live.ep_pg(dst)
+        ep.extra = {**(ep.extra or {}), "duplicate_policy": "upsert"}
+        return ep
+
+    try:
+        live.pg(f'CREATE TABLE public."{src}" (row_id int PRIMARY KEY, id int, v text, '
+                "updated_at timestamp NOT NULL)")
+        live.pg(f"INSERT INTO public.\"{src}\" SELECT g, g, 'v' || g, "
+                "timestamp '2026-01-01' + g * interval '1 minute' FROM generate_series(1, 5) g")
+        first = live.run(live.ep_pg(src), dest(), "incremental_append", key="id",
+                         contract_extra=contract)
+        assert first.success, first.error
+        summary = first.destination_summary or {}
+        assert summary.get("copy_fast_path") != "used", summary.get("load_method")
+        # id 2 gets a new surrogate row: a MERGE on row_id would keep both rows.
+        live.pg(f'DELETE FROM public."{src}" WHERE row_id = 2')
+        live.pg(f"INSERT INTO public.\"{src}\" VALUES (6, 2, 'second-row-for-id2', "
+                "timestamp '2026-03-01')")
+        second = live.run(live.ep_pg(src), dest(), "incremental_append", key="id",
+                          contract_extra=contract)
+        assert second.success, second.error
+        rows = live.pg(f'SELECT id, v FROM public."{dst}" ORDER BY id')
+        assert [r[0] for r in rows] == [1, 2, 3, 4, 5], rows
+        assert dict(rows)[2] == "second-row-for-id2", rows
+    finally:
+        live.drop_pg(src, dst)

@@ -134,6 +134,9 @@ def _try_copy_fast_path(
 ) -> tuple[int, list[str], dict[str, Any], list[str]] | None:
     """Move the whole table server-to-server, or return ``None`` to stream rows.
 
+    ``incremental_key`` is the run's whole declared key, comma-separated (a
+    route only asks whether it is set; the append-upsert MERGE compares it).
+
     PostgreSQL→PostgreSQL: binary COPY when types are identical. Append and
     overwrite both qualify; a non-empty destination on append stays on the
     row path. Proof is the mapped-column digest plus dest ``COUNT(*)``.
@@ -765,7 +768,7 @@ def _try_copy_fast_path(
 
         merged_mode = append_upsert_merge_mode(
             src_type=src_n, mode=mode, incremental_copy=incremental_copy,
-            incremental_key=incremental_key,
+            incremental_key=incremental_key, src_cfg=src_cfg,
             mappings=mappings, dest_type=dest_type, dest_cfg=dest_cfg, destination=destination,
             source=source,
         )

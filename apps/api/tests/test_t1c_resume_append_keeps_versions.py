@@ -173,6 +173,8 @@ def test_a_resume_whose_committed_chunk_changed_refuses_before_writing(tmp_path,
 def test_a_resumed_append_into_a_table_without_a_unique_key_never_upserts(monkeypatch):
     import src.transfer.stream_resume_append as ra
 
+    monkeypatch.setattr(ra, "prove_ledger_covers_resume", lambda *a, **k: None)
+
     def decide(enforced, mode="incremental_append", dest="postgresql", job="j1"):
         monkeypatch.setattr(ra, "destination_enforces_key", lambda *a, **k: enforced)
         return ra.ledger_only_resume(effective_sync=mode, dest_type=dest, dest_cfg={},
@@ -218,3 +220,107 @@ def test_the_ledger_key_names_the_rows_and_a_changed_chunk_refuses(monkeypatch):
     monkeypatch.setattr(ra, "ledger_batch_keys", lambda *a, **k: set())
     ra.refuse_changed_committed_chunk("postgresql", {}, "j2", "t", 8, other)  # nothing committed
     assert ra._LEDGER_ONLY["j2"] is True  # past the interrupted pass: the lookup stops
+
+
+# --- Re-review of 8881e09c9: an absent ledger is "cannot prove", never "nothing committed" ----
+
+
+def test_a_resume_without_a_write_ledger_refuses_and_leaves_the_table_unchanged(
+    tmp_path, bench_env
+):
+    """SQLite destination. The interrupted pass committed chunks; its ledger is
+    gone (a generic SQL writer that could not create one writes on without it).
+    Was: the lookup read the absent table as "nothing committed" and the resume
+    inserted the committed-but-unnamed chunk again."""
+    import sqlite3
+
+    if not _engine_up("pg"):
+        pytest.skip("PostgreSQL not reachable")
+    tag = uuid.uuid4().hex[:8]
+    src, dst = f"krl_src_{tag}", f"krl_dst_{tag}"
+    db = tmp_path / "dst.sqlite"
+    bench_env.create_source("pg", src, 3000)
+    bench_env._exec("pg", [(f"ALTER TABLE {src} ADD COLUMN ver BIGINT", None),
+                           (f"UPDATE {src} SET ver = id", None)])
+    contract = {"name": src, "cursor_field": "ver", "sync_mode": "incremental_append",
+                "selected": True, "primary_key": ["id"], "cursor_semantics": "monotonic_sequence"}
+    base = {"store_path": str(tmp_path / "store.pickle"),
+            "cursor_path": str(tmp_path / "sync_cursors.json"), "chunk_size": CHUNK,
+            "mode": "incremental_append", "source": _endpoint("pg", src),
+            "destination": {"kind": "database", "format": "sqlite", "database": str(db),
+                            "table": dst},
+            "contracts": [contract], "source_filter": {"column": "id", "op": "gt", "value": 0}}
+    job = uuid.uuid4().hex[:24]
+
+    def run(name: str, **extra):
+        spec = dict(base, job_id=job, result_path=str(tmp_path / f"{name}.result"),
+                    started_path=str(tmp_path / f"{name}.started"), **extra)
+        proc, log = _spawn(spec, tmp_path, name)
+        proc.wait(timeout=900)
+        path = Path(spec["result_path"])
+        return proc.returncode, (json.loads(path.read_text()) if path.exists() else None), \
+            log.read_text(errors="replace")[-3000:]
+
+    def rows() -> list[tuple]:
+        conn = sqlite3.connect(str(db))
+        try:
+            return conn.execute(f'SELECT id, ver FROM "{dst}" ORDER BY id').fetchall()
+        finally:
+            conn.close()
+
+    try:
+        rc, _r, log = run("first", kill_before_checkpoint_offset=_KILL_AT)
+        assert rc == -signal.SIGKILL, log
+        landed = rows()
+        assert _KILL_AT <= len(landed) < 3000, len(landed)
+        conn = sqlite3.connect(str(db))
+        try:
+            conn.execute('DROP TABLE IF EXISTS "_dataflow_write_ledger"')
+            conn.commit()
+        finally:
+            conn.close()
+        rc, result, log = run("second", resume=True)
+        assert result and not result["success"], (result, log)
+        assert "holds no record of the chunks it committed" in result["error"], result
+        assert rows() == landed
+    finally:
+        bench_env.drop_table("pg", src)
+
+
+def test_the_first_pass_records_a_missing_ledger_and_the_resume_refuses(monkeypatch):
+    from types import SimpleNamespace
+
+    import src.transfer.stream_resume_append as ra
+    from connectors.writer_common import WriteResult
+    from services.checkpoint_service import Checkpoint
+    from src.transfer.stream_write import _writer_diagnostics
+
+    result = WriteResult(ok=True, rows_written=1, table_name="t", target_schema="", checksum="",
+                         chunks_completed=1, meta={"write_ledger_unavailable": True})
+    assert _writer_diagnostics(result).get("write_ledger_unavailable") is True
+    cp = Checkpoint.from_dict({**Checkpoint(job_id="j").to_dict(), "write_ledger_unavailable": True})
+    assert cp.write_ledger_unavailable is True
+    monkeypatch.setattr(ra, "ledger_batch_keys", lambda *a, **k: {"t:1:rabc"})
+    with pytest.raises(ValueError, match="could not keep its write ledger"):
+        ra.prove_ledger_covers_resume("sqlserver", {}, "t", "j", cp)
+    ra.prove_ledger_covers_resume("sqlserver", {}, "t", "j", SimpleNamespace())  # ledgered: proven
+
+
+def test_a_non_transactional_mysql_table_refuses_a_ledger_resume():
+    from tests import w2dat_live as live
+
+    import src.transfer.stream_resume_append as ra
+    from src.transfer.adapters import resolve_connector_config
+
+    live.need_mysql()
+    u = live.uid()
+    t = f"krm_{u}"
+    try:
+        live.my(f"CREATE TABLE `{t}` (id INT, v TEXT) ENGINE=MyISAM")
+        if str(ra.mysql_table_engine(dict(resolve_connector_config(live.ep_my(t))), t)).lower() != "myisam":
+            pytest.skip("this MySQL server does not create MyISAM tables")
+        with pytest.raises(ValueError, match="MyISAM storage engine"):
+            ra.prove_ledger_covers_resume(
+                "mysql", dict(resolve_connector_config(live.ep_my(t))), t, "j", None)
+    finally:
+        live.drop_my(t)

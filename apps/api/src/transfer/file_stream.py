@@ -1820,7 +1820,7 @@ def stream_file_to_database(
 
         if pk_target_cols and not ledger_only_resume(  # R6: never merge an append's versions
             effective_sync=effective_sync, dest_type=dest_type, dest_cfg=dest_cfg,
-            table=dest_table, key_cols=pk_target_cols, job_id=job_id,
+            table=dest_table, key_cols=pk_target_cols, job_id=job_id, checkpoint=checkpoint,
         ):
             write_mode = "upsert"
         elif not pk_target_cols:

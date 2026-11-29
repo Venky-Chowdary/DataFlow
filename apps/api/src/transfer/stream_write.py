@@ -45,6 +45,8 @@ def _writer_diagnostics(result: Any) -> dict[str, Any]:
     if isinstance(meta, dict):
         if isinstance(meta.get("skipped_identity_keys"), list):
             out["skipped_identity_keys"] = [str(key) for key in meta["skipped_identity_keys"]]
+        if meta.get("write_ledger_unavailable"):
+            out["write_ledger_unavailable"] = True  # a resume refuses (stream_resume_append)
         for key in ("vector_docs_unchanged_skipped", "vector_docs_embedded"):
             if isinstance(meta.get(key), (int, float)):
                 out[key] = int(meta[key])

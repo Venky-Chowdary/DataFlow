@@ -949,6 +949,8 @@ def _process_db_chunk_inner(run, idx: int, batch: Any) -> dict[str, Any]:
             if _cs:
                 last_checksum = _cs
             chunk_summary = _stream._merge_chunk_write_summaries(chunk_summary, _ds)
+            if isinstance(_ds, dict) and _ds.get("write_ledger_unavailable"):
+                tally.dest_summary["write_ledger_unavailable"] = True  # checkpointed by stream
             if _rname is not None:
                 tally.ddl_state["created_tables"].add(_rtable)
                 routes_wire[_rname] = {

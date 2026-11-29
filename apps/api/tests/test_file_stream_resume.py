@@ -15,6 +15,16 @@ if str(_API_ROOT) not in sys.path:
 from services.checkpoint_service import Checkpoint  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _ledger_vouches_for_the_resume(monkeypatch):
+    """These cases fake the writer, so no write ledger exists to vouch for the
+    committed chunks. The resume's ledger proof (``stream_resume_append``, R6)
+    is its own subject (test_t1c_resume_append_keeps_versions); here it passes."""
+    import transfer.stream_resume_append as resume_append
+
+    monkeypatch.setattr(resume_append, "prove_ledger_covers_resume", lambda *a, **k: None)
+
+
 class _MemoryCheckpointService:
     """In-memory checkpoint store for resume tests (no Mongo)."""
 

@@ -21,7 +21,7 @@ logger = logging.getLogger(__name__)
 
 def append_upsert_merge_mode(
     *, src_type: str, mode: str, incremental_copy: bool, incremental_key: str, mappings: Any,
-    dest_type: str, dest_cfg: Any, destination: Any, source: Any,
+    dest_type: str, dest_cfg: Any, destination: Any, source: Any, src_cfg: Any = None,
 ) -> str:
     """The COPY mode that merges this append on its key, or ``""`` for the row path.
 
@@ -35,8 +35,15 @@ def append_upsert_merge_mode(
         return ""
     from services.sync_cursor import map_source_to_target
 
-    target = str(map_source_to_target(incremental_key, list(mappings or [])) or "")
-    if not target:
+    declared = [c.strip() for c in str(incremental_key).split(",") if c.strip()]
+    targets = [str(map_source_to_target(c, list(mappings or [])) or "") for c in declared]
+    if not declared or not all(targets):
+        return ""
+    # The COPY MERGE keys on the source table's own primary key (it creates a
+    # new destination with it): only when that is the declared key. A source
+    # keyed on a surrogate (row_id) with declared key id would land two rows
+    # for one id; the row path merges on the declared key.
+    if not _source_pk_is(src_type, src_cfg, source, declared):
         return ""
     try:
         from services.dest_precount import destination_table_exists
@@ -51,8 +58,25 @@ def append_upsert_merge_mode(
         )
         if exists is False:
             return "incremental_deduped"
-        if exists and destination_enforces_key(dest_type, dest_cfg, str(table), [target]):
+        if exists and destination_enforces_key(dest_type, dest_cfg, str(table), targets):
             return "incremental_deduped"
     except Exception:  # noqa: BLE001 - unknown keeps the row path
         logger.debug("append-upsert COPY probe failed", exc_info=True)
     return ""
+
+
+def _source_pk_is(src_type: str, src_cfg: Any, source: Any, declared: list[str]) -> bool:
+    """Whether the source table's primary key is exactly the declared key."""
+    try:
+        from src.transfer.adapters import resolve_connector_config
+        from src.transfer.adapters_introspect import _introspect_table_schema_rich
+        from src.transfer.stream import _source_name
+
+        cfg = dict(src_cfg or resolve_connector_config(source) or {})
+        _t, _n, keys = _introspect_table_schema_rich(
+            src_type, cfg, _source_name(source), [], strict_namespace=True)
+    except Exception:  # noqa: BLE001 - unknown keeps the row path
+        logger.debug("append-upsert COPY: source key unread", exc_info=True)
+        return False
+    pk = [str(c).lower() for c in keys.get("primary_key_columns") or []]
+    return bool(pk) and sorted(pk) == sorted(c.lower() for c in declared)

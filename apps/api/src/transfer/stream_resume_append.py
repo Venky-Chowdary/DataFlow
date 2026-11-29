@@ -63,6 +63,7 @@ def destination_enforces_key(dest_type: str, dest_cfg: Any, table: str, key_cols
 
 def ledger_only_resume(
     *, effective_sync: str, dest_type: str, dest_cfg: Any, table: str, key_cols: Any, job_id: Any,
+    checkpoint: Any = None,
 ) -> bool:
     """True: a resumed keyed append re-applies through the write ledger as an insert.
 
@@ -82,8 +83,67 @@ def ledger_only_resume(
         return False
     if not str(job_id or "").strip() or not destination_has_chunk_ledger(dest_type):
         raise ValueError(RESUME_REFUSED.format(why=" (this destination keeps no write ledger)"))
+    prove_ledger_covers_resume(dest_type, dest_cfg, table, str(job_id), checkpoint)
     mark_ledger_only(str(job_id))
     return True
+
+
+def prove_ledger_covers_resume(
+    dest_type: str, dest_cfg: Any, table: str, job_id: str, checkpoint: Any
+) -> None:
+    """The ledger can vouch for every chunk the interrupted pass committed, or refuse.
+
+    An absent ledger is not "nothing committed": a generic SQL writer that could
+    not create it writes on without one (``ledger_unavailable``), and its
+    committed chunks would be inserted again. So the resume needs the first
+    pass's own record that every chunk was ledgered (the checkpoint), this job's
+    rows in the ledger, and, on MySQL, a transactional table (the ledger row
+    commits with the chunk's rows only in one transaction).
+    """
+    if checkpoint is not None and getattr(checkpoint, "write_ledger_unavailable", False):
+        raise ValueError(RESUME_REFUSED.format(
+            why=" (the destination could not keep its write ledger while it wrote)"))
+    if str(dest_type or "").lower() in {"mysql", "mariadb"}:
+        engine = mysql_table_engine(dict(dest_cfg or {}), table)
+        if engine is None or engine.lower() not in _TRANSACTIONAL_MYSQL:
+            raise ValueError(RESUME_REFUSED.format(
+                why=f" (table '{table}' uses the {engine or 'unknown'} storage engine, which "
+                    "cannot commit the write ledger in the same transaction as the rows)"))
+    keys = ledger_batch_keys(dest_type, dict(dest_cfg or {}), job_id, "")
+    if keys is None:
+        raise ValueError(RESUME_REFUSED.format(why=" (its write ledger could not be read)"))
+    if not keys:
+        raise ValueError(RESUME_REFUSED.format(
+            why=" (its write ledger holds no record of the chunks it committed)"))
+
+
+_TRANSACTIONAL_MYSQL = frozenset({"innodb", "xtradb", "rocksdb", "tokudb"})
+
+
+def mysql_table_engine(cfg: dict[str, Any], table: str) -> str | None:
+    """The MySQL / MariaDB storage engine of ``table``, or ``None`` when unread."""
+    try:
+        from connectors.mysql_conn import get_connection
+        from connectors.write_resilience import close_quietly
+
+        conn = get_connection(
+            host=cfg.get("host", ""), port=int(cfg.get("port") or 3306),
+            database=cfg.get("database", ""), username=cfg.get("username", ""),
+            password=cfg.get("password", ""), connection_string=cfg.get("connection_string", ""),
+            ssl=bool(cfg.get("ssl", False)),
+        )
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT engine FROM information_schema.tables "
+                    "WHERE table_schema = DATABASE() AND table_name = %s", (table,))
+                row = cur.fetchone()
+            return str(row[0]) if row and row[0] else None
+        finally:
+            close_quietly(conn)
+    except Exception:  # noqa: BLE001 - unread refuses the resume
+        logger.warning("resume: storage engine of %s unread", table, exc_info=True)
+        return None
 
 
 def refuse_buffered_append_resume(
@@ -101,12 +161,12 @@ def refuse_buffered_append_resume(
                 "store them again or merge versions)"))
 
 
-def resume_insert_keeps_versions(run: Any, table: str) -> bool:
+def resume_insert_keeps_versions(run: Any, table: str, checkpoint: Any = None) -> bool:
     """The streaming database path's call of :func:`ledger_only_resume`."""
     if not ledger_only_resume(
         effective_sync=str(run.cfg.effective_sync or ""), dest_type=run.cfg.dest_type,
         dest_cfg=run.cfg.dest_cfg, table=table, key_cols=run.cfg.pk_target_cols,
-        job_id=run.cfg.job_id,
+        job_id=run.cfg.job_id, checkpoint=checkpoint,
     ):
         return False
     run.cfg.resume_ledger_only = True  # resume_state caps the commit-safe replay the same way
@@ -126,7 +186,13 @@ def mark_ledger_only(job_id: str) -> None:
 
 
 def append_batch_digest(write_mode: str, sync_mode: str, headers: Any, rows: Any) -> str | None:
-    """A short digest of the rows an append insert batch holds, for its ledger key."""
+    """A short digest of the rows an append insert batch holds, for its ledger key.
+
+    Computed on every append insert batch, not only on a resume: the resume can
+    only compare a re-read chunk with the digest the first pass recorded. The
+    cost is one SHA-256 pass over the batch's cell text (the stream already
+    fingerprints each written row for Gate-8, of the same order).
+    """
     from services.sync_cursor import is_append_sync
 
     if str(write_mode or "") != "insert" or not is_append_sync(str(sync_mode or "")):
@@ -227,7 +293,10 @@ def ledger_batch_keys(dest_type: str, cfg: dict[str, Any], job_id: str, prefix: 
         from services.engine_pool import release_engine
 
         if dest == "sqlite":
-            engine = sa.create_engine(f"sqlite:///{cfg.get('database') or cfg.get('path') or ''}")
+            url = str(cfg.get("connection_string") or "")
+            if not url.startswith("sqlite"):
+                url = f"sqlite:///{cfg.get('database') or cfg.get('path') or ''}"
+            engine = sa.create_engine(url)
             schema = None
         else:
             engine = _engine({**cfg, "type": dest})

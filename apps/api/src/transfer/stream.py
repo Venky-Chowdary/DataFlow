@@ -837,7 +837,7 @@ def _stream_database_transfer_impl(
                 incremental_watermark=pre_copy_watermark,
                 incremental_pk=(run.cfg.cursor_pk_source or "") if run.cfg.incremental else "",
                 incremental_key=(
-                    (run.cfg.pk_source_cols[0] if run.cfg.pk_source_cols else "")
+                    ",".join(run.cfg.pk_source_cols)  # the whole declared key (truthy = keyed)
                     if run.cfg.incremental else ""
                 ),
                 job_id=run.cfg.job_id,
@@ -957,7 +957,7 @@ def _stream_database_transfer_impl(
                 run.cfg.mappings,
             )
         if run.cfg.pk_target_cols and not resume_insert_keeps_versions(run, resolve_dest_table(
-                run.cfg.dest_type, run.cfg.destination, _source_name(run.cfg.source))):
+                run.cfg.dest_type, run.cfg.destination, _source_name(run.cfg.source)), checkpoint):
             run.cfg.write_mode = "upsert"
         elif not run.cfg.pk_target_cols:
             raise ValueError(
@@ -2605,6 +2605,7 @@ def _stream_database_transfer_impl(
         # Gate-8 conservation balances across passes.
         checkpoint.rejected_rows = run.tally.rejected_total
         checkpoint.coerced_null_rows = coerced_null_total
+        checkpoint.write_ledger_unavailable |= bool(run.tally.dest_summary.get("write_ledger_unavailable"))
         checkpoint.rows_expanded = expanded_total
         checkpoint.rows_removed_on_read = removed_on_read_total
         checkpoint.rows_source_filtered = filtered_on_read_total
