@@ -15,10 +15,11 @@ from __future__ import annotations
 from services.decision_kernel.execute_gate import (
     build_artifact_from_mappings,
     enforce_decision_artifact,
+    planned_ddl_matches_live,
 )
 from services.managed_table import destination_ownership
 from services.schema_drift import plan_destination_evolution
-from services.schema_fingerprint import fingerprint_schema
+from services.schema_fingerprint import live_dest_schema_fingerprint
 
 _LIVE = "VARCHAR(10) COLLATE UTF8MB4_BIN"
 _WIDE = "VARCHAR(30) COLLATE UTF8MB4_BIN"
@@ -84,21 +85,36 @@ _CDC = [
 ]
 
 
-def _cdc_stamp():
+def _validate_dest_fingerprint(types: dict[str, str] | None, *, exists: bool) -> str:
+    """The dest fingerprint Validate stamps: live_dest_schema_fingerprint."""
+    return live_dest_schema_fingerprint(
+        types, destination_table_exists=exists, sync_mode="cdc",
+    )
+
+
+def _cdc_stamp(dest_fingerprint: str):
     return build_artifact_from_mappings(
         _CDC, dest_db="mysql", source_db="postgresql", source_fingerprint="src-before",
-        dest_fingerprint="dest-at-validate", sync_mode="cdc", route_id="validate:mysql",
+        dest_fingerprint=dest_fingerprint, sync_mode="cdc", route_id="validate:mysql",
         artifact_id="da_inline", created_at="1970-01-01T00:00:00+00:00",
     )
 
 
-def _cdc_gate(**over):
-    art = _cdc_stamp()
+def _cdc_gate(*, validate_existed: bool = True, **over):
     live = {"id": "bigint", "qty": "bigint", "status": _LIVE}
+    if "live_column_types" in over:
+        live = over["live_column_types"]
+    # Validate saw this destination (or none, when the table did not exist yet).
+    stamped_fp = _validate_dest_fingerprint(
+        {"id": "bigint", "qty": "bigint", "status": _LIVE} if validate_existed else None,
+        exists=validate_existed,
+    )
+    art = _cdc_stamp(stamped_fp)
+    execute_fp = _validate_dest_fingerprint(live, exists=True)
     args = dict(
         mappings=_CDC, dest_db="mysql", source_db="postgresql",
         approved_content_hash=art.content_hash, artifact_payload=art.to_dict(),
-        source_fingerprint="src-after-tier", dest_fingerprint=fingerprint_schema(list(live), live),
+        source_fingerprint="src-after-tier", dest_fingerprint=execute_fp,
         destination_table_exists=True, dest_column_names=list(live),
         source_column_names=["id", "qty", "status", "tier"],
         live_column_types=live, sync_mode="cdc", error_policy="quarantine",
@@ -125,7 +141,38 @@ def test_d344_a_changed_live_carrier_still_drifts_under_propagate():
     err, art = _cdc_gate(
         live_column_types=live,
         dest_column_names=list(live),
-        dest_fingerprint=fingerprint_schema(list(live), live),
+    )
+    assert err and "drifted" in err.lower(), err
+    assert art is None
+
+
+def test_d344_a_dropped_mapped_source_column_is_refused():
+    err, art = _cdc_gate(source_column_names=["id", "status", "tier"])
+    assert err and "drift" in err.lower(), err
+    assert art is None
+
+
+def test_latin1_charset_is_not_the_planned_varchar():
+    planned = {"id": "BIGINT", "qty": "BIGINT", "status": "VARCHAR(10)"}
+    assert planned_ddl_matches_live(
+        planned,
+        {"id": "bigint", "qty": "bigint", "status": "VARCHAR(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"},
+        dest_db="mysql",
+    )
+    assert not planned_ddl_matches_live(
+        planned,
+        {"id": "bigint", "qty": "bigint", "status": "VARCHAR(10) CHARACTER SET latin1"},
+        dest_db="mysql",
+    )
+    # Create-new Validate stamps an empty dest fingerprint. Execute then sees
+    # the live table; a latin1 column is dest drift even under propagate.
+    live = {"id": "bigint", "qty": "bigint", "status": "VARCHAR(10) CHARACTER SET latin1"}
+    err, art = _cdc_gate(
+        validate_existed=False,
+        live_column_types=live,
+        dest_column_names=list(live),
+        source_column_names=["id", "qty", "status"],
+        source_fingerprint="src-before",
     )
     assert err and "drifted" in err.lower(), err
     assert art is None
