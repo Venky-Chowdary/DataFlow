@@ -7,15 +7,20 @@ import { FilterTabs } from "./ui/FilterTabs";
 import { ScheduleRunHistory } from "./schedules/ScheduleRunHistory";
 import { ApprovalInbox } from "./schedules/ApprovalInbox";
 import {
+  ACCEPT_DESTINATION_BASELINE_LABEL,
+  destinationRecoveryOffered,
   historyRefreshKey,
+  isDestinationContinuityFailure,
   nextRunView,
   type DestinationRecoveryAction,
 } from "../lib/scheduleRunStatus";
+import { ContinuityRecoveryForm } from "./transfer/ContinuityRecoveryForm";
 import { ScheduleHeldPanel } from "./schedules/ScheduleHeldPanel";
 import {
   fetchContractBreaker,
   fetchJob,
   fetchSchedule,
+  rebaselineContinuity,
   revokeScheduleAuthorization,
   runScheduleParallelCheck,
   type ContractBreaker,
@@ -532,6 +537,21 @@ export function PipelineDetailDrawer({
           schedule={sched}
           manageRefusal={manageRefusal}
           onRecoverDestination={onRecoverDestination}
+        />
+      )}
+
+      {(destinationRecoveryOffered(sched) || isDestinationContinuityFailure(lastJob)) && (
+        <ContinuityRecoveryForm
+          missing={false}
+          acceptLabel={ACCEPT_DESTINATION_BASELINE_LABEL}
+          onAccept={async (reason) => {
+            await rebaselineContinuity({
+              kind: "database",
+              format: "",
+              connector_id: sched.dest_connector_id,
+              table: sched.dest_table,
+            }, reason);
+          }}
         />
       )}
 

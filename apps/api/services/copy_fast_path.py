@@ -2076,9 +2076,9 @@ def copy_between_postgres(
                 logger.debug("rollback after fast-path failure: %s", exc)
         from services.error_handling import TransferCancelled
 
-        if isinstance(failure, TransferCancelled) and rolled_back:
-            # C16: the whole copy (DDL, clear and rows) was one transaction and
-            # it rolled back — the route's evidence, not a row-count guess.
+        if rolled_back:
+            # The whole copy was one transaction and it rolled back, including
+            # a CHECK failure. The table still holds what it held before.
             from services.job_status import mark_write_rolled_back
 
             mark_write_rolled_back(failure)

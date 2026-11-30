@@ -56,6 +56,21 @@ def test_empty_destination_loses_the_partial_batch(tmp_path):
     assert again == note
 
 
+def test_a_rolled_back_write_says_nothing_was_written(tmp_path):
+    path = str(tmp_path / "rolled.db")
+    _seed(path, 12)
+    summary = {PRECOUNT_KEY: 12, "table": "orders"}
+    note = undo_failed_batch_if_dest_was_empty(
+        destination=_endpoint(path),
+        dest_summary=summary,
+        sync_mode="full_refresh_overwrite",
+    )
+    assert _count(path) == 12
+    assert "Nothing was written" in note
+    assert "rolled back" in note
+    assert "left in place" not in note
+
+
 def test_occupied_destination_is_not_cleared(tmp_path):
     path = str(tmp_path / "occupied.db")
     _seed(path, 40)

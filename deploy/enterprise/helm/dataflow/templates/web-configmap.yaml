@@ -21,6 +21,9 @@ data:
         server_name _;
         # No nginx version in the Server header or on nginx's own error pages (ZAP 10036).
         server_tokens off;
+        # A directory redirect must not name the container port or downgrade TLS.
+        absolute_redirect off;
+        port_in_redirect off;
         root /usr/share/nginx/html;
         index index.html;
 
@@ -144,6 +147,10 @@ data:
             add_header Cross-Origin-Resource-Policy "same-origin" always;
             add_header Cache-Control "public, max-age=31536000, immutable" always;
             try_files $uri =404;
+        }
+
+        location = /docs {
+            return 301 /docs/;
         }
 
         location / {

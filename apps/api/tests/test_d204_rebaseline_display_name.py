@@ -1,0 +1,60 @@
+"""D204: Pilot rebaseline resolves a connector by its display name and stages Confirm."""
+
+from __future__ import annotations
+
+from src.ai.copilot.lifecycle_tools import stage_rebaseline_transfer
+
+
+class _Saved:
+    def __init__(self) -> None:
+        self.id = "conn-analytics"
+        self.name = "analytics_pg_internal"
+        self.display_name = "Analytics Postgres"
+        self.type = "postgresql"
+        self.role = "destination"
+        self.host = "db.example"
+        self.port = 5432
+        self.database = "analytics"
+        self.workspace_id = ""
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "display_name": self.display_name,
+            "type": self.type,
+            "role": self.role,
+            "host": self.host,
+            "port": self.port,
+            "database": self.database,
+        }
+
+
+def test_display_name_stages_confirm_with_the_connector_id(monkeypatch):
+    saved = _Saved()
+    monkeypatch.setattr(
+        "services.connector_store.list_connectors", lambda workspace_id=None: [saved],
+    )
+    monkeypatch.setattr(
+        "services.connector_store.get_connector", lambda cid, workspace_id=None: saved if cid == saved.id else None,
+    )
+    monkeypatch.setattr(
+        "services.connector_access.caller_workspace_id", lambda: "",
+    )
+    result = stage_rebaseline_transfer(
+        name="Analytics Postgres", table="late_out", reason="the hand-added rows are wanted",
+    )
+    assert result.success, result.error
+    out = result.output or {}
+    assert out.get("requires_confirm") is True
+    assert out.get("connector_id") == "conn-analytics"
+    assert (out.get("preview") or {}).get("table") == "late_out"
+
+
+def test_an_unknown_display_name_does_not_stage_confirm(monkeypatch):
+    monkeypatch.setattr("services.connector_store.list_connectors", lambda workspace_id=None: [])
+    monkeypatch.setattr("services.connector_store.get_connector", lambda cid, workspace_id=None: None)
+    monkeypatch.setattr("services.connector_access.caller_workspace_id", lambda: "")
+    result = stage_rebaseline_transfer(name="Analytics Postgres", reason="because")
+    assert result.success is False
+    assert "No connector matched" in str(result.error or "")

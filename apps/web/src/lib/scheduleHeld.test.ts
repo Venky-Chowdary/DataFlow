@@ -10,8 +10,10 @@ import { describe, it } from "node:test";
 import {
   ACTIVE_POLL_MS,
   IDLE_POLL_MS,
+  ACCEPT_DESTINATION_BASELINE_LABEL,
   destinationRecoveryOffered,
   historyRefreshKey,
+  isDestinationContinuityFailure,
   nextRunView,
   scheduleStatusBadge,
   schedulesPollMs,
@@ -70,6 +72,17 @@ describe("destinationRecoveryOffered", () => {
     assert.equal(destinationRecoveryOffered(other as unknown as PipelineSchedule), false);
     const resolved = { ...armed, approval_request: { code: "DESTINATION_CONTINUITY", status: "approved" } };
     assert.equal(destinationRecoveryOffered(resolved as unknown as PipelineSchedule), false);
+  });
+});
+
+describe("destination continuity on a failed job", () => {
+  it("recognises the code and the reason, and names the baseline action", () => {
+    assert.equal(ACCEPT_DESTINATION_BASELINE_LABEL, "Accept current destination as baseline");
+    assert.equal(isDestinationContinuityFailure({ error_code: "DESTINATION_CONTINUITY" }), true);
+    assert.equal(isDestinationContinuityFailure({
+      error_details: { reason: "destination_continuity_mismatch" },
+    }), true);
+    assert.equal(isDestinationContinuityFailure({ error_code: "CHECK" }), false);
   });
 });
 
