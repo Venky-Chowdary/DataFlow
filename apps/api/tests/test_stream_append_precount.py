@@ -154,9 +154,18 @@ def test_database_stream_stamps_precount(tmp_path: Path) -> None:
     assert summary[PRECOUNT_KEY] == 1
 
 
-def test_database_stream_restores_precount_on_resume(tmp_path: Path) -> None:
-    """A mid-run COUNT includes rows already written — resume must restore dest-before."""
+def test_database_stream_restores_precount_on_resume(tmp_path: Path, monkeypatch) -> None:
+    """A mid-run COUNT includes rows already written — resume must restore dest-before.
+
+    The checkpoint here is written by hand, not by a first pass, so no write
+    ledger vouches for its committed chunks; the resume's ledger proof (R6,
+    ``stream_resume_append``, tested in test_t1c_resume_append_keeps_versions)
+    is not this test's subject and is passed.
+    """
+    import src.transfer.stream_resume_append as resume_append
     from services.checkpoint_service import Checkpoint
+
+    monkeypatch.setattr(resume_append, "prove_ledger_covers_resume", lambda *a, **k: None)
 
     src_db = tmp_path / "src.db"
     dst_db = tmp_path / "dst.db"
