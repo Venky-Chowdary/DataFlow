@@ -418,7 +418,7 @@ def _planned_create_still_holds(
 def _sync_modes_same(left: str | None, right: str | None) -> bool:
     from services.sync_cursor import sync_modes_same_decision
 
-    return sync_modes_same_decision(left, right)
+    return bool(sync_modes_same_decision(left, right))
 
 
 def _policy_propagates(schema_policy: str | None) -> bool:

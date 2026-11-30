@@ -375,14 +375,12 @@ def _logical_type(type_str: str) -> str:
 def is_exact_value_carrier(source_type: str, target_type: str, dest_db: str = "") -> bool:
     """True when every source value lands as exactly one target value and back.
 
-    A different type *name* is not a weaker pairing when the destination has
-    no native type for the source and the target is its exact canonical wire:
-    ``uuid`` → Snowflake ``VARCHAR(36)`` (Snowflake has no UUID type), MySQL
-    ``CHAR(36)``, SQL Server ``UNIQUEIDENTIFIER``. Those scored as a "type
-    promotion" (0.97) on an existing table and in the widening band (≤ 0.90)
-    on create-new, below a same-name ``uuid`` → ``uuid`` identity (D72). A
-    wider text carrier (``VARCHAR(255)``) or a bare ``STRING`` is not exact:
-    it drops the 36-character contract, which the lossy-domain rules report.
+    A different type *name* is not a weaker pairing when the target is the
+    exact canonical wire: ``uuid`` → Snowflake ``VARCHAR(36)``, MySQL
+    ``CHAR(36)``, SQL Server ``UNIQUEIDENTIFIER``, or a native ``uuid``.
+    Create-new scores that wire at 1.0, the same as ``uuid`` → ``uuid``,
+    not under it (D72). A wider text carrier (``VARCHAR(255)``) or a bare
+    ``STRING`` is not exact: it drops the 36-character contract.
     """
     if not source_type or not target_type:
         return False
@@ -668,14 +666,10 @@ def apply_confidence_class(
         expression = "(" in str(classification.get("source_expr") or "")
         same_declared = bool(classification.get("type_same_declared"))
         hard_loss = conv in {"narrowing", "lossy", "incompatible"}
-        if classification.get("lossless_uuid_wire") and not hard_loss:
-            # UUID → VARCHAR(36)/CHAR(36) where the engine has no UUID type
-            # is lossless. The 0.93 create-new cap called it a review (D72).
-            return 1.0
         if classification.get("exact_carrier") and not hard_loss:
-            # The destination's exact wire for the source type: the same
-            # band as a same-type identity create, not a widening (D72).
-            return round(min(IDENTITY_PASSTHROUGH_CONF_CAP, max(conf, 0.91)), 3)
+            # Native uuid and the 36-char wire are one identity. The old
+            # 0.91/0.93 cap left the string carrier above the native type.
+            return 1.0
         # Widening is a real capacity change. same_declared must not lift it
         # into the identity band or every create-new score collapses to 0.93.
         if conv in {"widening", "lossless"} and not hard_loss:

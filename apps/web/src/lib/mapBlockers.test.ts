@@ -9,6 +9,7 @@ import {
   applyDestTypeChange,
   clearExistingDestTypeOverride,
   isExistingDestTypeOverride,
+  createNewRisksLockReview,
   editableFromPipelineMappings,
   mappingRequiresRiskAck,
   mappingRiskChipState,
@@ -204,6 +205,35 @@ describe("Map forward gate requires explicit approval", () => {
     const approved = { ...safeUnapproved, approved: true };
     assert.equal(mapApprovalPendingCount([approved]), 0);
     assert.equal(mapCanContinueToValidate([approved], THRESHOLD), true);
+  });
+});
+
+describe("informational create-new warnings do not lock review", () => {
+  function noted(kind: string, severity: "warn" | "block"): EditableMapping {
+    return {
+      source: "ts",
+      target: "ts",
+      confidence: 0.97,
+      inferredType: "TIMESTAMP",
+      destType: "TIMESTAMP",
+      fidelity: "preserve",
+      approved: false,
+      createNew: true,
+      requiresReview: false,
+      createNewRisks: [{ kind, severity, message: "domain note" }],
+    };
+  }
+
+  it("a warn does not lock, and a block does", () => {
+    const warn = noted("instant_range_cap", "warn");
+    const block = noted("instant_range_cap", "block");
+    assert.equal(createNewRisksLockReview(warn), false);
+    assert.equal(mappingRequiresRiskAck(warn), false);
+    assert.equal(needsMappingReview(warn, THRESHOLD), false);
+    assert.equal(createNewRisksLockReview(block), true);
+    assert.equal(mappingRequiresRiskAck(block), true);
+    assert.equal(needsMappingReview(block, THRESHOLD), true);
+    assert.equal(mappingBlocker(block, THRESHOLD)?.code, "risk_ack_required");
   });
 });
 
