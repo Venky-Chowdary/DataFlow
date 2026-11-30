@@ -295,14 +295,45 @@ def _catalog_token(type_sql: str, dest_db: str) -> str:
 
     ``catalog_read_back`` is the dialect's own canonicaliser (``timestamp with
     time zone`` is ``TIMESTAMPTZ``, ``decimal(10, 2)`` is ``DECIMAL(10,2)``,
-    ``tinyint(1)`` is ``BOOLEAN``); widths and scales stay.
+    ``tinyint(1)`` is ``BOOLEAN``); widths and scales stay. Collation, and
+    MySQL's default ``utf8mb4`` charset, are spelling: ``VARCHAR(10) COLLATE
+    UTF8MB4_BIN`` is still ``VARCHAR(10)``. Any other charset stays, so an
+    outside ``utf8mb4`` → ``latin1`` change does not compare equal (DW-D344).
     """
-    text = str(type_sql or "")
+    text = re.sub(r"\s+COLLATE\s+\S+", "", str(type_sql or ""), flags=re.I)
+    text = re.sub(
+        r"\s+(?:CHARACTER\s+SET|CHARSET)\s+utf8mb4\b",
+        "",
+        text,
+        flags=re.I,
+    )
     if dest_db:
         from services.schema_introspect import catalog_read_back
 
         text = catalog_read_back(dest_db, text) or text
     return _ddl_compare_token(text)
+
+
+def _mapped_sources_remain(
+    mappings: list[dict[str, Any]] | None,
+    source_column_names: list[str] | None,
+) -> bool:
+    """True when every mapped source column is still on the source.
+
+    An added column is what propagate applies. A dropped mapped column is
+    not that change, so the source-drift refusal stays (DW-D344 review).
+    """
+    present = {
+        str(c).strip().lower()
+        for c in (source_column_names or [])
+        if str(c).strip()
+    }
+    mapped = [
+        str(m.get("source") or "").strip().lower()
+        for m in (mappings or [])
+        if isinstance(m, dict) and str(m.get("source") or "").strip()
+    ]
+    return bool(mapped) and all(src in present for src in mapped)
 
 
 def planned_ddl_matches_live(
@@ -785,8 +816,35 @@ def enforce_decision_artifact(
             )
             if key_reason:
                 return (f"Decision Artifact refused: {key_reason}", None)
+            planned_ddl = dict(supplied.ddl.column_ddl or {})
+
+            def _propagate_source_change_is_planned() -> bool:
+                """An additive source change the policy will apply is not dest drift.
+
+                Propagate columns adds a source column. The destination still
+                matches the stamp until that ALTER runs (DW-D344). A dropped
+                mapped source column, a live carrier that is not the plan, or
+                a column the policy will not add stays drift.
+                """
+                if not _policy_propagates(schema_policy):
+                    return False
+                if not _mapped_sources_remain(mappings, source_column_names):
+                    return False
+                if _live_drifted(planned_ddl):
+                    return False
+                return dest_exists_shape_error(
+                    mappings=mappings,
+                    dest_column_names=dest_column_names,
+                    source_column_names=source_column_names,
+                    column_nullability=column_nullability,
+                    column_defaults=column_defaults,
+                    identity_columns=identity_columns,
+                    generated_columns=generated_columns,
+                    schema_policy=schema_policy,
+                ) == ""
+
             if dest_fp and supplied.dest_fingerprint != dest_fp:
-                if _live_drifted(dict(supplied.ddl.column_ddl or {})):
+                if _live_drifted(planned_ddl):
                     return (drift_msg, None)
                 if not supplied.dest_fingerprint:
                     holds, hold_err = _dest_exists_hold(supplied.content_hash, supplied)
@@ -801,6 +859,7 @@ def enforce_decision_artifact(
                     src_fp
                     and supplied.source_fingerprint
                     and supplied.source_fingerprint != src_fp
+                    and not _propagate_source_change_is_planned()
                 ):
                     return (
                         "Decision Artifact source schema drifted since Validate — "
@@ -874,12 +933,23 @@ def enforce_decision_artifact(
                         return (shape_err, None)
                     if held:
                         return (None, supplied)
+                if (
+                    _propagate_source_change_is_planned()
+                    and mode_same
+                    and policy_same
+                    and hash_same
+                ):
+                    return (None, supplied)
                 return (
                     "Decision Artifact dest schema drifted since Validate — "
                     "re-run Validate before Execute.",
                     None,
                 )
-            if src_fp and supplied.source_fingerprint != src_fp:
+            if (
+                src_fp
+                and supplied.source_fingerprint != src_fp
+                and not _propagate_source_change_is_planned()
+            ):
                 return (
                     "Decision Artifact source schema drifted since Validate — "
                     "re-run Validate before Execute.",

@@ -1121,6 +1121,25 @@ def dest_key_groups(
     return groups
 
 
+def _carrier_echo(stamped: str, live: str) -> bool:
+    """True when the stamp is the live carrier, ignoring charset and collation.
+
+    ``VARCHAR(10)`` and ``VARCHAR(10) COLLATE UTF8MB4_BIN`` are one column.
+    A different width or type family is not an echo.
+    """
+    def _norm(text: str) -> str:
+        text = re.sub(
+            r"\s+(?:CHARACTER\s+SET|CHARSET|COLLATE)\s+\S+",
+            "",
+            str(text or ""),
+            flags=re.I,
+        )
+        return re.sub(r"\s+", "", text).casefold()
+
+    left, right = _norm(stamped), _norm(live)
+    return bool(left) and left == right
+
+
 def dest_widen_proposal(
     mapping: dict[str, Any],
     src: str,
@@ -1162,11 +1181,13 @@ def dest_widen_proposal(
         # On a table Datawrap created, a stamp that only echoes the live column
         # is the catalog, not a ceiling the operator drew: schedules drop the
         # stamp's provenance and then refused a same-family widen (DW-D334).
-        # On anyone else's table the live type is the ceiling (D161).
+        # MySQL reports that echo with its collation (VARCHAR(10) COLLATE
+        # UTF8MB4_BIN). That spelling is the same carrier. On anyone else's
+        # table the live type is the ceiling (D161).
         from services.managed_table import destination_is_owned
 
         if not (
-            stamped and tgt_type and stamped.casefold() == str(tgt_type).casefold()
+            _carrier_echo(stamped, tgt_type)
             and destination_is_owned()
         ):
             return None
