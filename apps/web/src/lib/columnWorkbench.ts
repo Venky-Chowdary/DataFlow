@@ -1,6 +1,6 @@
 import {
   assumeTimezoneAwaitingZone,
-  hasCreateNewTypeRisk,
+  createNewRisksLockReview,
   isDestSchemaPending,
   isIntentionalOmit,
   mappingRequiresManualApproval,
@@ -85,7 +85,7 @@ export function needsMappingReview(m: EditableMapping, _threshold: number): bool
     !m.approved
     && (fid === "preserve" || fid === "lossless")
     && !m.typeNarrowing
-    && !hasCreateNewTypeRisk(m)
+    && !createNewRisksLockReview(m)
   ) {
     return false;
   }

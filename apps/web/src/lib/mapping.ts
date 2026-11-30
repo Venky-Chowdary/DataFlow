@@ -835,6 +835,30 @@ export function isLossyMapping(m: EditableMapping): boolean {
   return (m.fidelity || "").toLowerCase() === "lossy_cast" || Boolean(m.typeNarrowing);
 }
 
+/** Domain notes. Visible on the row, not a fidelity penalty or a review hold. */
+const INFORMATIONAL_CREATE_NEW_RISKS = new Set([
+  "instant_range_cap",
+  "uuid_carrier_equivalent",
+  "objectid_carrier_equivalent",
+  "fixed_width_not_enforced",
+  "unbounded_decimal_carrier",
+  "ieee_float_residue_kept_exact",
+  "ieee_float_kept_exact_double",
+]);
+
+export function createNewRiskLocksReview(risk: { kind?: string; severity?: string }): boolean {
+  const severity = (risk.severity || "warn").toLowerCase();
+  if (severity === "block") return true;
+  return !INFORMATIONAL_CREATE_NEW_RISKS.has((risk.kind || "").toLowerCase());
+}
+
+/** True when a create-new chip must hold the row for a decision. */
+export function createNewRisksLockReview(
+  m: { createNewRisks?: Array<{ kind?: string; severity?: string }> },
+): boolean {
+  return (m.createNewRisks || []).some(createNewRiskLocksReview);
+}
+
 /** True when the pipeline stamped create-new precision/width/TZ risk. */
 export function hasCreateNewTypeRisk(m: EditableMapping): boolean {
   return Boolean(m.createNewRisks && m.createNewRisks.length > 0);
@@ -1099,7 +1123,7 @@ export function mappingRequiresRiskAck(m: EditableMapping): boolean {
   ) {
     return true;
   }
-  if (hasCreateNewTypeRisk(m)) return true;
+  if (createNewRisksLockReview(m)) return true;
   // Dest-type edits clear engine fidelity — recompute from carriers so Approve
   // cannot look green until Accept risk (Map→Validate SSOT).
   if (!doomedReplacement && declaredCarrierFidelityRisk(m.inferredType, m.destType)) return true;
@@ -2205,7 +2229,9 @@ function boostIdentityConfidence(
   if (exact) {
     if (createNew) {
       // Trust the API evidence band — do not flatten every create-new row to 95%.
+      // A lossless UUID wire already scored 1.0 must not fall back to the 93% cap.
       if (fid === "lossy_cast") next = Math.min(confidence, 0.74);
+      else if (confidence >= 0.995 && (fid === "preserve" || fid === "lossless")) next = confidence;
       else next = Math.min(confidence, 0.93);
     } else {
       next = Math.max(confidence, fid === "lossy_cast" ? 0.7 : 0.95);
@@ -2704,7 +2730,7 @@ export function editableFromPipelineMappings(
       || engineFidelity === "mutate"
       || engineFidelity === "cast"
       || Boolean(m.type_narrowing)
-      || Boolean(createNewRisks?.length);
+      || (createNewRisks || []).some(createNewRiskLocksReview);
     // Fail-closed: never invent Approve from confidence. Operator must Approve
     // (or Approve-all for eligible rows). Ready ≡ approved only.
     const autoApproved = false;

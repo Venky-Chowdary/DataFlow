@@ -548,11 +548,18 @@ def classify_mapping_confidence(
     )
     # VARCHAR onto an unbounded TEXT column is the same text carrier, not a
     # promotion: exact name + compatible type is the exact band (D159).
+    src_type_text = str(mapping.get("source_type") or mapping.get("inferred_type") or "")
+    tgt_type_text = str(mapping.get("target_type") or mapping.get("dest_type") or "")
     exact_carrier = is_exact_value_carrier(
-        str(mapping.get("source_type") or mapping.get("inferred_type") or ""),
-        str(mapping.get("target_type") or mapping.get("dest_type") or ""),
+        src_type_text,
+        tgt_type_text,
         destination_db_type,
     ) and transform in {"", "none", "identity", "passthrough"}
+    from services.dest_dialect_facts import dest_has_no_uuid_type
+
+    lossless_uuid_wire = bool(
+        exact_carrier and dest_has_no_uuid_type(destination_db_type)
+    )
     type_same = (
         src_logical == tgt_logical
         or (src_logical, tgt_logical) == ("string", "text")
@@ -626,6 +633,7 @@ def classify_mapping_confidence(
         "confidence_class_label": CONFIDENCE_CLASS_LABELS[cls],
         "type_path_class": str(mapping.get("conversion_class") or ""),
         "exact_carrier": exact_carrier,
+        "lossless_uuid_wire": lossless_uuid_wire,
         "type_same_declared": bool(
             str(mapping.get("source_type") or mapping.get("inferred_type") or "").strip()
             and str(mapping.get("target_type") or mapping.get("dest_type") or "").strip()
@@ -660,6 +668,10 @@ def apply_confidence_class(
         expression = "(" in str(classification.get("source_expr") or "")
         same_declared = bool(classification.get("type_same_declared"))
         hard_loss = conv in {"narrowing", "lossy", "incompatible"}
+        if classification.get("lossless_uuid_wire") and not hard_loss:
+            # UUID → VARCHAR(36)/CHAR(36) where the engine has no UUID type
+            # is lossless. The 0.93 create-new cap called it a review (D72).
+            return 1.0
         if classification.get("exact_carrier") and not hard_loss:
             # The destination's exact wire for the source type: the same
             # band as a same-type identity create, not a widening (D72).

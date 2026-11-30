@@ -110,6 +110,30 @@ _SYNC_MODE_ALIASES = {
 }
 
 
+#: Same write contract for the Decision Artifact. A retry of an incremental
+#: upsert rewrites the mode to ``upsert`` so the read ignores the watermark
+#: (D208) without becoming a different plan (D407). ``merge`` and
+#: ``incremental_upsert`` normalize into this pair. Mirror stays out: it deletes.
+_DECISION_SYNC_GROUPS = (
+    frozenset({"upsert", "incremental_deduped"}),
+)
+
+
+def sync_modes_same_decision(left: str | None, right: str | None) -> bool:
+    """True when two sync-mode spellings are the same decision.
+
+    Aliases (``incremental_upsert``, ``merge``, ``dedupe``, ``overwrite``)
+    normalize first. ``upsert`` and ``incremental_deduped`` are the same
+    key-idempotent write: retry uses the former so the second pass re-reads
+    the source. A real change (append, overwrite, mirror, CDC) does not match.
+    """
+    a = normalize_sync_mode(left, default="")
+    b = normalize_sync_mode(right, default="")
+    if a == b:
+        return True
+    return any(a in group and b in group for group in _DECISION_SYNC_GROUPS)
+
+
 def normalize_sync_mode(mode: str | None, *, default: str = "full_refresh_append") -> str:
     """Canonical sync mode string (UI + API aliases).
 

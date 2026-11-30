@@ -64,11 +64,8 @@ def _lift_lossless_uuid_wire(
         return
     row["requires_review"] = False
     row["mapping_class"] = "equivalent_create_new"
-    try:
-        base = float(row.get("confidence") or 0.95)
-    except (TypeError, ValueError):
-        base = 0.95
-    row["confidence"] = round(min(0.97, max(base, 0.95)), 3)
+    # Same-name UUID on a typeless engine is the identity, not a 93% create-new.
+    row["confidence"] = 1.0
     if fid in {"", "cast"}:
         row["fidelity"] = "preserve"
 

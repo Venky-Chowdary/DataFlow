@@ -9,6 +9,7 @@ import {
   applyDestTypeChange,
   clearExistingDestTypeOverride,
   isExistingDestTypeOverride,
+  editableFromPipelineMappings,
   mappingRequiresRiskAck,
   mappingRiskChipState,
   type EditableMapping,
@@ -203,6 +204,37 @@ describe("Map forward gate requires explicit approval", () => {
     const approved = { ...safeUnapproved, approved: true };
     assert.equal(mapApprovalPendingCount([approved]), 0);
     assert.equal(mapCanContinueToValidate([approved], THRESHOLD), true);
+  });
+});
+
+describe("UUID to VARCHAR(36) on a typeless engine is not a fidelity loss", () => {
+  it("scores 1.0 and is not flagged as losing fidelity", () => {
+    const [row] = editableFromPipelineMappings([
+      {
+        source: "u",
+        target: "u",
+        confidence: 1,
+        source_type: "uuid",
+        target_type: "VARCHAR(36)",
+        fidelity: "preserve",
+        fidelity_reason: "uuid → VARCHAR(36) round-trips without loss.",
+        reasoning: "the engine has no UUID type; values round-trip exactly but the UUID domain is not enforced.",
+        create_new: true,
+        assignment_strategy: "identity_passthrough",
+        requires_review: false,
+        create_new_risks: [{
+          kind: "uuid_carrier_equivalent",
+          severity: "warn",
+          message: "the engine has no UUID type; the UUID domain is not enforced.",
+        }],
+      },
+    ]);
+    assert.equal(row.confidence, 1);
+    assert.equal(row.requiresReview, false);
+    assert.equal(mappingRequiresRiskAck(row), false);
+    assert.equal(needsMappingReview(row, THRESHOLD), false);
+    const blocker = mappingBlocker(row, THRESHOLD);
+    assert.equal(blocker, null);
   });
 });
 

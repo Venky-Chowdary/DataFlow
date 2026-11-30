@@ -53,6 +53,24 @@ _PRESERVE_TRANSFORMS = frozenset({"none", "identity", ""})
 
 IDENTITY_PASSTHROUGH_CONF_CAP = 0.93
 
+
+def _lossless_uuid_wire_row(mapping: dict, dest_db: str) -> bool:
+    """UUID → exact 36-char wire on an engine with no UUID type (D72)."""
+    from services.dest_dialect_facts import dest_has_no_uuid_type
+    from services.type_system import (
+        LOGICAL_UUID,
+        normalize_logical_type,
+        uuid_exact_wire_carrier,
+    )
+
+    src = str(mapping.get("source_type") or mapping.get("inferred_type") or "")
+    tgt = str(mapping.get("target_type") or mapping.get("dest_type") or "")
+    return (
+        normalize_logical_type(src) == LOGICAL_UUID
+        and uuid_exact_wire_carrier(tgt)
+        and dest_has_no_uuid_type(dest_db)
+    )
+
 QUARANTINE_POSTURE = (
     "Bad or unparseable rows are held out of the primary write and surfaced in "
     "quarantine for review — Datawrap does not silently drop them or invent NULL "
@@ -1222,7 +1240,9 @@ def build_mapping_proof(
         )
         # Cap display confidence honesty for create-new identity
         display_conf = conf
-        if evidence.get("create_new"):
+        if evidence.get("create_new") and not _lossless_uuid_wire_row(
+            m, destination_db_type
+        ):
             display_conf = min(conf, IDENTITY_PASSTHROUGH_CONF_CAP)
         breakdown = confidence_breakdown(m, evidence, display_conf)
         evidence = {**evidence, "confidence_breakdown": breakdown}
