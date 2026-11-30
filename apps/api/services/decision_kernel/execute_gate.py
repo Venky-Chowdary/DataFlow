@@ -415,6 +415,12 @@ def _planned_create_still_holds(
     return True, ""
 
 
+def _sync_modes_same(left: str | None, right: str | None) -> bool:
+    from services.sync_cursor import sync_modes_same_decision
+
+    return bool(sync_modes_same_decision(left, right))
+
+
 def _policy_propagates(schema_policy: str | None) -> bool:
     return str(schema_policy or "").strip().lower() in {"propagate_columns", "propagate_all"}
 
@@ -804,7 +810,7 @@ def enforce_decision_artifact(
                 if (
                     sync_mode
                     and supplied.sync_mode
-                    and sync_mode != supplied.sync_mode
+                    and not _sync_modes_same(sync_mode, supplied.sync_mode)
                 ):
                     return (
                         "Decision Artifact sync_mode changed since Validate — "
@@ -830,7 +836,9 @@ def enforce_decision_artifact(
                         None,
                     )
                 source_same = (supplied.source_fingerprint or "") == (src_fp or "")
-                mode_same = (not sync_mode) or sync_mode == (supplied.sync_mode or sync_mode)
+                mode_same = (not sync_mode) or _sync_modes_same(
+                    sync_mode, supplied.sync_mode or sync_mode
+                )
                 policy_same = (not error_policy) or error_policy == (
                     supplied.error_policy or error_policy
                 )

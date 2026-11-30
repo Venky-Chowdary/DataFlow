@@ -43,10 +43,9 @@ def _lift_lossless_uuid_wire(
     """PG UUID → VARCHAR(36) on an engine with no UUID type is exact (DW-D72).
 
     The carrier round-trips every canonical UUID. Capping it near 0.70 and
-    forcing review made G4 refuse a column the operator cannot remap. It is
-    stamped like any equivalent create-new (the identity band), and the
-    scorer grades it as the same-type identity it is
-    (``mapping_quality.is_exact_value_carrier``) — not above it.
+    forcing review made G4 refuse a column the operator cannot remap. The
+    stamp is 1.0, the same score as a native ``uuid`` → ``uuid`` create
+    (``mapping_quality.is_exact_value_carrier``), not above it.
     """
     if locking_risks:
         return
@@ -64,11 +63,8 @@ def _lift_lossless_uuid_wire(
         return
     row["requires_review"] = False
     row["mapping_class"] = "equivalent_create_new"
-    try:
-        base = float(row.get("confidence") or 0.95)
-    except (TypeError, ValueError):
-        base = 0.95
-    row["confidence"] = round(min(0.97, max(base, 0.95)), 3)
+    # Same-name UUID on a typeless engine is the identity, not a 93% create-new.
+    row["confidence"] = 1.0
     if fid in {"", "cast"}:
         row["fidelity"] = "preserve"
 
