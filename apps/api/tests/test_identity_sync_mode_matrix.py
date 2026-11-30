@@ -11,8 +11,11 @@ destination population must equal the mode's documented semantics exactly:
 * ``dedupe_skip`` keeps stored keys, ``upsert`` replaces them;
 * incremental reads only rows past the cursor; deduped keeps the latest;
 * SCD2 keeps every version; mirror soft-deletes (``_deleted``) dropped keys;
-* a keyed upsert without a key and an incremental append that collides with
-  stored keys are refused with nothing written.
+* a keyed upsert without a key is refused with nothing written;
+* owner decision R6: append keeps every version, so a keyed incremental append
+  whose run 2 repeats a stored key lands that key's second version; the table
+  it created enforces no key and carries a non-unique index on it (was: run 2
+  refused, "already stores these keys").
 
 Composite keys (``region, id``) reuse ``id`` across regions so any path that
 collapses identity to one column fails the readback. Live engines skip with
@@ -59,7 +62,8 @@ CELLS = [
     ("append_dedupe_skip", "full_refresh_append", "id", "", "dedupe_skip", SINGLE, "ok", [A1, B1, C3]),
     ("append_upsert", "full_refresh_append", "id", "", "upsert", SINGLE, "ok", [A1, B2, C3]),
     ("incr_append_keyless", "incremental_append", "", "updated_at", "", SINGLE, "ok", [A1, B1, B2, C3]),
-    ("incr_append_key_collision", "incremental_append", "id", "updated_at", "", SINGLE, "refused_r2", [A1, B1]),
+    # Owner decision R6: append keeps every version (was "refused_r2", [A1, B1]).
+    ("incr_append_key_collision", "incremental_append", "id", "updated_at", "", SINGLE, "ok", [A1, B1, B2, C3]),
     ("incr_deduped", "incremental_deduped", "id", "updated_at", "", SINGLE, "ok", [A1, B2, C3]),
     ("upsert", "upsert", "id", "", "", SINGLE, "ok", [A1, B2, C3]),
     ("upsert_keyless", "upsert", "", "", "", SINGLE, "refused_r1", None),
@@ -164,9 +168,15 @@ def test_identity_sync_mode_cell(engine: str, cell: tuple, tmp_path: Path, monke
     assert _as_counter(_population(dest, COLS)) == _as_counter(expected)
 
     keys = [key] if isinstance(key, str) and key else list(key or [])
-    if keys and (outcome == "ok") and (policy or _mode != "full_refresh_append"):
+    appends = ("full_refresh_append", "incremental_append")
+    if keys and (outcome == "ok") and (policy or _mode not in appends):
         summary = r2.destination_summary or {}
         assert [c.lower() for c in summary.get("primary_key_columns") or []] == keys
+    if keys and not policy and _mode in appends:
+        # Owner decision R6: the created table indexes the key, never enforces it.
+        from tests.helpers.append_key_state import assert_key_indexed_not_enforced
+
+        assert_key_indexed_not_enforced(dest, keys)
 
     if name in MIRROR_DELETED:
         flags = {

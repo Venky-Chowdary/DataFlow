@@ -322,20 +322,29 @@ def test_d395_append_create_new_does_not_carry_the_source_primary_key(monkeypatc
 
 
 def test_d395_overwrite_and_incremental_append_still_carry_the_key(monkeypatch):
+    """Overwrite still carries the key; incremental_append now indexes it.
+
+    Owner decision R6: append keeps every version, so an incremental_append
+    create-new, like full_refresh_append, enforces no PRIMARY KEY and gets a
+    plain non-unique index on the key instead (was: carried the PRIMARY KEY).
+    """
     from services import copy_fast_path as fp
     from services import schema_fidelity
 
-    monkeypatch.setattr(
-        schema_fidelity,
-        "resolve_create_fidelity_plan",
-        lambda **_k: schema_fidelity.CreateFidelityPlan(
+    seen: list[dict] = []
+
+    def plan(**kw):
+        seen.append(kw)
+        return schema_fidelity.CreateFidelityPlan(
             report=schema_fidelity.SchemaFidelityReport(), primary_key=["id"]
-        ),
-    )
-    for mode in ("", "full_refresh_overwrite", "incremental_append"):
+        )
+
+    monkeypatch.setattr(schema_fidelity, "resolve_create_fidelity_plan", plan)
+
+    def create(mode: str):
         token, _scope = fp.begin_fast_path_create_scope(object(), None, "payments", mode)
         try:
-            create = fp.plan_fast_path_create(
+            return fp.plan_fast_path_create(
                 dest_dialect="sqlserver",
                 pairs=[("id", "id"), ("amount", "amount")],
                 ddls=["NVARCHAR(450)", "NVARCHAR(MAX)"],
@@ -344,7 +353,55 @@ def test_d395_overwrite_and_incremental_append_still_carry_the_key(monkeypatch):
             )
         finally:
             fp.reset_fast_path_create_scope(token)
-        assert create.primary_key == ("id",), mode
+
+    for mode in ("", "full_refresh_overwrite"):
+        assert create(mode).primary_key == ("id",), mode
+        assert seen[-1]["carry_keys"] is True and not seen[-1]["append_index_columns"], mode
+    appended = create("incremental_append")
+    assert appended.primary_key == ()
+    assert seen[-1]["carry_keys"] is False
+    assert seen[-1]["append_index_columns"] == ["id"]
+
+
+def test_r6_append_create_new_plans_a_non_unique_key_index():
+    """Owner decision R6: append keeps every version — the key is indexed, not enforced."""
+    from services.schema_fidelity import create_key_inputs, resolve_create_fidelity_plan
+
+    inputs = create_key_inputs(write_mode="insert", conflict_columns=["id"],
+                               duplicates_allowed=True)
+    assert inputs == {"carry_keys": False, "operator_key_columns": None,
+                      "append_index_columns": ["id"]}
+    for dialect, sql in (
+        ("postgresql", 'CREATE INDEX "payments_append_key_ix" ON "public"."payments" ("id")'),
+        ("sqlserver", 'CREATE INDEX "payments_append_key_ix" ON "dbo"."payments" ("id")'),
+        ("mysql", "CREATE INDEX `payments_append_key_ix` ON `app`.`payments` (`id`)"),
+    ):
+        schema = {"postgresql": "public", "sqlserver": "dbo", "mysql": "app"}[dialect]
+        plan = resolve_create_fidelity_plan(
+            source_schema_catalog=None, mappings=None, target_columns=["id", "amount"],
+            target_types=["INTEGER", "TEXT"], dest_dialect=dialect, dest_table="payments",
+            dest_schema=schema, **inputs,
+        )
+        assert plan.primary_key == [] and plan.unique_constraints == [], dialect
+        assert not [c for c in plan.table_constraints if "PRIMARY" in c.upper()], dialect
+        assert plan.post_create_sql == [sql], (dialect, plan.post_create_sql)
+        item = next(i for i in plan.report.items if i.name == "append_key_ix")
+        assert item.status == "carried" and "non-unique index" in item.reason, item
+    # A destination without secondary indexes gets none, and the certificate says so.
+    plan = resolve_create_fidelity_plan(
+        source_schema_catalog=None, mappings=None, target_columns=["id"],
+        target_types=["INTEGER"], dest_dialect="snowflake", dest_table="payments", **inputs,
+    )
+    assert plan.post_create_sql == []
+    item = next(i for i in plan.report.items if i.name == "append_key_ix")
+    assert item.status == "skipped" and "no secondary indexes" in item.reason, item
+    # An existing table is never altered.
+    plan = resolve_create_fidelity_plan(
+        source_schema_catalog=None, mappings=None, target_columns=["id"],
+        target_types=["INTEGER"], dest_dialect="postgresql", dest_table="payments",
+        table_already_exists=True, **inputs,
+    )
+    assert plan.post_create_sql == []
 
 
 def test_d395_append_into_an_existing_key_is_disclosed_not_refused_and_a_repeat_snapshot_is_named():

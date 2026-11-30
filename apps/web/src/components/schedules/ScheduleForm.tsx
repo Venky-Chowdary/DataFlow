@@ -14,6 +14,8 @@ import { CURSOR_SEMANTICS, CURSOR_SEMANTICS_LABELS } from "../../lib/cursorSeman
 import {
   scheduleCreatePlanFields,
   scheduleCursorRequired,
+  scheduleFormDuplicatePolicy,
+  scheduleModeDefaultPolicyLabel,
   schedulePrimaryKeyRequired,
   scheduleSaveBlockedReason,
   scheduleSaveBlockers,
@@ -135,13 +137,11 @@ export function ScheduleForm({ connectors, intervals, initial, saving, onSubmit,
   const [cursorColumn, setCursorColumn] = useState(initial?.cursor_column ?? "");
   const [cursorSemantics, setCursorSemantics] = useState(initial?.cursor_semantics ?? "");
   const [primaryKey, setPrimaryKey] = useState(initial?.primary_key ?? "");
-  const storedPolicy = (initial?.duplicate_policy || "").replace(/-/g, "_");
+  // An empty stored policy stays empty (the mode's own default, R6) until the
+  // operator picks one: turning it into "upsert" on save changed a keyed
+  // incremental_append schedule from keeping every version to merging.
   const [duplicatePolicy, setDuplicatePolicy] = useState(
-    storedPolicy === "append"
-      ? "append"
-      : storedPolicy === "skip_duplicates" || storedPolicy === "dedupe_skip"
-        ? "skip_duplicates"
-        : "upsert",
+    scheduleFormDuplicatePolicy(initial?.duplicate_policy),
   );
   const [inFileDedupe, setInFileDedupe] = useState(
     (initial?.in_file_dedupe || "block").replace(/-/g, "_") === "keep_last" ? "keep_last" : "block",
@@ -226,6 +226,7 @@ export function ScheduleForm({ connectors, intervals, initial, saving, onSubmit,
     syncMode === "incremental_deduped" ||
     syncMode === "scd2" ||
     syncMode === "mirror" ||
+    duplicatePolicy === "" ||
     duplicatePolicy === "upsert" ||
     duplicatePolicy === "skip_duplicates";
 
@@ -739,12 +740,15 @@ export function ScheduleForm({ connectors, intervals, initial, saving, onSubmit,
               value={duplicatePolicy}
               onChange={(e) => setDuplicatePolicy(e.target.value)}
             >
+              <option value="">{scheduleModeDefaultPolicyLabel(syncMode)}</option>
               <option value="upsert">Upsert — update existing keys</option>
               <option value="skip_duplicates">Skip duplicates — insert only new keys</option>
               <option value="append">Append — keep duplicate rows</option>
             </select>
             <span className="df2-field-hint">
-              Upsert is the default and does not need a cursor on file schedules. Append is explicit.
+              {syncMode === "incremental_append"
+                ? "Mode default keeps every version of a key. Choose Upsert to keep one row per key."
+                : "Mode default upserts on the key when one is set. Append keeps duplicate rows."}
             </span>
           </div>
           <div className="df2-field">

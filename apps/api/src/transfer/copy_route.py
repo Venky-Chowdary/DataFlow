@@ -134,6 +134,9 @@ def _try_copy_fast_path(
 ) -> tuple[int, list[str], dict[str, Any], list[str]] | None:
     """Move the whole table server-to-server, or return ``None`` to stream rows.
 
+    ``incremental_key`` is the run's whole declared key, comma-separated (a
+    route only asks whether it is set; the append-upsert MERGE compares it).
+
     PostgreSQL→PostgreSQL: binary COPY when types are identical. Append and
     overwrite both qualify; a non-empty destination on append stays on the
     row path. Proof is the mapped-column digest plus dest ``COUNT(*)``.
@@ -751,6 +754,28 @@ def _try_copy_fast_path(
 
     merge_upsert = mode == "upsert"
     insert_copy = is_overwrite_sync(effective_sync) or is_append_sync(effective_sync)
+    declared_policy = str(
+        (getattr(destination, "extra", None) or {}).get("duplicate_policy")
+        or (dest_cfg or {}).get("duplicate_policy") or ""
+    ).strip().lower()
+    if is_append_sync(effective_sync) and declared_policy == "upsert":
+        # An append with duplicate_policy upsert keeps one row per key (the remedy
+        # the R6 refusal names; grandfathered schedules). A plain insert COPY
+        # would collide on a changed key: an incremental one runs as the staged
+        # MERGE of incremental_deduped when the destination enforces that key
+        # (or is created by it); anything else goes to the row path, which merges.
+        from services.append_upsert_copy import append_upsert_merge_mode
+
+        merged_mode = append_upsert_merge_mode(
+            src_type=src_n, mode=mode, incremental_copy=incremental_copy,
+            incremental_key=incremental_key, src_cfg=src_cfg,
+            mappings=mappings, dest_type=dest_type, dest_cfg=dest_cfg, destination=destination,
+            source=source,
+        )
+        if not merged_mode:
+            note_copy_decline("duplicate_policy upsert merges on the key; the row path owns it")
+            return None
+        mode, insert_copy = merged_mode, False
     if not insert_copy and not merge_upsert and not incremental_copy:
         note_copy_decline(
             f"sync mode {effective_sync!r} is not identity COPY (append/overwrite/upsert/incremental)"
@@ -2479,6 +2504,9 @@ def _try_copy_fast_path(
         ),
         "proof_scope": result.proof_scope,
     }
+    if insert_copy is False and declared_policy == "upsert" and is_append_sync(effective_sync):
+        # Gate-8 judges the staged MERGE by key, as it does the row path's upsert.
+        dest_summary["duplicate_policy"] = "upsert"
     if incremental_copy:
         dest_summary["incremental_watermark"] = inc_wm
     proof_line = (

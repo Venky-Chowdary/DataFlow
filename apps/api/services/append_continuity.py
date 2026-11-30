@@ -335,8 +335,11 @@ def load_baseline(key: str) -> dict[str, Any] | None:
     return dict(entry) if isinstance(entry, dict) else None
 
 
-def save_baseline(key: str, fp: dict[str, Any], job_id: str) -> None:
+def save_baseline(
+    key: str, fp: dict[str, Any], job_id: str, *, extra: dict[str, Any] | None = None
+) -> None:
     entry = {
+        **(extra or {}),
         "key": key,
         "rows": int(fp["rows"]),
         "checksum": str(fp["checksum"]),
@@ -681,8 +684,14 @@ def resolve_targets(request: Any) -> list[ContinuityTarget]:
     return [target] if target is not None else []
 
 
-def check_before_write(request: Any, *, resume: bool = False) -> ContinuityViolation | None:
-    """Fail an append whose destination drifted since the last verified run."""
+def check_before_write(
+    request: Any, *, resume: bool = False, job_id: str = ""
+) -> ContinuityViolation | None:
+    """Fail an append whose destination drifted since the last verified run.
+
+    ``job_id`` is the run asking: a new job may adopt the rows a failed run
+    kept as its baseline, a retry of that same job never (D370).
+    """
     if resume:
         return None
     from services.sync_cursor import is_append_sync
@@ -691,13 +700,13 @@ def check_before_write(request: Any, *, resume: bool = False) -> ContinuityViola
     if mode is None or not is_append_sync(mode):
         return None
     for target in resolve_targets(request):
-        violation = _check_target(target)
+        violation = _check_target(target, job_id=job_id)
         if violation is not None:
             return violation
     return None
 
 
-def _check_target(target: ContinuityTarget) -> ContinuityViolation | None:
+def _check_target(target: ContinuityTarget, *, job_id: str = "") -> ContinuityViolation | None:
     try:
         pending = unfinished_append(target)
         baseline = load_baseline(target.key)
@@ -721,6 +730,11 @@ def _check_target(target: ContinuityTarget) -> ContinuityViolation | None:
         return _unfinished_violation(target, pending)
     if not baseline:
         return None
+    from services import continuity_kept_write as kept
+
+    own = kept.own_adopted_baseline(target, baseline, job_id=job_id)
+    if own is not None:
+        return own
     if is_retired_algo(baseline.get("algo")) and not baseline.get("unreadable"):
         return _rebaseline_retired(target, baseline)
     try:
@@ -735,6 +749,13 @@ def _check_target(target: ContinuityTarget) -> ContinuityViolation | None:
         except Exception:  # noqa: BLE001 — unknown stays unknown
             missing = None
     violation = compare(target.table, baseline, current, dest_missing=missing)
+    if violation is not None and current is not None:
+        # The difference may be the rows this pipeline's own failed run kept (D370).
+        adopt, refusal = kept.judge(target, baseline, current, job_id=job_id)
+        if adopt:
+            kept.adopt(target, baseline, current, job_id=job_id)
+            return None
+        violation = refusal or violation
     if violation is None:
         try:
             _upgrade_algo(target, baseline)
@@ -812,6 +833,9 @@ def _record_target(target: ContinuityTarget, mode: str | None, job_id: str) -> N
     from services.sync_cursor import is_append_sync, is_overwrite_sync, requires_upsert
 
     _clear_accepted_reset(target)
+    from services.continuity_kept_write import clear_kept_write
+
+    clear_kept_write(target)  # this verified run's baseline supersedes it
     if mode is not None and is_overwrite_sync(mode):
         # Only a rebuild settles a failed append's leftover rows. Any other
         # success (a one-row upsert) proved its own rows, not that the table
@@ -1181,6 +1205,9 @@ def rebaseline(
         else:
             save_baseline(key, current, rebaseline_id)
     clear_unfinished_append(target)
+    from services.continuity_kept_write import clear_kept_write
+
+    clear_kept_write(target)
     reset_key = _accepted_reset_key(target)
     if reset_key and (removal or int((current or {}).get("rows") or 0) == 0):
         # The entry's presence is the marker; job_id names the audited
@@ -1274,6 +1301,18 @@ def continuity_preflight_gate(
         except Exception:  # noqa: BLE001 — an unknown count is not drift
             found = None
         expected = int(baseline.get("rows") or 0)
+        from services.continuity_kept_write import preflight_view
+
+        view = preflight_view(target, baseline, found) if found != expected else None
+        if view is not None:
+            return {
+                **gate,
+                "status": pass_status if view[0] == "pass" else block_status,
+                "message": view[1],
+                "details": {"table": target.table, "expected_rows": expected,
+                            "found_rows": found, "scope": "row_count_only",
+                            "baseline_job_id": baseline.get("job_id")},
+            }
         if found is not None and found != expected:
             violation = compare(
                 target.table,

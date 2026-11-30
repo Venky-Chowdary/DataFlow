@@ -490,11 +490,12 @@ def quote_table_ref(
     # Dialect fold (Snowflake UPPER, etc.) — never leak Postgres lowercase into
     # warehouses. ``preserve_case`` means the caller resolved the stored spelling
     # from the catalog: folding it again would address a different object.
+    # PostgreSQL is not folded: its writer creates the name case-exact (quoted),
+    # so ``D359D_ORDERS`` is another relation than ``d359d_orders``, and a folded
+    # read-back (the Gate-8 sample, the COPY create) addressed a missing table.
     if not preserve_case and dialect in (
         "snowflake",
         "oracle",
-        "postgresql",
-        "postgres",
         "redshift",
     ):
         try:

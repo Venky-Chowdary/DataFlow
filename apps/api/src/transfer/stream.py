@@ -257,6 +257,7 @@ def _unwrap_read(result):
 from .stream_catalog import (  # noqa: E402
     declared_destination_key_columns as _declared_destination_key_columns,
 )
+from .stream_resume_append import resume_insert_keeps_versions  # noqa: E402
 
 
 def stream_database_transfer(
@@ -603,7 +604,7 @@ def _stream_database_transfer_impl(
         _fast_path_source_catalog(run.cfg.src_read_type, run.cfg.mappings, run.cfg.schema, _src_rich_catalog),
         run.cfg.mappings,
         resolve_dest_table(run.cfg.dest_type, run.cfg.destination, _source_name(run.cfg.source)),
-        run.cfg.effective_sync,
+        run.cfg.effective_sync, destination=run.cfg.destination, declared_key=run.cfg.pk_target_cols,
     )
     pre_copy_cursor_key = ""
     pre_copy_watermark = None
@@ -821,7 +822,7 @@ def _stream_database_transfer_impl(
                 incremental_watermark=pre_copy_watermark,
                 incremental_pk=(run.cfg.cursor_pk_source or "") if run.cfg.incremental else "",
                 incremental_key=(
-                    (run.cfg.pk_source_cols[0] if run.cfg.pk_source_cols else "")
+                    ",".join(run.cfg.pk_source_cols)  # the whole declared key (truthy = keyed)
                     if run.cfg.incremental else ""
                 ),
                 job_id=run.cfg.job_id,
@@ -940,9 +941,10 @@ def _stream_database_transfer_impl(
                 resolve_dest_table(run.cfg.dest_type, run.cfg.destination, _source_name(run.cfg.source)),
                 run.cfg.mappings,
             )
-        if run.cfg.pk_target_cols:
+        if run.cfg.pk_target_cols and not resume_insert_keeps_versions(run, resolve_dest_table(
+                run.cfg.dest_type, run.cfg.destination, _source_name(run.cfg.source)), checkpoint):
             run.cfg.write_mode = "upsert"
-        else:
+        elif not run.cfg.pk_target_cols:
             raise ValueError(
                 "Cannot resume a streaming insert without a primary key. "
                 "Re-run this transfer with Full refresh · Overwrite to reload it "
@@ -2589,6 +2591,7 @@ def _stream_database_transfer_impl(
         # Gate-8 conservation balances across passes.
         checkpoint.rejected_rows = run.tally.rejected_total
         checkpoint.coerced_null_rows = coerced_null_total
+        checkpoint.write_ledger_unavailable |= bool(run.tally.dest_summary.get("write_ledger_unavailable"))
         checkpoint.rows_expanded = expanded_total
         checkpoint.rows_removed_on_read = removed_on_read_total
         checkpoint.rows_source_filtered = filtered_on_read_total

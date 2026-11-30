@@ -368,6 +368,10 @@ class ScheduleResponse(BaseModel):
     enabled: bool
     file_wait_seconds: int = 0
     duplicate_policy: str = ""
+    #: Why duplicate_policy holds its value (R6: ``grandfathered_upsert`` on an
+    #: older keyed incremental_append schedule), with the change history.
+    duplicate_policy_origin: str = ""
+    policy_history: list[dict] = Field(default_factory=list)
     in_file_dedupe: str = "block"
     dedupe_key: str = ""
     dedupe_key_equality: str = ""
@@ -523,6 +527,7 @@ class ScheduleSummaryResponse(BaseModel):
     enabled: bool
     file_wait_seconds: int = 0
     duplicate_policy: str = ""
+    duplicate_policy_origin: str = ""
     in_file_dedupe: str = "block"
     dedupe_key: str = ""
     dedupe_key_equality: str = ""

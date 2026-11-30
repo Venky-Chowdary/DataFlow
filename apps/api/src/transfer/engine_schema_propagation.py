@@ -74,6 +74,17 @@ def _record_schema_propagation(
         if live
         else []
     )
+    if added and request is not None:
+        # D438: an added column already holding values on rows earlier runs copied.
+        from services.added_column_stale_rows import judge_added_columns
+
+        judge_added_columns(
+            request, added,
+            record=lambda found: mongo.update_job_status(
+                job_id, "running", added_column_stale_rows=found
+            ),
+            job_id=job_id,
+        )
     from services.flatten_protection import coverage_lineage
 
     source = getattr(request, "source", None)

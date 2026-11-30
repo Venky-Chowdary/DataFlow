@@ -45,6 +45,8 @@ def _writer_diagnostics(result: Any) -> dict[str, Any]:
     if isinstance(meta, dict):
         if isinstance(meta.get("skipped_identity_keys"), list):
             out["skipped_identity_keys"] = [str(key) for key in meta["skipped_identity_keys"]]
+        if meta.get("write_ledger_unavailable"):
+            out["write_ledger_unavailable"] = True  # a resume refuses (stream_resume_append)
         for key in ("vector_docs_unchanged_skipped", "vector_docs_embedded"):
             if isinstance(meta.get(key), (int, float)):
                 out[key] = int(meta[key])
@@ -147,6 +149,12 @@ def _write_batch(
     source_spool: Any = None,
     allow_equal_lsn: bool = False,
 ) -> tuple[int, str, dict]:
+    # R6 resume: an append insert's ledger key names the rows it holds, and a
+    # resumed ledger-only pass refuses a chunk whose committed rows differ.
+    from .stream_resume_append import append_batch_digest, refuse_changed_committed_chunk
+
+    batch_digest = append_batch_digest(write_mode, sync_mode, headers, data_rows)
+    refuse_changed_committed_chunk(dest_type, cfg, job_id, table_name, chunk_idx, batch_digest)
     # Live dest nullability for write-time NOT NULL escalate (G3 / adapters parity).
     dest_nullability = dict(
         (getattr(dest, "extra", None) or {}).get("schema_nullability")
@@ -257,7 +265,7 @@ def _write_batch(
             job_id=job_id,
             engine=dest_type,
             write_batch_key=build_write_batch_key(
-                table_name=table_name, file_batch_idx=chunk_idx
+                table_name=table_name, file_batch_idx=chunk_idx, extra=batch_digest,
             ),
             file_batch_idx=chunk_idx,
             on_checkpoint=lambda c, t, r: on_checkpoint(chunk_idx, total_chunks, rows_so_far + r) if on_checkpoint else None,
@@ -319,7 +327,7 @@ def _write_batch(
             error_policy=error_policy,
             job_id=job_id,
             write_batch_key=build_write_batch_key(
-                table_name=table_name, file_batch_idx=chunk_idx
+                table_name=table_name, file_batch_idx=chunk_idx, extra=batch_digest,
             ),
             file_batch_idx=chunk_idx,
             on_checkpoint=lambda c, t, r: on_checkpoint(chunk_idx, total_chunks, rows_so_far + r) if on_checkpoint else None,
@@ -420,7 +428,7 @@ def _write_batch(
             error_policy=error_policy,
             job_id=job_id,
             write_batch_key=build_write_batch_key(
-                table_name=table_name, file_batch_idx=chunk_idx
+                table_name=table_name, file_batch_idx=chunk_idx, extra=batch_digest,
             ),
             file_batch_idx=chunk_idx,
             on_checkpoint=lambda c, t, r: on_checkpoint(chunk_idx, total_chunks, rows_so_far + r) if on_checkpoint else None,
@@ -718,7 +726,7 @@ def _write_batch(
             # mid-transfer failure cannot re-insert already-committed chunks.
             job_id=job_id,
             write_batch_key=build_write_batch_key(
-                table_name=table_name, file_batch_idx=chunk_idx
+                table_name=table_name, file_batch_idx=chunk_idx, extra=batch_digest,
             ),
             file_batch_idx=chunk_idx,
             destination_column_nullability=dest_nullability,
