@@ -39,6 +39,8 @@ class SystemBody(BaseModel):
     rehearsal_every_days: int | None = None
     rehearsal_schedule: dict[str, Any] | None = None
     extract_format: str | None = None
+    #: A saved S3-compatible connection to write the extracts to (D384); null for the default.
+    extract_target: dict[str, Any] | None = None
     required_roles: list[str] | None = None
     expected_version: int | None = Field(default=None, ge=0)
 

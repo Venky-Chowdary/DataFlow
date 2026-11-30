@@ -530,6 +530,7 @@ def probe_destination_privileges(
                 ssl=ssl,
                 key_prefix=tbl or sch,
                 table_exists=table_exists,
+                extra=extra,
             )
         if engine == "gcs":
             return _probe_gcs(
@@ -2641,6 +2642,7 @@ def _probe_s3(
     ssl: bool,
     key_prefix: str,
     table_exists: bool,
+    extra: dict[str, Any] | None = None,
 ) -> PrivilegeProbeResult:
     from connectors.aws_common import boto3_client
 
@@ -2663,6 +2665,13 @@ def _probe_s3(
         "connection_string": connection_string,
         "ssl": ssl,
     }
+    # An S3-compatible store (MinIO, a custom Endpoint URL with path style) is
+    # dialled through these. Dropping them sent the probe to the region label
+    # in ``host`` and refused a destination the writer reaches.
+    for key in ("endpoint_url", "path_style", "region"):
+        value = (extra or {}).get(key)
+        if value not in (None, ""):
+            cfg[key] = value
     client = boto3_client("s3", cfg)
 
     exists = table_exists

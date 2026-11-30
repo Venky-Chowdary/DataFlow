@@ -77,7 +77,7 @@
       "proves": ["sqlserver"],
       "workflow": ".github/workflows/ci.yml",
       "mode": "strict",
-      "engines": ["sqlserver", "postgresql", "mysql"],
+      "engines": ["sqlserver", "postgresql", "mysql", "mongodb"],
       "required_labels": {"driver": ["pymssql", "pyodbc"]},
       "min_executed": 100,
       "expected_skips": []

@@ -2109,6 +2109,16 @@ def _stamp_cdc_poll(
     )
 
 
+def schedule_id_of_endpoints(*endpoints: Any) -> str:
+    """The schedule a run belongs to, from its endpoints' ``extra`` (or ``""``)."""
+    for endpoint in endpoints:
+        extra = getattr(endpoint, "extra", None)
+        sid = str((extra or {}).get("schedule_id") or "").strip() if isinstance(extra, dict) else ""
+        if sid:
+            return sid
+    return ""
+
+
 def cdc_source_type(source: Any) -> str:
     """CDC source kind — the catalog format, so sqlserver/oracle are not
     collapsed to generic_sql by driver resolution."""
@@ -2253,6 +2263,9 @@ def run_cdc_database_transfer(
     When multiple stream contracts are selected, each stream runs with its own
     cursor key and destination object; job summary includes ``streams[]`` health.
     """
+    # A schedule run carries its schedule on the endpoints (build_schedule_request):
+    # every CDC poll names its pipeline, so freshness can link and judge it (D411).
+    schedule_id = schedule_id or schedule_id_of_endpoints(source, destination)
     selected = resolve_selected_sync_contracts(stream_contracts)
     if len(selected) > 1:
         return _run_cdc_multi_stream(

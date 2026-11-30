@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import contextvars
 import copy
+import dataclasses
 import hashlib
 import json
 import logging
@@ -86,14 +87,28 @@ def _canonical_mappings(mappings: Any) -> list[Any]:
     return rows
 
 
+_ENDPOINT_FIELDS = (
+    "kind", "format", "connector_id", "host", "port", "database", "schema",
+    "table", "collection", "username", "password", "connection_string", "ssl",
+    "warehouse", "auth_mode", "auth_source", "region", "endpoint_url",
+    "path_style", "extra",
+)
+
+
 def _endpoint_canonical(endpoint: Any) -> dict[str, Any]:
+    """Every field of the endpoint, secrets sealed.
+
+    A fixed list left out ``auth_role`` (the Snowflake role whose grants the
+    privilege gate checks), ``output_path`` and the API key, service account
+    and private key credentials: a change to any of them reused a check of
+    the old endpoint (D308). Fields added later are covered as well.
+    """
     if endpoint is None:
         return {}
     fields = (
-        "kind", "format", "connector_id", "host", "port", "database", "schema",
-        "table", "collection", "username", "password", "connection_string", "ssl",
-        "warehouse", "auth_mode", "auth_source", "region", "endpoint_url",
-        "path_style", "extra",
+        tuple(f.name for f in dataclasses.fields(endpoint))
+        if dataclasses.is_dataclass(endpoint)
+        else _ENDPOINT_FIELDS
     )
     raw = {name: getattr(endpoint, name, "") for name in fields}
     raw["port"] = int(raw.get("port") or 0)
@@ -196,6 +211,7 @@ def preflight_input_fingerprint(**parts: Any) -> str:
         # without changing the hash (D308).
         "source_endpoint": parts.get("source_endpoint") or {},
         "destination_endpoint": parts.get("destination_endpoint") or {},
+        "request_inputs": parts.get("request_inputs") or {},
     }
     raw = json.dumps(payload, sort_keys=True, default=str, separators=(",", ":"))
     return hashlib.sha256(raw.encode()).hexdigest()
@@ -251,12 +267,23 @@ def bind_staged_preflight(
     run_id: str,
     fingerprint: str = "",
     schema_version: str | None | Callable[[], str | None] = None,
+    *,
+    job_id: str = "",
 ) -> Iterator[None]:
     """Bind the staged run only when it is the same check and still fresh.
 
     A different fingerprint, a result older than ten minutes, or a destination
     schema that no longer matches the one staging read all skip reuse. Skipping
     runs the gates. It does not reuse a check of different inputs.
+
+    A staged run belongs to the first job that reuses it (``job_id``): the
+    job its Confirm started. A retry, re-run or any later job carries the same
+    ``preflight_run_id`` in its saved request, and inside the ten minutes it
+    reused the check staged before the first attempt ran, although a retry
+    from zero promises to run preflight again (D308/D407). It runs the gates.
+    Only a full match (fingerprint, age, schema) claims the run, and the claim
+    is taken under the store lock, so a job that did not match never takes it
+    and two jobs can never both reuse it.
 
     ``schema_version`` may be a callable: the destination is then read only
     when a staged run with this fingerprint exists. A run with nothing staged
@@ -265,9 +292,10 @@ def bind_staged_preflight(
     """
     rid = str(run_id or "").strip()
     with _LOCK:
-        row = _RUNS.get(rid) if rid else None
-        if row is not None:
-            row = dict(row)
+        live = _RUNS.get(rid) if rid else None
+        row = dict(live) if live is not None else None
+    if row is not None and job_id and row.get("bound_job") not in (None, job_id):
+        row = None  # another job already reused it: no schema read either
     if row is not None and row.get("fingerprint") != fingerprint:
         row = None
     if row is not None and time.time() - float(row.get("saved_at") or 0) > _TTL_SECONDS:
@@ -276,6 +304,20 @@ def bind_staged_preflight(
         fresh = schema_version() if callable(schema_version) else schema_version
         if not _schema_still_current(str(row.get("schema_version") or ""), fresh):
             row = None
+    if row is not None and job_id:
+        with _LOCK:
+            # The run checked above, unchanged since (not re-staged or
+            # re-aligned) and not claimed by another job meanwhile.
+            current = _RUNS.get(rid)
+            if (
+                current is live
+                and current.get("fingerprint") == row.get("fingerprint")
+                and current.get("saved_at") == row.get("saved_at")
+                and current.setdefault("bound_job", job_id) == job_id
+            ):
+                row["bound_job"] = job_id
+            else:
+                row = None
     token = _BOUND.set(row)
     try:
         yield
@@ -384,6 +426,50 @@ def _requested_delivery(request: Any) -> str:
     return raw if operator_pinned_delivery(raw) else "auto"
 
 
+#: Request fields that are not inputs of the check: the reuse key itself, the
+#: run's audit and submission identity, values Execute fills in during the run,
+#: and inputs hashed in another form. Every other field of the request is part
+#: of the fingerprint, including fields added later: a new input misses reuse
+#: (the gates run) until it is listed here with a reason.
+_NOT_PREFLIGHT_INPUTS = frozenset({
+    "source", "destination",  # hashed as resolved endpoints (_resolved_view)
+    "preflight_run_id",  # the reuse key itself
+    "skip_preflight",  # nothing is checked, so nothing is reused
+    "triggered_by",  # who started the run (audit)
+    "idempotency_key",  # submission identity, not an input
+    "delivery_guarantee",  # hashed as the operator's request (_requested_delivery)
+    "decision_artifact",  # hashed as approved_decision_artifact_hash; Execute stamps it
+    "_g11_adoption",  # Execute's own record of this run
+})
+
+
+def _input_value(value: Any) -> Any:
+    """A request value as the fingerprint sees it: sealed, bytes digested, empty as empty."""
+    if value in (None, "", 0, False) or value == {} or value == []:
+        return ""
+    if isinstance(value, (bytes, bytearray)):
+        return "sha256:" + hashlib.sha256(bytes(value)).hexdigest()
+    return _seal(value)
+
+
+def _every_request_input(request: Any) -> dict[str, Any]:
+    """Every request field except :data:`_NOT_PREFLIGHT_INPUTS` (D308).
+
+    The explicit list missed approvals (document model, set graph), the
+    priority-first order, the create-new DDL declaration, the reversibility
+    exemption, the schedule's stamp record, lineage, the file wait and the
+    uploaded file's bytes: a change to any of them reused a check of the old
+    request.
+    """
+    if not dataclasses.is_dataclass(request):
+        return {}
+    return {
+        f.name: _input_value(getattr(request, f.name, None))
+        for f in dataclasses.fields(request)
+        if f.name not in _NOT_PREFLIGHT_INPUTS
+    }
+
+
 def request_preflight_fingerprint(request: Any) -> str:
     workspace = str(getattr(request, "workspace_id", "") or "")
     source = _resolved_view(getattr(request, "source", None), workspace)
@@ -469,6 +555,7 @@ def request_preflight_fingerprint(request: Any) -> str:
         transform_recipe_version_mode=getattr(request, "transform_recipe_version_mode", "") or "",
         source_endpoint=_endpoint_canonical(source),
         destination_endpoint=_endpoint_canonical(dest),
+        request_inputs=_every_request_input(request),
     )
 
 

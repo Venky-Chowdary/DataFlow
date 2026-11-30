@@ -18,6 +18,7 @@ import { permissionFromRefusal, refusalSentence } from "./permissionCopy";
 import { readErrorEnvelope, type ErrorCopy } from "./errorCopy";
 import { readOptionsPayload } from "./readOptions";
 import { neutralizeFormulaCell } from "./csvSafety";
+import type { RecipeBindingWire } from "./recipeBindingWire";
 import type { RuleCompileReport } from "./businessRules";
 import type {
   ShapeCatalog,
@@ -602,7 +603,7 @@ export async function runPreflight(payload: {
    * never carries.
    */
   shape_recipe?: ShapeRecipeWire;
-}): Promise<import("./types").PreflightResult> {
+} & RecipeBindingWire): Promise<import("./types").PreflightResult> {
   const res = await apiFetch(`${API_BASE}/preflight/run`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -3006,6 +3007,9 @@ export async function fetchPlatformStatus(): Promise<{
 
 export async function fetchOpsFreshness(warnSeconds = 60): Promise<{
   worst_lag_seconds: number | null;
+  /** The worst alert's own figure, so the headline and the detail agree (D411). */
+  headline_lag_seconds?: number | null;
+  headline_lag_label?: string | null;
   warn_threshold_seconds: number;
   critical_threshold_seconds?: number;
   heartbeat_stale_seconds?: number;
@@ -3020,8 +3024,11 @@ export async function fetchOpsFreshness(warnSeconds = 60): Promise<{
     schedule_id?: string | null;
     job_id?: string | null;
     stream?: string | null;
+    schedule_name?: string | null;
     lag_seconds?: number | null;
     lag_bytes?: number | null;
+    lag_figure_seconds?: number | null;
+    lag_figure_label?: string | null;
   }>;
   workspace_id?: string | null;
   pipelines: Array<{
@@ -3037,6 +3044,9 @@ export async function fetchOpsFreshness(warnSeconds = 60): Promise<{
     heartbeat_age_seconds?: number | null;
     stale: boolean;
     severity?: string;
+    /** False for a finished or paused run, or one of a paused or deleted schedule (D411). */
+    active?: boolean;
+    inactive_reason?: string | null;
   }>;
   counters: Record<string, number>;
   gauges: Record<string, number>;
@@ -3415,6 +3425,9 @@ export async function preflightTransferPlan(
     rows_estimate?: number;
     phase?: string;
   }) => void,
+  // The pinned Library recipe: Validate compiles this version against the
+  // plan's source columns, the version Execute runs (D400).
+  recipeBinding: RecipeBindingWire = {},
 ) {
   const res = await apiFetch(`${API_BASE}/transfer/plans/${planId}/preflight`, {
     method: "POST",
@@ -3427,6 +3440,7 @@ export async function preflightTransferPlan(
       acknowledgment_actor: acknowledgments.acknowledgment_actor ?? "",
       acknowledgment_reason: acknowledgments.acknowledgment_reason ?? "",
       shape_recipe: shapeRecipe ?? null,
+      ...recipeBinding,
       async_run: true,
     }),
     timeoutMs: 45_000,

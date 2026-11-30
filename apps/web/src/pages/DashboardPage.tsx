@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { connectorDisplayName } from "../lib/connectorTypes";
 import { ConnectorIcon } from "../app/brand-icons";
 import { Connector, PipelineSchedule, TransferJob } from "../lib/types";
-import { fetchOpsDlq, fetchOpsFreshness, fetchOpenScheduleApprovals } from "../lib/api";
+import { fetchJobs, fetchOpsDlq, fetchOpsFreshness, fetchOpenScheduleApprovals } from "../lib/api";
 import { WORKSPACE_CHANGED_EVENT } from "../lib/workspace";
 import { formatRelativeTime } from "../lib/connectionWorkbench";
 import type { JobHistory } from "../lib/jobHistory";
@@ -10,10 +10,10 @@ import { jobHistoryFromResponse } from "../lib/jobHistory";
 import {
   buildOverviewJobStats,
   buildStatusDistributionFromHistory,
-  buildThroughputSeries,
   overviewRecentMigrationsState,
 } from "../lib/overviewAnalytics";
-import { destProvenCount, formatJobRowMetric } from "../lib/conservationLedger";
+import { formatJobRowMetric } from "../lib/conservationLedger";
+import { throughputPartialNote, useThroughputWindow } from "../lib/throughputWindow";
 import { formatJobRoute, formatStreamNames, readJobStreamNames } from "../lib/jobEvidence";
 import { isJobSuccess, jobStatusBadgeClass, jobStatusLabel } from "../lib/uiUtils";
 import { DtIcon } from "../components/DtIcon";
@@ -113,6 +113,8 @@ export function DashboardPage({
     stale_count?: number;
     critical_count?: number;
     worst_lag_seconds?: number | null;
+    headline_lag_seconds?: number | null;
+    headline_lag_label?: string | null;
     alerts?: FreshnessAlert[];
   } | null>(null);
 
@@ -128,6 +130,8 @@ export function DashboardPage({
             stale_count: f.stale_count,
             critical_count: f.critical_count,
             worst_lag_seconds: f.worst_lag_seconds,
+            headline_lag_seconds: f.headline_lag_seconds,
+            headline_lag_label: f.headline_lag_label,
             alerts: f.alerts,
           });
         })
@@ -154,10 +158,6 @@ export function DashboardPage({
   const stats = useMemo(() => buildOverviewJobStats(jobHistory), [jobHistory]);
   const completed = jobs.filter((j) => isJobSuccess(j.status));
   const running = jobs.filter((j) => j.status === "running" || j.status === "pending");
-  const destMeasured = completed
-    .map((j) => destProvenCount(j))
-    .filter((n): n is number => n != null);
-  const totalRecords = destMeasured.reduce((sum, n) => sum + n, 0);
   const successRate = stats.successRate;
   const failedCount = stats.failed;
   const runningCount = stats.running;
@@ -172,16 +172,25 @@ export function DashboardPage({
       ? "Loading connections…"
       : "Connections unavailable";
   const enabledPipelines = schedules.filter((s) => s.enabled).length;
+  // D411: only a run that is still going has a CDC lag to alarm on; a finished
+  // run's last lag is history.
   const cdcLagSeconds = useMemo(() => {
-    const lags = [...running, ...completed]
+    const lags = running
       .map((j) => j.cdc_lag_seconds)
       .filter((v): v is number => typeof v === "number" && Number.isFinite(v));
     const fromJobs = lags.length ? Math.max(...lags) : null;
     if (opsLagSeconds != null && fromJobs != null) return Math.max(opsLagSeconds, fromJobs);
     return opsLagSeconds ?? fromJobs;
-  }, [running, completed, opsLagSeconds]);
+  }, [running, opsLagSeconds]);
 
-  const throughputSeries = useMemo(() => buildThroughputSeries(jobs), [jobs]);
+  // D415: the chart and its badge read one series: the completed runs created
+  // in the last seven days, re-read when a run completes or the workspace changes.
+  const throughput = useThroughputWindow(
+    jobs,
+    `${stats.total}:${stats.completed}:${completed[0]?._id ?? ""}`,
+    fetchJobs,
+  );
+  const throughputSeries = throughput.series;
   const statusSlices = useMemo(
     () => buildStatusDistributionFromHistory(jobHistory),
     [jobHistory],
@@ -308,6 +317,8 @@ export function DashboardPage({
           warnSeconds={freshness?.warn_threshold_seconds}
           criticalSeconds={freshness?.critical_threshold_seconds}
           worstLagSeconds={freshness?.worst_lag_seconds ?? opsLagSeconds}
+          headlineLagSeconds={freshness?.headline_lag_seconds}
+          headlineLagLabel={freshness?.headline_lag_label}
           staleCount={freshness?.stale_count}
           criticalCount={freshness?.critical_count}
           alerts={freshness?.alerts}
@@ -321,8 +332,11 @@ export function DashboardPage({
               <div>
                 <h2 className="df2-overview-v3-card-title">Throughput</h2>
                 <p className="df2-overview-v3-card-sub">Conserved dest rows per day · append dest Δ, not dest after · unmeasured omitted</p>
+                {throughput.partial && (
+                  <p className="df2-overview-v3-card-sub" role="note">{throughputPartialNote(throughput)}</p>
+                )}
               </div>
-              <span className="df2-overview-v3-card-badge">{totalRecords.toLocaleString()} conserved</span>
+              <span className="df2-overview-v3-card-badge">{throughput.total.toLocaleString()} conserved</span>
             </header>
             <div className="df2-overview-v3-card-body df2-overview-v3-chart-body">
               {hasThroughput ? (

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -277,3 +278,128 @@ def test_the_rule_compiler_catalog_tests_reach_the_postgres_the_environment_name
     assert (out.returncode, out.stdout.strip()) == (0, "1")
     assert {k: seen["kwargs"][k] for k in ("host", "port", "user", "dbname")} == {
         "host": "127.0.0.1", "port": 5432, "user": "dataflow", "dbname": "dataflow"}
+
+
+# start_ci_databases.sh service → the live_engine_jobs.json engine whose tokens name it.
+_STARTED_ENGINE = {
+    "postgres": "postgresql", "postgres-cdc": "postgresql", "mysql": "mysql",
+    "mysql-forcedpk": "mysql", "mariadb": "mysql", "mongo": "mongodb", "redis": "redis",
+    "sqlserver": "sqlserver", "oracle": "oracle", "kafka": "kafka", "gcs": "gcs",
+    "adls": "adls", "bigquery": "bigquery",
+}
+
+
+#: ``services:`` container image → engine (a job may start an engine that way).
+_SERVICE_IMAGE_ENGINE = {
+    "redis": "redis", "postgres": "postgresql", "pgvector/pgvector": "postgresql",
+    "mysql": "mysql", "mariadb": "mysql", "mongo": "mongodb",
+    "mcr.microsoft.com/mssql/server": "sqlserver", "gvenzl/oracle-free": "oracle",
+    "gvenzl/oracle-xe": "oracle", "apache/kafka": "kafka", "bitnami/kafka": "kafka",
+}
+#: Engines a job runs inside the test process (no service to start): SQLite and
+#: the file formats (in_process_engines_about), Snowflake through fakesnow.
+_IN_PROCESS = {"sqlite", "files", "snowflake"}
+#: A host job may start engines for suites no live-skips job judges. api-and-web
+#: starts fake-gcs and Azurite (ci-services) for the web desktop-lab
+#: postgresql->gcs / ->adls cells; its cdc-matrix and warehouse-sku junit files
+#: hold only their own pytest selections, which never touch either emulator.
+_HOST_ONLY = {"api-and-web": {"gcs", "adls"}}
+_START = re.compile(r"(?:^|[\s;&|])(?:bash|sh)\s+\S*start_ci_databases\.sh((?:[ \t]+[a-z-]+)+)")
+
+
+def _started_services(run: str) -> set[str]:
+    """Services ``start_ci_databases.sh`` is invoked with in a run block (comments skipped)."""
+    out: set[str] = set()
+    for raw in run.splitlines():
+        line = raw.split(" #", 1)[0]
+        if line.strip().startswith("#"):
+            continue
+        for found in _START.finditer(line):
+            out |= set(found.group(1).split())
+    return out
+
+
+def _engines_started_by(job: dict) -> set[str]:
+    """Every engine a workflow job starts: script steps, the ci-services action, services:."""
+    action = yaml.safe_load(
+        (REPO / ".github" / "actions" / "ci-services" / "action.yml").read_text(encoding="utf-8")
+    )
+    steps = list(job.get("steps") or [])
+    if any(str(st.get("uses", "")).rstrip("/") == "./.github/actions/ci-services" for st in steps):
+        steps += action["runs"]["steps"]
+    services: set[str] = set()
+    for step in steps:
+        services |= _started_services(str(step.get("run", "")))
+    unknown = services - set(_STARTED_ENGINE)
+    assert not unknown, f"map these start_ci_databases.sh services to an engine: {sorted(unknown)}"
+    started = {_STARTED_ENGINE[svc] for svc in services}
+    for name, svc in (job.get("services") or {}).items():
+        image = str((svc or {}).get("image") or "").split(":", 1)[0]
+        assert image in _SERVICE_IMAGE_ENGINE, f"services.{name}: map image {image!r} to an engine"
+        started.add(_SERVICE_IMAGE_ENGINE[image])
+    return started
+
+
+def _live_job_hosts() -> dict[str, tuple[str, str]]:
+    """live_engine_jobs.json job → (workflow, the workflow job that runs it).
+
+    A job is hosted by the same-named job of its workflow, else by the job that
+    runs ``check_live_skips.py --job <name>`` on its junit (cdc-matrix and
+    warehouse-sku run inside api-and-web).
+    """
+    jobs = json.loads((API / "scripts" / "live_engine_jobs.json").read_text(encoding="utf-8"))["jobs"]
+    workflows = _workflows()
+    hosts: dict[str, tuple[str, str]] = {}
+    for name, spec in jobs.items():
+        wf_name = Path(str(spec.get("workflow") or "")).name
+        wf_jobs = (workflows.get(wf_name) or {}).get("jobs") or {}
+        if name in wf_jobs:
+            hosts[name] = (wf_name, name)
+            continue
+        marker = re.compile(rf"check_live_skips\.py\s+--job\s+{re.escape(name)}(?![\w-])")
+        runners = [j for j, body in wf_jobs.items()
+                   if any(marker.search(str(st.get("run", ""))) for st in body.get("steps") or [])]
+        assert len(runners) == 1, f"{name}: no single {wf_name} job runs it ({runners})"
+        hosts[name] = (wf_name, runners[0])
+    return hosts
+
+
+def test_every_live_engine_job_is_found_in_its_workflow() -> None:
+    hosts = _live_job_hosts()
+    assert hosts["cdc-matrix"] == hosts["warehouse-sku"] == ("ci.yml", "api-and-web")
+    assert hosts["engine-suite"] == ("full-suite.yml", "engine-suite")
+
+
+def test_every_engine_a_strict_live_job_starts_is_one_of_its_engines() -> None:
+    """A skip naming an engine the job started but did not declare is miscounted.
+
+    cdc-sqlserver started MongoDB for the D349 Mongo -> SQL Server route while its
+    entry still read [sqlserver, postgresql, mysql]: check_live_skips judges a
+    skip by the job's declared engines, so a MongoDB skip there would not have
+    been charged to the job that started MongoDB.
+
+    Every job in live_engine_jobs.json is checked, in its own workflow, with
+    what its host starts through script steps, the ci-services action and
+    ``services:`` containers. A host that runs several junit jobs (api-and-web:
+    cdc-matrix, warehouse-sku) is checked against their engines together,
+    plus what it starts for suites no junit job judges (``_HOST_ONLY``); each
+    hosted job must have every service engine it declares started there.
+    """
+    jobs = json.loads((API / "scripts" / "live_engine_jobs.json").read_text(encoding="utf-8"))["jobs"]
+    workflows = _workflows()
+    by_host: dict[tuple[str, str], list[str]] = {}
+    for name, host in _live_job_hosts().items():
+        by_host.setdefault(host, []).append(name)
+    problems: dict[str, object] = {}
+    for (wf_name, job_name), hosted in by_host.items():
+        started = _engines_started_by(workflows[wf_name]["jobs"][job_name])
+        declared = set().union(*(set(jobs[n].get("engines") or []) for n in hosted))
+        extra = sorted(started - declared - _HOST_ONLY.get(job_name, set()))
+        if extra:
+            problems[f"{wf_name}:{job_name}"] = extra
+        if hosted != [job_name]:
+            for name in hosted:
+                absent = sorted(set(jobs[name].get("engines") or []) - _IN_PROCESS - started)
+                if absent:
+                    problems[f"{name} (in {job_name}) declares, not started"] = absent
+    assert not problems, problems

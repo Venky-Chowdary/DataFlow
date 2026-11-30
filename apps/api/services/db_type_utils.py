@@ -214,6 +214,14 @@ def dest_declares_column_ddl(dest_db_type: str | None) -> bool:
         return True
     if kind in SCHEMALESS_DESTS or kind in NO_RELATIONAL_DDL_DESTS:
         return False
+    from services.type_system import destination_is_file_export
+
+    if destination_is_file_export(kind):
+        # An SFTP/FTP file is the same CSV/Parquet payload as an S3 object. Its
+        # reread is a profile of the previous run's output, not DDL: treating
+        # it as declared refused every second overwrite into a file Datawrap
+        # wrote, while the identical S3 route ran (D434).
+        return False
     return not any(token in kind for token in _NO_DDL_KIND_TOKENS)
 
 

@@ -314,7 +314,11 @@ class HashingReader(io.RawIOBase):
 
 
 def open_part(part: dict[str, Any], local_path: str = "") -> BinaryIO:
-    """The sealed bytes of a part: the export bucket object, or the exports-folder file."""
+    """The sealed bytes of a part: the picked bucket's or the export bucket's object, or the exports-folder file."""
+    if part.get("storage") == "object_store" and part.get("export_target"):
+        from services.export_target import open_target_object
+
+        return open_target_object(part)
     if part.get("storage") == "object_store":
         from services.export_object_store import export_bucket, export_client
 

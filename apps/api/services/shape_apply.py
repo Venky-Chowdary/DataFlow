@@ -281,6 +281,44 @@ def is_typed_value_source(fmt: str) -> bool:
     return family_or_kind(fmt) in TYPED_VALUE_SOURCES
 
 
+def _declared_input_columns(payload: Any) -> list[str]:
+    """The input contract a Library recipe declares (``input_columns``), if any."""
+    if isinstance(payload, str):
+        import json
+
+        try:
+            payload = json.loads(payload) if payload.strip() else {}
+        except ValueError:
+            return []
+    if not isinstance(payload, Mapping):
+        return []
+    declared = payload.get("input_columns")
+    if not isinstance(declared, (list, tuple)):
+        return []
+    return [str(c).strip() for c in declared if str(c or "").strip()]
+
+
+def input_contract_refusal(payload: Any, source_columns: Sequence[str] | None) -> str:
+    """Why the read cannot feed this recipe's declared input contract, or ``""``.
+
+    Validate checks the contract when it compiles the recipe. Execute compiles
+    before the read, so the read checks it here, on the columns it actually got,
+    before a row is shaped or written (D400). No columns means nothing to judge.
+    """
+    declared = _declared_input_columns(payload)
+    if not declared or not source_columns:
+        return ""
+    have = {str(c) for c in source_columns}
+    missing = [c for c in declared if c not in have]
+    if not missing:
+        return ""
+    return (
+        f"The transform recipe expects input column(s) {', '.join(missing)}, "
+        "which this source does not have. Add the column to the source, or "
+        "update the recipe's input columns in the Library, then run Validate again"
+    )
+
+
 def build_shape_runner(
     payload: Any,
     *,
@@ -303,6 +341,9 @@ def build_shape_runner(
     no graph. A graph that cannot run raises before the pass-through return, so
     a recipe with no row steps and a join is not treated as "do nothing".
     """
+    contract = input_contract_refusal(payload, source_columns)
+    if contract:
+        raise ShapeError(contract)
     recipe = ShapeRecipe.parse(
         payload, source_columns=source_columns, source_types=source_types
     )
@@ -454,6 +495,7 @@ def recipe_output_schema(
     values that no longer exist.
     """
     from services.schema_inference import infer_schema_map
+    from services.shape_text_width import open_carried_text
 
     prior = dict(prior_schema or {})
     ceilings = _scale_ceilings(recipe)
@@ -515,6 +557,12 @@ def recipe_output_schema(
         if column in nested:
             declared = "JSON"
         cast = cast_steps.get(column)
+        if cast is None and column not in nested and column not in propagated:
+            writing = _steps_writing(recipe, column, origin)
+            declared = _keep_national_text(
+                declared, prior.get(column) or prior.get(origin, ""), writing
+            )
+            declared = open_carried_text(declared, writing)
         if cast is not None:
             declared = _cast_carrier(
                 cast, declared, prior.get(column, "") or prior.get(str(cast.column or ""), "")
@@ -595,6 +643,61 @@ def _cast_carrier(step: Any, declared: str, prior: str) -> str:
     if to_type == "text":
         return _text_carrier(prior)
     return _CAST_DEFAULT_CARRIER[to_type]
+
+
+def _steps_writing(recipe: ShapeRecipe, column: str, origin: str = "") -> list[Any]:
+    """The enabled steps that write ``column`` (or its pre-rename ``origin``), in order."""
+    names = {c for c in (column, origin) if c}
+    return [
+        st for st in recipe.enabled_steps
+        if st.op != "rename_column" and names & set(st.writes)
+    ]
+
+
+def _keep_national_text(declared: str, prior: str, steps: list[Any] | None = None) -> str:
+    """A text step keeps the source's Unicode repertoire, and its width when it can (D416).
+
+    ``trim`` / ``lower`` / ``default`` on a SQL Server ``NVARCHAR(100)`` left
+    text, and inference spelled it bare ``VARCHAR``. On a code-page engine
+    that reads as a single-byte declaration, so the plan graded the column's
+    own ``NVARCHAR`` as a national invent and Execute refused a same-engine
+    copy. The national family is kept. The width is the source's when no step
+    can lengthen the text (``trim``: run 2 into run 1's table, or into an
+    operator's ``NVARCHAR(50)``, is the same carrier), grown to the steps'
+    bound otherwise (``default`` with a longer literal), and unbounded only
+    when the bound is unknown, or exceeds both the source width and the widest
+    full-value key (``bound > max(width, 450)``, :mod:`services.shape_text_width`).
+    """
+    from services.shape_text_width import BOUNDED_NATIONAL_LIMIT, TEXT_STEPS, text_width_after
+    from services.type_system import (
+        is_national_string_carrier,
+        is_unlimited_string_carrier,
+        normalize_logical_type,
+        parse_string_carrier_width,
+    )
+
+    if not prior or not is_national_string_carrier(prior):
+        return declared
+    # A national ``declared`` here is the source's own carrier carried over (a
+    # blank / whitespace / NULL sample, or nothing measured): it describes the
+    # values before the steps, so it is bounded like any other text result.
+    if not is_national_string_carrier(declared):
+        try:
+            logical = normalize_logical_type(declared)
+        except (TypeError, ValueError):
+            logical = ""
+        # Text steps leave text: a trimmed '42' is still a string, not INTEGER.
+        text_only = bool(steps) and all(st.op in TEXT_STEPS for st in steps)
+        if logical not in {"string", "text"} and not text_only:
+            return declared
+    if is_unlimited_string_carrier(prior):
+        return str(prior)
+    width = parse_string_carrier_width(prior)
+    bound = text_width_after(width, list(steps or [])) if width else None
+    if bound is None or bound > max(width or 0, BOUNDED_NATIONAL_LIMIT):
+        return "NVARCHAR(MAX)"
+    # NCHAR pads to its width: a trimmed value must not be re-padded.
+    return f"NVARCHAR({bound})"
 
 
 def _text_carrier(prior: str) -> str:

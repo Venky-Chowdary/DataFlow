@@ -202,45 +202,58 @@ def _keys(table: dict[str, Any], endpoint: Any) -> list[str]:
         return []
 
 
-def extract_destination_refusal() -> str:
+def extract_destination_refusal(target: dict[str, Any] | None = None) -> str:
     """Why no extract can be written in this deployment, or ``""`` (D384).
 
-    Each table's extract is a file export. On Datawrap Cloud the servers share
-    no disk, so it lands in the deployment's export bucket; with none
-    configured nothing can be extracted, and the operator cannot choose
-    another destination for a rehearsal, so the remedy is the bucket (an
-    administrator's setting) or a self-hosted run.
+    Each table's extract is a file export. A system may pick where it goes: a
+    saved S3-compatible connection of its workspace (``extract_target``,
+    ``services.export_target``), which Datawrap Cloud allows. Without one, on
+    Cloud the servers share no disk, so the extract lands in the deployment's
+    export bucket; with none configured nothing can be extracted, and the
+    remedy is to pick a destination, the bucket (an administrator's setting)
+    or a self-hosted run.
     """
     from services.brand import PRODUCT_NAME
     from services.export_object_store import exports_use_object_store
     from services.local_file_policy import LOCAL_FILE_DESTINATIONS_FLAG, local_file_destinations_allowed
 
-    if local_file_destinations_allowed() or exports_use_object_store():
+    if target or local_file_destinations_allowed() or exports_use_object_store():
         return ""
     return (
-        f"Exit rehearsals on {PRODUCT_NAME} Cloud write each table's extract to this "
-        "deployment's private export bucket, and none is configured, so no table can be "
-        "extracted. An administrator can set the export bucket (DATAWRAP_EXPORT_BUCKET "
-        f"and its DATAWRAP_EXPORT_S3_ settings), or run the rehearsal on {PRODUCT_NAME} "
-        f"self-hosted, where {LOCAL_FILE_DESTINATIONS_FLAG}=on keeps extracts on disk."
+        f"Exit rehearsals on {PRODUCT_NAME} Cloud need somewhere to write each table's extract, and this "
+        "system has no extract destination and this deployment has no export bucket, so no table can be "
+        "extracted. Pick an extract destination for the system (a saved S3-compatible bucket connection "
+        "in this workspace: S3, MinIO or R2), or an administrator can set the export bucket "
+        f"(DATAWRAP_EXPORT_BUCKET and its DATAWRAP_EXPORT_S3_ settings), or run the rehearsal on "
+        f"{PRODUCT_NAME} self-hosted, where {LOCAL_FILE_DESTINATIONS_FLAG}=on keeps extracts on disk."
     )
+
+
+def _extract_target(rehearsal: dict[str, Any]) -> dict[str, Any] | None:
+    target = rehearsal.get("extract_target")
+    return target if isinstance(target, dict) and target.get("connector_id") else None
 
 
 def extract_request(rehearsal: dict[str, Any], index: int, table: dict[str, Any], endpoint: Any) -> Any:
     """The extract job of one table: full read into a file export in the system's format."""
     from src.transfer.models import EndpointConfig, TransferRequest
 
+    from services.export_target import PREFIX_KEY, TARGET_KEY
+
     # start() refuses first; kept here for any other caller of this builder.
-    refusal = extract_destination_refusal()
+    target = _extract_target(rehearsal)
+    refusal = extract_destination_refusal(target)
     if refusal:
         raise ExitInvalid(refusal)
     fmt = rehearsal["extract_format"]
     name = _SAFE.sub("_", table["name"])[:80] or "table"
     contracts = [{"name": table["name"], "selected": True, "sync_mode": "full_refresh_overwrite",
                   **({"primary_key": list(table["key_columns"])} if table["key_columns"] else {})}]
+    # A picked bucket: the same file export, uploaded there and read back from there (D384).
+    extra = {TARGET_KEY: target["connector_id"], PREFIX_KEY: str(target.get("prefix") or "")} if target else {}
     return TransferRequest(
         source=endpoint,
-        destination=EndpointConfig(kind="file_export", format=fmt,
+        destination=EndpointConfig(kind="file_export", format=fmt, extra=extra,
                                    output_path=f"exit_{rehearsal['id']}_{index:04d}_{name}.{fmt}"),
         sync_mode="full_refresh_overwrite", stream_contracts=contracts, validation_mode="strict",
         skip_preflight=False, workspace_id=rehearsal["workspace_id"],
@@ -299,9 +312,15 @@ def start(system: dict[str, Any], *, actor: str, trigger: str = "manual") -> dic
     from src.transfer.background import run_transfer_async
     from src.transfer.engine import get_transfer_engine
 
+    from services.exit_inventory import resolve_extract_target
+
     # A refusal known before any work is a 422 with its reason, not a
     # rehearsal record whose tables fail as "see the server log" (D384, R8).
-    refusal = extract_destination_refusal()
+    # A picked destination is checked again now (it may have been deleted or changed),
+    # and its bucket must answer before any row is read.
+    target = resolve_extract_target(system.get("extract_target") or None, str(system.get("workspace_id") or ""),
+                                    probe=True)
+    refusal = extract_destination_refusal(target)
     if refusal:
         raise ExitInvalid(refusal)
     rid = f"exr_{uuid.uuid4().hex[:12]}"
@@ -318,6 +337,7 @@ def start(system: dict[str, Any], *, actor: str, trigger: str = "manual") -> dic
         "trigger": trigger, "actor": actor or "anonymous", "started_at": started, "finished_at": None,
         "verdict": "running", "verdict_reason": "The rehearsal is still extracting or verifying.",
         "source": dict(system.get("source") or {}), "extract_format": system.get("extract_format") or "jsonl",
+        "extract_target": target,
         "window_seconds": int(system.get("exit_window_hours") or 0) * 3600,
         "definition_sha256": definition_sha256(system),
         "pii_acknowledgement": pii_snapshot(system),
@@ -623,10 +643,13 @@ def _part(table: str, ds: dict[str, Any]) -> tuple[dict[str, Any] | None, str]:
     from services.export_object_store import STORAGE_OBJECT
 
     if ds.get("storage") == STORAGE_OBJECT and ds.get("object_key"):
-        return {"table": table, "name": str(ds.get("filename") or ""), "storage": "object_store",
+        part = {"table": table, "name": str(ds.get("filename") or ""), "storage": "object_store",
                 "object_key": ds["object_key"], "size_bytes": int(ds.get("size_bytes") or 0),
                 "sha256": str(ds.get("sha256") or ""), "verified_on_read": False,
-                "upload_parts": ds.get("upload_parts")}, ""
+                "upload_parts": ds.get("upload_parts")}
+        if isinstance(ds.get("export_target"), dict):
+            part["export_target"] = dict(ds["export_target"])  # the picked bucket it is read back from (D384)
+        return part, ""
     path = str(ds.get("path") or "")
     if not path:
         return None, ""
