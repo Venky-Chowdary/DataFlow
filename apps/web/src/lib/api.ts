@@ -5904,6 +5904,7 @@ export async function resetContractBreaker(id: string): Promise<ContractBreaker>
 
 export interface ContinuityRebaselineResult {
   rebaseline_id: string;
+  released_schedules?: string[];
   table: string;
   previous: { rows?: number; checksum?: string; job_id?: string } | null;
   current: { rows?: number; checksum?: string } | null;

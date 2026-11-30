@@ -281,7 +281,7 @@ def _account_retained_append(
         # undo could not remove its rows (a full disk) is counted too.
         before = 0 if existed is False else None
     appending_to_rows = mode == "full_refresh_append" and isinstance(before, int) and before > 0
-    if not isinstance(before, int) or (before > 0 and not appending_to_rows):
+    if not isinstance(before, int):
         return note
     if before == 0 and (dest_summary.get("partial_batch_removed") or "resume_rows_before" in dest_summary):
         return note
@@ -303,7 +303,12 @@ def _account_retained_append(
     committed = now - before
     dest_summary[ROWS_COMMITTED_KEY] = committed
     if committed == 0:
-        return f"{note} No row of this run is in the table: it still holds {before:,} row(s)."
+        return (
+            f"Nothing was written. The write transaction rolled back; "
+            f"'{table}' still holds the {before:,} row(s) it held before this run."
+        )
+    if not appending_to_rows:
+        return note
     recorded = False
     if appending_to_rows:
         from services.append_continuity import record_unfinished_append

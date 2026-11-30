@@ -826,8 +826,13 @@ def _mapping_risks(
             })
 
     if dest_mode == "create_new":
+        from services.mapping_quality import own_generated_identifier
+
         conf = float(mapping.get("confidence") or 0)
-        if conf > IDENTITY_PASSTHROUGH_CONF_CAP + 0.001:
+        own_name = own_generated_identifier(
+            str(mapping.get("source") or ""), str(mapping.get("target") or "")
+        )
+        if not own_name and conf > IDENTITY_PASSTHROUGH_CONF_CAP + 0.001:
             # Honesty guard — should not happen after quality caps.
             risks.append({
                 "code": "confidence_overclaim",
@@ -1234,7 +1239,14 @@ def build_mapping_proof(
         )
         # Cap display confidence honesty for create-new identity
         display_conf = conf
-        if evidence.get("create_new") and not _exact_uuid_wire_row(m):
+        from services.mapping_quality import own_generated_identifier
+
+        own_name = own_generated_identifier(
+            str(m.get("source") or ""), str(m.get("target") or "")
+        )
+        if own_name:
+            display_conf = max(conf, 1.0)
+        elif evidence.get("create_new") and not _exact_uuid_wire_row(m):
             display_conf = min(conf, IDENTITY_PASSTHROUGH_CONF_CAP)
         breakdown = confidence_breakdown(m, evidence, display_conf)
         evidence = {**evidence, "confidence_breakdown": breakdown}

@@ -35,9 +35,11 @@ import { CopyIdChip } from "../components/ui/CopyIdChip";
 import { PageFrame } from "../components/ui/PageFrame";
 import { PageShell } from "../components/ui/PageShell";
 import { useToast } from "../components/Toast";
+import { ContinuityRecoveryForm } from "../components/transfer/ContinuityRecoveryForm";
+import { ACCEPT_DESTINATION_BASELINE_LABEL, isDestinationContinuityFailure } from "../lib/scheduleRunStatus";
 import { useConfirm } from "../components/ui/ConfirmDialog";
 import { useActiveData } from "../lib/DataContext";
-import { confirmCopilotAction, fetchJob, fetchJobMappingProof, renameJob, retryJob, resumeJob, stageJobSync, RetryRefusedError, SyncAlreadyRunningError } from "../lib/api";
+import { confirmCopilotAction, fetchJob, fetchJobMappingProof, rebaselineContinuity, renameJob, retryJob, resumeJob, stageJobSync, RetryRefusedError, SyncAlreadyRunningError } from "../lib/api";
 import {
   jobFilterCounts,
   jobHistoryFromResponse,
@@ -2185,6 +2187,31 @@ export function JobsPage({ jobs: recentJobs, history: recentHistory, onRefresh, 
                               <p className="df2-permission-inline" data-testid="jobs-sync-refusal">{jobRunGate.reason}</p>
                             )}
                           </div>
+                        )}
+                        {detailTab === "detail" && selected.status === "failed" && isDestinationContinuityFailure(liveJob) && liveJob?.dest_connector_id && (
+                          <ContinuityRecoveryForm
+                            missing={liveJob.error_details?.mismatch === "destination_missing"}
+                            acceptLabel={ACCEPT_DESTINATION_BASELINE_LABEL}
+                            onAccept={async (reason) => {
+                              if (!liveJob?.dest_connector_id) return;
+                              const out = await rebaselineContinuity({
+                                kind: "database",
+                                format: liveJob.destination_type || "postgresql",
+                                connector_id: liveJob.dest_connector_id,
+                                table: liveJob.destination_collection || "",
+                              }, reason);
+                              const released = Array.isArray((out as { released_schedules?: string[] }).released_schedules)
+                                ? (out as { released_schedules: string[] }).released_schedules.length
+                                : 0;
+                              toast({
+                                title: "Destination accepted as the baseline",
+                                message: released
+                                  ? "The schedule can run again. The reason is in the audit log."
+                                  : "Recorded in the audit log. The destination was not changed.",
+                                tone: "success",
+                              });
+                            }}
+                          />
                         )}
                         {detailTab === "detail" && selected.status === "failed" && (
                           <div className="df2-jobs-v3-actions">

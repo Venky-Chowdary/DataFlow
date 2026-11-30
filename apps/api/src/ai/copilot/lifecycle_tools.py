@@ -2001,11 +2001,22 @@ def stage_rebaseline_transfer(
             output=None,
             error="Name the destination connector (id or name).",
         )
+    # Display name, saved name, and id are one resolver. Confirm then has the
+    # connector id, so "Analytics Postgres" stages instead of missing Confirm.
+    conn, err = _connector("rebaseline_transfer", connector_id, name)
+    if err:
+        return err
+    assert conn is not None
+    brief = _connector_brief(conn)
+    resolved_id = str(brief.get("connector_id") or "").strip()
+    if not resolved_id:
+        return _unresolved_id_error("rebaseline_transfer", conn)
+    resolved_name = str(brief.get("name") or name or "").strip()
     return _stage(
         "rebaseline_transfer",
         payload={
-            "connector_id": str(connector_id or "").strip(),
-            "name": str(name or "").strip(),
+            "connector_id": resolved_id,
+            "name": resolved_name,
             "table": str(table or "").strip(),
             "reason": str(reason or "").strip(),
         },

@@ -491,6 +491,20 @@ def _json_text_into_json_column(src_logical: str, tgt_logical: str, samples: lis
     return True
 
 
+def own_generated_identifier(source: str, target: str) -> bool:
+    """True when ``target`` is the identifier create-new would write for ``source``.
+
+    The same normalizer (``create_new_target_name``): accents transliterated,
+    spaces and dashes become underscores, and the name is cut at the engine
+    limit. A later run onto that column is the identity, not a fuzzy rename (D55).
+    """
+    from services.semantic_mapper import create_new_target_name
+
+    generated = create_new_target_name(source)
+    tgt = (target or "").strip()
+    return bool(generated) and bool(tgt) and generated.casefold() == tgt.casefold()
+
+
 def classify_mapping_confidence(
     mapping: dict,
     *,
@@ -623,7 +637,10 @@ def classify_mapping_confidence(
         else 0.88 if not has_custom_xf
         else (0.55 if sparse else 0.72)
     )
-    semantic_axis = min(1.0, max(0.15, pattern if pattern > 0 else (0.85 if name_exact else 0.45)))
+    own_generated = own_generated_identifier(src, tgt)
+    semantic_axis = 1.0 if own_generated else min(
+        1.0, max(0.15, pattern if pattern > 0 else (0.85 if name_exact else 0.45))
+    )
     dq_axis = 0.5 if not samples else max(0.2, min(1.0, 1.0 - null_rate) * min(1.0, len(samples) / 8.0))
 
     return {
@@ -644,6 +661,7 @@ def classify_mapping_confidence(
             or ""
         ),
         "anchor": anchor,
+        "own_generated_identifier": own_generated,
         "axes": {
             "mapping": round(mapping_axis, 3),
             "transform_safety": round(transform_axis, 3),
@@ -661,6 +679,12 @@ def apply_confidence_class(
     anchor = float(classification.get("anchor") or confidence)
     cls = str(classification.get("confidence_class") or "")
     conf = float(confidence)
+    if classification.get("own_generated_identifier"):
+        conv = str(classification.get("type_path_class") or "").lower()
+        if conv not in {"narrowing", "lossy", "incompatible"}:
+            # The destination column is the identifier this product generated
+            # for the source. That pair is the identity on a later run (D55).
+            return 1.0
     if cls == "create_new_projected":
         conv = str(classification.get("type_path_class") or "").lower()
         expression = "(" in str(classification.get("source_expr") or "")

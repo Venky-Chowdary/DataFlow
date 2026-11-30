@@ -140,6 +140,19 @@ export function historyRefreshKey(sched: PipelineSchedule): string {
 /** The finding a dropped / externally changed append destination parks on (QA C9). */
 export const DESTINATION_CONTINUITY_CODE = "DESTINATION_CONTINUITY";
 
+/** The job and schedule control that calls the rebaseline endpoint (D204). */
+export const ACCEPT_DESTINATION_BASELINE_LABEL = "Accept current destination as baseline";
+
+export function isDestinationContinuityFailure(job: {
+  error_code?: string | null;
+  error_details?: Record<string, unknown> | null;
+} | null | undefined): boolean {
+  if (!job) return false;
+  const code = String(job.error_code || job.error_details?.code || "");
+  const reason = String(job.error_details?.reason || "");
+  return code === DESTINATION_CONTINUITY_CODE || reason === "destination_continuity_mismatch";
+}
+
 export type DestinationRecoveryAction = "rebaseline" | "rebuild";
 
 /** Whether the schedule is parked on a destination change it can recover from. */
