@@ -140,6 +140,7 @@ from .models import (
 from .reconcile_step import run_reconciliation, stamp_run_proof_context
 from .registry import validate_transfer
 from .stream_multi import last_stream_reconcile_inputs
+from .stream_resume_append import resume_append_guard as _resume_append_guard
 from .stream import (
     _discard_unconsumed_pin_ledgers,
     _kafka_accumulate_offsets,
@@ -906,7 +907,7 @@ class UniversalTransferEngine:
             baseline_before_success, check_before_write, record_after_run_once,
         )
 
-        violation = check_before_write(request, resume=resume)
+        violation = check_before_write(request, resume=resume, job_id=job_id)
         if violation is not None:
             try:
                 _job_store().update_job_status(
@@ -2327,7 +2328,9 @@ class UniversalTransferEngine:
                                 "use upsert sync mode or restart with full_refresh_overwrite"
                             )
                         elif conflict_columns:
-                            # Force upsert so re-applying prior rows is idempotent.
+                            # Force upsert so re-applying prior rows is idempotent —
+                            # never on an append whose table does not enforce the key (R6).
+                            _resume_append_guard(request, effective_sync, conflict_columns)
                             write_mode = "upsert"
                             dest_summary_resume_note = (
                                 f"Idempotent resume after {skip_n:,} prior row(s) — "

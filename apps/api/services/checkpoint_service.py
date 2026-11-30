@@ -89,6 +89,9 @@ class Checkpoint:
     #: both counters must be restored or first-pass quarantine is lost and a
     #: correct resumed load falsely fails conservation.
     coerced_null_rows: int = 0
+    #: A chunk this job wrote had no write ledger (the destination refused to
+    #: create it): a resume cannot prove which chunks committed, so it refuses.
+    write_ledger_unavailable: bool = False
     #: Bounded sample of quarantined rows. ``rejected_rows`` remains the exact
     #: count; this list is evidence for the operator, not the ledger.
     rejected_details: list[dict[str, Any]] = field(default_factory=list)
@@ -187,6 +190,7 @@ class Checkpoint:
             "updated_at": self.updated_at,
             "rejected_rows": self.rejected_rows,
             "coerced_null_rows": self.coerced_null_rows,
+            "write_ledger_unavailable": self.write_ledger_unavailable,
             "rows_removed_on_read": self.rows_removed_on_read,
             "rows_source_filtered": self.rows_source_filtered,
             "rows_cursor_bounded": self.rows_cursor_bounded,

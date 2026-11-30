@@ -198,6 +198,8 @@ class CreateFidelityPlan:
     # (see services/physical_placement_ddl.py). Empty when nothing is carried.
     create_suffix: str = ""
     placement_decisions: list[Any] = field(default_factory=list)
+    # The key an append create-new withheld: indexed, not enforced (owner decision R6).
+    withheld_key: list[str] = field(default_factory=list)
     # The measured source placement the decisions were made from, kept so the
     # post-CREATE destination re-read can compare like for like.
     source_storage: dict[str, Any] | None = None
@@ -538,13 +540,6 @@ def catalog_to_payload(catalog: SourceSchemaCatalog) -> dict[str, Any]:
     return asdict(catalog)
 
 
-def plain_append_sync(mode: str | None) -> bool:
-    """full_refresh_append and its aliases. Not incremental_append (that keeps the key)."""
-    from services.sync_cursor import normalize_sync_mode
-
-    return normalize_sync_mode(mode or "", default="") == "full_refresh_append"
-
-
 def append_existing_key_disclosure(
     *,
     sync_mode: str | None,
@@ -586,8 +581,10 @@ def withhold_append_key_constraints(plan: CreateFidelityPlan) -> CreateFidelityP
 
     The certificate records the skip. Leaving ``primary_key`` set while the
     writer omitted it made the next append abort on a key the operator never
-    asked this sync to enforce.
+    asked this sync to enforce. The withheld key is kept on the plan for the
+    non-unique index an append create gets instead (owner decision R6).
     """
+    plan.withheld_key = list(plan.primary_key or []) or list(plan.withheld_key or [])
     for item in plan.report.items:
         if item.aspect in {"primary_key", "unique"} and item.status == "carried":
             item.status = "skipped"
@@ -609,10 +606,14 @@ def withhold_append_key_constraints(plan: CreateFidelityPlan) -> CreateFidelityP
         for clause in plan.table_constraints
         if not str(clause).strip().upper().startswith(("PRIMARY KEY", "UNIQUE"))
     ]
+    from services.append_key_index import INDEX_SUFFIX
+
+    # The append's own non-unique key index stays (its name may spell "unique").
+    key_index = {i.dest_ddl for i in plan.report.items if i.name == INDEX_SUFFIX and i.dest_ddl}
     plan.post_create_sql = [
         stmt
         for stmt in plan.post_create_sql
-        if "UNIQUE" not in str(stmt).upper()
+        if stmt in key_index or "UNIQUE" not in str(stmt).upper()
     ]
     cleaned: dict[str, list[str]] = {}
     for col, suffixes in (plan.column_suffixes or {}).items():
@@ -710,11 +711,14 @@ def create_key_inputs(
 
         duplicates_allowed = current_duplicates_allowed()
     keys = [str(c) for c in (conflict_columns or []) if str(c or "").strip()]
+    index_keys: list[str] = []
     if duplicates_allowed and write_mode == "insert":
-        keys = []
+        # Owner decision R6: the key repeats, so it is indexed, never enforced.
+        keys, index_keys = [], keys
     return {
         "carry_keys": write_mode != "insert" or bool(carry_source_keys) or bool(keys),
         "operator_key_columns": keys or None,
+        "append_index_columns": index_keys or None,
     }
 
 
@@ -731,8 +735,47 @@ def resolve_create_fidelity_plan(
     dest_tablespaces: set[str] | None = None,
     carry_keys: bool = True,
     operator_key_columns: list[str] | None = None,
+    append_index_columns: list[str] | None = None,
 ) -> CreateFidelityPlan:
-    """Build a create-new fidelity plan; always returns a certificate (never silent)."""
+    """Build a create-new fidelity plan; always returns a certificate (never silent).
+
+    ``append_index_columns``: an append's declared key (owner decision R6). When
+    the plan does not carry keys, that key — or the catalog key it withheld — gets
+    a plain non-unique index (``services.append_key_index``).
+    """
+    plan = _resolve_create_fidelity_plan(
+        source_schema_catalog=source_schema_catalog, mappings=mappings,
+        target_columns=target_columns, target_types=target_types, dest_dialect=dest_dialect,
+        table_already_exists=table_already_exists, dest_table=dest_table,
+        dest_schema=dest_schema, dest_tablespaces=dest_tablespaces, carry_keys=carry_keys,
+        operator_key_columns=operator_key_columns,
+    )
+    if carry_keys or table_already_exists:
+        return plan
+    from services.append_key_index import add_append_key_index
+
+    return add_append_key_index(
+        plan, list(append_index_columns or []) or list(plan.withheld_key or []),
+        dest_dialect="postgresql" if (dest_dialect or "").strip().lower() in {"postgres", "redshift"}
+        else (dest_dialect or "").strip().lower(),
+        raw_dialect=dest_dialect, dest_table=dest_table, dest_schema=dest_schema,
+    )
+
+
+def _resolve_create_fidelity_plan(
+    *,
+    source_schema_catalog: Any,
+    mappings: list[dict[str, Any]] | None,
+    target_columns: list[str],
+    target_types: list[str],
+    dest_dialect: str,
+    table_already_exists: bool = False,
+    dest_table: str = "",
+    dest_schema: str = "",
+    dest_tablespaces: set[str] | None = None,
+    carry_keys: bool = True,
+    operator_key_columns: list[str] | None = None,
+) -> CreateFidelityPlan:
     dest = (dest_dialect or "").strip().lower()
     if dest in {"postgres", "redshift"}:
         dest = "postgresql"

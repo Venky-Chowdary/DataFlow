@@ -345,11 +345,22 @@ class PipelineSchedule:
     compliance_acknowledged: bool = False
     #: Seconds to wait for a glob/prefix file that is not in the bucket yet.
     file_wait_seconds: int = 0
-    #: upsert (default when a key is set) | skip_duplicates | append.
-    #: Empty on a keyed schedule is upsert at run time. An explicit append
-    #: keeps full_refresh_append as insert (2N). This does not rewrite a
-    #: one-shot transfer that never set the field.
+    #: upsert | skip_duplicates | append. Empty means the sync mode's own
+    #: default at run time (``duplicate_policy.schedule_default_duplicate_policy``):
+    #: upsert on a keyed schedule, except incremental_append, which keeps every
+    #: version and refuses a repeated key (R6). A keyed incremental_append
+    #: schedule created before R6 ran as upsert; it is stamped with an explicit
+    #: upsert when first read (``services.schedule_policy_upgrade``). An explicit
+    #: append keeps full_refresh_append as insert (2N).
     duplicate_policy: str = ""
+    #: ``mode_default`` (created after R6, or older and not keyed incremental_append
+    #: when first read), ``grandfathered_upsert`` (an older keyed incremental_append
+    #: schedule's implicit upsert made explicit on first read; a later edit of its
+    #: mode or key resets it to ``mode_default``), ``explicit`` (the user set the
+    #: policy in an edit of a grandfathered one), or "" (not read since R6).
+    duplicate_policy_origin: str = ""
+    #: Changes the system made to this schedule's write policy, with the reason.
+    policy_history: list[dict] = field(default_factory=list)
     #: In-file duplicate keys: ``block`` refuses the load, ``keep_last``
     #: writes the last row for each key.
     in_file_dedupe: str = "block"
@@ -536,6 +547,10 @@ class PipelineSchedule:
             compliance_acknowledged=bool(data.get("compliance_acknowledged", False)),
             file_wait_seconds=max(0, int(data.get("file_wait_seconds") or 0)),
             duplicate_policy=str(data.get("duplicate_policy") or "").strip().lower(),
+            duplicate_policy_origin=str(data.get("duplicate_policy_origin") or "").strip(),
+            policy_history=[
+                dict(h) for h in (data.get("policy_history") or []) if isinstance(h, Mapping)
+            ],
             in_file_dedupe=(
                 "keep_last"
                 if str(data.get("in_file_dedupe") or "block").strip().lower().replace("-", "_")
@@ -1232,11 +1247,66 @@ def _save_mongo(
         )
 
 
-def _load_all() -> list[PipelineSchedule]:
+def _load_raw() -> list[PipelineSchedule]:
     svc = _mongo_backend()
     if svc:
         return _load_mongo(svc)
     return _load_schedules_from_file(STORE_PATH)
+
+
+def _load_all() -> list[PipelineSchedule]:
+    """Every schedule; one created before R6 gets its origin (R6).
+
+    A schedule that ran as an upsert (keyed incremental_append, no policy) is
+    grandfathered and that stamp is written once, audited. Every other one gets
+    ``mode_default`` in memory only: a read never rewrites the store for it,
+    and the origin is saved with the schedule's next write (an edit included,
+    so an edit to keyed incremental_append is never mistaken for pre-R6).
+    """
+    from services.schedule_policy_upgrade import (
+        audit,
+        is_legacy,
+        mongo_conditional_stamp,
+        needs_stamp,
+        stamp,
+    )
+
+    rows = _load_raw()
+    if not any(needs_stamp(s) for s in rows):
+        for sched in rows:
+            if is_legacy(sched):
+                stamp(sched)  # mode_default, in memory
+        return rows
+    with _CLAIM_LOCK:
+        rows = _load_raw()
+        judged = {s.id: {"sync_mode": s.sync_mode, "primary_key": s.primary_key}
+                  for s in rows if needs_stamp(s)}
+        entries = [(s, stamp(s)) for s in rows if is_legacy(s)]
+        due = [s for s, entry in entries if entry is not None]
+        if not due:
+            return rows
+        svc = _mongo_backend()
+        try:
+            if svc:
+                # Conditional per document: a concurrent edit wins, and only the
+                # write that landed is audited.
+                coll = svc.get_database()["pipeline_schedules"]
+                landed = {s.id for s in due if mongo_conditional_stamp(coll, s, judged[s.id])}
+            else:
+                _save_all(rows, touched=[s.id for s in due])
+                landed = {s.id for s in due}
+        except Exception:  # noqa: BLE001 - the in-memory stamp still governs this read
+            logger.warning("R6 duplicate_policy stamp not saved; retried on the next read",
+                           exc_info=True)
+            return rows
+        for sched, entry in entries:
+            if entry is not None and sched.id in landed:
+                audit(sched, entry)
+        fresh = _load_raw()
+        for sched in fresh:
+            if is_legacy(sched):
+                stamp(sched)
+        return fresh
 
 
 def _save_all(
@@ -1996,8 +2066,13 @@ def create_schedule(
     with _NAME_LOCK:
         _assert_unique_schedule_name_locked(str(payload.get("name") or ""))
         schedules = _load_all()
+        from services.schedule_policy_upgrade import ORIGIN_MODE_DEFAULT
+
         created_payload = {
             **payload,
+            # R6: an empty duplicate_policy follows the sync mode from now on.
+            "duplicate_policy_origin": str(payload.get("duplicate_policy_origin") or "")
+            or ORIGIN_MODE_DEFAULT,
             "id": str(uuid.uuid4()),
             "interval": interval,
             "cron": cron,
@@ -2357,6 +2432,9 @@ def _update_schedule_locked(
         # No edit goes on without that record.
         record_schedule(s, trusted_rows=True, strict=True)
         merged = {**s.to_dict(), **data, "id": schedule_id}
+        from services.schedule_policy_upgrade import reset_on_edit
+
+        reset_on_edit(s, merged, data)  # R6: a mode or key edit ends a grandfathered upsert
         if "dedupe_key" in data:
             from services.dedupe_equality import refuse_dedupe_key_edit
 

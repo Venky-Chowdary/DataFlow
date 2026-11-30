@@ -642,13 +642,15 @@ def resolve_duplicate_policy(
         )
     from services.sync_cursor import is_append_sync
 
-    # Not incremental_append: its next run merges on the declared key (the
-    # watermark overlap), so that CREATE must keep the key (d334).
-    append_sync = (
-        caller != "upsert"
-        and is_append_sync(sync_mode or "")
-        and "incremental" not in str(sync_mode or "").lower()
-    )
+    # Owner decision R6: every append keeps every version of a key, the
+    # incremental one included (Airbyte incremental append, Fivetran history
+    # loads). Its watermark overlap is dropped against the destination before
+    # the write (the boundary-peer drop), never merged on the key, so its
+    # CREATE leaves the key unenforced like full_refresh_append's and puts a
+    # plain non-unique index on it instead (schema_fidelity). A table created
+    # earlier with a key keeps it; a repeated key there is still refused before
+    # any write, naming the remedy (incremental_upsert, duplicate_policy upsert).
+    append_sync = caller != "upsert" and is_append_sync(sync_mode or "")
     return DuplicateDecision(
         "append" if caller != "upsert" else "upsert",
         caller or "insert",
@@ -658,9 +660,38 @@ def resolve_duplicate_policy(
     )
 
 
+def schedule_default_duplicate_policy(
+    sync_mode: str, primary_key: str, *, created_before_r6: bool = False
+) -> str:
+    """The duplicate policy a schedule runs with when it names none.
+
+    A keyed schedule merges on its key (upsert) — but not an incremental_append
+    created from R6 on: an append never merges. Defaulting it to upsert silently
+    turned a keyed incremental_append schedule into a merge, while the same
+    route run once refuses a changed key loudly ("Destination already stores
+    these keys", D395). A schedule that wants one row per key says so: an
+    upsert / incremental_deduped mode, or ``duplicate_policy`` upsert.
+
+    ``created_before_r6``: a keyed incremental_append schedule that existed
+    before R6 ran as upsert and keeps doing so (owner decision: existing
+    schedules must not break). The store stamps it with an explicit upsert on
+    first read (``services.schedule_policy_upgrade``); this default covers a copy
+    read before that stamp was saved. (A keyed full_refresh_append schedule
+    keeps its upsert default; changing it would land a full copy per beat.)
+    """
+    if not str(primary_key or "").strip():
+        return ""
+    from services.sync_cursor import normalize_sync_mode
+
+    if normalize_sync_mode(sync_mode or "", default="") == "incremental_append" and not created_before_r6:
+        return ""
+    return "upsert"
+
+
 #: The implicit decision of an append sync mode: each run inserts its rows
-#: again (two runs land 2N), so a declared key is not enforced on the CREATE —
-#: the same table the fast path creates (MYSQL-DEF-1).
+#: again (two runs land 2N; an incremental append lands each new version), so a
+#: declared key is not enforced on the CREATE — the same table the fast path
+#: creates (MYSQL-DEF-1, owner decision R6) — and gets a non-unique index.
 APPEND_SYNC_REASON = "Append sync mode: every run inserts its rows again."
 
 

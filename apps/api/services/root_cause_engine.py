@@ -1949,6 +1949,15 @@ def build_root_causes(preflight: dict[str, Any] | None) -> list[MigrationRootCau
                 f"in the destination on {key}. That table does not enforce the key, "
                 f"so {sync_mode} insert would store a second copy"
             )
+        from services.sync_cursor import is_append_sync
+
+        if is_append_sync(str(details.get("sync_mode") or "append")):
+            # R6: name the remedy with the refusal — an append never merges.
+            summary += (
+                f". An append keeps every version and refuses a repeated key on {key}. "
+                "To keep one row per key, use sync mode incremental_upsert, or set "
+                "duplicate_policy to upsert"
+            )
         # D104: another enabled pipeline owns this destination — name it as
         # the cause instead of leaving "the table already has the keys".
         owner_names = [

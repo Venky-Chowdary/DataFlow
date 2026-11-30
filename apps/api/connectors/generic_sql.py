@@ -6313,6 +6313,9 @@ def write_mapped_rows(
         if isinstance(fid_report, dict):
             meta_out = dict(meta_out or {})
             meta_out["schema_fidelity"] = fid_report
+        if ledger_unavailable:
+            # The resume of this job cannot prove which chunks committed (R6).
+            meta_out = {**dict(meta_out or {}), "write_ledger_unavailable": True}
         _cleanup_spool()
         keep_widen = True
         return WriteResult(

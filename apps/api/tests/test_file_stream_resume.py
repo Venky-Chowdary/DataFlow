@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 import sys
 from pathlib import Path
 from typing import Any
@@ -11,6 +13,16 @@ if str(_API_ROOT) not in sys.path:
     sys.path.insert(0, str(_API_ROOT))
 
 from services.checkpoint_service import Checkpoint  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _ledger_vouches_for_the_resume(monkeypatch):
+    """These cases fake the writer, so no write ledger exists to vouch for the
+    committed chunks. The resume's ledger proof (``stream_resume_append``, R6)
+    is its own subject (test_t1c_resume_append_keeps_versions); here it passes."""
+    import transfer.stream_resume_append as resume_append
+
+    monkeypatch.setattr(resume_append, "prove_ledger_covers_resume", lambda *a, **k: None)
 
 
 class _MemoryCheckpointService:
@@ -62,8 +74,16 @@ def _stream_write_view(args, kwargs) -> tuple[int, Any]:
     return 0, None
 
 
-def test_stream_file_resume_skips_committed_chunks(monkeypatch):
+@pytest.mark.parametrize("enforced", [False, True], ids=["append_table", "keyed_table"])
+def test_stream_file_resume_skips_committed_chunks(monkeypatch, enforced):
+    """Owner decision R6: a resumed append into a table that does not enforce the
+    key stays an insert (the write ledger skips the committed chunks; an upsert
+    would need a UNIQUE index and would merge versions). Into a table that
+    enforces the key, the resume still re-applies by key (upsert)."""
+    import transfer.stream_resume_append as resume_append
     from transfer.file_stream import stream_file_to_database
+
+    monkeypatch.setattr(resume_append, "destination_enforces_key", lambda *a, **k: enforced)
     from transfer.models import EndpointConfig
 
     calls: list[dict] = []
@@ -134,7 +154,8 @@ def test_stream_file_resume_skips_committed_chunks(monkeypatch):
     assert calls[0]["chunk_idx"] == 2
     assert calls[0]["create_table"] is True
     assert calls[0]["first_id"] == "2"
-    assert calls[0]["write_mode"] == "upsert"
+    assert calls[0]["write_mode"] == ("upsert" if enforced else "insert")
+    assert calls[1]["write_mode"] == ("upsert" if enforced else "insert")
     assert calls[1]["chunk_idx"] == 3
     assert calls[1]["first_id"] == "4"
 

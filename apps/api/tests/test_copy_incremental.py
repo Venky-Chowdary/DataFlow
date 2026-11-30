@@ -1028,6 +1028,57 @@ def test_mysql_mysql_incremental_append_copy_delta_and_watermark():
         conn.close()
 
 
+def _bookmark(cursor: str, key: int) -> str:
+    from services.keyset_pagination import KEYSET_SEP
+
+    return f"{cursor}{KEYSET_SEP}{key}"
+
+
+def _assert_version_and_key_index(kind: str, conn, table: str, key: str = "id") -> None:
+    """Owner decision R6: id 1 is stored twice, and ``key`` is indexed, not enforced."""
+    if kind == "sqlite":
+        db = sqlite3.connect(conn)
+        try:
+            versions = db.execute(f'SELECT COUNT(*) FROM "{table}" WHERE "{key}" = 1').fetchone()[0]
+            pk = [r[1] for r in db.execute(f'PRAGMA table_info("{table}")') if r[5]]
+            indexes = [
+                (bool(r[2]), [c[2] for c in db.execute(f'PRAGMA index_info("{r[1]}")')])
+                for r in db.execute(f'PRAGMA index_list("{table}")')
+            ]
+        finally:
+            db.close()
+    elif kind == "mysql":
+        with conn.cursor() as cur:
+            cur.execute(f"SELECT COUNT(*) FROM `{table}` WHERE `{key}` = 1")
+            versions = cur.fetchone()[0]
+            cur.execute(f"SHOW INDEX FROM `{table}`")
+            rows = cur.fetchall()
+        pk = [r[4] for r in rows if r[2] == "PRIMARY"]
+        by_name: dict = {}
+        for r in rows:
+            if r[2] != "PRIMARY":
+                by_name.setdefault(r[2], (not int(r[1]), []))[1].append(r[4])
+        indexes = list(by_name.values())
+    else:
+        with conn.cursor() as cur:
+            cur.execute(f'SELECT COUNT(*) FROM "{table}" WHERE "{key}" = 1')
+            versions = cur.fetchone()[0]
+            cur.execute(
+                "SELECT i.indisprimary, i.indisunique, array_agg(a.attname ORDER BY a.attnum) "
+                "FROM pg_index i JOIN pg_attribute a ON a.attrelid = i.indrelid "
+                "AND a.attnum = ANY(i.indkey) WHERE i.indrelid = %s::regclass "
+                "GROUP BY i.indexrelid, i.indisprimary, i.indisunique",
+                (f'"{table}"',),
+            )
+            rows = cur.fetchall()
+        pk = [c for r in rows if r[0] for c in r[2]]
+        indexes = [(bool(r[1]), list(r[2])) for r in rows if not r[0]]
+    assert int(versions) == 2, versions
+    assert not pk, pk
+    assert (False, [key]) in [(u, list(c)) for u, c in indexes], indexes
+    assert not [c for u, c in indexes if u and key in c], indexes
+
+
 def _run_inc_sqlite(
     *,
     src_path: Path,
@@ -2034,7 +2085,12 @@ def test_sqlite_mysql_datetime_incremental_append_copy_delta_and_watermark(tmp_p
 
 @pytest.mark.skipif(not _pg_up(), reason="PostgreSQL not on 5432")
 def test_sqlite_pg_datetime_incremental_append_copy_delta_and_watermark(tmp_path):
-    """SQLite naive ISO DATETIME → PG TIMESTAMP append. Same-day later clock; dest COUNT 3."""
+    """SQLite naive ISO DATETIME → PG TIMESTAMP append. Same-day later clock; dest COUNT 3.
+
+    Owner decision R6: append keeps every version. The changed key lands as a
+    second version (was: duplicate PK fails closed); the created table has no
+    PRIMARY KEY, only a non-unique index on id.
+    """
     psycopg2 = pytest.importorskip("psycopg2")
     suffix = uuid.uuid4().hex[:8]
     src_path = tmp_path / f"inc_sqlite_pg_dt_ap_{suffix}.db"
@@ -2123,19 +2179,24 @@ def test_sqlite_pg_datetime_incremental_append_copy_delta_and_watermark(tmp_path
             ("2024-10-01 20:00:00",),
         )
         conn.commit()
-        with pytest.raises(Exception, match="duplicate|unique|UniqueViolation|Integrity"):
-            _run_inc_from_sqlite(
-                src_path=src_path,
-                src=src,
-                dst=dst,
-                sync_mode="incremental_append",
-                job_id=f"inc-sqlite-pg-dtap-dup-{suffix}",
-                cursor_type="DATETIME",
-            )
+        # Owner decision R6: append keeps every version. The table this route
+        # created has no PRIMARY KEY (a non-unique index on id instead), so the
+        # changed key lands as its second version. Was: duplicate PK fails closed.
+        dup, ddl_dup, summary_dup, _ = _run_inc_from_sqlite(
+            src_path=src_path,
+            src=src,
+            dst=dst,
+            sync_mode="incremental_append",
+            job_id=f"inc-sqlite-pg-dtap-dup-{suffix}",
+            cursor_type="DATETIME",
+        )
+        assert dup == 1, (dup, ddl_dup, summary_dup)
         with pg.cursor() as cur:
             cur.execute(f'SELECT COUNT(*) FROM "{dst}"')
-            assert int(cur.fetchone()[0]) == 3
-        assert get_watermark(str(summary2.get("cursor_key") or "")) == stored
+            assert int(cur.fetchone()[0]) == 4
+        # The watermark advances to the new version (cursor 2024-10-01T20:00:00, tie-break key 1).
+        assert get_watermark(str(summary2.get("cursor_key") or "")) == _bookmark("2024-10-01T20:00:00", 1)
+        _assert_version_and_key_index("postgresql", pg, dst)
     finally:
         conn.close()
         with pg.cursor() as cur:
@@ -2678,7 +2739,12 @@ def test_mysql_pg_incremental_append_copy_delta_and_watermark():
 
 
 def test_sqlite_sqlite_incremental_append_copy_delta_and_watermark(tmp_path):
-    """SQLite→SQLite complementary mode: append delta, no-op, duplicate PK fail-closed."""
+    """SQLite→SQLite complementary mode: append delta, no-op.
+
+    Owner decision R6: append keeps every version. The changed key lands as a
+    second version (was: duplicate PK fails closed); the created table has no
+    PRIMARY KEY, only a non-unique index on id.
+    """
     suffix = uuid.uuid4().hex[:8]
     src_path = tmp_path / f"inc_ssa_{suffix}.db"
     dst_path = tmp_path / f"inc_sda_{suffix}.db"
@@ -2764,21 +2830,26 @@ def test_sqlite_sqlite_incremental_append_copy_delta_and_watermark(tmp_path):
             ("2025-03-02 20:00:00",),
         )
         conn.commit()
-        with pytest.raises(Exception, match="duplicate|unique|UNIQUE|Integrity"):
-            _run_inc_sqlite(
-                src_path=src_path,
-                dst_path=dst_path,
-                src=src,
-                dst=dst,
-                sync_mode="incremental_append",
-                job_id=f"inc-sqlite-ap-dup-{suffix}",
-            )
+        # Owner decision R6: append keeps every version. The table this route
+        # created has no PRIMARY KEY (a non-unique index on id instead), so the
+        # changed key lands as its second version. Was: duplicate PK fails closed.
+        dup, ddl_dup, summary_dup, _ = _run_inc_sqlite(
+            src_path=src_path,
+            dst_path=dst_path,
+            src=src,
+            dst=dst,
+            sync_mode="incremental_append",
+            job_id=f"inc-sqlite-ap-dup-{suffix}",
+        )
+        assert dup == 1, (dup, ddl_dup, summary_dup)
         dest = sqlite3.connect(dst_path)
         try:
-            assert int(dest.execute(f'SELECT COUNT(*) FROM "{dst}"').fetchone()[0]) == 3
+            assert int(dest.execute(f'SELECT COUNT(*) FROM "{dst}"').fetchone()[0]) == 4
         finally:
             dest.close()
-        assert get_watermark(str(summary2.get("cursor_key") or "")) == stored
+        # The watermark advances to the new version (cursor 2025-03-02 20:00:00, tie-break key 1).
+        assert get_watermark(str(summary2.get("cursor_key") or "")) == _bookmark("2025-03-02 20:00:00", 1)
+        _assert_version_and_key_index("sqlite", dst_path, dst)
     finally:
         conn.close()
 
@@ -2898,7 +2969,12 @@ def test_sqlite_pg_date_incremental_deduped_copy_delta_and_watermark(tmp_path):
 
 @pytest.mark.skipif(not _mysql_up(), reason="MySQL not on 3306")
 def test_sqlite_mysql_date_incremental_append_copy_delta_and_watermark(tmp_path):
-    """SQLite DATE ISO calendar-day → MySQL DATE append. Later day 1 → dest COUNT 3."""
+    """SQLite DATE ISO calendar-day → MySQL DATE append. Later day 1 → dest COUNT 3.
+
+    Owner decision R6: append keeps every version. The changed key lands as a
+    second version (was: duplicate PK fails closed); the created table has no
+    PRIMARY KEY, only a non-unique index on id.
+    """
     pymysql = pytest.importorskip("pymysql")
     suffix = uuid.uuid4().hex[:8]
     src_path = tmp_path / f"inc_sqlite_mysql_date_{suffix}.db"
@@ -2999,20 +3075,25 @@ def test_sqlite_mysql_date_incremental_append_copy_delta_and_watermark(tmp_path)
             ("2026-04-03",),
         )
         conn.commit()
-        with pytest.raises(Exception, match="duplicate|unique|Duplicate|Integrity"):
-            _run_inc_from_sqlite(
-                src_path=src_path,
-                src=src,
-                dst=dst,
-                dest_mysql=True,
-                sync_mode="incremental_append",
-                job_id=f"inc-sqlite-mysql-date-dup-{suffix}",
-                cursor_type="DATE",
-            )
+        # Owner decision R6: append keeps every version. The table this route
+        # created has no PRIMARY KEY (a non-unique index on id instead), so the
+        # changed key lands as its second version. Was: duplicate PK fails closed.
+        dup, ddl_dup, summary_dup, _ = _run_inc_from_sqlite(
+            src_path=src_path,
+            src=src,
+            dst=dst,
+            dest_mysql=True,
+            sync_mode="incremental_append",
+            job_id=f"inc-sqlite-mysql-date-dup-{suffix}",
+            cursor_type="DATE",
+        )
+        assert dup == 1, (dup, ddl_dup, summary_dup)
         with my.cursor() as cur:
             cur.execute(f"SELECT COUNT(*) FROM `{dst}`")
-            assert int(cur.fetchone()[0]) == 3
-        assert get_watermark(str(summary2.get("cursor_key") or "")) == stored
+            assert int(cur.fetchone()[0]) == 4
+        # The watermark advances to the new version (cursor 2026-04-03, tie-break key 1).
+        assert get_watermark(str(summary2.get("cursor_key") or "")) == _bookmark("2026-04-03", 1)
+        _assert_version_and_key_index("mysql", my, dst)
     finally:
         conn.close()
         with my.cursor() as cur:
@@ -3022,7 +3103,12 @@ def test_sqlite_mysql_date_incremental_append_copy_delta_and_watermark(tmp_path)
 
 @pytest.mark.skipif(not _pg_up(), reason="PostgreSQL not on 5432")
 def test_sqlite_pg_date_incremental_append_copy_delta_and_watermark(tmp_path):
-    """SQLite DATE ISO calendar-day → PG DATE append. Later day 1 → dest COUNT 3."""
+    """SQLite DATE ISO calendar-day → PG DATE append. Later day 1 → dest COUNT 3.
+
+    Owner decision R6: append keeps every version. The changed key lands as a
+    second version (was: duplicate PK fails closed); the created table has no
+    PRIMARY KEY, only a non-unique index on id.
+    """
     psycopg2 = pytest.importorskip("psycopg2")
     suffix = uuid.uuid4().hex[:8]
     src_path = tmp_path / f"inc_sqlite_pg_date_ap_{suffix}.db"
@@ -3116,19 +3202,24 @@ def test_sqlite_pg_date_incremental_append_copy_delta_and_watermark(tmp_path):
             ("2026-05-03",),
         )
         conn.commit()
-        with pytest.raises(Exception, match="duplicate|unique|UniqueViolation|Integrity"):
-            _run_inc_from_sqlite(
-                src_path=src_path,
-                src=src,
-                dst=dst,
-                sync_mode="incremental_append",
-                job_id=f"inc-sqlite-pg-date-ap-dup-{suffix}",
-                cursor_type="DATE",
-            )
+        # Owner decision R6: append keeps every version. The table this route
+        # created has no PRIMARY KEY (a non-unique index on id instead), so the
+        # changed key lands as its second version. Was: duplicate PK fails closed.
+        dup, ddl_dup, summary_dup, _ = _run_inc_from_sqlite(
+            src_path=src_path,
+            src=src,
+            dst=dst,
+            sync_mode="incremental_append",
+            job_id=f"inc-sqlite-pg-date-ap-dup-{suffix}",
+            cursor_type="DATE",
+        )
+        assert dup == 1, (dup, ddl_dup, summary_dup)
         with pg.cursor() as cur:
             cur.execute(f'SELECT COUNT(*) FROM "{dst}"')
-            assert int(cur.fetchone()[0]) == 3
-        assert get_watermark(str(summary2.get("cursor_key") or "")) == stored
+            assert int(cur.fetchone()[0]) == 4
+        # The watermark advances to the new version (cursor 2026-05-03, tie-break key 1).
+        assert get_watermark(str(summary2.get("cursor_key") or "")) == _bookmark("2026-05-03", 1)
+        _assert_version_and_key_index("postgresql", pg, dst)
     finally:
         conn.close()
         with pg.cursor() as cur:
@@ -3254,7 +3345,12 @@ def test_sqlite_mysql_date_incremental_deduped_copy_delta_and_watermark(tmp_path
 
 @pytest.mark.skipif(not _pg_up(), reason="PostgreSQL not on 5432")
 def test_sqlite_pg_integer_incremental_append_copy_nine_then_ten(tmp_path):
-    """INTEGER cursor must compare numerically: watermark 9 then version 10."""
+    """INTEGER cursor must compare numerically: watermark 9 then version 10.
+
+    Owner decision R6: append keeps every version. The changed key lands as a
+    second version (was: duplicate PK fails closed); the created table has no
+    PRIMARY KEY, only a non-unique index on id.
+    """
     psycopg2 = pytest.importorskip("psycopg2")
     suffix = uuid.uuid4().hex[:8]
     src_path = tmp_path / f"inc_sqlite_pg_int_{suffix}.db"
@@ -3337,20 +3433,25 @@ def test_sqlite_pg_integer_incremental_append_copy_nine_then_ten(tmp_path):
             assert int(cur.fetchone()[0]) == 3
         conn.execute(f'UPDATE "{src}" SET version = 11 WHERE id = 1')
         conn.commit()
-        with pytest.raises(Exception, match="duplicate|unique|UniqueViolation|Integrity"):
-            _run_inc_from_sqlite(
-                src_path=src_path,
-                src=src,
-                dst=dst,
-                sync_mode="incremental_append",
-                job_id=f"inc-sqlite-pg-int-dup-{suffix}",
-                cursor_type="INTEGER",
-                cursor_field="version",
-            )
+        # Owner decision R6: append keeps every version. The table this route
+        # created has no PRIMARY KEY (a non-unique index on id instead), so the
+        # changed key lands as its second version. Was: duplicate PK fails closed.
+        dup, ddl_dup, summary_dup, _ = _run_inc_from_sqlite(
+            src_path=src_path,
+            src=src,
+            dst=dst,
+            sync_mode="incremental_append",
+            job_id=f"inc-sqlite-pg-int-dup-{suffix}",
+            cursor_type="INTEGER",
+            cursor_field="version",
+        )
+        assert dup == 1, (dup, ddl_dup, summary_dup)
         with pg.cursor() as cur:
             cur.execute(f'SELECT COUNT(*) FROM "{dst}"')
-            assert int(cur.fetchone()[0]) == 3
-        assert get_watermark(str(summary2.get("cursor_key") or "")) == stored
+            assert int(cur.fetchone()[0]) == 4
+        # The watermark advances to the new version (cursor 11, tie-break key 1).
+        assert get_watermark(str(summary2.get("cursor_key") or "")) == _bookmark("11", 1)
+        _assert_version_and_key_index("postgresql", pg, dst)
     finally:
         conn.close()
         with pg.cursor() as cur:
@@ -3658,7 +3759,12 @@ def test_sqlite_pg_integer_incremental_deduped_copy_nine_then_ten(tmp_path):
 
 @pytest.mark.skipif(not _mysql_up(), reason="MySQL not on 3306")
 def test_sqlite_mysql_integer_incremental_append_copy_nine_then_ten(tmp_path):
-    """INTEGER cursor append into MySQL: watermark 9 then version 10; duplicate PK fails closed."""
+    """INTEGER cursor append into MySQL: watermark 9 then version 10.
+
+    Owner decision R6: append keeps every version. The changed key lands as a
+    second version (was: duplicate PK fails closed); the created table has no
+    PRIMARY KEY, only a non-unique index on id.
+    """
     pymysql = pytest.importorskip("pymysql")
     suffix = uuid.uuid4().hex[:8]
     src_path = tmp_path / f"inc_sqlite_mysql_int_ap_{suffix}.db"
@@ -3740,21 +3846,26 @@ def test_sqlite_mysql_integer_incremental_append_copy_nine_then_ten(tmp_path):
         assert third == 0, (third, ddl3, summary3)
         conn.execute(f'UPDATE "{src}" SET version = 11 WHERE id = 1')
         conn.commit()
-        with pytest.raises(Exception, match="duplicate|unique|Duplicate|Integrity"):
-            _run_inc_from_sqlite(
-                src_path=src_path,
-                src=src,
-                dst=dst,
-                dest_mysql=True,
-                sync_mode="incremental_append",
-                job_id=f"inc-sqlite-mysql-intap-dup-{suffix}",
-                cursor_type="INTEGER",
-                cursor_field="version",
-            )
+        # Owner decision R6: append keeps every version. The table this route
+        # created has no PRIMARY KEY (a non-unique index on id instead), so the
+        # changed key lands as its second version. Was: duplicate PK fails closed.
+        dup, ddl_dup, summary_dup, _ = _run_inc_from_sqlite(
+            src_path=src_path,
+            src=src,
+            dst=dst,
+            dest_mysql=True,
+            sync_mode="incremental_append",
+            job_id=f"inc-sqlite-mysql-intap-dup-{suffix}",
+            cursor_type="INTEGER",
+            cursor_field="version",
+        )
+        assert dup == 1, (dup, ddl_dup, summary_dup)
         with my.cursor() as cur:
             cur.execute(f"SELECT COUNT(*) FROM `{dst}`")
-            assert int(cur.fetchone()[0]) == 3
-        assert get_watermark(str(summary2.get("cursor_key") or "")) == stored
+            assert int(cur.fetchone()[0]) == 4
+        # The watermark advances to the new version (cursor 11, tie-break key 1).
+        assert get_watermark(str(summary2.get("cursor_key") or "")) == _bookmark("11", 1)
+        _assert_version_and_key_index("mysql", my, dst)
     finally:
         conn.close()
         with my.cursor() as cur:
@@ -4169,7 +4280,12 @@ def test_pg_mysql_integer_incremental_deduped_copy_nine_then_ten():
 
 @pytest.mark.skipif(not _pg_mysql_up(), reason="PostgreSQL/MySQL not on 5432/3306")
 def test_mysql_pg_integer_incremental_append_copy_nine_then_ten():
-    """MySQL INTEGER → PG append complementary: watermark 9 then version 10."""
+    """MySQL INTEGER → PG append complementary: watermark 9 then version 10.
+
+    Owner decision R6: append keeps every version. The changed key lands as a
+    second version (was: duplicate PK fails closed); the created table has no
+    PRIMARY KEY, only a non-unique index on id.
+    """
     psycopg2 = pytest.importorskip("psycopg2")
     pymysql = pytest.importorskip("pymysql")
     suffix = uuid.uuid4().hex[:8]
@@ -4255,21 +4371,26 @@ def test_mysql_pg_integer_incremental_append_copy_nine_then_ten():
         assert third == 0
         with my.cursor() as cur:
             cur.execute(f"UPDATE `{src}` SET version = 11 WHERE id = 1")
-        with pytest.raises(Exception, match="duplicate|unique|UniqueViolation|Integrity"):
-            _run_inc(
-                src=src,
-                dst=dst,
-                dest_mysql=False,
-                src_mysql=True,
-                sync_mode="incremental_append",
-                job_id=f"inc-mysql-pg-intap-dup-{suffix}",
-                cursor_type="INTEGER",
-                cursor_field="version",
-            )
+        # Owner decision R6: append keeps every version. The table this route
+        # created has no PRIMARY KEY (a non-unique index on id instead), so the
+        # changed key lands as its second version. Was: duplicate PK fails closed.
+        dup, ddl_dup, summary_dup, _ = _run_inc(
+            src=src,
+            dst=dst,
+            dest_mysql=False,
+            src_mysql=True,
+            sync_mode="incremental_append",
+            job_id=f"inc-mysql-pg-intap-dup-{suffix}",
+            cursor_type="INTEGER",
+            cursor_field="version",
+        )
+        assert dup == 1, (dup, ddl_dup, summary_dup)
         with pg.cursor() as cur:
             cur.execute(f'SELECT COUNT(*) FROM "{dst}"')
-            assert int(cur.fetchone()[0]) == 3
-        assert get_watermark(str(summary2.get("cursor_key") or "")) == stored
+            assert int(cur.fetchone()[0]) == 4
+        # The watermark advances to the new version (cursor 11, tie-break key 1).
+        assert get_watermark(str(summary2.get("cursor_key") or "")) == _bookmark("11", 1)
+        _assert_version_and_key_index("postgresql", pg, dst)
     finally:
         with my.cursor() as cur:
             cur.execute(f"DROP TABLE IF EXISTS `{src}`")

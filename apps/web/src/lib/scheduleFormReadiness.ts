@@ -50,9 +50,33 @@ export interface ScheduleSaveBlocker {
   message: string;
 }
 
-/** The store's save rule: upsert and skip_duplicates need a key; append does not. */
+/**
+ * The store's save rule: upsert and skip_duplicates need a key; append and the
+ * mode's own default ("") do not (apps/api/services/duplicate_policy.py
+ * validate_schedule_file_policy).
+ */
 export function schedulePrimaryKeyRequired(duplicatePolicy: string): boolean {
-  return duplicatePolicy !== "append";
+  return duplicatePolicy === "upsert" || duplicatePolicy === "skip_duplicates" || duplicatePolicy === "dedupe_skip";
+}
+
+/** A stored schedule policy as the form's select holds it ("" = the mode's own default). */
+export function scheduleFormDuplicatePolicy(stored: string | null | undefined): string {
+  const p = String(stored ?? "").trim().toLowerCase().replace(/-/g, "_");
+  if (p === "append" || p === "upsert") return p;
+  if (p === "skip_duplicates" || p === "dedupe_skip") return "skip_duplicates";
+  return "";
+}
+
+/**
+ * The label of the "mode default" choice: what an empty policy does for this
+ * sync mode (apps/api/services/duplicate_policy.py
+ * schedule_default_duplicate_policy). R6: an incremental append keeps every
+ * version of a key; other keyed schedules still upsert on their key.
+ */
+export function scheduleModeDefaultPolicyLabel(syncMode: string): string {
+  return syncMode === "incremental_append"
+    ? "Mode default (keeps every version)"
+    : "Mode default (upsert when a key is set)";
 }
 
 const CURSOR_COLUMN_MODES = new Set(["incremental_append", "incremental_deduped", "incremental"]);
