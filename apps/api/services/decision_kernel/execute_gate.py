@@ -295,9 +295,17 @@ def _catalog_token(type_sql: str, dest_db: str) -> str:
 
     ``catalog_read_back`` is the dialect's own canonicaliser (``timestamp with
     time zone`` is ``TIMESTAMPTZ``, ``decimal(10, 2)`` is ``DECIMAL(10,2)``,
-    ``tinyint(1)`` is ``BOOLEAN``); widths and scales stay.
+    ``tinyint(1)`` is ``BOOLEAN``); widths and scales stay. Charset and
+    collation are stripped first: MySQL reports ``VARCHAR(10) COLLATE
+    UTF8MB4_BIN``, and the canonicaliser otherwise reads that suffix as a
+    different type (DW-D344).
     """
-    text = str(type_sql or "")
+    text = re.sub(
+        r"\s+(?:CHARACTER\s+SET|CHARSET|COLLATE)\s+\S+",
+        "",
+        str(type_sql or ""),
+        flags=re.I,
+    )
     if dest_db:
         from services.schema_introspect import catalog_read_back
 
@@ -786,8 +794,32 @@ def enforce_decision_artifact(
             if key_reason:
                 return (f"Decision Artifact refused: {key_reason}", None)
             if dest_fp and supplied.dest_fingerprint != dest_fp:
-                if _live_drifted(dict(supplied.ddl.column_ddl or {})):
+                planned_ddl = dict(supplied.ddl.column_ddl or {})
+                if _live_drifted(planned_ddl):
                     return (drift_msg, None)
+
+                def _propagate_source_change_is_planned() -> bool:
+                    """A source change the schedule's policy will apply is not dest drift.
+
+                    Propagate columns adds a source column and widens a safe
+                    carrier. The destination still matches the stamp until that
+                    ALTER runs, so a new source fingerprint or a create-new
+                    dest fingerprint is the plan, not a drifted table
+                    (DW-D344). A live column that is not the planned carrier,
+                    or a column the policy will not add, stays drift.
+                    """
+                    if not _policy_propagates(schema_policy):
+                        return False
+                    return dest_exists_shape_error(
+                        mappings=mappings,
+                        dest_column_names=dest_column_names,
+                        source_column_names=source_column_names,
+                        column_nullability=column_nullability,
+                        column_defaults=column_defaults,
+                        identity_columns=identity_columns,
+                        generated_columns=generated_columns,
+                        schema_policy=schema_policy,
+                    ) == ""
                 if not supplied.dest_fingerprint:
                     holds, hold_err = _dest_exists_hold(supplied.content_hash, supplied)
                     if holds:
@@ -801,6 +833,7 @@ def enforce_decision_artifact(
                     src_fp
                     and supplied.source_fingerprint
                     and supplied.source_fingerprint != src_fp
+                    and not _propagate_source_change_is_planned()
                 ):
                     return (
                         "Decision Artifact source schema drifted since Validate — "
@@ -874,6 +907,13 @@ def enforce_decision_artifact(
                         return (shape_err, None)
                     if held:
                         return (None, supplied)
+                if (
+                    _propagate_source_change_is_planned()
+                    and mode_same
+                    and policy_same
+                    and hash_same
+                ):
+                    return (None, supplied)
                 return (
                     "Decision Artifact dest schema drifted since Validate — "
                     "re-run Validate before Execute.",
