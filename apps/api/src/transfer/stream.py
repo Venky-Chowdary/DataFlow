@@ -1605,7 +1605,7 @@ def _stream_database_transfer_impl(
         run.cfg.total_rows = min(run.cfg.total_rows, run.cfg.limit)
 
     checkpoint_service = checkpoint_service or CheckpointService()
-    checkpoint = checkpoint or Checkpoint(job_id=run.cfg.job_id or "")
+    checkpoint = _kafka_resume_point(run, checkpoint) or Checkpoint(job_id=run.cfg.job_id or "")
     checkpoint.source_type = run.cfg.src_type
     checkpoint.dest_type = run.cfg.dest_type
     checkpoint.write_mode = run.cfg.write_mode
@@ -1679,8 +1679,8 @@ def _stream_database_transfer_impl(
             f"SHAPE recipe {run.cfg.shape_runner.recipe_hash} applied on the read: "
             f"{run.cfg.shape_runner.recipe.describe()}"
         )
-    if inherit_note:
-        run.cfg.ddl_log.append(inherit_note)
+    for note in filter(None, (inherit_note, run.cfg.resume_note)):  # F1: a resume that starts over says so
+        run.cfg.ddl_log.append(note)
 
     run.tally.written = checkpoint.rows_processed or 0
     offset = checkpoint.offset or 0
@@ -2580,6 +2580,8 @@ def _stream_database_transfer_impl(
                         f"continue (rows cannot disappear): {qexc}"
                     ) from qexc
 
+        if _hold_resume_point(run, idx, _held_now, on_checkpoint):  # F1: no resume point past held rows
+            return
         # Persist durable checkpoint after the batch is committed.  We use the
         # ordered result stream so checkpoint offsets/cursors can never skip
         # ahead of an in-flight batch.
@@ -3811,6 +3813,7 @@ from src.transfer.stream_pin_ledger import (  # noqa: E402,F401 - re-export
 from src.transfer.stream_boundary import (  # noqa: E402,F401 - re-export
     _boundary_append_dedupe,
 )
+from src.transfer.stream_resume_point import _hold_resume_point, _kafka_resume_point  # noqa: E402,F401
 from src.transfer.stream_write_ledger import (  # noqa: E402,F401 - re-export
     _arm_strict_keyed_backup,
     _checkpoint_for_job,
