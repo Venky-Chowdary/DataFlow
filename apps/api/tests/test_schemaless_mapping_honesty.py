@@ -61,7 +61,7 @@ def test_mongo_reader_unions_when_columns_frozen(monkeypatch):
             return _FakeDB()
 
     monkeypatch.setattr(mr, "_mongo_client", lambda *_a, **_k: _FakeClient())
-    monkeypatch.setattr(mr, "expand_mongo_documents", lambda docs, cfg=None: docs)
+    monkeypatch.setattr(mr, "expand_mongo_documents", lambda docs, cfg=None, **_lineage: docs)
     monkeypatch.setattr(mr, "_connection_string", lambda cfg: "mongodb://x")
 
     batch = mr.read_collection_batch(
