@@ -30,9 +30,14 @@ def open_job_shell(request: Any, job_id: str, *, resume: bool, job_store: JobSto
     Returns the failed :class:`TransferResult` when a declared dedupe key
     cannot be honoured (D402), else ``None``.
     """
-    from services.duplicate_policy import stamp_route_duplicate_options
+    from connectors.write_resilience import declare_dedupe_key
+    from services.duplicate_policy import declared_dedupe_columns, stamp_route_duplicate_options
 
     stamp_route_duplicate_options(request)  # whether or not Validate runs
+    # The key the overwrite's pre-commit check enforces (the destination's, as
+    # pg_overwrite_dedupe_guard reads it): a COPY swap with no check refuses.
+    dest_extra = dict(getattr(getattr(request, "destination", None), "extra", None) or {})
+    declare_dedupe_key(job_id, declared_dedupe_columns(dest_extra))
     try:
         mongo_boot = job_store()
         if not mongo_boot.get_job(job_id):

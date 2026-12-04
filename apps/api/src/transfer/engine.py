@@ -971,7 +971,7 @@ class UniversalTransferEngine:
             set_cancel_probe(None)
             set_progress_meter(None)
             end_run_attempt()
-            discard_precommit_checks(job_id)  # a COPY or failed load never ran its finish
+            discard_precommit_checks(job_id, job_done=True)  # a COPY/failed load ran no finish
         record_after_run_once(pending_baseline, result)
         settle_auto_create(job_id, result, job_store=_job_store)
         lifecycle_events.emit_run_finished(logger, fields, started, result)
@@ -3697,6 +3697,9 @@ class UniversalTransferEngine:
                         phase="writing",
                         message="Connecting to destination and creating table…",
                     )
+                else:  # resumed: no clear, but its COPY swap still runs the check (D402)
+                    _engine_module.register_overwrite_dedupe_guard(
+                        request.destination, mappings=mappings, job_id=job_id)
 
             effective_sync = resolve_effective_sync_mode(
                 request.sync_mode,
@@ -4817,6 +4820,9 @@ class UniversalTransferEngine:
                         phase="writing",
                         message="Connecting to destination and creating table…",
                     )
+                else:  # resumed: no clear, but its COPY swap still runs the check (D402)
+                    _engine_module.register_overwrite_dedupe_guard(
+                        request.destination, mappings=mappings, job_id=job_id)
 
             rows_written, ddl_log, dest_summary, _ = stream_file_to_database(
                 content,
@@ -5398,6 +5404,7 @@ _EXTRACTED_ENGINE_EXPORTS = {
     "_destination_schema_probe": "engine_destination",
     "_connect_destination": "engine_destination",
     "_drop_destination_table": "engine_destination",
+    "register_overwrite_dedupe_guard": "engine_destination",
     "_note_failed_batch_undo": "engine_destination",
     "_pin_overwrite_rows_before": "engine_destination",
     "_remember_preserved_columns": "engine_destination",

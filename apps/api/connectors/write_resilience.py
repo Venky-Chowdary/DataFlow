@@ -356,14 +356,38 @@ def register_precommit_check(
     """
     if job_id:
         with _OVERWRITE_LOCK:
-            _PRECOMMIT_CHECKS.setdefault(str(job_id), {})[
-                (str(database or ""), str(schema or ""), str(table or ""))] = check
+            key = _table_key(database, schema, table)
+            _PRECOMMIT_CHECKS.setdefault(str(job_id), {})[key] = check
 
 
-def discard_precommit_checks(job_id: str) -> None:
-    """Forget a job's checks (its run ended, on whichever write path)."""
+def _ident(name: Any) -> str:
+    """One spelling for an identifier on both sides: quotes stripped, case folded."""
+    return str(name or "").strip().strip('"').replace('""', '"').casefold()
+
+
+def _table_key(database: Any, schema: Any, table: Any) -> tuple[str, str, str]:
+    """``(database, schema, table)`` as registration and lookup key it (no schema: ``public``)."""
+    return str(database or ""), _ident(schema) or "public", _ident(table)
+
+
+#: job id -> the dedupe key its request declared (D402 round 5). A COPY swap
+#: for such a job with no check registered for its table refuses, never commits unchecked.
+_DECLARED_DEDUPE: dict[str, list[str]] = {}
+
+
+def declare_dedupe_key(job_id: str, keys: Any) -> None:
+    """Record the dedupe key this job's request declared (set at job start)."""
+    if job_id and keys:
+        with _OVERWRITE_LOCK:
+            _DECLARED_DEDUPE[str(job_id)] = [str(k) for k in keys]
+
+
+def discard_precommit_checks(job_id: str, *, job_done: bool = False) -> None:
+    """Forget a job's checks (its load finished); ``job_done`` also forgets its declared key."""
     with _OVERWRITE_LOCK:
         _PRECOMMIT_CHECKS.pop(str(job_id or ""), None)
+        if job_done:
+            _DECLARED_DEDUPE.pop(str(job_id or ""), None)
 
 
 def _run_check(check: Any, conn: Any) -> str:
@@ -397,7 +421,8 @@ def refuse_staged_overwrite_duplicates(cur: Any, schema: str, table: str, *, job
     ``cur`` is the swap's cursor (its connection runs the check). Only the
     swapping job's checks for exactly this database, schema and table run;
     the job is the one ``execute_tracked`` bound (``bound_job_id``) unless
-    ``job_id`` names it. Another job's check never grades this load.
+    ``job_id`` names it. Another job's check never grades this load. A job
+    that declared a dedupe key but registered no check for this table refuses.
     """
     from services.auto_create_lifecycle import bound_job_id
 
@@ -405,10 +430,21 @@ def refuse_staged_overwrite_duplicates(cur: Any, schema: str, table: str, *, job
     if not job:
         return  # not a tracked run: nothing was registered for it
     conn = getattr(cur, "connection", cur)
-    database = str(getattr(getattr(conn, "info", None), "dbname", "") or "")
+    database, want_schema, want_table = _table_key(
+        getattr(getattr(conn, "info", None), "dbname", ""), schema, table)
     with _OVERWRITE_LOCK:
         checks = [check for (db, sch, tbl), check in _PRECOMMIT_CHECKS.get(job, {}).items()
-                  if tbl == table and sch == schema and (not db or not database or db == database)]
+                  if (sch, tbl) == (want_schema, want_table)
+                  and (not db or not database or db == database)]
+        declared = list(_DECLARED_DEDUPE.get(job, []))
+    if declared and not checks:
+        # The check was skipped somewhere upstream: never publish an unchecked
+        # declared key over the prior table (D402 round 5 backstop).
+        reason = (f"dedupe_key ({', '.join(declared)}) is declared for this run, but no "
+                  f"pre-commit dedupe check was registered for {schema or 'public'}.{table}; "
+                  "the overwrite was refused before commit and the previous table was kept")
+        logger.error("PostgreSQL overwrite rolled back before commit: %s", reason)
+        raise PrecommitDedupeRefused(reason)
     for check in checks:
         if reason := _run_check(check, conn):
             raise PrecommitDedupeRefused(reason)
