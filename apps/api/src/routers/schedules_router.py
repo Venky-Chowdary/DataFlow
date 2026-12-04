@@ -25,6 +25,7 @@ from services.schedule_audit import (
     record_schedule_deleted,
     schedule_acknowledgment_fields,
 )
+from services.schedule_save_pool import run_schedule_save
 from services.schedule_store import (
     INTERVALS,
     SYNC_MODES,
@@ -1003,7 +1004,7 @@ async def create_pipeline_schedule(
     try:
         payload.update(_acknowledgment_fields(request, payload))
         # Off the event loop: the save may ask the source server (D422 review H2).
-        sched = await asyncio.to_thread(
+        sched = await run_schedule_save(
             create_schedule,
             payload,
             # Only an explicit enabled:true is a request to arm (QA SC7); an
@@ -1076,7 +1077,7 @@ async def patch_pipeline_schedule(
         reversible = schedule_reversibility_block({**existing.to_dict(), **data})
         if reversible:
             raise HTTPException(status_code=422, detail=reversible)
-        updated = await asyncio.to_thread(
+        updated = await run_schedule_save(
             update_schedule, schedule_id, data, warnings=warnings, refuse_unrunnable_mappings=True
         )
     except ApiError:
@@ -1387,7 +1388,8 @@ async def accept_source_schema(
     from services.schedule_store import has_open_approval
 
     had_open = has_open_approval(sched)
-    updated = update_schedule(
+    updated = await run_schedule_save(
+        update_schedule,
         schedule_id,
         {
             "source_schema": schema,
@@ -1401,7 +1403,8 @@ async def accept_source_schema(
 
     user = getattr(request.state, "user", None) or {}
     actor = str(user.get("email") or user.get("name") or "").strip() or "operator"
-    closed = resolve_plan_change(
+    closed = await run_schedule_save(
+        resolve_plan_change,
         schedule_id,
         actor=actor,
         reason="Accepted the source's current shape as this schedule's baseline.",
@@ -1648,7 +1651,7 @@ async def plan_schedule_mappings(
     if reversible:
         raise HTTPException(status_code=422, detail=reversible)
     try:
-        updated = await asyncio.to_thread(
+        updated = await run_schedule_save(
             update_schedule, schedule_id, planned, refuse_unrunnable_mappings=True
         )
     except ApiError:
@@ -1990,7 +1993,9 @@ async def approve_schedule_finding(
         raise HTTPException(status_code=404, detail="Schedule not found")
     assert_resource_workspace(request, sched.workspace_id or "", write=True)
     try:
-        result = approve_request(
+        # Off the event loop: approving can re-arm a CDC route and ask its source (D422).
+        result = await run_schedule_save(
+            approve_request,
             schedule_id,
             approval_id,
             actor=actor,
@@ -2034,7 +2039,8 @@ async def reject_schedule_finding(
         raise HTTPException(status_code=404, detail="Schedule not found")
     assert_resource_workspace(request, sched.workspace_id or "", write=True)
     try:
-        result = reject_request(
+        result = await run_schedule_save(
+            reject_request,
             schedule_id,
             approval_id,
             actor=actor,
@@ -2068,7 +2074,8 @@ async def grant_schedule_authorization(
         raise HTTPException(status_code=404, detail="Schedule not found")
     assert_resource_workspace(request, sched.workspace_id or "", write=True)
     try:
-        result = set_standing_authorization(
+        result = await run_schedule_save(
+            set_standing_authorization,
             schedule_id,
             actor=actor,
             reason=payload.reason,
@@ -2106,7 +2113,9 @@ async def revoke_schedule_authorization(
         raise HTTPException(status_code=404, detail="Schedule not found")
     assert_resource_workspace(request, sched.workspace_id or "", write=True)
     try:
-        result = revoke_standing_authorization(schedule_id, actor=actor, reason=reason)
+        result = await run_schedule_save(
+            revoke_standing_authorization, schedule_id, actor=actor, reason=reason
+        )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     return {"success": True, "authorization": result["authorization"]}

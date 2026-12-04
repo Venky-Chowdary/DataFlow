@@ -195,6 +195,18 @@ def _server_reported(gate: Mapping[str, Any]) -> bool:
     return bool(refused) and all(str(s.get("cause") or "") in _SERVER_REPORTED for s in refused)
 
 
+def _log_off_answer(gate: Mapping[str, Any]) -> bool:
+    """A stream was refused as "log off", the answer a refused login also gives.
+
+    Mongo pre-images off is reported only by a reader that attached (signed
+    in, on a replica set), so it needs no second look (delta review MED-2).
+    """
+    details = gate.get("details") if isinstance(gate.get("details"), Mapping) else {}
+    streams = details.get("streams") if isinstance(details.get("streams"), list) else [details]
+    return any(isinstance(s, Mapping) and s.get("available") is False
+               and s.get("cause") == "server_not_configured" for s in streams)
+
+
 def _server_answers_about_its_log(dialect: str, cfg: dict[str, Any], table: str, key: str) -> bool:
     """Signed in, the server answers its own change-log question (else undecided).
 
@@ -260,7 +272,7 @@ def _decided_block(payload: Mapping[str, Any], cfg: dict[str, Any],
             _schedule_contracts(payload)[0], catalog_primary_key_columns=catalog_key,
             mappings=list(payload.get("mappings") or []),
         ))
-    if dialect in _SIGN_IN_CHECKED and not _server_answers_about_its_log(
+    if dialect in _SIGN_IN_CHECKED and _log_off_answer(gate) and not _server_answers_about_its_log(
             dialect, cfg, str(payload.get("source_table") or ""), key):
         return None
     return gate
