@@ -379,7 +379,8 @@ def read_topic_batch(
         data_records = [r for r in records if not r.get("_kafka_poison")]
         rejected = [
             {
-                "row": {k: str(v) for k, v in r.items()},
+                # A missing key stays NULL: str(None) stored the text "None".
+                "row": {k: (None if v is None else str(v)) for k, v in r.items()},
                 "reason": f"kafka poison message: {r['_kafka_poison']}",
             }
             for r in records
@@ -387,6 +388,12 @@ def read_topic_batch(
         ]
         tombstones = int(getattr(consumer, "tombstones_seen", 0) or 0)
         batch = _records_to_batch(data_records, columns, known_total_rows)
+        if rejected and not batch.headers:
+            # Only poison on this page: it still carries the broker envelope
+            # every row has, so the run reaches the writer loop and quarantines
+            # it. With no columns the run stopped "Source table is empty" and
+            # the poison was never recorded anywhere (D286).
+            batch = _records_to_batch([], list(KAFKA_ENVELOPE_TYPES), known_total_rows)
         if rejected or tombstones:
             batch.meta = dict(batch.meta or {})
             if rejected:
@@ -811,6 +818,7 @@ def infer_topic_schema(
     # at the end, or the empty poll during rebalance, made this look like
     # a topic with no fields.
     batch = sample_topic_batch(cfg=cfg, topic=topic, limit=sample_limit)
+    sampled_poison = int((batch.meta or {}).get("kafka_poison_messages") or 0)
     # The types are the run's, not the tail sample's: one decision per column
     # over every message a full read covers (D203). A topic past the census
     # bound keeps the sample's types and says so.
@@ -835,6 +843,14 @@ def infer_topic_schema(
     )
     native = dict((batch.meta or {}).get("native_types") or {})
     if not batch.headers:
+        if sampled_poison:
+            # Messages are there, none decodable: "no samples yet" sent the
+            # operator to wait for data the topic already holds (D286).
+            poison_note = (
+                f"Every sampled Kafka message ({sampled_poison}) is undecodable poison, so no "
+                "field can be typed. A run quarantines these messages and writes nothing."
+            )
+            return {}, {}, " ".join(p for p in (registry_warning, poison_note) if p)
         warning = registry_warning or (
             "Kafka topic has no samples yet; field types are unknown until messages arrive."
         )

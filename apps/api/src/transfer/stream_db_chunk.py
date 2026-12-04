@@ -305,6 +305,25 @@ def _kafka_meta_rows(run, batch: Any) -> tuple[list[dict[str, Any]], int]:
     )
 
 
+def _refuse_kafka_poison_under_strict(cfg: Any, kafka_rejects: list[dict[str, Any]]) -> None:
+    """Strict/maximum: reader poison fails the run before this page writes.
+
+    The poison is already in the quarantine ledger (so it can be inspected),
+    and a failed run never commits consumer-group offsets, so the next run
+    re-reads it. Lenient/balanced keeps quarantine-and-continue. The verdict
+    is the writers' own strict policy, so the two paths cannot drift.
+    """
+    if not kafka_rejects:
+        return
+    from connectors.writer_common import reject_on_strict_policy
+
+    abort = reject_on_strict_policy(
+        getattr(cfg, "stream_error_policy", None), kafka_rejects, "Kafka reader"
+    )
+    if abort:
+        raise ValueError(abort)
+
+
 def _chunks_for_page(run, idx: int, batch: Any) -> int:
     """The batch count the writer is told while writing page ``idx``.
 
@@ -353,6 +372,7 @@ def _process_db_chunk_inner(run, idx: int, batch: Any) -> dict[str, Any]:
                 source="transfer",
                 connector=cfg.src_type,
             )
+        _refuse_kafka_poison_under_strict(cfg, kafka_rejects)
     if not batch or not getattr(batch, "rows", None):
         # A page a filter or a recipe emptied still consumed source rows, so
         # the offset, the watermark and the keyset bookmark advance past it.
