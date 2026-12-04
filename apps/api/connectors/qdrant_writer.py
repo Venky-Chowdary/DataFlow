@@ -275,20 +275,27 @@ def _jwt_write_verdict(
     return None, "the Qdrant JWT key declares no access claim"
 
 
-def _put_points(session: Any, base_url: str, headers: dict[str, str], collection: str, body: dict) -> Any:
-    from urllib.parse import quote
-
-    return session.put(
-        f"{base_url}/collections/{quote(collection, safe='')}/points",
-        data=json_dumps_exact_text(body),
-        headers=headers,
-        timeout=10,
-    )
-
-
 def _reply_note(resp: Any) -> str:
     text = str(getattr(resp, "text", "") or "").strip().replace("\n", " ")
     return f": {text[:120]}" if text else ""
+
+
+def _qdrant_refusal(resp: Any) -> bool:
+    """A 401/403 Qdrant itself sent, not a proxy's page.
+
+    Qdrant answers an auth refusal with its JSON envelope (``{"status":
+    {"error": …}}``) or a short plain-text reason; a WAF or proxy usually
+    answers with an HTML page or nothing. Only Qdrant's own refusal is a
+    verdict on the key — anything else is not measured.
+    """
+    text = str(getattr(resp, "text", "") or "").strip()
+    if not text or text.startswith("<") or len(text) > 2000:
+        return False
+    try:
+        body = json.loads(text)
+    except ValueError:
+        return True  # Qdrant's middleware refuses in plain text
+    return isinstance(body, dict) and isinstance(body.get("status"), dict)
 
 
 def qdrant_write_access(
@@ -297,45 +304,58 @@ def qdrant_write_access(
     """Can this key write points (and create the collection)? No data changes.
 
     * a JWT (RBAC) key: its declared ``access`` claim;
-    * a static key: one point upserted into a collection that does not exist.
-      Qdrant checks access before it looks the collection up, so a key with
-      write access gets 404 (nothing written, no cluster-metadata change) and
-      a read-only key 403; a wrong key 401.
-    * a 403 is not trusted alone — a collection-scoped key or a proxy answers
-      the same. It is confirmed on the target collection with a zero-point
-      upsert (changes nothing): only a second 403 denies; 200 is writable.
+    * a static key, existing collection: a zero-point upsert on it. Every
+      Qdrant version refuses it to a read-only key (403: point operations
+      need write access); a writable key gets 200 and nothing is written.
+    * a static key, new collection: creating one needs global manage access,
+      so the check is an empty alias batch (also manage-only; no change).
+    * unknown existence: one read (``GET /collections/{name}``) decides which.
 
-    Returns ``(True|False, detail)``; ``(None, detail)`` when not measured.
+    An upsert into a collection that does not exist proves nothing — from
+    v1.12 Qdrant looks the collection up (404) after a read-level access
+    check, so a read-only key gets the same 404 as a full one. Never used.
+    A 401/403 that is not Qdrant's own reply, and any other status, is
+    ``(None, "not measured")`` — never "verified".
     """
-    import uuid
+    from urllib.parse import quote
 
     api_key = resolve_api_key(cfg)
     claims = _qdrant_jwt_claims(api_key) if api_key else None
     if claims is not None:
         return _jwt_write_verdict(claims, collection, collection_exists)
     session, base_url, headers = qdrant_rest(cfg)
-    absent = f"dataflow_write_check_{uuid.uuid4().hex}"
-    resp = _put_points(
-        session, base_url, headers, absent, {"points": [{"id": 1, "vector": [0.0], "payload": {}}]}
-    )
-    if resp.status_code == 404:
-        return True, "API key passed Qdrant's write-access check"
-    if resp.status_code == 401:
-        return False, "Qdrant rejected the API key (HTTP 401)"
-    if resp.status_code != 403:
-        return None, f"write access not measured (the write-access check returned HTTP {resp.status_code})"
-    confirm = _put_points(session, base_url, headers, collection, {"points": []})
-    if confirm.status_code == 403:
-        return False, (
-            f"Qdrant refuses writes with this key, also on collection `{collection}` "
-            f"(HTTP 403{_reply_note(confirm)})"
+    path = f"{base_url}/collections/{quote(collection, safe='')}"
+    exists = collection_exists
+    if exists is None:
+        looked = session.get(path, headers=headers, timeout=10)
+        if looked.status_code in (401, 403) and _qdrant_refusal(looked):
+            # 401, or 403 for a wrong key on Qdrant ≤1.7: it cannot even read.
+            return False, f"Qdrant refused the API key (HTTP {looked.status_code}{_reply_note(looked)})"
+        if looked.status_code not in (200, 404):
+            return None, f"write access not measured (collection lookup returned HTTP {looked.status_code})"
+        exists = looked.status_code == 200
+    if exists:
+        resp = session.put(
+            f"{path}/points", data=json_dumps_exact_text({"points": []}), headers=headers, timeout=10
         )
-    if confirm.status_code == 200:
-        return True, f"API key can write collection `{collection}` (collection-scoped access)"
-    return None, (
-        "write access not measured (HTTP 403 on the write-access check, "
-        f"HTTP {confirm.status_code} on collection `{collection}`)"
-    )
+        if resp.status_code == 200:
+            return True, f"API key can write points to collection `{collection}`"
+        action = f"write points to collection `{collection}`"
+    else:
+        resp = session.post(
+            f"{base_url}/collections/aliases",
+            data=json_dumps_exact_text({"actions": []}),
+            headers=headers,
+            timeout=10,
+        )
+        if resp.status_code == 200:
+            return True, "API key has the manage access that creating a collection needs"
+        action = f"create collection `{collection}` (needs manage access)"
+    if resp.status_code == 401 and _qdrant_refusal(resp):
+        return False, "Qdrant rejected the API key (HTTP 401)"
+    if resp.status_code == 403 and _qdrant_refusal(resp):
+        return False, f"the key cannot {action} (HTTP 403{_reply_note(resp)})"
+    return None, f"write access not measured (HTTP {resp.status_code} when checking it can {action})"
 
 
 def _ensure_collection(

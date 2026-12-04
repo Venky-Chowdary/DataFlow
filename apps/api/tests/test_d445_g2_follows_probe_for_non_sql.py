@@ -18,7 +18,7 @@ import base64
 import json
 import sys
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 
@@ -204,23 +204,91 @@ def test_sql_write_denial_keeps_the_insert_wording():
 
 
 # ── AC-3: a read-only Qdrant key is refused in Qdrant's terms ────────────────
+#
+# Review M5 (round 3): Qdrant's answer to the same request differs by version,
+# so the session below models each version's REST auth path explicitly:
+#
+# * ≤ v1.9 (1.7.4, 1.9.7): the API-key middleware runs before any handler. A
+#   read-only key is refused every non-GET with 403 (plain text); a wrong key
+#   gets 401 — except 1.7.x, which answers a wrong key with 403 too.
+# * ≥ v1.12 (RBAC): ``upsert_points`` runs a *read*-level collection check,
+#   then looks the collection up (404 when missing), and only then the
+#   point-operation write check (403 for a read-only key). A read-only key
+#   therefore gets 404 on a missing collection — the same as a full key — so
+#   "404 on a missing collection" proves nothing. Alias changes need global
+#   manage access (403 otherwise). Refusals are Qdrant's JSON envelope.
+#
+# An upsert never creates a collection, and a zero-point upsert on an existing
+# collection writes nothing (200 for a key with write access).
+
+_TARGET = "d445_points"
+_PLAIN = "text/plain"
 
 
 def _reply(status: int, text: str = "") -> SimpleNamespace:
     return SimpleNamespace(status_code=status, text=text, content=text.encode())
 
 
-def _session(*statuses: int, aliases: int = 200) -> MagicMock:
-    """A Qdrant REST session answering each PUT with the next status; an alias
-    change (manage rights, a consensus write) answers ``aliases``."""
-    session = MagicMock()
-    session.put.side_effect = [_reply(s) for s in statuses]
-    session.post.return_value = _reply(aliases)
-    return session
+def _qdrant_json(status: int, error: str | None = None) -> SimpleNamespace:
+    body = {"status": {"error": error} if error else "ok", "time": 0.0, "result": True}
+    return _reply(status, json.dumps(body))
 
 
-def _puts(session: MagicMock) -> list[tuple[str, dict]]:
-    return [(c.args[0], json.loads(c.kwargs["data"])) for c in session.put.call_args_list]
+class _FakeQdrant:
+    """A Qdrant REST session for one version, one key and a set of collections.
+
+    ``key``: ``full`` (read-write, manage), ``ro`` (read-only), ``wrong``
+    (not a key of this cluster), ``coll`` (≥1.12 only: rw on ``_TARGET``
+    alone, no manage). ``waf``: a proxy in front answers writes with an HTML
+    403. ``down``: every write answers that status (e.g. 500/502).
+    """
+
+    def __init__(self, version, key, *, collections=(_TARGET,), waf=False, down=None):
+        self.version, self.key, self.waf, self.down = version, key, waf, down
+        self.collections = set(collections)
+        self.calls: list[tuple[str, str, dict | None]] = []
+
+    # requests.Session surface used by qdrant_write_access
+    def get(self, url, headers=None, timeout=None):
+        return self._answer("GET", url, None)
+
+    def put(self, url, data=None, headers=None, timeout=None):
+        return self._answer("PUT", url, json.loads(data) if data else None)
+
+    def post(self, url, data=None, headers=None, timeout=None):
+        return self._answer("POST", url, json.loads(data) if data else None)
+
+    def _answer(self, method, url, body):
+        self.calls.append((method, url, body))
+        tail = url.split("/collections", 1)[1]
+        if self.waf and method != "GET":
+            return _reply(403, "<html><body>403 Forbidden</body></html>")
+        if self.down and method != "GET":
+            return _reply(self.down, "")
+        legacy = self.version < (1, 12)
+        if self.key == "wrong":
+            if self.version < (1, 9):
+                return _reply(403, "Invalid api-key")
+            return _reply(401, "Must provide an API key or an Authorization bearer token")
+        if legacy and self.key == "ro" and method != "GET":
+            return _reply(403, "Write access denied")  # middleware, before any handler
+        if tail == "/aliases":
+            if self.key in ("ro", "coll"):
+                return _qdrant_json(403, "Forbidden: Global manage access is required")
+            return _qdrant_json(200)
+        name = tail.strip("/").split("/")[0]
+        if not legacy and self.key == "coll" and name != _TARGET:
+            return _qdrant_json(403, f"Forbidden: Access to collection {name} is required")
+        if name not in self.collections:
+            return _qdrant_json(404, f"Not found: Collection `{name}` doesn't exist!")
+        if method == "GET":
+            return _qdrant_json(200)
+        if not legacy and self.key == "ro":
+            return _qdrant_json(403, f"Forbidden: Write access to collection {name} is required")
+        return _qdrant_json(200)
+
+    def writes(self):
+        return [(m, u, b) for m, u, b in self.calls if m != "GET"]
 
 
 def _jwt(claims: dict) -> str:
@@ -230,48 +298,61 @@ def _jwt(claims: dict) -> str:
     return f"{seg({'alg': 'HS256', 'typ': 'JWT'})}.{seg(claims)}.c2ln"
 
 
-def _qdrant_probe(api_key: str, session: MagicMock | None = None, *, exists: bool | None = False):
+def _qdrant_probe(api_key: str, session, *, exists: bool | None = False):
     with patch(
         "src.transfer.connector_registry.run_probe", return_value=(True, "Qdrant reachable")
-    ), patch(
-        "connectors.qdrant_writer._requests_session", return_value=session or _session(404)
-    ):
+    ), patch("connectors.qdrant_writer._requests_session", return_value=session):
         return probe_destination_privileges(
             "qdrant",
             connection_string="http://qdrant.example.test:6333",
-            table="d445_points",
+            table=_TARGET,
             api_key=api_key,
             table_exists=exists,
         )
 
 
-def _assert_no_cluster_write(session: MagicMock) -> None:
-    """Review M5: Validate never sends a consensus (alias / collection) change."""
-    session.post.assert_not_called()
-    for url, body in _puts(session):
-        assert "/points" in url and "aliases" not in url
-        if not url.split("/collections/")[1].startswith("dataflow_write_check_"):
-            assert body == {"points": []}, (url, body)  # the target is never written
+def _assert_writes_nothing(session: _FakeQdrant) -> None:
+    """Validate never upserts a point and never changes cluster metadata: the
+    only writes are a zero-point upsert on the target and an empty alias batch."""
+    for method, url, body in session.writes():
+        if url.endswith("/collections/aliases"):
+            assert (method, body) == ("POST", {"actions": []}), (method, url, body)
+        else:
+            assert (method, body) == ("PUT", {"points": []}), (method, url, body)
+            assert url.endswith(f"/collections/{_TARGET}/points"), url
 
 
-def test_read_only_static_qdrant_key_is_denied_after_a_collection_level_confirm():
-    session = _session(403, 403)
-    result = _qdrant_probe("ro-key", session, exists=True)
-    assert result.status == "denied"
-    assert result.can_write is False
+_LEGACY = [(1, 7), (1, 9)]
+_RBAC = [(1, 12)]
+_EXISTS = [True, False, None]  # None: Validate does not know; one GET decides
+
+
+def _which_collections(exists: bool | None) -> tuple[str, ...]:
+    return () if exists is False else (_TARGET,)
+
+
+@pytest.mark.parametrize("version", _LEGACY + _RBAC, ids=lambda v: "v%d.%d" % v)
+@pytest.mark.parametrize("exists", _EXISTS + ["missing-unknown"])
+def test_read_only_static_qdrant_key_is_denied_on_every_version(version, exists):
+    """The M5 hole: on ≥1.12 a read-only key reached 404 on a missing collection
+    and was reported "verified writable". Every version × collection state now
+    denies it — the existing collection by its zero-point upsert, a new one by
+    the manage-only alias batch."""
+    if exists == "missing-unknown":  # Validate does not know, the collection is new
+        session, probe_exists = _FakeQdrant(version, "ro", collections=()), None
+    else:
+        session, probe_exists = _FakeQdrant(version, "ro", collections=_which_collections(exists)), exists
+    result = _qdrant_probe("ro-key", session, exists=probe_exists)
+    assert result.status == "denied" and result.can_write is False, result.detail
+    assert result.signals["key_write"] is False
     assert "Qdrant API key lacks write access" in result.detail
-    # One upsert into a collection that does not exist (nothing can be written),
-    # then the 403 is confirmed on the target with a zero-point upsert.
-    (first, first_body), (second, second_body) = _puts(session)
-    assert "/collections/dataflow_write_check_" in first and first.endswith("/points")
-    assert len(first_body["points"]) == 1
-    assert second.endswith("/collections/d445_points/points") and second_body == {"points": []}
-    _assert_no_cluster_write(session)
+    assert "verified" not in result.detail
+    _assert_writes_nothing(session)
     meta = {
         "connected": True,
         "can_write": False,
         "can_create_table": False,
-        "table_exists": True,
+        "table_exists": bool(exists),
         "privilege_probe": result.to_dict(),
     }
     gate = _gate(meta, "qdrant")
@@ -280,48 +361,76 @@ def test_read_only_static_qdrant_key_is_denied_after_a_collection_level_confirm(
     assert "INSERT" not in gate.message
 
 
-def test_wrong_static_qdrant_key_is_denied_as_rejected():
-    session = _session(401)
-    result = _qdrant_probe("wrong-key", session)
-    assert result.status == "denied"
-    assert "rejected the API key" in result.detail
-    _assert_no_cluster_write(session)
+@pytest.mark.parametrize("version", _LEGACY + _RBAC, ids=lambda v: "v%d.%d" % v)
+@pytest.mark.parametrize("exists", _EXISTS)
+def test_full_static_qdrant_key_is_verified_without_writing(version, exists):
+    session = _FakeQdrant(version, "full", collections=_which_collections(exists))
+    result = _qdrant_probe("full-key", session, exists=exists)
+    assert result.status == "ok" and result.can_write is True and result.can_create_table is True
+    assert result.signals["key_write"] is True, result.detail
+    _assert_writes_nothing(session)
+    assert len(session.writes()) == 1  # one check, never a write to another collection
 
 
-def test_collection_scoped_key_that_can_write_its_collection_is_not_read_only():
-    """Review M5: a key without global/manage rights (403 on the global check)
-    that can write its own collection is writable, not reported read-only."""
-    session = _session(403, 200, aliases=403)
-    result = _qdrant_probe("collection-key", session, exists=True)
-    assert result.status == "ok" and result.can_write is True, result.detail
-    assert result.signals["key_write"] is True
-    _assert_no_cluster_write(session)
+@pytest.mark.parametrize("version", _LEGACY + _RBAC, ids=lambda v: "v%d.%d" % v)
+@pytest.mark.parametrize("exists", _EXISTS)
+def test_wrong_static_qdrant_key_is_denied(version, exists):
+    """1.7.x answers a wrong key with 403, later versions with 401."""
+    session = _FakeQdrant(version, "wrong", collections=_which_collections(exists))
+    result = _qdrant_probe("wrong-key", session, exists=exists)
+    assert result.status == "denied" and result.can_write is False, result.detail
+    _assert_writes_nothing(session)
 
 
-@pytest.mark.parametrize("confirm", [404, 400, 502])
-def test_an_unconfirmed_403_is_reported_not_measured_never_read_only(confirm):
-    """A WAF / proxy 403 that the collection-level check does not repeat."""
-    session = _session(403, confirm, aliases=403)
-    result = _qdrant_probe("key", session, exists=True)
+def test_collection_scoped_key_can_write_its_existing_collection():
+    """≥1.12: rw on the target collection without manage — writable there."""
+    session = _FakeQdrant((1, 12), "coll")
+    for exists in (True, None):
+        result = _qdrant_probe("coll-key", session, exists=exists)
+        assert result.status == "ok" and result.can_write is True, result.detail
+        assert result.signals["key_write"] is True
+    _assert_writes_nothing(session)
+
+
+@pytest.mark.parametrize("exists", [False, None])
+def test_collection_scoped_key_cannot_create_a_new_collection(exists):
+    """Creating a collection needs global manage access, which a
+    collection-scoped key lacks; the alias batch says so."""
+    session = _FakeQdrant((1, 12), "coll", collections=())
+    result = _qdrant_probe("coll-key", session, exists=exists)
+    assert result.status == "denied" and result.can_write is False, result.detail
+    assert "create collection" in result.detail
+    _assert_writes_nothing(session)
+
+
+@pytest.mark.parametrize("version", _LEGACY + _RBAC, ids=lambda v: "v%d.%d" % v)
+@pytest.mark.parametrize("exists", [True, False])
+@pytest.mark.parametrize("key", ["ro", "full"])
+def test_a_proxy_403_is_not_measured_never_denied_or_verified(version, exists, key):
+    """A WAF / proxy HTML 403 is not Qdrant's verdict on the key."""
+    session = _FakeQdrant(version, key, collections=_which_collections(exists), waf=True)
+    result = _qdrant_probe("key", session, exists=exists)
     assert result.status == "ok" and result.can_write is True
     assert result.signals["key_write"] is None
     assert "not measured" in result.detail
     assert "read-only" not in result.detail
 
 
-def test_full_static_qdrant_key_is_verified_without_writing():
-    session = _session(404)
-    result = _qdrant_probe("full-key", session)
-    assert result.status == "ok" and result.can_write is True and result.can_create_table is True
-    assert result.signals["key_write"] is True
-    assert len(_puts(session)) == 1
-    _assert_no_cluster_write(session)
-
-
-@pytest.mark.parametrize("status", [500, 400, 200])
-def test_unmeasurable_qdrant_key_keeps_the_reachability_verdict_and_says_so(status):
-    result = _qdrant_probe("key", _session(status))
+@pytest.mark.parametrize("down", [500, 502, 400])
+@pytest.mark.parametrize("exists", [True, False])
+def test_an_odd_status_is_not_measured(down, exists):
+    session = _FakeQdrant((1, 12), "ro", collections=_which_collections(exists), down=down)
+    result = _qdrant_probe("key", session, exists=exists)
     assert result.status == "ok" and result.can_write is True
+    assert result.signals["key_write"] is None
+    assert "not measured" in result.detail
+
+
+def test_a_stale_exists_flag_is_not_measured_never_verified():
+    """Validate said the collection exists but it does not: the zero-point
+    upsert's 404 proves nothing either way."""
+    session = _FakeQdrant((1, 12), "ro", collections=())
+    result = _qdrant_probe("ro-key", session, exists=True)
     assert result.signals["key_write"] is None
     assert "not measured" in result.detail
 
@@ -341,10 +450,8 @@ def test_unmeasurable_qdrant_key_keeps_the_reachability_verdict_and_says_so(stat
     ],
 )
 def test_qdrant_jwt_rbac_key_is_judged_by_its_access_claim(claims, exists, writable):
-    session = _session(500)
-    session.put.side_effect = None
+    session = _FakeQdrant((1, 12), "full")
     result = _qdrant_probe(_jwt(claims), session, exists=exists)
     assert result.can_write is writable, result.detail
     assert result.status == ("ok" if writable else "denied")
-    session.post.assert_not_called()  # a JWT is read, never exercised
-    session.put.assert_not_called()
+    assert session.calls == []  # a JWT is read, never exercised
