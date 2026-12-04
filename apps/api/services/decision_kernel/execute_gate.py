@@ -295,13 +295,14 @@ def _datawrap_owned_columns(sync_mode: str = "", *, surrogate_approved: bool = F
     return frozenset(c.lower() for c in owned)
 
 
-def _catalog_token(type_sql: str, dest_db: str) -> str:
-    """The base type, folded the way introspection reports it.
+def _carrier_tokens(planned: str, dest_db: str) -> frozenset[str]:
+    """Every token the column ``planned`` (destination DDL) introspects as.
 
-    ``catalog_read_back`` is the dialect's own canonicaliser (``timestamp with
-    time zone`` is ``TIMESTAMPTZ``, ``decimal(10, 2)`` is ``DECIMAL(10,2)``,
-    ``tinyint(1)`` is ``BOOLEAN``); widths and scales stay. The CHARACTER SET
-    and COLLATE clauses are taken off here and judged by
+    ``catalog_read_backs`` is the dialect's own canonicaliser: introspection
+    reports a logical spelling, not the CREATE spelling (``DATETIME(6)`` reads
+    back as ``TIMESTAMP_NTZ(6)``, ``decimal(10, 2)`` as ``DECIMAL(10,2)``,
+    ``tinyint(1)`` as ``BOOLEAN``); widths and scales stay. The
+    CHARACTER SET and COLLATE clauses are taken off here and judged by
     :func:`_same_carrier` (``carrier_equality``): MySQL read a collated
     ``VARCHAR(10) COLLATE utf8mb4_bin`` back as ``TEXT``, so Datawrap's own
     column looked like dest drift (DW-D344), and dropping the clause outright
@@ -309,21 +310,72 @@ def _catalog_token(type_sql: str, dest_db: str) -> str:
     """
     from services.decision_kernel.carrier_equality import split_text_attributes
 
-    text = split_text_attributes(type_sql).base
-    if dest_db:
-        from services.schema_introspect import catalog_read_back
+    base = split_text_attributes(planned).base
+    raw = _ddl_compare_token(base)
+    if not dest_db or not base.strip():
+        return frozenset({raw})
+    from services.schema_introspect import catalog_read_backs
 
-        text = catalog_read_back(dest_db, text) or text
-    return _ddl_compare_token(text)
+    tokens = {
+        _ddl_compare_token(split_text_attributes(back).base)
+        for back in catalog_read_backs(dest_db, base) if str(back or "").strip()
+    }
+    # The planned spelling counts as itself only where the catalog reads it
+    # back unchanged. Elsewhere introspection spells another column so
+    # (Oracle's DATE introspects as ``TIMESTAMP``, the plan's TIMESTAMP as
+    # ``TIMESTAMP_NTZ``): matching the raw spelling would pass that one.
+    if not tokens or raw in tokens:
+        tokens.add(raw)
+    return frozenset(tokens)
 
 
 def _same_carrier(planned: str, live: str, dest_db: str) -> bool:
-    """Same base type, and the live column keeps the plan's charset and equality."""
+    """Same base type, and the live column keeps the plan's charset and equality.
+
+    An introspected ``live`` spelling is never read back through the catalog
+    a second time (:func:`_live_tokens`): the read-back is not idempotent
+    (MySQL reads its own ``TIMESTAMP_NTZ(6)`` as ``TIMESTAMPTZ``), so a
+    re-read refused Datawrap's own ``DATETIME(6)`` and could match an
+    outsider's column to the plan (PR #448 round-3 review HIGH 1, MED 3).
+    """
     from services.decision_kernel.carrier_equality import text_attributes_match
 
-    return _catalog_token(planned, dest_db) == _catalog_token(live, dest_db) and (
+    return bool(_live_tokens(live, dest_db) & _carrier_tokens(planned, dest_db)) and (
         text_attributes_match(planned, live, dest_db)
     )
+
+
+def _live_tokens(live: str, dest_db: str) -> frozenset[str]:
+    """The tokens a live column map entry can stand for.
+
+    A live map speaks either introspection's logical spelling (compared as
+    spelled) or the catalog's own DDL spelling (``timestamp with time zone``,
+    ``numeric(10, 2)``), which reads back once. Only a spelling the engine
+    itself can declare is read back: MySQL has no ``TIMESTAMP_NTZ``, so its
+    introspected ``TIMESTAMP_NTZ(6)`` is never re-read as ``TIMESTAMPTZ``.
+    """
+    from services.decision_kernel.carrier_equality import split_text_attributes
+
+    base = split_text_attributes(live).base
+    tokens = {_ddl_compare_token(base)}
+    if dest_db and base.strip():
+        from connectors.schema_drift import _dialect_type_vocabulary
+
+        name = re.split(r"\(", base, maxsplit=1)[0].strip().upper()
+        vocabulary = _dialect_type_vocabulary((dest_db or "").strip().lower())
+        if name in vocabulary or name.split(" ", 1)[0] in vocabulary:
+            from services.schema_introspect import catalog_read_backs
+
+            tokens.update(
+                _ddl_compare_token(split_text_attributes(back).base)
+                for back in catalog_read_backs(dest_db, base) if str(back or "").strip()
+            )
+    return frozenset(tokens)
+
+
+#: Fractional-second precision and time-zone handling ride on the spelling's
+#: engine, so a temporal source spelling never matches by its neutral token.
+_TEMPORAL_TOKEN = re.compile(r"^(?:TIME|DATETIME|SMALLDATETIME)")
 
 
 def _propagated_carrier_holds(
@@ -355,19 +407,26 @@ def _propagated_carrier_holds(
     have = _ddl_compare_token(split_text_attributes(live_type).base)
     # A bare NUMERIC means something different on each engine (unbounded on
     # PostgreSQL, DECIMAL(10,0) on MySQL): only the invented carrier speaks.
+    # A bare TIMESTAMP_NTZ is DATETIME(6) as propagate creates it, not an
+    # outsider's DATETIME (fsp 0) or a session-zone MySQL TIMESTAMP (round-3
+    # review MED 2): temporal types match only through the carrier below.
+    source_token = _ddl_compare_token(source_base)
     bare_decimal = _decimal_digits(source_base, "") is None
-    if not bare_decimal and _ddl_compare_token(source_base) == have and (
-        text_attributes_match(source_type, live_type, dest_db)
-    ):
+    if not bare_decimal and not _TEMPORAL_TOKEN.match(source_token) and (
+        source_token == have
+    ) and text_attributes_match(source_type, live_type, dest_db):
         return True
     invented = create_new_mapping_target_type(source_type, dest_db, source_db=source_db)
     if not invented:
         return False
     if _same_carrier(invented, live_type, dest_db):
         return True
-    return text_attributes_match(invented, live_type, dest_db) and _is_widening(
-        invented, live_type, dest_db
-    )
+    if not text_attributes_match(invented, live_type, dest_db):
+        return False
+    from services.schema_introspect import catalog_read_backs
+
+    spellings = (invented, *catalog_read_backs(dest_db, split_text_attributes(invented).base))
+    return any(_is_widening(want, live_type, dest_db) for want in spellings if want)
 
 
 def planned_ddl_matches_live(

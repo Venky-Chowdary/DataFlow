@@ -135,7 +135,7 @@ def text_attributes_match(planned: str | None, live: str | None, dest_db: str = 
     """True when ``live`` holds the plan's character set and equality.
 
     Only the character attributes are judged here; the base type is the
-    caller's (``_catalog_token``) comparison.
+    caller's (``_carrier_tokens``) comparison.
     """
     want = split_text_attributes(planned)
     have = split_text_attributes(live)

@@ -52,16 +52,19 @@ def _decimal_digits(type_sql: str, dest_db: str) -> tuple[int, int] | None | boo
     return precision - scale, scale
 
 
-def _decimal_narrows(have: str, want: str, dest_db: str) -> bool:
-    """True when ``want`` drops integer digits or scale ``have`` holds."""
+def _decimal_widens(have: str, want: str, dest_db: str) -> bool | None:
+    """Whether decimal ``want`` holds every value of decimal ``have``; None if either is not one.
+
+    Fixed-point holds fixed-point when it keeps at least the integer digits
+    and the scale. An unbounded decimal never fits a fixed one; into an
+    unbounded one (Oracle's 38-digit NUMBER) the engine rules decide.
+    """
     h, w = _decimal_digits(have, dest_db), _decimal_digits(want, dest_db)
-    if not isinstance(w, tuple):
-        return False  # not a decimal, or unbounded: nothing is dropped
-    if h is None:
-        return True  # unbounded into a fixed precision
-    if not isinstance(h, tuple):
-        return False
-    return w[0] < h[0] or w[1] < h[1]
+    if h is False or w is False or w is None:
+        return None  # not decimals, or into an unbounded one: the engine rules decide
+    if not isinstance(w, tuple) or not isinstance(h, tuple):
+        return False  # unbounded into a fixed precision
+    return w != h and w[0] >= h[0] and w[1] >= h[1]
 
 
 def _is_widening(have: str, want: str, dest_db: str) -> bool:
@@ -73,9 +76,11 @@ def _is_widening(have: str, want: str, dest_db: str) -> bool:
         return False
     if normalize_logical_type(have) != normalize_logical_type(want):
         return False
-    # DECIMAL(10,2) -> DECIMAL(10) loses the scale: never a widening.
-    if _decimal_narrows(have, want, dest_db):
-        return False
+    # Decimal digits decide on their own: DECIMAL(10,2) -> DECIMAL(10) loses
+    # the scale, and a MySQL bare DECIMAL (10,0) -> DECIMAL(12,2) gains digits.
+    decided = _decimal_widens(have, want, dest_db)
+    if decided is not None:
+        return decided
     try:
         return not is_lossy_coercion(have, want, dest_db=dest_db) and is_lossy_coercion(
             want, have, dest_db=dest_db

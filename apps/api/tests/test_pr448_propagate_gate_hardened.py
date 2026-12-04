@@ -430,7 +430,7 @@ _D1_CONTROL = [
     ("INT4", "INT"),
     ("INT4", "INT(11)"),
     ("INT4", "BIGINT"),
-    ("TIMESTAMP_NTZ(6)", "TIMESTAMP_NTZ(6)"),
+    ("TIMESTAMP_NTZ", "TIMESTAMP_NTZ(6)"),
 ]
 
 
@@ -478,6 +478,146 @@ def test_d1_carrier_controls_hold(source_type, live_type, dest_db):
     assert _propagated_carrier_holds(source_type, live_type, dest_db, "postgresql")
 
 
+# --- Round-3 review: realistic spellings on both sides -----------------------
+# Sources exactly as ``_pg_to_logical`` emits them; destinations exactly as
+# live MariaDB introspection reports them (``DATETIME(6)`` is
+# ``TIMESTAMP_NTZ(6)``, ``INT`` is ``INT4``, MySQL ``TIMESTAMP`` is
+# ``TIMESTAMPTZ``, ``DATETIME`` is ``TIMESTAMP_NTZ``).
+
+_R3_OWN = [  # HIGH 1: the column propagate created, on the next beat
+    ("TIMESTAMP_NTZ", "TIMESTAMP_NTZ(6)"),
+    ("TIMESTAMPTZ", "TIMESTAMP_NTZ(6)"),
+    ("DECIMAL", "DECIMAL(38,15)"),
+    ("DECIMAL(12,2)", "DECIMAL(12,2)"),
+    ("INT4", "INT4"),
+    ("BIGINT", "BIGINT"),
+    ("TEXT", "LONGTEXT COLLATE utf8mb4_bin"),
+]
+_R3_OUTSIDER = [  # MED 2: an outsider's lossy temporal column of that name
+    ("TIMESTAMP_NTZ", "TIMESTAMP_NTZ"),      # DATETIME fsp 0 rounds microseconds
+    ("TIMESTAMPTZ", "TIMESTAMP_NTZ"),
+    ("TIMESTAMPTZ", "TIMESTAMP_NTZ(3)"),
+    ("TIMESTAMPTZ", "TIMESTAMPTZ"),          # MySQL TIMESTAMP: session time zone
+    ("TIMESTAMPTZ", "TIMESTAMPTZ(6)"),
+]
+
+
+@pytest.mark.parametrize("path", sorted(_GATE_PATHS))
+@pytest.mark.parametrize("src_t,live_t", _R3_OWN, ids=[f"{a}->{b}" for a, b in _R3_OWN])
+def test_r3_own_propagated_column_passes_the_next_beat(src_t, live_t, path):
+    assert _GATE_PATHS[path](src={**_SRC, "ts": src_t}, live={**_LIVE, "ts": live_t}) is None
+
+
+@pytest.mark.parametrize("path", sorted(_GATE_PATHS))
+@pytest.mark.parametrize("src_t,live_t", _R3_OUTSIDER,
+                         ids=[f"{a}->{b}" for a, b in _R3_OUTSIDER])
+def test_r3_outsider_lossy_temporal_column_refuses(src_t, live_t, path):
+    err = _GATE_PATHS[path](src={**_SRC, "ts": src_t}, live={**_LIVE, "ts": live_t})
+    assert err and "drift" in err.lower(), err
+
+
+_PG_TYPES = [
+    "integer", "bigint", "smallint", "numeric", "numeric(12,2)", "numeric(10)", "real",
+    "double precision", "boolean", "text", "character varying(10)", "character(5)", "date",
+    "timestamp without time zone", "timestamp with time zone", "time without time zone",
+    "uuid", "bytea", "jsonb", "json", "interval", "money", "inet",
+]
+
+
+def _as_introspected(dest_db: str, carrier: str) -> str:
+    """``carrier`` as live introspection reports it: the catalog spelling plus its collation."""
+    from services.decision_kernel.carrier_equality import split_text_attributes
+    from services.schema_introspect import catalog_read_back
+
+    attrs = split_text_attributes(carrier)
+    base = catalog_read_back(dest_db, attrs.base) or attrs.base
+    if attrs.collation:
+        return f"{base} COLLATE {attrs.collation}"
+    return f"{base} CHARACTER SET {attrs.charset}" if attrs.charset else base
+
+
+@pytest.mark.parametrize("spelled", ["introspected", "catalog_ddl"])
+@pytest.mark.parametrize("dest_db", ["mysql", "mariadb", "postgresql", "oracle", "sqlserver",
+                                     "snowflake"])
+@pytest.mark.parametrize("pg_type", _PG_TYPES)
+def test_r3_own_column_matrix_every_dialect_and_type(pg_type, dest_db, spelled):
+    """Each logical type's create-new carrier, introspected or as DDL, is propagate's own."""
+    from services.decision_kernel.execute_gate import _propagated_carrier_holds
+    from services.decision_kernel.type_invent import create_new_mapping_target_type
+    from services.schema_introspect import _pg_to_logical
+
+    source = _pg_to_logical(pg_type)
+    carrier = create_new_mapping_target_type(source, dest_db, source_db="postgresql")
+    if not carrier:
+        pytest.skip(f"no create-new carrier for {source} on {dest_db}")
+    live = _as_introspected(dest_db, carrier) if spelled == "introspected" else carrier
+    assert _propagated_carrier_holds(source, live, dest_db, "postgresql"), (carrier, live)
+
+
+# MED 3: an existing introspected TIMESTAMP_NTZ(6) column is the plan's DATETIME(6).
+_TS_MAPS = [
+    {"source": "id", "target": "id", "source_type": "INT4", "target_type": "BIGINT"},
+    {"source": "status", "target": "status", "source_type": "VARCHAR(10)",
+     "target_type": "VARCHAR(10) COLLATE utf8mb4_bin"},
+    {"source": "updated_at", "target": "updated_at", "source_type": "TIMESTAMP_NTZ",
+     "target_type": "DATETIME(6)"},
+]
+_TS_LIVE = {"id": "BIGINT", "status": "VARCHAR(10) COLLATE utf8mb4_bin",
+            "updated_at": "TIMESTAMP_NTZ(6)"}
+_TS_SRC = {"id": "INT4", "status": "VARCHAR(10)", "updated_at": "TIMESTAMP_NTZ"}
+
+
+@pytest.mark.parametrize("src,live", [
+    (_TS_SRC, _TS_LIVE),
+    ({**_TS_SRC, "tier": "INT4"}, _TS_LIVE),
+    ({**_TS_SRC, "tier": "INT4"}, {**_TS_LIVE, "tier": "INT4"}),
+], ids=["no-change", "add-before-propagate", "add-after-propagate"])
+def test_r3_beat_over_a_table_with_a_datetime6_column(src, live):
+    from src.transfer.engine_identity import _enforce_decision_artifact_once
+
+    stamp = build_artifact_from_mappings(
+        _TS_MAPS, dest_db="mysql", source_db="postgresql", tenant_id="anonymous",
+        route_id="validate:mysql", source_fingerprint=_sfp(_TS_SRC),
+        dest_fingerprint=_fp(_TS_LIVE), sync_mode="cdc", error_policy="quarantine",
+        artifact_id="da_1", created_at="2026-11-10T00:00:00+00:00",
+    )
+    err, _ = _enforce_decision_artifact_once(
+        None, list(_TS_MAPS), dest_db="mysql", approved_decision_artifact_hash=stamp.content_hash,
+        sync_mode="cdc", error_policy="quarantine", destination_column_types=dict(live),
+        destination_table_exists=True, source_column_types=dict(src), source_kind="database",
+        source_format="postgresql", schema_policy="propagate_columns",
+        plan_created_destination=True,
+    )
+    assert err is None, err
+
+
+@pytest.mark.parametrize("dest_db", ["mysql", "mariadb"])
+def test_r3_planned_ddl_reads_back_once_and_live_never(dest_db):
+    from services.decision_kernel.execute_gate import planned_ddl_matches_live
+
+    assert planned_ddl_matches_live({"a": "DATETIME(6)"}, {"a": "TIMESTAMP_NTZ(6)"}, dest_db=dest_db)
+    assert planned_ddl_matches_live({"a": "INT"}, {"a": "INT4"}, dest_db=dest_db)
+    # A second read-back made these equal: DATETIME fsp 0, and a session-zone TIMESTAMP.
+    assert not planned_ddl_matches_live({"a": "DATETIME(6)"}, {"a": "TIMESTAMP_NTZ"}, dest_db=dest_db)
+    assert not planned_ddl_matches_live({"a": "TIMESTAMP"}, {"a": "TIMESTAMP_NTZ(6)"}, dest_db=dest_db)
+
+
+@pytest.mark.parametrize("dest_db,planned,live", [
+    ("mysql", "DATETIME(6)", "TIMESTAMP_NTZ(6)"),        # introspected
+    ("mysql", "DATETIME(6)", "datetime(6)"),             # catalog DDL spelling
+    ("mysql", "TIMESTAMP", "TIMESTAMPTZ"),
+    ("mysql", "TIMESTAMP", "timestamp"),
+    ("postgresql", "TIMESTAMPTZ", "timestamp with time zone"),
+    ("postgresql", "NUMERIC(10,2)", "numeric(10, 2)"),
+    ("oracle", "TIMESTAMP", "TIMESTAMP_NTZ"),
+    ("sqlserver", "DATETIME2(7)", "TIMESTAMP_NTZ(7)"),
+])
+def test_r3_live_reads_as_introspected_or_as_catalog_ddl(dest_db, planned, live):
+    from services.decision_kernel.execute_gate import planned_ddl_matches_live
+
+    assert planned_ddl_matches_live({"a": planned}, {"a": live}, dest_db=dest_db)
+
+
 # --- Delta review LOW: a lower decimal scale is never a widening -------------
 
 @pytest.mark.parametrize("dest_db", ["mysql", "postgresql", "oracle", "sqlserver", "snowflake"])
@@ -508,6 +648,30 @@ def test_a_real_decimal_widening_still_is_one(dest_db):
 
     assert _is_widening("DECIMAL(10,2)", "DECIMAL(12,2)", dest_db)
     assert _is_widening("DECIMAL(10,2)", "DECIMAL(13,4)", dest_db)
+
+
+@pytest.mark.parametrize("have,want,dest_db", [
+    ("DECIMAL", "DECIMAL(12,2)", "mysql"),        # bare is (10,0)
+    ("DECIMAL(10)", "DECIMAL(12,2)", "mysql"),
+    ("DECIMAL", "DECIMAL(20,2)", "sqlserver"),    # bare is (18,0)
+    ("DECIMAL(10)", "DECIMAL(12,2)", "postgresql"),
+])
+def test_a_fixed_decimal_gaining_digits_is_a_widening(have, want, dest_db):
+    from services.create_width_adopt import _is_widening
+
+    assert _is_widening(have, want, dest_db)
+
+
+@pytest.mark.parametrize("have,want,dest_db", [
+    ("DECIMAL(10)", "DECIMAL", "mysql"),          # the same (10,0)
+    ("DECIMAL(38,0)", "NUMBER", "snowflake"),     # the same (38,0)
+    ("NUMBER", "NUMBER(38,2)", "snowflake"),
+    ("NUMERIC", "NUMERIC(38,10)", "postgresql"),  # unbounded into fixed
+])
+def test_the_same_or_a_smaller_decimal_is_not_a_widening(have, want, dest_db):
+    from services.create_width_adopt import _is_widening
+
+    assert not _is_widening(have, want, dest_db)
 
 
 def test_live_widened_columns_refuses_a_dropped_scale():
