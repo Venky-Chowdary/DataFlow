@@ -1653,6 +1653,11 @@ def _transform_applied_proof_impl(
     # hold it (the write never consumed it). A key this run did write is
     # graded as always, so a doubled or wrong boundary write still fails.
     # Keys live in the proof store on disk, not in memory (F3).
+    # 5c: the proof does not take the dedupe's word that the copy is the same
+    # row. Each left-out peer is shaped as the write would shape it and must
+    # equal the destination's copy at the seed on the columns the dedupe
+    # matched (the columns the table held, so a column added since does not
+    # count); an edit made without moving the cursor fails, naming the key.
     _landed_tie_n = 0
     _landed_tie_sample: list[str] = []
     _pin_src_keys = list((pin_meta or {}).get("key_columns") or []) if keyed else []
@@ -1663,9 +1668,38 @@ def _transform_applied_proof_impl(
         and len(_pin_src_keys) == len(pin_key_cols)
         and dest_summary.get("incremental_window_landed_keys")
     )
+    _tie_rec = dest_summary.get("incremental_boundary_tie") or {}
+    _pair_cols = [
+        c for c in (_tie_rec.get("match_columns") or [] if isinstance(_tie_rec, dict) else [])
+        if c in digest_cols
+    ]
+
+    def _pair_hash(row: dict[str, Any]) -> str:
+        return hashlib.sha256(
+            "\x1f".join(_val_norm(row.get(c), _val_ddl(c), c) for c in _pair_cols).encode()
+        ).hexdigest()[:16]
+
+    def _peer_image_hash(row: dict[str, Any]) -> str | None:
+        # The left-out peer as the write would have shaped and mapped it; a
+        # fork, so the run's own runner state is untouched.
+        if not _pair_cols:
+            return None
+        probe = runner.fork()
+        outs = list(probe.records([{k: v for k, v in row.items() if k in read_cols}]))
+        outs += list(probe.drain() or [])
+        if len(outs) != 1:
+            return None
+        written = _map_stage(outs)[0]
+        if written is None:
+            return None
+        return _pair_hash(
+            {**{map_source_to_target(k, mappings): v for k, v in outs[0].items()}, **written}
+        )
+
     if _landed_on:
         pin_store.db.execute("CREATE TABLE IF NOT EXISTS lnamed (k TEXT PRIMARY KEY)")
-        pin_store.db.execute("CREATE TABLE IF NOT EXISTS ltie (k TEXT PRIMARY KEY)")
+        pin_store.db.execute("CREATE TABLE IF NOT EXISTS ltie (k TEXT PRIMARY KEY, h TEXT)")
+        pin_store.db.execute("CREATE TABLE IF NOT EXISTS ltie_dst (k TEXT, h TEXT)")
         pin_store.db.executemany(
             "INSERT OR IGNORE INTO lnamed VALUES (?)",
             (
@@ -1690,7 +1724,9 @@ def _transform_applied_proof_impl(
         wire = "\x1f".join(_src_norm(row.get(c), _src_ddl(c)) for c in _pin_src_keys)
         if pin_store.db.execute("SELECT 1 FROM pin WHERE k IN (?, ?)", (k, wire)).fetchone():
             return False
-        if pin_store.db.execute("INSERT OR IGNORE INTO ltie VALUES (?)", (k,)).rowcount:
+        if pin_store.db.execute(
+            "INSERT OR IGNORE INTO ltie VALUES (?, ?)", (k, _peer_image_hash(row))
+        ).rowcount:
             _landed_tie_n += 1
             if len(_landed_tie_sample) < 32:
                 _landed_tie_sample.append(k)
@@ -1701,14 +1737,26 @@ def _transform_applied_proof_impl(
         if _dest_window is not None:
             if _dest_window.position(row, tiebreak_at_max=False) != IN_WINDOW:
                 return False
-            return not (
-                _landed_tie_n
-                and at_seed_tie(_dest_window, row)
-                and pin_store.db.execute(
-                    "SELECT 1 FROM ltie WHERE k = ?", (_kkey(row, pin_key_cols),)
-                ).fetchone()
-            )
+            if not (_landed_tie_n and at_seed_tie(_dest_window, row)):
+                return True
+            k = _kkey(row, pin_key_cols)
+            if not pin_store.db.execute("SELECT 1 FROM ltie WHERE k = ?", (k,)).fetchone():
+                return True
+            pin_store.db.execute("INSERT INTO ltie_dst VALUES (?, ?)", (k, _pair_hash(row)))
+            return False
         return True
+
+    def _landed_tie_changed() -> tuple[int, list[str]]:
+        """Left-out peers whose image the destination's copy at the seed does not hold."""
+        if not _landed_tie_n:
+            return 0, []
+        q = (
+            "FROM ltie e WHERE e.h IS NOT NULL AND NOT EXISTS "
+            "(SELECT 1 FROM ltie_dst d WHERE d.k = e.k AND d.h = e.h)"
+        )
+        n = pin_store.db.execute("SELECT count(*) " + q).fetchone()[0]  # nosec B608 - constant
+        keys = [r[0] for r in pin_store.db.execute("SELECT e.k " + q + " ORDER BY e.k LIMIT 8")]  # nosec B608
+        return int(n), keys
 
     from services.primary_key import sync_collapses_in_file_duplicates
 
@@ -2636,6 +2684,20 @@ def _transform_applied_proof_impl(
         except Exception:
             scd2_provenance = ""
 
+    _changed_n, _changed_keys = _landed_tie_changed()
+    if _changed_n:
+        return {
+            "status": "failed",
+            "reason": (
+                f"{_changed_n} boundary row(s) at the watermark instant changed without "
+                "advancing the cursor: the source no longer equals the destination's "
+                f"earlier copy (key {', '.join(_changed_keys)}), and the run did not write "
+                "the edit"
+            )[:300],
+            "recipe_hash": str(dest_summary.get("shape_recipe_hash") or ""),
+            "culprit_steps": ["boundary tie"],
+            "provenance": "source re-read vs the destination's copy at the seed",
+        }
     if expected_checksum == actual_checksum and actual_rows == exp_n:
         verified = {
             "status": "verified",

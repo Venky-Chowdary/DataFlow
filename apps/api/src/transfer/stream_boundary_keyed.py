@@ -46,7 +46,7 @@ from .stream_boundary_read import (
 )
 
 __all__ = [
-    "BOUNDARY_TIE_KEY", "BoundaryHeldBack", "BoundaryRefused", "BoundaryUnmeasured",
+    "BOUNDARY_TIE_KEY", "BoundaryHeldBack", "BoundaryRefused", "BoundaryRowChanged", "BoundaryUnmeasured",
     "append_boundary_rows_landed", "apply_boundary_duplicate_gate", "boundary_duplicates",
     "carrier_values", "held_back_message", "instant", "read_boundary_candidates", "same_cursor",
 ]
@@ -68,6 +68,10 @@ class BoundaryHeldBack(ValueError):
 
 class BoundaryRefused(ValueError):
     """The destination can never answer as configured: the remedy is named."""
+
+
+class BoundaryRowChanged(BoundaryRefused):
+    """A keyed peer at the watermark differs from its stored copy (5c): named, never dropped."""
 
 
 def read_boundary_candidates(**kwargs: Any) -> list[dict[str, Any]]:
@@ -192,6 +196,8 @@ def append_boundary_rows_landed(
         if not verify:
             _holdbacks(run, failed=False)
         return landed
+    except BoundaryRefused:
+        raise
     except BoundaryStructural as exc:
         ack = _accepted(
             getattr(run.cfg, "destination", None), run.cfg.dest_table, str(run.cfg.dest_cfg.get("schema") or "")
@@ -324,38 +330,116 @@ def _landed(run, headers, rows, *, cursor_dest_col, watermark, keyed, record):
     return landed
 
 
+def _keyed_value_cols(run, targets, key_cols, cursor_dest_col, dialect) -> list[str]:
+    """The columns a stored copy of a key must equal for the peer to be landed.
+
+    Chosen as the keyless match is: every column the table holds now besides
+    the cursor and the run-stamped ones. A non-SQL destination (no column
+    list) keeps the key-only match.
+    """
+    state = run.cur._boundary_fps_state
+    if "keyed_value_cols" not in state:
+        from .stream_boundary_recipe import run_stamped_targets
+
+        cfg = run.cfg
+        stamped = {c.lower() for c in run_stamped_targets(getattr(cfg, "shape_runner", None), cfg.mappings)}
+        live = live_columns(dialect=dialect, dest_cfg=cfg.dest_cfg, table=cfg.dest_table) or set()
+        keys = {c.lower() for c in key_cols}
+        state["keyed_value_cols"] = [
+            c for c in targets
+            if c.lower() in live and c != cursor_dest_col and c.lower() not in stamped and c.lower() not in keys
+        ]
+    return list(state["keyed_value_cols"])
+
+
+def _keyed_shaped(run, headers, rows, targets):
+    """The peers as the write shapes them, or None when the recipe has no per-row image."""
+    from .stream_boundary import remap_boundary_rows
+    from .stream_boundary_recipe import recipe_touches
+
+    cfg = run.cfg
+    try:
+        return remap_boundary_rows(
+            cfg, headers, rows,
+            shape=recipe_touches(getattr(cfg, "shape_runner", None), cfg.mappings, targets),
+        )
+    except BoundaryStructural:
+        return None
+
+
 def _keyed_landed(run, headers, rows, mapped, tie, *, dialect, types, cursor_dest_col, watermark):
     cfg, state = run.cfg, run.cur._boundary_fps_state
     key_cols = list(cfg.pk_target_cols)
     keys = source_key_texts(cfg, headers, rows)
     if keys is None:
         raise BoundaryStructural("a key column is not on the read page")
+    targets = list(cfg.target_cols or [])
+    # 5c: a stored copy at the instant lands the peer only when it also holds
+    # the peer's values. The key alone dropped an edit made without moving the
+    # cursor: the job was green and the new version was never written.
+    shaped = _keyed_shaped(run, headers, rows, targets)
+    # Recorded either way: the transform proof compares a left-out peer with
+    # the stored copy on these columns itself, without this verdict.
+    match_cols = _keyed_value_cols(run, targets, key_cols, cursor_dest_col, dialect)
+    vcols = match_cols if shaped is not None else []
     cache: dict[str, int] = state.setdefault("keyed_dest", {})
+    vcache: dict[str, dict[str, int]] = state.setdefault("keyed_dest_values", {})
     todo = [k for k in keys if _key_token(k) not in cache]
     if todo:
         by_fp: dict[str, int] = {}
+        by_val: dict[str, dict[str, int]] = {}
         for r in read_candidates(
             dialect=dialect, dest_cfg=cfg.dest_cfg, table=cfg.dest_table,
             cursor_col=cursor_dest_col, watermark=str(watermark), key_cols=key_cols,
-            keys=todo, columns=[cursor_dest_col, *key_cols], ddl=str(types.get(cursor_dest_col) or ""),
+            keys=todo, columns=[cursor_dest_col, *key_cols, *vcols], ddl=str(types.get(cursor_dest_col) or ""),
         ):
             kfp = _fp(tuple(r.get(c.lower()) for c in key_cols), key_cols, dialect, types)
             by_fp[kfp] = by_fp.get(kfp, 0) + 1
+            if vcols:
+                vfp = _fp(tuple(r.get(c.lower()) for c in vcols), vcols, dialect, types)
+                by_val.setdefault(kfp, {})[vfp] = by_val.get(kfp, {}).get(vfp, 0) + 1
         for k in todo:
-            cache[_key_token(k)] = by_fp.get(
-                _fp(tuple(k.get(c) for c in key_cols), key_cols, dialect, types), 0
-            )
+            kfp = _fp(tuple(k.get(c) for c in key_cols), key_cols, dialect, types)
+            cache[_key_token(k)] = by_fp.get(kfp, 0)
+            vcache[_key_token(k)] = dict(by_val.get(kfp) or {})
+    pos = [targets.index(c) for c in vcols]
     landed: set[int] = set()
     for i, row in enumerate(mapped):
-        copies = cache[_key_token(keys[i])]
-        if row is not None and copies:
-            landed.add(i)
+        token = _key_token(keys[i])
+        copies = cache[token]
         if tie is not None:
             tie["key_columns"] = key_cols
+            tie["match_columns"] = match_cols
             if keys[i] not in tie.setdefault("keys", []):
                 tie["keys"].append(keys[i])
-            tie.setdefault("pre_copies", {})[_key_token(keys[i])] = copies
+            tie.setdefault("pre_copies", {})[token] = copies
+        if row is None or not copies:
+            continue
+        if vcols and shaped[i] is not None:
+            vfp = _fp(tuple(shaped[i][p] for p in pos), vcols, dialect, types)
+            if not vcache.get(token, {}).get(vfp):
+                if _writer_merges(cfg):
+                    continue  # an upsert rewrites the key with the edit
+                raise BoundaryRowChanged(_changed_message(keys[i], watermark, cursor_dest_col))
+        landed.add(i)
     return landed
+
+
+def _writer_merges(cfg: Any) -> bool:
+    from services.sync_cursor import requires_upsert
+
+    return bool(requires_upsert(getattr(cfg, "effective_sync", "") or ""))
+
+
+def _changed_message(key: dict[str, Any], watermark: Any, cursor_col: str) -> str:
+    named = ", ".join(f"{c}={v}" for c, v in key.items())
+    return (
+        f"Boundary row {named} changed at the watermark instant {watermark} without advancing "
+        f"the cursor ({cursor_col}): the destination holds an earlier version of it at that "
+        "same cursor value, and an append can neither add a second version of one key at one "
+        "cursor value nor drop the edit. Move the row's cursor forward when it changes, or run "
+        "this route as an upsert."
+    )
 
 
 # --- the post-write check (Gate-8) ---------------------------------------------

@@ -3280,7 +3280,7 @@ def _stream_database_transfer_impl(
                         # it removed would fail Gate-8 on a correct run.
                         digest_rows = apply_row_filter_to_matrix(
                             batch.headers, digest_rows, run.cfg.source_filter,
-                            column_types=run.cfg.schema or None,
+                            column_types=run.cfg.schema or None, engine=run.cfg.src_type,
                         )
                     if run.cfg.fk_orphan_guard is not None and digest_rows:
                         # Orphans were quarantined, not written: the digest covers

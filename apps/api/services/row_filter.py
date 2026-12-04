@@ -601,7 +601,7 @@ def iter_filtered_rows(
     if column_types:
         from services.row_filter_typed import check_filter_literals
 
-        check_filter_literals(spec, column_types)
+        check_filter_literals(spec, column_types, engine=engine)
 
     def _gen():
         for rec in rows:
@@ -633,7 +633,7 @@ def apply_row_filter(
     if column_types:
         from services.row_filter_typed import check_filter_literals
 
-        check_filter_literals(spec, column_types)
+        check_filter_literals(spec, column_types, engine=engine)
     for warning in null_dropping_warnings(spec):
         logger.info(warning)
     return [
