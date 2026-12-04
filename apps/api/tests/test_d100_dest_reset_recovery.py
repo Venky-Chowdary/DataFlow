@@ -131,7 +131,22 @@ def test_schedule_parks_on_first_dest_reset_failure():
     )
 
 
-def test_mcp_recovery_tools_staged():
+def test_mcp_recovery_tools_staged(monkeypatch):
+    # D204: rebaseline resolves its connector when it stages, so Confirm acts
+    # on a saved connector id. Save "conn-1" for the staging below.
+    from types import SimpleNamespace
+
+    saved = SimpleNamespace(
+        id="conn-1", name="dst", type="postgresql", workspace_id="",
+        to_dict=lambda: {"id": "conn-1", "name": "dst", "type": "postgresql"},
+    )
+    monkeypatch.setattr(
+        "services.connector_store.get_connector",
+        lambda cid, workspace_id=None: saved if cid == "conn-1" else None,
+    )
+    monkeypatch.setattr(
+        "services.connector_store.list_connectors", lambda *a, **k: [saved],
+    )
     from src.ai.copilot.lifecycle_tools import (
         LIFECYCLE_TOOL_DEFINITIONS,
         stage_clear_cursor_resnapshot,

@@ -1080,6 +1080,9 @@ _EXACT_NAME_TOOLS = frozenset({
     "delete_connector",
     "update_connector",
     "prepare_cdc_source",
+    # Accepting a baseline switches off the continuity guard for that table:
+    # a near-miss name must not pick another connector (D204).
+    "rebaseline_transfer",
 })
 
 
@@ -2001,17 +2004,18 @@ def stage_rebaseline_transfer(
             output=None,
             error="Name the destination connector (id or name).",
         )
-    # Display name, saved name, and id are one resolver. Confirm then has the
-    # connector id, so "Analytics Postgres" stages instead of missing Confirm.
+    # Id, saved name and display name are one exact resolver in the caller's
+    # workspace. Confirm then carries the connector id, so "Analytics
+    # Postgres" stages instead of missing at Confirm (D204).
     conn, err = _connector("rebaseline_transfer", connector_id, name)
     if err:
         return err
     assert conn is not None
-    brief = _connector_brief(conn)
-    resolved_id = str(brief.get("connector_id") or "").strip()
+    resolved_id = str(_resolved_connector_id(conn) or "").strip()
     if not resolved_id:
         return _unresolved_id_error("rebaseline_transfer", conn)
-    resolved_name = str(brief.get("name") or name or "").strip()
+    resolved_name = str(conn.get("name") or name or resolved_id).strip()
+    shown = str(conn.get("display_name") or resolved_name).strip()
     return _stage(
         "rebaseline_transfer",
         payload={
@@ -2021,7 +2025,9 @@ def stage_rebaseline_transfer(
             "reason": str(reason or "").strip(),
         },
         preview={
-            "connector": connector_id or name,
+            # The connector Confirm acts on (its id rides the payload), not
+            # the words the request used.
+            "connector": shown,
             "table": table or "(saved target)",
             "effect": (
                 "The current destination contents become the append "
@@ -2029,7 +2035,7 @@ def stage_rebaseline_transfer(
             ),
         },
         label=(
-            f"Rebaseline continuity for {name or connector_id}"
+            f"Rebaseline continuity for {shown}"
             + (f".{table}" if table else "")
         ),
         destructive=False,
