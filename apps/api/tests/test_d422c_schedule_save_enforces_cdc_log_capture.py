@@ -22,10 +22,16 @@ import pytest
 
 from tests.test_d422_schedule_save_enforces_plan_blockers import _blocked, _client, _world
 
-PG = {"host": os.getenv("D422C_PG_HOST", "127.0.0.1"), "port": 5432, "database": "schedux",
-      "username": "schedux", "password": "schedux"}
-MY = {"host": os.getenv("D422C_MY_HOST", "127.0.0.1"), "port": 3306, "database": "schedux",
-      "username": "schedux", "password": "schedux"}
+# The CI test login (the harness's variables); each leg skips where its engine
+# is absent or its change log is on (then there is no blocker to refuse).
+PG = {"host": os.environ.get("PG_HOST") or "127.0.0.1", "port": int(os.environ.get("PG_PORT") or 5432),
+      "database": os.environ.get("PG_DB") or "dataflow", "username": os.environ.get("PG_USER") or "dataflow",
+      "password": os.environ.get("PG_PASSWORD") or "dataflow"}
+MY = {"host": os.environ.get("DATAFLOW_TEST_MYSQL_HOST") or "127.0.0.1",
+      "port": int(os.environ.get("DATAFLOW_TEST_MYSQL_PORT") or 3306),
+      "database": os.environ.get("DATAFLOW_TEST_MYSQL_DB") or "dataflow",
+      "username": os.environ.get("DATAFLOW_TEST_MYSQL_USER") or "dataflow",
+      "password": os.environ.get("DATAFLOW_TEST_MYSQL_PASSWORD") or "dataflow"}
 _COLS = ("id", "name")
 
 
