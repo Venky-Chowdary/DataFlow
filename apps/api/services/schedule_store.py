@@ -242,6 +242,12 @@ class PipelineSchedule:
     #: body sent was discarded and cannot be recovered, so GET flags it
     #: (``services.schedule_request_fields``) until a PATCH states the filter.
     source_filter_recorded: bool = True
+    #: Digest of the row filter the last completed run applied ("" = none). A
+    #: schedule whose filter differs has not yet read under its current filter:
+    #: an incremental upsert's next run is a full pass (services.full_pass_rerun).
+    source_filter_run_digest: str = ""
+    #: Free-text note for people; never read by a run.
+    description: str = ""
     mappings: list[dict] = field(default_factory=list)
     stream_contracts: list[dict] = field(default_factory=list)
     cursor_column: str = ""  # watermark column for incremental syncs
@@ -471,6 +477,8 @@ class PipelineSchedule:
             multi_subnet_failover=bool(cdc_extras["multi_subnet_failover"]),
             source_filter=stored_source_filter(data),
             source_filter_recorded=stored_filter_recorded(data),
+            source_filter_run_digest=str(data.get("source_filter_run_digest") or ""),
+            description=str(data.get("description") or ""),
             mappings=list(data.get("mappings") or []),
             stream_contracts=list(data.get("stream_contracts") or []),
             cursor_column=(data.get("cursor_column") or "").strip(),
@@ -2424,6 +2432,17 @@ def update_schedule(
         refuse_control_characters("Pipeline name", data.get("name"))
     data = canonicalize_policy_fields(data)
     if "source_filter" in data:
+        from services.schedule_mapping_contract import SchedulePlanBlocked
+        from services.schedule_request_fields import (
+            SOURCE_FILTER_REFUSED_CODE,
+            schedule_filter_shape_refusal,
+        )
+
+        shape = schedule_filter_shape_refusal(data.get("source_filter"))
+        if shape:
+            # A GitOps / store caller with a string filter: refused by name,
+            # as create refuses it (DW-D442 review).
+            raise SchedulePlanBlocked(422, SOURCE_FILTER_REFUSED_CODE, shape, extra={"field": "source_filter"})
         # The edit states the row filter: the schedule now records it (DW-D442).
         data = {**data, "source_filter": dict(data.get("source_filter") or {}),
                 "source_filter_recorded": True}
@@ -2679,6 +2698,12 @@ def _update_schedule_locked(
         filter_note = _drop_stamp_on_filter_edit(s, data, merged)
         if filter_note and warnings is not None:
             warnings.append(filter_note)
+        if "source_filter" in data and warnings is not None:
+            from services.schedule_request_fields import filter_edit_warnings
+
+            warnings.extend(filter_edit_warnings(
+                s.source_filter, merged.get("source_filter"), sync_mode, merged.get("stream_contracts"),
+            ))
         if str(merged.get("approved_decision_artifact_hash") or "").strip().lower() != str(
             s.approved_decision_artifact_hash or ""
         ).strip().lower():

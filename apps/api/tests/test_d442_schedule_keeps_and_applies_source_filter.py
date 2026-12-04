@@ -180,9 +180,12 @@ def test_unknown_fields_are_a_422_naming_them_and_nothing_is_saved(tmp_path, mon
     sid = client.post("/schedules/", json=_body(src, dst, "u2")).json()["id"]
     resp = client.patch(f"/schedules/{sid}", json={"row_filter": ID_NE_7})
     assert resp.status_code == 422 and "row_filter" in str(resp.json())
-    # A server-owned field is not a setting either.
-    resp = client.patch(f"/schedules/{sid}", json={"source_filter_recorded": True})
+    # A server-owned field is not a setting either: changing it is refused by
+    # name; sending back the stored value (a GET echo) is ignored with a warning.
+    resp = client.patch(f"/schedules/{sid}", json={"source_filter_recorded": False})
     assert resp.status_code == 422 and "source_filter_recorded" in str(resp.json())
+    resp = client.patch(f"/schedules/{sid}", json={"source_filter_recorded": True})
+    assert resp.status_code == 200 and any("source_filter_recorded" in w for w in resp.json()["warnings"])
 
 
 def test_the_schedules_form_interval_preset_is_honoured_on_create(tmp_path, monkeypatch):
@@ -197,7 +200,7 @@ def test_the_schedules_form_interval_preset_is_honoured_on_create(tmp_path, monk
 # Every ScheduleCreate field is one of these. A new field must be added to one,
 # with a sample proving the run request carries it — or be refused at the door.
 _SCHEDULE_ONLY = {  # when and how often the schedule fires; not what a run reads or writes
-    "name", "interval", "interval_preset", "cron", "timezone", "enabled", "max_retries",
+    "name", "description", "interval", "interval_preset", "cron", "timezone", "enabled", "max_retries",
     "retry_backoff_seconds", "notify_on_failure", "notify_on_success", "wait_for_verification",
     "verification_snapshot", "verification_snapshot_max_minutes", "verification_queue_wait_minutes",
 }
@@ -340,7 +343,7 @@ def test_every_schedule_setting_round_trips_create_store_get(enum_world, field):
     from services.schedule_store import PipelineSchedule
 
     samples = {
-        "name": "renamed", "interval": "weekly", "cron": "5 4 * * *", "timezone": "Europe/Paris",
+        "name": "renamed", "description": "nightly orders for finance", "interval": "weekly", "cron": "5 4 * * *", "timezone": "Europe/Paris",
         "enabled": False, "max_retries": 3, "retry_backoff_seconds": 120, "notify_on_failure": False,
         "notify_on_success": True, "wait_for_verification": False, "verification_snapshot": True,
         "verification_snapshot_max_minutes": 15, "verification_queue_wait_minutes": 5,

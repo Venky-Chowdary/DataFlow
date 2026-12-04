@@ -4490,6 +4490,16 @@ def _maybe_attach_verification_ladder(
             out = attach_unattributed_discrepancy(
                 out, ladder, str(drift_record.get("reason") or "")
             )
+    if (dest_summary or {}).get("source_filter"):
+        # DW-D442 review: rows at the destination outside this run's filter —
+        # this run's leak fails; an earlier run's rows are a named finding.
+        from services.filter_destination_audit import audit_filtered_destination
+
+        out = audit_filtered_destination(
+            out, dest_summary=dest_summary, target_rows=full_target_rows, mappings=mappings,
+            target_cols=target_cols, key_cols=key_cols, sync_mode=sync_mode,
+            dest_engine=dest_type, witness=witness, records=records,
+        )
     if window_scoped_target:
         # Round 5 (D203 prov.) — the ladder allows the extra rows an append
         # table holds, so a window appended twice passed. Exactly-once is

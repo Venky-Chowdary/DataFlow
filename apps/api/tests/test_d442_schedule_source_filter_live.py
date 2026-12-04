@@ -125,12 +125,12 @@ def _mappings(dest: str) -> list[dict]:
              "assignment_strategy": "identity_passthrough"} for c, t in types.items()]
 
 
-def _create(client, src, dst, src_table, dest_table, sync_mode, dest_kind) -> str:
+def _create(client, src, dst, src_table, dest_table, sync_mode, dest_kind, source_filter=ID_NE_7) -> str:
     body = {
         "name": f"d442 {dest_table}", "source_connector_id": src.id, "source_table": src_table,
         "dest_connector_id": dst.id, "dest_table": dest_table, "interval": "daily",
         "sync_mode": sync_mode, "primary_key": "id", "enabled": True,
-        "mappings": _mappings(dest_kind), "source_filter": ID_NE_7,
+        "mappings": _mappings(dest_kind), "source_filter": source_filter,
         **({"cursor_column": "updated_at", "cursor_semantics": "modification_timestamp"}
            if sync_mode.startswith("incremental") else {}),
     }
@@ -138,7 +138,7 @@ def _create(client, src, dst, src_table, dest_table, sync_mode, dest_kind) -> st
     assert resp.status_code == 201, resp.text
     sid = resp.json()["id"]
     got = client.get(f"/schedules/{sid}").json()
-    assert got["source_filter"] == ID_NE_7, "AC-1: GET returns the saved filter"
+    assert got["source_filter"] == source_filter, "AC-1: GET returns the saved filter"
     return sid
 
 
@@ -193,3 +193,54 @@ def test_pg_to_mariadb_incremental_upsert_schedule_applies_the_filter(world):
     _assert_filtered_run(_run(sid), ID_NE_7)
     ids = {int(r[0]) for r in _my(f"SELECT id FROM `{dest_table}`")}
     assert 7 not in ids and len(ids) == 29
+
+
+# --- DW-D442 review round 2 (HIGH 2): editing the filter of an incremental schedule ---
+
+
+def test_incremental_filter_widened_backfills_the_newly_matching_row(world):
+    """Widen ``id ne 7`` to no filter with nothing else changed at the source: the
+    watermark is past id 7, so only a full pass of the filtered source lands it."""
+    cfg, tag, src_table, dropped = world
+    dest_table = f"d442_w_{tag}"
+    dropped.append(("pg", dest_table))
+    client = _client()
+    src, dst = _connector("D442 PG S", "pg"), _connector("D442 PG D", "pg")
+    sid = _create(client, src, dst, src_table, dest_table, "incremental_upsert", "pg")
+    _run(sid)
+    assert 7 not in {r[0] for r in _pg(cfg, f'SELECT id FROM "{dest_table}"')}
+    resp = client.patch(f"/schedules/{sid}", json={"source_filter": {}})
+    assert resp.status_code == 200, resp.text
+    assert any("next run is a full pass" in w for w in resp.json()["warnings"]), resp.json()["warnings"]
+    doc = _run(sid)
+    assert (doc.get("read_scope") or {}).get("action") == "filter_change", doc.get("read_scope")
+    ids = {r[0] for r in _pg(cfg, f'SELECT id FROM "{dest_table}"')}
+    assert 7 in ids and len(ids) == 30, "the widened filter's row 7 never reached the destination"
+    # The full pass recorded the filter it read under: the next beat is incremental again.
+    from services.schedule_store import get_schedule
+    from services.schedule_request_fields import source_filter_digest
+
+    assert get_schedule(sid).source_filter_run_digest == source_filter_digest({})
+    assert not (_run(sid).get("read_scope") or {}).get("action")
+
+
+def test_incremental_filter_narrowed_reports_the_rows_it_leaves(world):
+    """Narrow no filter to ``id ne 7``: an upsert never deletes, so id 7 stays —
+    the PATCH says so, and the next run is green with a finding that counts it."""
+    cfg, tag, src_table, dropped = world
+    dest_table = f"d442_n_{tag}"
+    dropped.append(("pg", dest_table))
+    client = _client()
+    src, dst = _connector("D442 PG S", "pg"), _connector("D442 PG D", "pg")
+    sid = _create(client, src, dst, src_table, dest_table, "incremental_upsert", "pg", source_filter={})
+    _run(sid)
+    assert 7 in {r[0] for r in _pg(cfg, f'SELECT id FROM "{dest_table}"')}
+    resp = client.patch(f"/schedules/{sid}", json={"source_filter": ID_NE_7})
+    assert resp.status_code == 200, resp.text
+    assert any("stay at the destination" in w for w in resp.json()["warnings"]), resp.json()["warnings"]
+    doc = _run(sid)
+    rec = doc.get("reconciliation") or {}
+    audit = rec.get("source_filter_audit") or {}
+    assert audit.get("rows_outside_filter") == 1 and audit.get("written_by_this_run") == 0, audit
+    assert str(rec.get("message") or "").startswith("Finding: the destination holds 1 row(s)")
+    assert 7 in {r[0] for r in _pg(cfg, f'SELECT id FROM "{dest_table}"')}

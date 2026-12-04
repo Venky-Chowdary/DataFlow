@@ -8,7 +8,7 @@ import functools
 from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, Header, HTTPException, Request, Response
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
 from services.acknowledgment_contract import MIN_ACTOR_LEN
 from services.transfer_policy_values import PolicyFieldsModel
@@ -130,21 +130,37 @@ class _ScheduleBody(PolicyFieldsModel):
 
     DW-D442: an undeclared ``source_filter`` was accepted with 200 and ignored,
     so every run copied the rows the plan filtered out. Any key the model does
-    not declare is now a 422 naming it.
+    not declare is now a 422 naming it — except a field a schedule read returns
+    (``id``, ``run_count``, ``cadence_label`` ...): a GET body sent back with one
+    field edited is set aside in ``echoed_read_only`` and the handler ignores it
+    with a warning, or refuses it by name when it tries to change an identity
+    field (:mod:`services.schedule_request_fields`).
     """
 
     model_config = ConfigDict(extra="forbid")
+    _echoed: dict[str, Any] = PrivateAttr(default_factory=dict)
 
-    @model_validator(mode="before")
+    @model_validator(mode="wrap")
     @classmethod
-    def _refuse_unknown_fields(cls, data: Any) -> Any:
-        from services.schedule_request_fields import refuse_unknown_fields
+    def _set_aside_read_only_then_refuse_unknown(cls, data: Any, handler: Any) -> Any:
+        from services.schedule_request_fields import refuse_unknown_fields, split_read_only_fields
 
-        return refuse_unknown_fields(data, cls.model_fields)
+        data, echoed = split_read_only_fields(
+            data, read_only_schedule_fields() - set(cls.model_fields)
+        )
+        model = handler(refuse_unknown_fields(data, cls.model_fields))
+        model._echoed = echoed
+        return model
+
+    @property
+    def echoed_read_only(self) -> dict[str, Any]:
+        return dict(self._echoed)
 
 
 class ScheduleCreate(_ScheduleBody):
     name: str = Field(..., min_length=1, max_length=120)
+    #: Free-text note for people (what this pipeline is for); never read by a run.
+    description: str = Field(default="", max_length=2000)
     source_connector_id: str
     source_table: str
     dest_connector_id: str
@@ -250,6 +266,7 @@ class ScheduleCreate(_ScheduleBody):
 
 class ScheduleUpdate(_ScheduleBody):
     name: Optional[str] = None
+    description: Optional[str] = Field(default=None, max_length=2000)
     source_connector_id: Optional[str] = None
     source_table: Optional[str] = None
     dest_connector_id: Optional[str] = None
@@ -327,6 +344,7 @@ class ScheduleUpdate(_ScheduleBody):
 class ScheduleResponse(BaseModel):
     id: str
     name: str
+    description: str = ""
     source_connector_id: str
     source_table: str
     dest_connector_id: str
@@ -519,6 +537,7 @@ class ScheduleSummaryResponse(BaseModel):
     """List-row payload — omits bulky mappings for table views."""
     id: str
     name: str
+    description: str = ""
     source_connector_id: str
     source_table: str
     dest_connector_id: str
@@ -641,6 +660,41 @@ class ScheduleSummaryResponse(BaseModel):
             authorized=bool(grant.get("id")) and not grant.get("revoked_at"),
         )
         return cls(**{k: v for k, v in payload.items() if k in cls.model_fields})
+
+
+_READ_ONLY_FIELDS: frozenset[str] | None = None
+
+
+def read_only_schedule_fields() -> frozenset[str]:
+    """Every field a schedule read returns: derived from the response models, so
+    a field added to GET can never become an unknown-field 422 on the echo.
+
+    A request model subtracts the fields it takes itself.
+    """
+    global _READ_ONLY_FIELDS
+    if _READ_ONLY_FIELDS is None:
+        _READ_ONLY_FIELDS = frozenset(ScheduleResponse.model_fields) | frozenset(
+            ScheduleSummaryResponse.model_fields
+        )
+    return _READ_ONLY_FIELDS
+
+
+def _echo_warnings(body: _ScheduleBody, existing: Any = None) -> list[str]:
+    """Read-only fields a write carried: 422 when one tries to change an identity
+    field, else one warning naming what was ignored (DW-D442 review)."""
+    from services.schedule_request_fields import (
+        read_only_change_refusal,
+        read_only_ignored_warning,
+    )
+
+    echoed = body.echoed_read_only
+    if not echoed:
+        return []
+    current = ScheduleResponse.from_schedule(existing).model_dump() if existing is not None else None
+    refusal = read_only_change_refusal(echoed, current)
+    if refusal:
+        raise HTTPException(status_code=422, detail=refusal)
+    return [read_only_ignored_warning(echoed)]
 
 
 class NextRunsPreviewBody(BaseModel):
@@ -1018,6 +1072,7 @@ async def create_pipeline_schedule(
     workspace_id: str = Header(default="", alias="X-Workspace-Id"),
 ):
     ws = resolve_write_workspace(request, workspace_id)
+    echo_warnings = _echo_warnings(body)
     payload = body.model_dump(exclude_none=True)
     _apply_interval_preset(payload)
     plan_mappings = bool(payload.pop("plan_mappings", False))
@@ -1032,7 +1087,7 @@ async def create_pipeline_schedule(
     from services.body_id_ownership import assert_schedule_body_ids
 
     await asyncio.to_thread(assert_schedule_body_ids, request, payload)  # before the key probe reads any catalog
-    warnings: list[str] = []
+    warnings: list[str] = list(echo_warnings)
     from services.schedule_decision_stamp import drop_unrecorded_stamp
 
     await asyncio.to_thread(_refuse_stamp_for_other_filter, payload)
@@ -1102,20 +1157,28 @@ async def patch_pipeline_schedule(
     if not existing:
         raise HTTPException(status_code=404, detail="Schedule not found")
     assert_resource_workspace(request, getattr(existing, "workspace_id", "") or "", write=True)
+    echo_warnings = await asyncio.to_thread(_echo_warnings, body, existing)
     data = {k: v for k, v in body.model_dump().items() if v is not None}
     # A PATCH must not re-home a schedule into another workspace.
     data.pop("workspace_id", None)
     for key in ("dest_schema", "dest_database"):
         if key in data:
             data[key] = str(data[key] or "").strip()
+    if (
+        body.echoed_read_only.get("source_filter_recorded") is False
+        and data.get("source_filter") == dict(existing.source_filter or {})
+    ):
+        # A GET of an unrecorded pipeline sent back unchanged: its filter was
+        # echoed, not stated, so the "not recorded" flag stays (DW-D442).
+        data.pop("source_filter", None)
     if not data:
-        return ScheduleResponse.from_schedule(existing)
+        return ScheduleResponse.from_schedule(existing, warnings=echo_warnings)
     from services.body_id_ownership import assert_schedule_body_ids
 
     await asyncio.to_thread(assert_schedule_body_ids, request, data)  # review 3, body routes
     if {"sync_mode", "primary_key", "stream_contracts", "source_table", "source_connector_id"} & set(data):
         await asyncio.to_thread(_assert_upsert_key, {**existing.to_dict(), **data})
-    warnings: list[str] = []
+    warnings: list[str] = list(echo_warnings)
     from services.schedule_decision_stamp import drop_unrecorded_stamp
 
     if "approved_decision_artifact_hash" in data:

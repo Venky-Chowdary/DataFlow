@@ -12,8 +12,10 @@ Refused rather than guessed:
 * An unresolvable cadence (see :mod:`schedule_cadence`).
 * A row limit — a schedule has no limit field, so honouring "first 100 rows"
   would silently move the whole table on every run.
-* A row filter — :class:`PipelineSchedule` persists no filter, so an accepted
-  "where status = active" would move every row on every unattended run.
+* A row filter the route cannot apply on every run (an unreadable filter, a
+  mirror, SCD2 or CDC route) — the same refusal ``POST /schedules`` gives. A
+  filter it can apply is stored on the schedule and every run applies it
+  (DW-D442).
 * A rule chat cannot apply, which ``plan_transfer`` already refuses.
 * Anything preflight does not clear, with the blocker named.
 """
@@ -118,17 +120,11 @@ def create_schedule(
                 "watermark column so each run only moves new rows."
             ),
         )
-    if source_filter:
-        return _tool_result(
-            tool,
-            success=False,
-            error=(
-                "A schedule cannot carry a row filter yet — the runner would move "
-                "every row on every run, and reconcile green while doing it. Either "
-                "drop the filter from the schedule, or ask me to run this filtered "
-                "transfer once."
-            ),
-        )
+    from services.schedule_request_fields import schedule_filter_refusal, schedule_filter_shape_refusal
+
+    shape = schedule_filter_shape_refusal(source_filter)
+    if shape:
+        return _tool_result(tool, success=False, error=shape)
     from services.sync_cursor import normalize_sync_mode
 
     raw_mode = (sync_mode or "").strip()
@@ -275,6 +271,12 @@ def create_schedule(
     source = plan["source"]
     destination = plan["destination"]
     resolved_mode = str(plan.get("sync_mode") or "full_refresh_append")
+    # The row filter every run applies, refused here exactly as POST /schedules
+    # refuses it (a mirror, SCD2 or CDC route never applies one).
+    row_filter = dict(source_filter or {})
+    filter_refusal = schedule_filter_refusal(row_filter, resolved_mode, plan.get("stream_contracts") or [])
+    if filter_refusal:
+        return _tool_result(tool, success=False, error=filter_refusal)
     from services.duplicate_policy import DuplicatePolicyError, schedule_dedupe_from_plan
 
     try:
@@ -353,6 +355,7 @@ def create_schedule(
         "dedupe_key": dedupe_fields["dedupe_key"],
         "dedupe_key_equality": str(plan.get("dedupe_key_equality") or ""),
         "file_wait_seconds": max(0, int(file_wait_seconds or 0)),
+        "source_filter": row_filter,
     }
     try:
         from services.duplicate_policy import validate_schedule_file_policy
@@ -420,6 +423,11 @@ def create_schedule(
         preview["timezone_note"] = (
             "No timezone was given, so this is UTC. Say e.g. “in Asia/Kolkata” to change it."
         )
+    if row_filter:
+        from services.filter_destination_audit import filter_text
+
+        preview["row_filter"] = filter_text(row_filter)
+        preview["row_filter_note"] = "Every run copies only the rows this filter keeps."
     if payload["cursor_column"]:
         preview["cursor_column"] = payload["cursor_column"]
     if upsert:

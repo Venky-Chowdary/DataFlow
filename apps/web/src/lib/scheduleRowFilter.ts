@@ -61,3 +61,23 @@ export function scheduleRowFilterLabel(sched: {
   if (sched.source_filter_recorded === false) return "Not recorded — saved before row filters were kept";
   return "None — every row";
 }
+
+/**
+ * Transfer Studio opened on a schedule (DW-D442 review): its Validate reads the
+ * source with the schedule's row filter, so the approval it records names that
+ * filter and "Save mapping to schedule" is not refused as approved for a
+ * different filter. Spread into the preflight ``source_config``.
+ */
+export function studioReplayFilterConfig(
+  filter: ScheduleRowFilter | null | undefined,
+): { source_filter?: ScheduleRowFilter } {
+  return describeScheduleRowFilter(filter) ? { source_filter: { ...(filter as ScheduleRowFilter) } } : {};
+}
+
+/** The line Studio shows for a replayed schedule with a row filter ("" when it has none). */
+export function studioReplayFilterLine(filter: ScheduleRowFilter | null | undefined): string {
+  const text = describeScheduleRowFilter(filter);
+  return text
+    ? `Only rows where ${text} — this schedule's row filter. Validate checks with it, and every run applies it.`
+    : "";
+}

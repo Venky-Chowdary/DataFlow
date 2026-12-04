@@ -1754,9 +1754,11 @@ export interface PipelineSchedule {
   multi_subnet_failover?: boolean;
   /** The row filter every run applies (DW-D442); {} is none. */
   source_filter?: Record<string, unknown>;
-  /** False: saved before filters were kept — a filter sent at create time was discarded. */
+  /** False: saved before filters were kept — a filter sent at create time, if any, was not kept. */
   source_filter_recorded?: boolean;
   source_filter_note?: string;
+  /** Free-text note for people; never read by a run. */
+  description?: string;
   cursor_column: string;
   cursor_semantics?: string;
   primary_key: string;

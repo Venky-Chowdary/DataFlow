@@ -30,12 +30,20 @@ from typing import Any, Iterable, Mapping
 SOURCE_FILTER_REFUSED_CODE = "SCHEDULE_SOURCE_FILTER_REFUSED"
 
 SOURCE_FILTER_NOT_RECORDED_NOTE = (
-    "This pipeline was saved before Datawrap kept a schedule's row filter. A row "
-    "filter sent when it was created was discarded, so its runs copied every row. "
-    "If it was meant to filter rows, set source_filter on the pipeline (PATCH) and "
-    "remove the rows that should not be at the destination. Send source_filter {} "
-    "to record that it has no filter."
+    "This pipeline was saved before Datawrap kept a schedule's row filter. If a row "
+    "filter was sent when it was created, it was not kept, and its runs copied every "
+    "row. Most pipelines never sent one (the Schedules form, Transfer Studio and the "
+    "Pilot had no way to). If this one was meant to filter rows, set source_filter on "
+    "the pipeline (PATCH) and remove the rows that should not be at the destination. "
+    "Send source_filter {} to record that it has no filter; this note then goes away."
 )
+
+#: Response fields a client cannot change. Sent back with a different value
+#: they are refused by name; with the stored value they are ignored. Every
+#: other field a schedule read returns and a write does not take is runtime
+#: state or derived from fields the write does take, and is ignored with a
+#: warning (it can move between a GET and the write that echoes it).
+IDENTITY_READ_ONLY = frozenset({"id", "created_at", "acknowledgment_at", "source_filter_recorded"})
 
 
 def unknown_field_refusal(unknown: Iterable[str]) -> str:
@@ -57,6 +65,131 @@ def refuse_unknown_fields(data: Any, known: Iterable[str]) -> Any:
     return data
 
 
+def _blank(value: Any) -> bool:
+    return value is None or value == "" or value == [] or value == {}
+
+
+def split_read_only_fields(data: Any, read_only: Iterable[str]) -> tuple[Any, dict[str, Any]]:
+    """``(data without read-only keys, the read-only keys it carried)``.
+
+    A schedule read (GET /schedules/{id}, a list row) returns fields a write
+    does not take: its id, run counters, derived labels. Sending the read back
+    with one field edited is a common automation pattern, so those keys are
+    taken out before the unknown-field check (DW-D442 review).
+    """
+    if not isinstance(data, Mapping):
+        return data, {}
+    names = set(read_only)
+    echoed = {str(k): v for k, v in data.items() if str(k) in names}
+    if not echoed:
+        return data, {}
+    return {k: v for k, v in data.items() if str(k) not in names}, echoed
+
+
+def read_only_change_refusal(echoed: Mapping[str, Any], current: Mapping[str, Any] | None) -> str:
+    """Why this write tries to change a field the server owns, or ``""``.
+
+    Only :data:`IDENTITY_READ_ONLY` fields are judged, and only against a stored
+    schedule: a create has nothing stored to change.
+    """
+    if current is None:
+        return ""
+    changed = []
+    for key in sorted(IDENTITY_READ_ONLY & set(echoed)):
+        sent, stored = echoed[key], current.get(key)
+        if sent == stored or (_blank(sent) and _blank(stored)):
+            continue
+        changed.append(f"{key} (stored {stored!r}, sent {sent!r})")
+    if not changed:
+        return ""
+    hint = (
+        " To record this pipeline's row filter, send source_filter (send {} for none)."
+        if "source_filter_recorded" in echoed else ""
+    )
+    return (
+        "Read-only schedule field(s) cannot be changed: " + "; ".join(changed)
+        + ". Nothing was saved. Send them back as GET returned them, or leave them out." + hint
+    )
+
+
+def read_only_ignored_warning(echoed: Mapping[str, Any]) -> str:
+    """The warning a write that carried read-only fields returns ("" for none)."""
+    if not echoed:
+        return ""
+    return (
+        "Ignored read-only field(s) the server sets: " + ", ".join(sorted(echoed))
+        + ". They were not saved; GET returns their current values."
+    )
+
+
+def schedule_filter_shape_refusal(source_filter: Any) -> str:
+    """Why ``source_filter`` is not a filter object a schedule can store, or ``""``."""
+    if source_filter is None or isinstance(source_filter, Mapping):
+        return ""
+    return (
+        f"source_filter must be a filter object, not {type(source_filter).__name__} "
+        f"{source_filter!r}: for example {{\"column\": \"id\", \"op\": \"ne\", \"value\": 7}}, "
+        "or {} for no filter. Nothing was saved."
+    )
+
+
+FILTER_CHANGE_FULL_PASS = (
+    "The row filter changed, so the next run is a full pass: it re-reads the whole "
+    "filtered source and upserts every row on the key. The incremental watermark is "
+    "neither used nor moved by that run, so rows the new filter admits land even when "
+    "they are older than the watermark."
+)
+FILTER_CHANGE_APPEND_NO_BACKFILL = (
+    "The row filter changed. An incremental append reads only rows past its watermark, "
+    "so rows the new filter admits that are older than the watermark are not copied "
+    "(re-reading them would append rows that are already there a second time). To copy "
+    "them, run a full_refresh_overwrite once, or use incremental_upsert with a key."
+)
+
+
+def filter_change_keeps_rows_note(sync_mode: str) -> str:
+    return (
+        f"If the new filter excludes rows an earlier run copied, they stay at the destination: "
+        f"{sync_mode} inserts and updates rows but never deletes them. Each filtered run "
+        "measures the destination rows outside the filter and reports how many there are. "
+        "Remove them with one full_refresh_overwrite run, or delete them by hand."
+    )
+
+
+def filter_edit_warnings(
+    previous: Any, new: Any, sync_mode: str | None, stream_contracts: Iterable[Any] | None = None,
+) -> list[str]:
+    """What a changed row filter means for this schedule's next run (DW-D442 review).
+
+    The watermark of an incremental route was measured under the old filter, and
+    upsert / append / incremental modes never delete, so the PATCH says what the
+    next run does about rows the filter newly admits or newly excludes.
+    """
+    before = dict(previous) if isinstance(previous, Mapping) else {}
+    after = dict(new) if isinstance(new, Mapping) else {}
+    if source_filter_digest(before) == source_filter_digest(after):
+        return []
+    from services.sync_cursor import (
+        is_overwrite_sync,
+        normalize_sync_mode,
+        requires_incremental,
+        resolve_effective_sync_mode,
+        resolve_sync_contract,
+    )
+
+    contract = resolve_sync_contract(list(stream_contracts or []))
+    mode = normalize_sync_mode(
+        resolve_effective_sync_mode(sync_mode or "", contract.sync_mode if contract else None),
+        default="",
+    )
+    notes: list[str] = []
+    if requires_incremental(mode):
+        notes.append(FILTER_CHANGE_FULL_PASS if mode == "incremental_deduped" else FILTER_CHANGE_APPEND_NO_BACKFILL)
+    if not is_overwrite_sync(mode):
+        notes.append(filter_change_keeps_rows_note(str(sync_mode or mode)))
+    return notes
+
+
 def schedule_filter_refusal(
     source_filter: Any, sync_mode: str | None, stream_contracts: Iterable[Any] | None = None
 ) -> str:
@@ -64,7 +197,7 @@ def schedule_filter_refusal(
     if not source_filter:
         return ""
     if not isinstance(source_filter, Mapping):
-        return "source_filter must be a filter object, for example {\"column\": \"id\", \"op\": \"ne\", \"value\": 7}."
+        return schedule_filter_shape_refusal(source_filter)
     from services.source_filter_gate import source_filter_refusal
 
     return source_filter_refusal(dict(source_filter), sync_mode, stream_contracts)
@@ -101,9 +234,18 @@ def stored_source_filter(data: Mapping[str, Any]) -> dict[str, Any]:
 
 
 __all__ = [
+    "FILTER_CHANGE_APPEND_NO_BACKFILL",
+    "FILTER_CHANGE_FULL_PASS",
+    "IDENTITY_READ_ONLY",
     "SOURCE_FILTER_NOT_RECORDED_NOTE",
     "SOURCE_FILTER_REFUSED_CODE",
+    "filter_change_keeps_rows_note",
+    "filter_edit_warnings",
+    "read_only_change_refusal",
+    "read_only_ignored_warning",
     "refuse_unknown_fields",
+    "schedule_filter_shape_refusal",
+    "split_read_only_fields",
     "schedule_filter_refusal",
     "source_filter_digest",
     "stored_filter_recorded",

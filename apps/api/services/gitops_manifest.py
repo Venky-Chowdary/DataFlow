@@ -74,6 +74,7 @@ _SCHEDULE_DECLARATIVE_KEYS = frozenset(
     {
         "id",
         "name",
+        "description",
         "source_connector_id",
         "source_table",
         "dest_connector_id",

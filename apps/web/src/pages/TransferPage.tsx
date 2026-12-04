@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "r
 import { useShellLayoutClass } from "../lib/useShellLayoutClass";
 import { routeMessageText, routeOperationLabel, routePlanItemText } from "../lib/routeLabels";
 import { searchCatalogNames } from "../lib/schemaBrowse";
+import { studioReplayFilterConfig, studioReplayFilterLine, type ScheduleRowFilter } from "../lib/scheduleRowFilter";
 import { StudioScheduleDialog } from "../components/transfer/StudioScheduleDialog";
 import { defaultStudioScheduleDraft, studioScheduleCreatedToast, type StudioScheduleDraft } from "../lib/studioScheduleDraft";
 import { JobTheater } from "../components/JobTheater";
@@ -534,6 +535,8 @@ export function TransferPage({
   const [sourceRowEstimate, setSourceRowEstimate] = useState<number | null>(null);
   const [analysis, setAnalysis] = useState<EnhancedAnalysis | null>(null);
   const [preflight, setPreflight] = useState<PreflightResult | null>(null);
+  /** DW-D442: the row filter of the schedule Studio was opened on ({} for none). */
+  const [replayRowFilter, setReplayRowFilter] = useState<ScheduleRowFilter>({});
   /** Last transport / start failure — Validate must not look "Not run". */
   const [preflightError, setPreflightError] = useState("");
   /** File values that do not fit, awaiting the Balanced-or-fix decision on Validate. */
@@ -5770,6 +5773,9 @@ export function TransferPage({
                   source_query: sourceReadMode === "query" ? procedureCall.trim() : "",
                   procedure_params: procedureParams,
                 },
+                // DW-D442: Validate a replayed schedule with its row filter, so the
+                // approval names that filter and the schedule save is not refused.
+                ...studioReplayFilterConfig(replayScheduleId ? replayRowFilter : undefined),
               }
             : undefined,
           source_collection: isConnectorSource && sourceKind === "database" && sourceConnector?.type === "mongodb"
@@ -6809,6 +6815,24 @@ export function TransferPage({
   }, []);
 
   const replayScheduleId = String(seedStudioIntent?.scheduleId || "").trim();
+  useEffect(() => {
+    if (!replayScheduleId) {
+      setReplayRowFilter({});
+      return;
+    }
+    let live = true;
+    void fetchSchedule(replayScheduleId)
+      .then((schedule) => {
+        if (live) setReplayRowFilter((schedule.source_filter as ScheduleRowFilter) || {});
+      })
+      .catch(() => {
+        if (live) setReplayRowFilter({});
+      });
+    return () => {
+      live = false;
+    };
+  }, [replayScheduleId]);
+  const replayRowFilterLine = replayScheduleId ? studioReplayFilterLine(replayRowFilter) : "";
 
   /** UX-9: the source picker searches the connector's whole catalog, not one page. */
   const sourceCatalogSearch = useCallback(
@@ -9744,6 +9768,11 @@ export function TransferPage({
               <span>
                 <strong>Route</strong> {sourceLabel} to {mapDestRouteLabel}
               </span>
+              {replayRowFilterLine ? (
+                <span data-testid="studio-replay-row-filter" title={replayRowFilterLine}>
+                  <strong>Row filter</strong> {replayRowFilterLine}
+                </span>
+              ) : null}
               <span>
                 <strong>Preflight</strong>{" "}
                 {isGovernedExecuteReady
