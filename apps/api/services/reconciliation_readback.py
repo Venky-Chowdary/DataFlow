@@ -964,10 +964,12 @@ def verify_mongodb_collection(
         keyed_readback_scope,
     )
 
+    held = None
     try:
         from connectors.mongodb_common import (
-            _mongo_client,
+            lease_mongo_client,
             normalize_mongodb_connection_string,
+            release_mongo_client,
         )
 
         conn_str = normalize_mongodb_connection_string(
@@ -980,7 +982,9 @@ def verify_mongodb_collection(
             ssl=ssl,
             auth_source=auth_source,
         )
-        client = _mongo_client(conn_str)
+        # Leased for the whole read-back: the digest iterates find() for as
+        # long as the collection takes, and the cache must not close it (D447).
+        client = held = lease_mongo_client(conn_str)
         db = client[database or "test"]
         coll = db[table_name]
         count = coll.count_documents({})
@@ -1026,6 +1030,9 @@ def verify_mongodb_collection(
     except Exception as exc:
         logger.warning("Reconciliation read-back failed: %s", exc, exc_info=exc)
         return -1, ""
+    finally:
+        if held is not None:
+            release_mongo_client(held)
 
 
 def verify_redis_prefix(

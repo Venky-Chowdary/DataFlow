@@ -536,7 +536,7 @@ def _proof_mongo_source_batches(
     (Missing) and an explicit null both read back as NULL, the same as a SQL
     destination's read-back.
     """
-    from connectors.mongodb_common import _mongo_client
+    from connectors.mongodb_common import mongo_client_lease
     from connectors.mongodb_reader import _connection_string, _page_docs_to_batch
     from services.value_serializer import DF_MISSING_SENTINEL, SQL_NULL_SENTINEL
 
@@ -565,15 +565,18 @@ def _proof_mongo_source_batches(
     collection = str(
         source_endpoint.table or getattr(source_endpoint, "collection", "") or ""
     )
-    coll = _mongo_client(_connection_string(src_cfg))[database][collection]
-    docs: list[dict[str, Any]] = []
-    for doc in coll.find({}).sort("_id", 1).batch_size(page):
-        docs.append(doc)
-        if len(docs) >= page:
+    # Leased while the generator runs (closed or exhausted ends it): the cache
+    # must not close the client under a long source read-back (D447).
+    with mongo_client_lease(_connection_string(src_cfg)) as client:
+        coll = client[database][collection]
+        docs: list[dict[str, Any]] = []
+        for doc in coll.find({}).sort("_id", 1).batch_size(page):
+            docs.append(doc)
+            if len(docs) >= page:
+                yield _page(docs)
+                docs = []
+        if docs:
             yield _page(docs)
-            docs = []
-    if docs:
-        yield _page(docs)
 
 
 def _mongo_page_dicts(docs, cfg, read_cols, to_batch) -> list[dict[str, Any]]:  # type: ignore[no-untyped-def]

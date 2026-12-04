@@ -5,6 +5,8 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 from urllib.parse import parse_qs, urlencode
 
@@ -14,13 +16,23 @@ from urllib.parse import parse_qs, urlencode
 _mongo_client_cache: dict[str, Any] = {}
 #: When each cached client was last asked for (monotonic seconds).
 _mongo_client_used: dict[str, float] = {}
+#: Leases held on a client (``id(client)``): a lease holder is mid-operation.
+_mongo_client_leases: dict[int, int] = {}
+#: Clients ever handed out without a lease (``id(client)``): a caller may still
+#: iterate one at any time, so the cache never closes it (D447 review).
+_mongo_client_plain: set[int] = set()
+#: Leased clients dropped from the cache; the last release closes them.
+_mongo_client_retired: dict[int, Any] = {}
 _cache_lock = threading.Lock()
 #: Every MongoClient runs a monitor and a kill-cursors thread per server for as
 #: long as it lives. The cache kept one per connection string ever used (each
 #: connector, password and authSource) for the life of the process, so its
 #: threads only ever grew (D447). It is bounded: beyond the limit, a client no
-#: one has asked for in the idle window is closed (one asked for recently may be
-#: in the middle of a transfer and is kept).
+#: one holds a lease on and no one has asked for in the idle window leaves the
+#: cache. One that was only ever leased is closed at once (or on its last
+#: release); one handed out by :func:`_mongo_client` is not closed, since a
+#: caller may still be iterating its cursor: it ends (with its threads) when
+#: the last reference to it goes. Long readers use :func:`mongo_client_lease`.
 _CACHE_MAX_DEFAULT = 32
 _CACHE_IDLE_DEFAULT = 900.0
 
@@ -85,6 +97,32 @@ def _client_is_closed(client: Any) -> bool:
     return bool(getattr(topology, "_closed", False))
 
 
+def _cached_client(conn_str: str, *, lease: bool) -> Any:
+    with _cache_lock:
+        cached = _mongo_client_cache.get(conn_str)
+        if cached is not None and not _client_is_closed(cached):
+            _mongo_client_used[conn_str] = time.monotonic()
+            _mark_locked(cached, lease=lease)
+            return cached
+        if cached is not None:
+            _forget_locked(conn_str)
+    client = _new_mongo_client(conn_str)
+    with _cache_lock:
+        raced = _mongo_client_cache.get(conn_str)
+        if raced is not None and not _client_is_closed(raced):
+            # Another thread built one first: keep that one, close ours.
+            spare, client = client, raced
+        else:
+            spare = None
+            _mongo_client_cache[conn_str] = client
+        _mongo_client_used[conn_str] = time.monotonic()
+        _mark_locked(client, lease=lease)
+        dropped = _evict_idle_locked(keep=conn_str)
+    for old in ([spare] if spare is not None else []) + dropped:
+        _close_quietly(old)
+    return client
+
+
 def _mongo_client(conn_str: str) -> Any:
     """Return a cached, live MongoClient for ``conn_str``.
 
@@ -92,29 +130,79 @@ def _mongo_client(conn_str: str) -> Any:
     and rebuild it so callers never receive a ``Cannot use MongoClient after
     close`` client. This makes the shared pool robust even when a sibling job
     (e.g. a CDC stream on an older build) closes a client it did not own.
+
+    The cache never closes a client handed out here (the caller may iterate
+    it for as long as it likes); a reader that holds one for long should use
+    :func:`mongo_client_lease`, which lets the cache close it when done.
+    """
+    return _cached_client(conn_str, lease=False)
+
+
+def lease_mongo_client(conn_str: str) -> Any:
+    """The cached client for ``conn_str``, held until :func:`release_mongo_client`."""
+    return _cached_client(conn_str, lease=True)
+
+
+def hold_mongo_client(client: Any) -> Any:
+    """Lease a client already in hand (from :func:`_mongo_client`) for a long step.
+
+    The cache does not drop it while held; release with :func:`release_mongo_client`.
     """
     with _cache_lock:
-        cached = _mongo_client_cache.get(conn_str)
-        if cached is not None and not _client_is_closed(cached):
-            _mongo_client_used[conn_str] = time.monotonic()
-            return cached
-        if cached is not None:
-            _mongo_client_cache.pop(conn_str, None)
-    client = _new_mongo_client(conn_str)
-    with _cache_lock:
-        raced = _mongo_client_cache.get(conn_str)
-        if raced is not None and not _client_is_closed(raced):
-            # Another thread built one first: keep that one, close ours.
-            _mongo_client_used[conn_str] = time.monotonic()
-            spare, client = client, raced
-        else:
-            spare = None
-            _mongo_client_cache[conn_str] = client
-            _mongo_client_used[conn_str] = time.monotonic()
-        dropped = _evict_idle_locked(keep=conn_str)
-    for old in ([spare] if spare is not None else []) + dropped:
-        _close_quietly(old)
+        _mark_locked(client, lease=True)
     return client
+
+
+def release_mongo_client(client: Any) -> None:
+    """End one lease; a client the cache already dropped closes on its last."""
+    with _cache_lock:
+        key = id(client)
+        left = _mongo_client_leases.get(key, 0) - 1
+        if left > 0:
+            _mongo_client_leases[key] = left
+            return
+        _mongo_client_leases.pop(key, None)
+        retired = _mongo_client_retired.pop(key, None)
+    if retired is not None:
+        _close_quietly(retired)
+
+
+@contextmanager
+def mongo_client_lease(conn_str: str) -> Iterator[Any]:
+    """``with mongo_client_lease(uri) as client:`` -- the cache keeps it open meanwhile."""
+    client = lease_mongo_client(conn_str)
+    try:
+        yield client
+    finally:
+        release_mongo_client(client)
+
+
+def _mark_locked(client: Any, *, lease: bool) -> None:
+    key = id(client)
+    if lease:
+        _mongo_client_leases[key] = _mongo_client_leases.get(key, 0) + 1
+    else:
+        _mongo_client_plain.add(key)
+
+
+def _forget_locked(conn_str: str) -> Any:
+    """Drop ``conn_str``'s entry; the client when the cache may close it now.
+
+    Leased: closed by its last release (if never handed out plainly).
+    Handed out plainly: never closed here, it ends with its last reference.
+    """
+    client = _mongo_client_cache.pop(conn_str, None)
+    _mongo_client_used.pop(conn_str, None)
+    if client is None:
+        return None
+    key = id(client)
+    plain = key in _mongo_client_plain
+    _mongo_client_plain.discard(key)
+    if _mongo_client_leases.get(key, 0) > 0:
+        if not plain:
+            _mongo_client_retired[key] = client
+        return None
+    return None if plain else client
 
 
 def _cache_setting(name: str, default: float) -> float:
@@ -129,7 +217,10 @@ def _cache_setting(name: str, default: float) -> float:
 
 
 def _evict_idle_locked(*, keep: str) -> list[Any]:
-    """Drop least recently used clients past the limit that sat idle long enough."""
+    """Drop least recently used, unleased clients past the limit that sat idle long enough.
+
+    Returns the dropped clients that are safe to close (only ever leased).
+    """
     limit = max(1, int(_cache_setting("DATAFLOW_MONGO_CLIENT_CACHE_MAX", _CACHE_MAX_DEFAULT)))
     idle = _cache_setting("DATAFLOW_MONGO_CLIENT_IDLE_SECONDS", _CACHE_IDLE_DEFAULT)
     excess = len(_mongo_client_cache) - limit
@@ -140,28 +231,39 @@ def _evict_idle_locked(*, keep: str) -> list[Any]:
         (k for k in _mongo_client_cache if k != keep),
         key=lambda k: _mongo_client_used.get(k, 0.0),
     )
-    dropped: list[Any] = []
+    to_close: list[Any] = []
     for key in oldest:
         if excess <= 0 or now - _mongo_client_used.get(key, 0.0) < idle:
             break
-        dropped.append(_mongo_client_cache.pop(key))
-        _mongo_client_used.pop(key, None)
+        if _mongo_client_leases.get(id(_mongo_client_cache[key]), 0) > 0:
+            continue  # mid-operation: never dropped
+        closable = _forget_locked(key)
+        if closable is not None:
+            to_close.append(closable)
         excess -= 1
-    return dropped
+    return to_close
 
 
 def _close_quietly(client: Any) -> None:
     try:
         client.close()
     except Exception as exc:  # pragma: no cover — teardown must not raise
-        logger.warning("Exception suppressed during mongo client close: %s", exc)
+        logger.warning("Exception suppressed during mongo client close: %s", type(exc).__name__)
 
 
 def close_mongo_client(conn_str: str) -> None:
-    """Close and evict the pooled client for ``conn_str`` (never leave it dead)."""
+    """Close and evict the pooled client for ``conn_str`` (never leave it dead).
+
+    A client under lease is dropped now and closed by its last release.
+    """
     with _cache_lock:
         client = _mongo_client_cache.pop(conn_str, None)
         _mongo_client_used.pop(conn_str, None)
+        if client is not None:
+            _mongo_client_plain.discard(id(client))
+            if _mongo_client_leases.get(id(client), 0) > 0:
+                _mongo_client_retired[id(client)] = client
+                client = None
     if client is not None:
         _close_quietly(client)
 
