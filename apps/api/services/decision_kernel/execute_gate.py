@@ -314,11 +314,9 @@ def _carrier_tokens(planned: str, dest_db: str) -> frozenset[str]:
     raw = _ddl_compare_token(base)
     if not dest_db or not base.strip():
         return frozenset({raw})
-    from services.schema_introspect import catalog_read_backs
-
     tokens = {
         _ddl_compare_token(split_text_attributes(back).base)
-        for back in catalog_read_backs(dest_db, base) if str(back or "").strip()
+        for back in _introspected_spellings(dest_db, base, catalog_defaults=True)
     }
     # The planned spelling counts as itself only where the catalog reads it
     # back unchanged. Elsewhere introspection spells another column so
@@ -363,14 +361,80 @@ def _live_tokens(live: str, dest_db: str) -> frozenset[str]:
 
         name = re.split(r"\(", base, maxsplit=1)[0].strip().upper()
         vocabulary = _dialect_type_vocabulary((dest_db or "").strip().lower())
-        if name in vocabulary or name.split(" ", 1)[0] in vocabulary:
-            from services.schema_introspect import catalog_read_backs
-
+        if (name in vocabulary or name.split(" ", 1)[0] in vocabulary) and not (
+            _bare_oracle_timestamp(base, dest_db)
+        ):
             tokens.update(
                 _ddl_compare_token(split_text_attributes(back).base)
-                for back in catalog_read_backs(dest_db, base) if str(back or "").strip()
+                for back in _introspected_spellings(dest_db, base, catalog_defaults=False)
             )
     return frozenset(tokens)
+
+
+def _bare_oracle_timestamp(type_sql: str, dest_db: str) -> bool:
+    """An Oracle ``TIMESTAMP`` with no scale: only a DATE introspects so.
+
+    Oracle introspection always stitches DATA_SCALE onto a TIMESTAMP column
+    (``TIMESTAMP_NTZ(6)``), so a bare live ``TIMESTAMP`` is a DATE, which
+    drops fractional seconds (PR #448 round-4 review MED 2).
+    """
+    from services.dest_dialect_facts import _normalize_dest_db
+
+    return _normalize_dest_db(dest_db) == "oracle" and (
+        re.sub(r"\s+", " ", str(type_sql or "")).strip().upper() == "TIMESTAMP"
+    )
+
+
+def _introspected_spellings(
+    dest_db: str, ddl: str, *, catalog_defaults: bool,
+) -> tuple[str, ...]:
+    """How introspection reports a column declared ``ddl`` on ``dest_db``.
+
+    The catalog states what a bare declaration leaves implicit, and the
+    introspection reader stitches it on, so that is what a live column reads
+    as (PR #448 round-4 review): Oracle NUMBER(p) is NUMBER(p,0) and a bare
+    TIMESTAMP carries scale 6; SQL Server's bare DATETIME2 / DATETIMEOFFSET /
+    TIME are precision 7; Snowflake's bare TIMESTAMP_* are precision 9.
+    ``catalog_defaults`` applies those defaults (a planned declaration); a
+    live spelling is read as given. Snowflake keeps the precision the plain
+    read-back drops, as its reader does with DATETIME_PRECISION.
+    """
+    from services.dest_dialect_facts import _normalize_dest_db
+    from services.schema_introspect import catalog_read_backs
+
+    db = _normalize_dest_db(dest_db)
+    text = re.sub(r"\s+", " ", str(ddl or "")).strip()
+    spellings: list[str] = []
+    for declared in _with_catalog_defaults(db, text) if catalog_defaults else (text,):
+        m = re.fullmatch(r"(?i)(TIMESTAMP(?:_NTZ|_LTZ|_TZ)?)\s*\(\s*(\d)\s*\)", declared)
+        if db == "snowflake" and m:
+            from services.schema_introspect import _sf_to_logical
+
+            spellings.append(_sf_to_logical(m.group(1).upper(), datetime_precision=int(m.group(2))))
+            continue
+        spellings.extend(b for b in catalog_read_backs(dest_db, declared) if str(b or "").strip())
+    return tuple(spellings)
+
+
+def _with_catalog_defaults(db: str, text: str) -> tuple[str, ...]:
+    """``text`` with the precision, scale or unit its engine's catalog reports for it."""
+    if db == "oracle":
+        from services.schema_introspect_enterprise import _oracle_apply_timestamp_scale
+
+        m = re.fullmatch(r"(?i)NUMBER\s*\(\s*(\d+)\s*\)", text)
+        if m:
+            return (f"NUMBER({m.group(1)},0)",)
+        m = re.fullmatch(r"(?i)(N?VARCHAR2|N?CHAR)\s*\(\s*(\d+)\s*\)", text)
+        if m:
+            # The length unit follows NLS_LENGTH_SEMANTICS, which the reader
+            # then states (``VARCHAR(32 BYTE)``); either is the declared column.
+            return (text, *(f"{m.group(1)}({m.group(2)} {unit})" for unit in ("BYTE", "CHAR")))
+        return (_oracle_apply_timestamp_scale(text, 6),)
+    if db == "sqlserver" and re.fullmatch(r"(?i)DATETIME2|DATETIMEOFFSET|TIME", text):
+        return (f"{text}(7)",)
+    if db == "snowflake" and re.fullmatch(r"(?i)TIMESTAMP(?:_NTZ|_LTZ|_TZ)?", text):
+        return (f"{text}(9)",)
+    return (text,)
 
 
 #: Fractional-second precision and time-zone handling ride on the spelling's
@@ -423,9 +487,9 @@ def _propagated_carrier_holds(
         return True
     if not text_attributes_match(invented, live_type, dest_db):
         return False
-    from services.schema_introspect import catalog_read_backs
-
-    spellings = (invented, *catalog_read_backs(dest_db, split_text_attributes(invented).base))
+    spellings = (invented, *_introspected_spellings(
+        dest_db, split_text_attributes(invented).base, catalog_defaults=True,
+    ))
     return any(_is_widening(want, live_type, dest_db) for want in spellings if want)
 
 

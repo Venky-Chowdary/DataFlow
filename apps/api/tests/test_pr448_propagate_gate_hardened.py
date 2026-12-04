@@ -524,16 +524,82 @@ _PG_TYPES = [
 ]
 
 
+def _oracle_catalog_row(ddl: str) -> tuple[str, int | None, int | None]:
+    """ALL_TAB_COLUMNS (DATA_TYPE, DATA_PRECISION, DATA_SCALE) for a declared column."""
+    import re
+
+    text = re.sub(r"\s+", " ", ddl).strip().upper()
+    m = re.fullmatch(r"NUMBER\((\d+)(?:,(\d+))?\)", text.replace(" ", ""))
+    if m:
+        return "NUMBER", int(m.group(1)), int(m.group(2) or 0)
+    m = re.fullmatch(r"TIMESTAMP(?:\((\d)\))?( WITH (?:LOCAL )?TIME ZONE)?", text)
+    if m:
+        fsp = int(m.group(1) or 6)
+        return f"TIMESTAMP({fsp}){m.group(2) or ''}", None, fsp
+    return text, None, None
+
+
+def _oracle_introspected(ddl: str) -> str:
+    """The reader's own stitching (``schema_introspect_enterprise``) over the catalog row."""
+    import re
+
+    from services.schema_introspect_enterprise import (
+        _oracle_apply_timestamp_scale,
+        _oracle_to_logical,
+    )
+
+    dtype, precision, scale = _oracle_catalog_row(ddl)
+    if dtype == "NUMBER" and precision is not None:
+        dtype = f"NUMBER({precision},{scale})"
+    m = re.fullmatch(r"(VARCHAR2|NVARCHAR2|CHAR|NCHAR)\((\d+)(?: (BYTE|CHAR))?\)", dtype)
+    if m:
+        dtype = f"{m.group(1)}({m.group(2)} {m.group(3) or 'BYTE'})"
+    return _oracle_to_logical(_oracle_apply_timestamp_scale(dtype, scale))
+
+
 def _as_introspected(dest_db: str, carrier: str) -> str:
-    """``carrier`` as live introspection reports it: the catalog spelling plus its collation."""
+    """``carrier`` as live introspection reports it: the catalog spelling plus its collation.
+
+    Each reader stitches the catalog's precision and scale columns on: Oracle
+    via ``_oracle_apply_timestamp_scale`` and NUMBER(p,s); SQL Server's
+    DATETIME_PRECISION (7 for a bare DATETIME2); Snowflake's (9 for a bare
+    TIMESTAMP_NTZ).
+    """
+    import re
+
     from services.decision_kernel.carrier_equality import split_text_attributes
-    from services.schema_introspect import catalog_read_back
+    from services.schema_introspect import _sf_to_logical, catalog_read_back
 
     attrs = split_text_attributes(carrier)
-    base = catalog_read_back(dest_db, attrs.base) or attrs.base
+    if dest_db == "oracle":
+        base = _oracle_introspected(attrs.base)
+    elif dest_db == "sqlserver" and re.fullmatch(r"(?i)DATETIME2|DATETIMEOFFSET|TIME", attrs.base):
+        base = catalog_read_back(dest_db, f"{attrs.base}(7)")
+    elif dest_db == "snowflake" and re.fullmatch(r"(?i)TIMESTAMP_(?:NTZ|LTZ|TZ)", attrs.base):
+        base = _sf_to_logical(attrs.base.upper(), datetime_precision=9)
+    else:
+        base = catalog_read_back(dest_db, attrs.base) or attrs.base
     if attrs.collation:
         return f"{base} COLLATE {attrs.collation}"
     return f"{base} CHARACTER SET {attrs.charset}" if attrs.charset else base
+
+
+def _as_catalog_ddl(dest_db: str, carrier: str) -> str:
+    """``carrier`` as the catalog's own DDL states it, implicit precision and scale included."""
+    import re
+
+    from services.decision_kernel.carrier_equality import split_text_attributes
+
+    attrs = split_text_attributes(carrier)
+    base = attrs.base
+    if dest_db == "oracle":
+        dtype, precision, scale = _oracle_catalog_row(base)
+        base = f"NUMBER({precision},{scale})" if dtype == "NUMBER" and precision else dtype
+    elif dest_db == "sqlserver" and re.fullmatch(r"(?i)DATETIME2|DATETIMEOFFSET|TIME", base):
+        base = f"{base}(7)"
+    elif dest_db == "snowflake" and re.fullmatch(r"(?i)TIMESTAMP_(?:NTZ|LTZ|TZ)", base):
+        base = f"{base}(9)"
+    return carrier.replace(attrs.base, base, 1)
 
 
 @pytest.mark.parametrize("spelled", ["introspected", "catalog_ddl"])
@@ -550,7 +616,8 @@ def test_r3_own_column_matrix_every_dialect_and_type(pg_type, dest_db, spelled):
     carrier = create_new_mapping_target_type(source, dest_db, source_db="postgresql")
     if not carrier:
         pytest.skip(f"no create-new carrier for {source} on {dest_db}")
-    live = _as_introspected(dest_db, carrier) if spelled == "introspected" else carrier
+    live = (_as_introspected(dest_db, carrier) if spelled == "introspected"
+            else _as_catalog_ddl(dest_db, carrier))
     assert _propagated_carrier_holds(source, live, dest_db, "postgresql"), (carrier, live)
 
 
@@ -609,13 +676,158 @@ def test_r3_planned_ddl_reads_back_once_and_live_never(dest_db):
     ("mysql", "TIMESTAMP", "timestamp"),
     ("postgresql", "TIMESTAMPTZ", "timestamp with time zone"),
     ("postgresql", "NUMERIC(10,2)", "numeric(10, 2)"),
-    ("oracle", "TIMESTAMP", "TIMESTAMP_NTZ"),
+    ("oracle", "TIMESTAMP", "TIMESTAMP_NTZ(6)"),         # DATA_SCALE stitched on
+    ("oracle", "TIMESTAMP(6)", "TIMESTAMP_NTZ(6)"),
+    ("oracle", "TIMESTAMP WITH LOCAL TIME ZONE", "TIMESTAMP_LTZ(6)"),
+    ("oracle", "NUMBER(10)", "BIGINT"),                   # NUMBER(10,0)
+    ("oracle", "DATE", "TIMESTAMP"),
+    ("sqlserver", "DATETIME2", "TIMESTAMP_NTZ(7)"),
+    ("snowflake", "TIMESTAMP_NTZ", "TIMESTAMP_NTZ(9)"),
     ("sqlserver", "DATETIME2(7)", "TIMESTAMP_NTZ(7)"),
 ])
 def test_r3_live_reads_as_introspected_or_as_catalog_ddl(dest_db, planned, live):
     from services.decision_kernel.execute_gate import planned_ddl_matches_live
 
     assert planned_ddl_matches_live({"a": planned}, {"a": live}, dest_db=dest_db)
+
+
+# --- Round-4 review: Oracle, SQL Server and Snowflake spell precision ------
+# Live types are what each reader reports: Oracle stitches DATA_SCALE onto a
+# TIMESTAMP (``TIMESTAMP_NTZ(6)``) and NUMBER(p) is NUMBER(p,0) (``BIGINT``),
+# so a bare ``TIMESTAMP`` is only ever a DATE.
+
+_ORA_MAPS = [
+    {"source": "id", "target": "ID", "source_type": "INT4", "target_type": "NUMBER(10)"},
+    {"source": "updated_at", "target": "UPDATED_AT", "source_type": "TIMESTAMP_NTZ",
+     "target_type": "TIMESTAMP"},
+]
+_ORA_SRC = {"id": "INT4", "updated_at": "TIMESTAMP_NTZ"}
+
+
+def _ora_live(**extra: str) -> dict[str, str]:
+    live = {"ID": _oracle_introspected("NUMBER(10)"), "UPDATED_AT": _oracle_introspected("TIMESTAMP")}
+    return {**live, **{k.upper(): _oracle_introspected(v) for k, v in extra.items()}}
+
+
+def _ora_gate(src, live, *, path, maps=None, base_src=None, stamp_live=None):
+    maps = maps or _ORA_MAPS
+    base_src = base_src or _ORA_SRC
+    stamp_live = stamp_live or _ora_live()
+    create_new = path.endswith("create_new")
+    if path.startswith("beat"):
+        from src.transfer.engine_identity import _enforce_decision_artifact_once
+
+        stamp = build_artifact_from_mappings(
+            maps, dest_db="oracle", source_db="postgresql", tenant_id="anonymous",
+            route_id="validate:oracle", source_fingerprint=_sfp(base_src),
+            dest_fingerprint="" if create_new else _fp(stamp_live), sync_mode="cdc",
+            error_policy="quarantine", artifact_id="da_1", created_at="2026-11-10T00:00:00+00:00",
+        )
+        err, _ = _enforce_decision_artifact_once(
+            None, list(maps), dest_db="oracle",
+            approved_decision_artifact_hash=stamp.content_hash, sync_mode="cdc",
+            error_policy="quarantine", destination_column_types=dict(live),
+            destination_table_exists=True, source_column_types=dict(src),
+            source_kind="database", source_format="postgresql",
+            schema_policy="propagate_columns", plan_created_destination=True,
+        )
+        return err
+    art = build_artifact_from_mappings(
+        maps, dest_db="oracle", source_db="postgresql", source_fingerprint=_sfp(base_src),
+        dest_fingerprint="" if create_new else _fp(stamp_live), sync_mode="cdc",
+        route_id="validate:oracle", artifact_id="da_inline", created_at="1970-01-01T00:00:00+00:00",
+    )
+    err, _ = enforce_decision_artifact(
+        mappings=maps, dest_db="oracle", source_db="postgresql",
+        approved_content_hash=art.content_hash, artifact_payload=art.to_dict(),
+        source_fingerprint=_sfp(src), dest_fingerprint=_fp(live), destination_table_exists=True,
+        dest_column_names=list(live), source_column_names=list(src), source_column_types=dict(src),
+        live_column_types=dict(live), sync_mode="cdc", error_policy="quarantine",
+        schema_policy="propagate_columns", plan_created_destination=True,
+    )
+    return err
+
+
+_ORA_PATHS = ["beat", "beat_create_new", "payload", "payload_create_new"]
+
+
+def test_r4_oracle_introspection_spellings_are_the_readers_own():
+    assert _ora_live() == {"ID": "BIGINT", "UPDATED_AT": "TIMESTAMP_NTZ(6)"}
+    assert _oracle_introspected("DATE") == "TIMESTAMP"
+    assert _oracle_introspected("TIMESTAMP WITH LOCAL TIME ZONE") == "TIMESTAMP_LTZ(6)"
+
+
+@pytest.mark.parametrize("path", _ORA_PATHS)
+@pytest.mark.parametrize("src,extra", [
+    (_ORA_SRC, {}),
+    ({**_ORA_SRC, "tier": "INT4"}, {}),                                   # add, before propagate
+    ({**_ORA_SRC, "ts2": "TIMESTAMP_NTZ"}, {"ts2": "TIMESTAMP"}),          # own TIMESTAMP(6)
+    ({**_ORA_SRC, "tz2": "TIMESTAMPTZ"}, {"tz2": "TIMESTAMP WITH LOCAL TIME ZONE"}),
+    ({**_ORA_SRC, "n2": "INT4"}, {"n2": "NUMBER(10)"}),
+], ids=["no-change", "add-before-propagate", "own-timestamp", "own-ltz", "own-number"])
+def test_r4_oracle_own_columns_pass_the_next_beat(src, extra, path):
+    assert _ora_gate(src, _ora_live(**extra), path=path) is None
+
+
+_ORA_CLOB_MAPS = [{"source": "id", "target": "ID", "source_type": "TEXT", "target_type": "CLOB"}]
+
+
+@pytest.mark.parametrize("path", _ORA_PATHS)
+@pytest.mark.parametrize("table", ["number_key", "clob_only"])
+def test_r4_oracle_outsider_date_is_not_the_timestamp_carrier(path, table):
+    if table == "number_key":
+        err = _ora_gate({**_ORA_SRC, "ts2": "TIMESTAMP_NTZ"}, _ora_live(ts2="DATE"), path=path)
+    else:
+        live = {"ID": _oracle_introspected("CLOB")}
+        err = _ora_gate({"id": "TEXT", "ts2": "TIMESTAMP_NTZ"},
+                        {**live, "TS2": _oracle_introspected("DATE")}, path=path,
+                        maps=_ORA_CLOB_MAPS, base_src={"id": "TEXT"}, stamp_live=live)
+    assert err and "drift" in err.lower(), err
+
+
+@pytest.mark.parametrize("path", _ORA_PATHS)
+def test_r4_oracle_clob_table_own_timestamp_passes(path):
+    live = {"ID": _oracle_introspected("CLOB")}
+    err = _ora_gate({"id": "TEXT", "ts2": "TIMESTAMP_NTZ"},
+                    {**live, "TS2": _oracle_introspected("TIMESTAMP")}, path=path,
+                    maps=_ORA_CLOB_MAPS, base_src={"id": "TEXT"}, stamp_live=live)
+    assert err is None, err
+
+
+@pytest.mark.parametrize("planned,live,dest_db,want", [
+    ("TIMESTAMP", "TIMESTAMP_NTZ(6)", "oracle", True),          # MED 1
+    ("TIMESTAMP WITH LOCAL TIME ZONE", "TIMESTAMP_LTZ(6)", "oracle", True),
+    ("TIMESTAMP", "TIMESTAMP", "oracle", False),                # MED 2: an outsider DATE
+    ("DATE", "TIMESTAMP", "oracle", True),
+    ("NUMBER(10)", "BIGINT", "oracle", True),                   # 3: NUMBER(10,0)
+    ("DATETIME2", "TIMESTAMP_NTZ", "sqlserver", False),         # LOW 4: DATETIME (3.33 ms)
+    ("DATETIME2", "TIMESTAMP_NTZ(7)", "sqlserver", True),
+    ("DATETIME2", "datetime2(7)", "sqlserver", True),
+    ("DATETIME", "TIMESTAMP_NTZ", "sqlserver", True),
+    ("TIMESTAMP_NTZ", "TIMESTAMP_NTZ(9)", "snowflake", True),
+    ("TIMESTAMP_NTZ", "TIMESTAMP_NTZ(3)", "snowflake", False),  # LOW 3: truncates
+    ("TIMESTAMP_NTZ", "TIMESTAMP_NTZ", "snowflake", False),     # introspected fsp 0
+])
+def test_r4_carrier_precision_is_what_the_catalog_reports(planned, live, dest_db, want):
+    from services.decision_kernel.execute_gate import planned_ddl_matches_live
+
+    assert planned_ddl_matches_live({"a": planned}, {"a": live}, dest_db=dest_db) is want
+
+
+@pytest.mark.parametrize("source,live,dest_db,want", [
+    ("TIMESTAMP_NTZ", "TIMESTAMP_NTZ(6)", "oracle", True),
+    ("TIMESTAMPTZ", "TIMESTAMP_LTZ(6)", "oracle", True),
+    ("TIMESTAMP_NTZ", "TIMESTAMP", "oracle", False),
+    ("TIMESTAMP_NTZ", "TIMESTAMP_NTZ(7)", "sqlserver", True),
+    ("TIMESTAMP_NTZ", "TIMESTAMP_NTZ", "sqlserver", False),
+    ("TIMESTAMP_NTZ", "TIMESTAMP_NTZ(9)", "snowflake", True),
+    ("TIMESTAMP_NTZ", "TIMESTAMP_NTZ(3)", "snowflake", False),
+    ("TIMESTAMP_NTZ", "TIMESTAMP_NTZ", "snowflake", False),
+])
+def test_r4_propagated_temporal_carrier_keeps_its_precision(source, live, dest_db, want):
+    from services.decision_kernel.execute_gate import _propagated_carrier_holds
+
+    assert _propagated_carrier_holds(source, live, dest_db, "postgresql") is want
 
 
 # --- Delta review LOW: a lower decimal scale is never a widening -------------
