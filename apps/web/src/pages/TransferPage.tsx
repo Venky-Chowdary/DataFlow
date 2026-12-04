@@ -2644,6 +2644,7 @@ export function TransferPage({
     setStreamFields({});
     setStreamMappings({});
     setColumnMappings([]);
+    setMapProbeNotes([]); // the note was about the mappings just cleared
     setTransferPlan(null);
     setPersistedPlanId(null);
     setPreflight(null);
@@ -7588,6 +7589,7 @@ export function TransferPage({
     setPrimaryKeyField("");
     setStreamFields({});
     setColumnMappings([]);
+    setMapProbeNotes([]); // the note was about the mappings just cleared
     jobSeedMappingsRef.current = null;
     setDestColumns([]);
     setDestSchemaMap({});
