@@ -169,11 +169,35 @@ for example a Trust Report that changed while you were acting on it), 422,
 `503` `CONNECTOR_LANE_BUSY` is safe to retry. Calls that wait on your systems
 (Validate, introspect, connector tests, the query console's schema browse,
 replication-slot listing, a shape preview against a live destination) run on
-a bounded connector lane of their own. When your workspace already has its
-share of those calls waiting, or every lane worker on the server is busy,
-the call is refused at once instead of queuing: nothing reached your system,
-`error.scope` is `workspace` or `server`, and `Retry-After` says when to try
-again.
+a bounded connector lane of their own. A call is refused at once instead of
+queuing when its workspace already has its share of those calls waiting
+(`error.scope` `workspace`), when the workspaces of its organization (or of
+the signed-in account, for a workspace without one) have theirs (`tenant`),
+or when every lane worker on the server is busy (`server`). Calls past their
+deadline that are still waiting on a system count against smaller shares of
+their own, so one unreachable system cannot use up the server. Nothing
+reached your system, and `Retry-After` (also `error.retry_after_sec`) says
+when to try again: 5 seconds, or 30 when the share is held by calls past
+their deadline.
+
+Deadlines on these routes: `POST /transfer/introspect` answers within
+`DATAFLOW_INTROSPECT_DEADLINE_SECONDS` (default 150) and a saved connector
+test within `DATAFLOW_SAVED_TEST_DEADLINE_SECONDS` (default 50), both below
+the web client's own wait. A test or Validate the route stopped waiting for
+records nothing afterwards (no "tested" mark, no Validate approval).
+
+`POST /transfer/map` still answers when it cannot read the destination's key
+columns or session settings (lane busy, a 20 s timeout or an error): the
+response lists each read it did without under `destination_probe_fallbacks`
+(`probe`, `reason` `busy`, `timeout` or `error`, and a `message` saying what
+Map did instead).
+
+A replication-slot cleanup (`POST /ops/cdc-captures/cleanup`) that does not
+finish within its deadline answers 504 with an unknown outcome: some slots
+may already have been dropped. List the slots again, or repeat the request
+with `dry_run`, to see what is left. The audit log records a
+`cdc.capture.cleanup` event with outcome `unknown` at the deadline, and the
+real outcome (with `after_deadline: true`) when the cleanup ends.
 
 ## Pagination
 

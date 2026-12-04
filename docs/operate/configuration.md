@@ -93,7 +93,7 @@ The scan covers the runtime Python under `apps/api/src`, `apps/api/services`,
 
 <!-- BEGIN GENERATED: config-flags (docs/tools/gen_config_reference.py) -->
 
-595 flags: 514 accept both prefixes, 5 are read under one exact product-prefixed name only, 76 are unprefixed.
+606 flags: 525 accept both prefixes, 5 are read under one exact product-prefixed name only, 76 are unprefixed.
 
 ### Flags that accept both prefixes
 
@@ -115,6 +115,10 @@ Set `DATAWRAP_<flag>` (preferred) or `DATAFLOW_<flag>`. The table shows the part
 | `API_BASE` | `http://127.0.0.1:8001` | Read by `_api_base()`: Prove unique-engine cartesian + catalog slots + schedules + warehouse ports | `apps/api/services/live_fleet_proof.py` |
 | `API_CLAIM_LOOP` | `1` | Whether the API process also pulls jobs from the queue in claim mode. Default on; set `0` when dedicated workers execute. | `apps/api/services/scheduler_mode.py` |
 | `API_ORPHAN_RESUME` | unset | `0` stops the API from re-queuing orphaned jobs at start. Workers and the scheduler never scan. | `apps/api/services/process_role.py` |
+| `API_POOL_NOT_READY_SECONDS` | `15.0` | `/health/ready` answers 503 once every sample of an API thread pool has been slow for this long (at least 3 samples): sustained starvation only (D321). | `apps/api/services/api_pool_health.py` |
+| `API_POOL_PROBE_SECONDS` | `0.5` | A heartbeat that waits longer than this for an API thread is a slow sample, and `/health` says `degraded` (D321). | `apps/api/services/api_pool_health.py` |
+| `API_POOL_RECOVER_SECONDS` | `10.0` | A starved API thread pool counts as ready again after every sample has been fast for this long (D321). | `apps/api/services/api_pool_health.py` |
+| `API_POOL_SAMPLE_SECONDS` | `1.0` | How often `/health` samples the API's thread pools with a heartbeat that takes no thread itself (D321). | `apps/api/services/api_pool_health.py` |
 | `API_SHUTDOWN_BUDGET_SECONDS` | `25` | Read by `shutdown_budget_seconds()`: Total time the teardown may spend stopping and joining (`API_SHUTDOWN_BUDGET_SECONDS`, default 25) | `apps/api/services/background_lifecycle.py` |
 | `APP_URL` | unset | Read by `_mark()`: The app's Datawrap mark (`apps/web/public/brand/datawrap-mark-256.png`, (and other readers) | `apps/api/services/email_templates.py`, `apps/api/services/signup_service.py` |
 | `ASSUME_PRODUCTION` | `0` | `1` turns production policy on for a host that does not set `ENV` (bare metal, Kubernetes). | `apps/api/services/platform_config.py` |
@@ -192,6 +196,11 @@ Set `DATAWRAP_<flag>` (preferred) or `DATAFLOW_<flag>`. The table shows the part
 | `COMMIT_SAFE_WINDOW` | `True` | Kill switch for the commit-safe incremental read window (PR 407). On by default; `0`/`false` turns it off, and the run's evidence then says the window was switched off. | `apps/api/services/commit_safe_routes.py`, `apps/api/src/transfer/stream_commit_window.py` |
 | `COMMIT_SHA` | unset | Read by `_build_commit()`: Best-effort deployed git SHA for health reporting | `apps/api/src/main.py` |
 | `CONFINE_LOCAL_FILES` | `""` | On unless set to `0`, `false`, `no` or `off`, in every environment. On (the default): a SQLite or DuckDB connector may open files only under `<data dir>/sqlite` or `<data dir>/duckdb`, an upload its workspace owns, its workspace's export folder, or a `SOURCE_PATH_ROOTS` directory; in production Iceberg is confined to `<data dir>/iceberg`. Off: the API logs a warning at start and, in production, records each path the check would refuse as a `local_file.would_confine` audit event. | `apps/api/services/local_file_policy.py` |
+| `CONNECTOR_LANE_TENANT_MAX` | `10` | Connector-lane calls one organization (or one account, for workspaces without one) may have in flight across its workspaces (D321). | `apps/api/services/connector_lane.py` |
+| `CONNECTOR_LANE_TENANT_STUCK_MAX` | `6` | Connector-lane calls past their deadline one organization or account may hold before its new calls are refused; never more than workers minus `CONNECTOR_LANE_TENANT_MAX` (D321). | `apps/api/services/connector_lane.py` |
+| `CONNECTOR_LANE_WORKERS` | computed | Workers for route bodies that wait on a customer's system (Validate, introspect, connector tests, schema browse, replication-slot listing, shape preview). Default 16 (D321). | `apps/api/services/connector_lane.py` |
+| `CONNECTOR_LANE_WORKSPACE_MAX` | computed | Connector-lane calls one workspace may have in flight; more are refused at once with 503 `CONNECTOR_LANE_BUSY` (default 6, D321). | `apps/api/services/connector_lane.py` |
+| `CONNECTOR_LANE_WORKSPACE_STUCK_MAX` | `3` | Connector-lane calls past their deadline one workspace may hold before its new calls are refused (D321). | `apps/api/services/connector_lane.py` |
 | `CONNECTOR_POOL_WORKERS` | `16` | Read by `__init__()`: A bounded executor of its own for calls that reach a customer's system (D181) | `apps/api/services/connector_executor.py` |
 | `CONNECTOR_READY_MAX_AGE_SECONDS` | `300.0` / computed | Read by `_blocking_step_bound_seconds()`: How long a wait may claim "has not stalled": the existing readiness (and other readers) | `apps/api/services/cancel_check.py`, `apps/api/services/connector_executor.py` |
 | `CONNECTOR_STORE` | `""` | Read by `_store_path()`: Return the effective file store path | `apps/api/services/connector_store.py` |
@@ -302,6 +311,7 @@ Set `DATAWRAP_<flag>` (preferred) or `DATAFLOW_<flag>`. The table shows the part
 | `ICEBERG_SQLITE_COPY_BATCH` | `5000` | Read by `iceberg_sqlite_copy_batch()`: Iceberg snapshot Parquet → SQLite executemany (cross-engine bulk) | `apps/api/services/copy_iceberg_sqlite.py` |
 | `ICEBERG_SQLSERVER_COPY` | `1` | Read by `iceberg_sqlserver_copy_enabled()`: Iceberg snapshot Parquet → SQL Server fast_executemany (cross-engine bulk) | `apps/api/services/copy_iceberg_sqlserver.py` |
 | `INCREMENTAL_DRIFT_FAILS` | `False` | Read by `drift_fails_run()`: D188 — an incremental run verifies its cursor window; the rest is drift | `apps/api/services/incremental_drift.py` |
+| `INTROSPECT_DEADLINE_SECONDS` | `150.0` | Deadline for `POST /transfer/introspect`, kept below the web client's 180 s wait so the API answers first (D321). | `apps/api/src/ai/copilot/tool_deadline.py` |
 | `INVITE_ACCEPT_IP_10MIN` | `30` | Read by `_check_accept_rate()`: Workspace invitations by email — the enterprise "invite a teammate" flow | `apps/api/services/workspace_invites.py` |
 | `INVITE_ACTOR_HOURLY` | `30` | Read by `_check_rate()`: Workspace invitations by email — the enterprise "invite a teammate" flow | `apps/api/services/workspace_invites.py` |
 | `INVITE_ADDRESS_DAILY` | `5` | Read by `_check_rate()`: Workspace invitations by email — the enterprise "invite a teammate" flow | `apps/api/services/workspace_invites.py` |
@@ -511,6 +521,7 @@ Set `DATAWRAP_<flag>` (preferred) or `DATAFLOW_<flag>`. The table shows the part
 | `SALES_EMAIL` | unset | Read by `sales_address()`: Where Contact Sales leads go: `DATAWRAP_SALES_EMAIL` (legacy | `apps/api/services/signup_service.py` |
 | `SAML_ACS_URL` | `""` | Read by `_saml_acs_url()` | `apps/api/src/routers/auth_router.py` |
 | `SAML_SP_ENTITY_ID` | `""` | Read by `_saml_sp_entity_id()` | `apps/api/src/routers/auth_router.py` |
+| `SAVED_TEST_DEADLINE_SECONDS` | `50.0` | Deadline for testing a saved connector, kept below the web client's 60 s wait so the API answers first (D321). | `apps/api/src/ai/copilot/tool_deadline.py` |
 | `SCHEDULER_LOCK_TTL` | `300` | Read at module level: Background scheduler — runs due pipeline syncs | `apps/api/services/schedule_runner.py` |
 | `SCHEDULER_MODE` | `auto` | `local`, `claim` or `auto` (default). `auto` picks `claim` when a shared backend is required. `WORKER_FLEET` overrides it. | `apps/api/services/scheduler_mode.py` |
 | `SCHEDULE_LOOP` | unset | `1` or `0` forces the pipeline cadence loop on or off in this process. Unset: on for the API and scheduler, off for workers. | `apps/api/services/process_role.py` |
