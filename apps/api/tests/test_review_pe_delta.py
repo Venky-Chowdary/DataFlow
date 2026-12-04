@@ -134,3 +134,99 @@ def test_execute_without_a_deadline_re_reads_a_transient_catalog_drop(monkeypatc
     assert info.get("native_types_unavailable"), info
     print("connects:", fake.connects)
     assert fake.connects >= 2, f"no re-read outside a tool call for {message!r}"
+
+
+# --- delta-2 probes (1cd3b5373): azure_sql spelling, cancel, refusals, Kafka set ---
+
+
+@pytest.mark.parametrize("ctype", ["sqlserver", "mssql", "azure_sql"])
+def test_every_sql_server_spelling_plan_sample_is_rewritten_under_pymssql(ctype) -> None:
+    """The flag reaches the router; the generated statement must match the rewrite."""
+    from connectors.sqlserver_tick import seven_digit_sample_sql
+    from services.dialect_profiles import append_result_limit
+    from src.ai.copilot.query_tools import _sample_sql
+
+    sql = append_result_limit(ctype, _sample_sql("dbo.q3_tiny", ctype, 50), 51)
+    conn, _cur = _conn(_CAT)
+    out = seven_digit_sample_sql(conn, sql, plan_sample=True)
+    assert "CONVERT(varchar(27)" in out, (ctype, sql)
+
+
+def _patch_ora(monkeypatch, message):
+    import connectors.generic_sql as gs
+    import services.schema_introspect_enterprise as ent
+    import services.sql_object_identity as soi
+
+    fake = _FakeOraEngine(message)
+    monkeypatch.setattr(gs, "_engine", lambda cfg: fake)
+    monkeypatch.setattr(ent, "_ORACLE_REREAD_BACKOFF_SECONDS", 0.0)
+    monkeypatch.setattr(soi, "resolve_object_identity",
+                        lambda conn, t, o: SimpleNamespace(exists=True, table="T", schema="SCOTT"))
+    return ent, fake
+
+
+def test_a_cancelled_run_is_not_re_read(monkeypatch) -> None:
+    from services.cancel_check import set_cancel_probe
+    from services.error_handling import TransferCancelled
+
+    ent, fake = _patch_ora(monkeypatch, "DatabaseError: DPY-4011: the database or network closed the connection")
+
+    def probe(_rows=None):
+        raise TransferCancelled("cancelled by user")
+
+    set_cancel_probe(probe)
+    try:
+        try:
+            ent._introspect_oracle(host="db.example.com", port=1521, database="X",
+                                   username="scott", password="x", table="T")
+        except TransferCancelled:
+            pass
+    finally:
+        set_cancel_probe(None)
+    assert fake.connects == 1, f"re-read after the user's cancel: {fake.connects} reads"
+
+
+class _RefusingEngine:
+    def __init__(self, message):
+        self.message = message
+        self.connects = 0
+
+    def connect(self):
+        self.connects += 1
+        raise RuntimeError(self.message)
+
+    def dispose(self):
+        pass
+
+
+@pytest.mark.parametrize("message", [
+    "DatabaseError: ORA-01017: invalid username/password; logon denied",
+    "DatabaseError: ORA-28000: The account is locked.",
+    "DatabaseError: DPY-6005: cannot connect to database",
+    "DatabaseError: ORA-12541: TNS:no listener",
+])
+def test_refusals_are_never_re_read_without_a_deadline(monkeypatch, message) -> None:
+    import connectors.generic_sql as gs
+    import services.schema_introspect_enterprise as ent
+
+    fake = _RefusingEngine(message)
+    monkeypatch.setattr(gs, "_engine", lambda cfg: fake)
+    monkeypatch.setattr(ent, "_ORACLE_REREAD_BACKOFF_SECONDS", 0.0)
+    info = ent._introspect_oracle(host="db.example.com", port=1521, database="X",
+                                  username="scott", password="x", table="T")
+    assert not info.get("native_types_unavailable")
+    assert fake.connects == 1
+
+
+def test_re_read_is_exactly_once_without_a_deadline(monkeypatch) -> None:
+    ent, fake = _patch_ora(monkeypatch, "DatabaseError: ORA-03113: end-of-file on communication channel")
+    info = ent._introspect_oracle(host="db.example.com", port=1521, database="X",
+                                  username="scott", password="x", table="T")
+    assert info.get("native_types_unavailable") and fake.connects == 2
+
+
+def test_kafka_family_set_is_kafka_only_and_in_sync() -> None:
+    from services.copy_kafka_common import _KAFKA_FAMILY
+    from services.numeric_fit import _EXACT_TEXT_DECIMAL_WIRES
+
+    assert set(_EXACT_TEXT_DECIMAL_WIRES) == set(_KAFKA_FAMILY)

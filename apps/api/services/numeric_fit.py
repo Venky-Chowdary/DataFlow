@@ -152,8 +152,9 @@ def unsigned_bare_int_fits_signed_target(source_type: str, target_type: str) -> 
 #: DECIMAL and a string field as the same JSON string (``to_json_value``, D203),
 #: and its reader samples that field back as ``VARCHAR``. Grading DECIMAL ->
 #: VARCHAR as a collapse there held run 2 of every CSV -> Kafka append for a
-#: review of the carrier run 1 wrote (D418). The Kafka family's spellings
-#: (``services.copy_kafka_common._KAFKA_FAMILY``) are the same wire.
+#: review of the carrier run 1 wrote (D418). Every Kafka-family spelling is
+#: the same wire: the set is ``services.copy_kafka_common._KAFKA_FAMILY``
+#: (test_review_pe_delta pins the two equal).
 _EXACT_TEXT_DECIMAL_WIRES = frozenset({
     "kafka", "apache_kafka", "confluent", "confluent_kafka", "redpanda", "msk", "amazon_msk",
 })
