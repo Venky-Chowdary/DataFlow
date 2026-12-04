@@ -224,6 +224,16 @@ def run_non_cdc_multi_stream_sequential(
     )
     if procedure_refusal:
         raise ValueError(procedure_refusal)
+    # DW-D442 r7: the run's one row filter applies to every selected stream.
+    # A stream without the filter's column is refused by name before any
+    # stream writes (it would otherwise compare NULL and copy everything).
+    from services.filter_column_presence import multi_stream_filter_refusal
+
+    filter_refusal = multi_stream_filter_refusal(source, source_filter, [
+        (name, patches_for_stream(contract_for_stream(stream_contracts, name))[0]) for name in stream_names
+    ])
+    if filter_refusal:
+        raise ValueError(filter_refusal)
 
     def _steps_for(name: str) -> list[dict] | None:
         if not shape_by_stream:

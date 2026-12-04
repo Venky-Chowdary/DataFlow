@@ -424,3 +424,70 @@ def test_a_pg_run_whose_filter_names_a_missing_column_is_refused_by_name(world, 
     assert doc.get("status") == "failed" and "Filter column 'regoin' does not exist in the source" in error, error
     assert "Nothing was written" in error
     assert not _pg(cfg, f"SELECT 1 FROM information_schema.tables WHERE table_name = '{dest_table}'")
+
+
+def test_a_pg_run_whose_filter_folds_onto_two_case_twins_names_both(world, monkeypatch):
+    """Review round 7 LOW: ``Code`` saved while the catalog was unreachable, on a table
+    with ``code`` and ``"CODE"``, was refused at run time as "does not exist"."""
+    import services.upsert_key_door as door
+    from services import schedule_runner
+
+    cfg, tag, _src_table, dropped = world
+    src_t, dst_t = _twin_table(cfg, tag, dropped)
+    monkeypatch.setattr(door, "read_source_catalog", lambda *a, **k: None)
+    src, dst = _connector("CS S", "pg"), _connector("CS D", "pg")
+    resp = _client().post("/schedules/", json=_twin_body(src, dst, src_t, dst_t, "Code"))
+    assert resp.status_code == 201, resp.text
+    doc = _wait(schedule_runner._run_schedule(resp.json()["id"], manual=True))
+    error = str(doc.get("error") or "")
+    assert doc.get("status") == "failed", doc.get("status")
+    assert "Filter column 'Code' matches 2 columns of the source that differ only in letter case" in error, error
+    assert "(code, CODE)" in error and "does not exist" not in error and "Nothing was written" in error
+    assert not _pg(cfg, f"SELECT 1 FROM information_schema.tables WHERE table_name = '{dst_t}'")
+
+
+@pytest.mark.parametrize("catalog", ["read", "unreachable"])
+def test_a_pg_multi_stream_schedule_whose_second_stream_lacks_the_filter_column(world, monkeypatch, catalog):
+    """Review round 7 BLOCKER: one filter, two streams, ``city`` only on the first.
+    Saved with the catalog read: 422 naming the stream. Saved without it: the run
+    is refused naming the stream before either stream writes."""
+    import services.upsert_key_door as door
+    from services import schedule_runner
+
+    cfg, tag, src_table, dropped = world
+    other = f"d442_oth_{tag}"
+    dropped += [("pg", other), ("pg", src_table + "_m")]
+    _pg(cfg, f'ALTER TABLE "{src_table}" ADD COLUMN city TEXT')
+    _pg(cfg, f'CREATE TABLE "{other}" (id INTEGER PRIMARY KEY, name TEXT NOT NULL)')
+    _pg(cfg, f"INSERT INTO \"{other}\" VALUES (1, 'o1'), (2, 'o2'), (3, 'o3')")
+    if catalog == "unreachable":
+        monkeypatch.setattr(door, "read_source_catalog", lambda *a, **k: None)
+    maps = [{"source": c, "target": c, "confidence": 1.0, "target_type": "TEXT",
+             "assignment_strategy": "identity_passthrough"} for c in ("id", "name")]
+    with_city = _mappings("pg") + [{**maps[1], "source": "city", "target": "city"}]
+    src, dst = _connector("MS S", "pg"), _connector("MS D", "pg")
+    resp = _client().post("/schedules/", json={
+        "name": f"multi {tag}", "source_connector_id": src.id, "source_table": src_table,
+        "dest_connector_id": dst.id, "dest_table": src_table + "_m", "interval": "daily",
+        "sync_mode": "full_refresh_overwrite", "primary_key": "id", "enabled": True,
+        "mappings": with_city, "source_filter": {"column": "city", "op": "is_null"},
+        "stream_contracts": [
+            {"name": src_table, "primary_key": ["id"], "selected": True, "mappings": with_city},
+            {"name": other, "primary_key": ["id"], "selected": True, "mappings": maps},
+        ],
+    })
+    if catalog == "read":
+        assert resp.status_code == 422, resp.text
+        assert f"stream '{other}' has no column 'city' (columns it has: id, name)" in resp.text
+        return
+    assert resp.status_code == 201, resp.text
+    doc = _wait(schedule_runner._run_schedule(resp.json()["id"], manual=True))
+    error = str(doc.get("error") or "")
+    assert doc.get("status") == "failed", doc.get("status")
+    assert f"Filter column 'city' does not exist in stream '{other}'" in error, error
+    assert "Nothing was written to any stream" in error
+    # Each stream lands in its own name on the destination (here the same database):
+    # nothing was dropped or rewritten.
+    assert _pg(cfg, f'SELECT count(*) FROM "{src_table}"')[0][0] == 30
+    assert _pg(cfg, f'SELECT count(*) FROM "{other}"')[0][0] == 3
+    assert not _pg(cfg, f"SELECT 1 FROM information_schema.tables WHERE table_name = '{src_table}_m'")

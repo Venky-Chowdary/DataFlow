@@ -1197,6 +1197,9 @@ async def patch_pipeline_schedule(
         bound = {**existing.to_dict(), **data}
         await asyncio.to_thread(_bind_filter_to_source, bound)
         data["source_filter"] = bound["source_filter"]
+    elif "stream_contracts" in data and (data.get("source_filter") or existing.source_filter):
+        # Round 7: the kept filter applies to every stream now selected (422 names one without it).
+        await asyncio.to_thread(_bind_filter_to_source, {**existing.to_dict(), **data})
     # SEC-APPROVAL-1 P3: a stamp is kept only when a real Validate approved these rows.
     dropped = await asyncio.to_thread(drop_unrecorded_stamp, data, existing.to_dict())
     if dropped:

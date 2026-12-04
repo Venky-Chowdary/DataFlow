@@ -18,6 +18,12 @@ the run then warns that the field was absent. A
 source that did not answer leaves the name as sent: the run matches it as it
 reads (exact, else a unique fold). Operators and keys are
 written in their canonical form (:func:`filter_identity_spec`).
+
+A multi-stream schedule's one filter applies to every selected stream
+(round 7), so each other selected stream's catalog is judged the same way and
+a stream without the column is refused by name. Whether a catalog lists every
+column is the run's own rule (:func:`columns_are_complete`): a JSON / JSONL /
+XML object's keys are a sample, as a document source's are.
 """
 
 from __future__ import annotations
@@ -51,19 +57,19 @@ def _known_columns(payload: Mapping[str, Any]) -> list[str]:
     return [n for n in dict.fromkeys(names) if n]
 
 
-def _catalog_columns(payload: Mapping[str, Any]) -> tuple[list[str], bool] | None:
-    """``(columns, sampled)`` of the source table, or None when it did not answer.
+def _catalog_columns(payload: Mapping[str, Any], table: str = "") -> tuple[list[str], bool] | None:
+    """``(columns, sampled)`` of the source table (or of stream ``table``), or None when it did not answer.
 
-    ``sampled`` when the names come from a page of documents rather than a
-    catalog (MongoDB's first 100 documents): a field missing from it may
-    still exist.
+    ``sampled`` when the names are not every column the object has: a page of
+    documents (MongoDB's first 100) or the keys of a JSON / JSONL / XML
+    object's first records. A field missing from it may still exist.
     """
     from services.schedule_source_probe import _callable_source
 
     if _callable_source(dict(payload)):
         return None  # a query / procedure result has no catalog to bind against
     connector_id = str(payload.get("source_connector_id") or "").strip()
-    table = str(payload.get("source_table") or "").strip()
+    table = table or str(payload.get("source_table") or "").strip()
     if not connector_id or not table:
         return None
     from services.upsert_key_door import read_source_catalog
@@ -78,20 +84,24 @@ def _catalog_columns(payload: Mapping[str, Any]) -> tuple[list[str], bool] | Non
             out.append(name)
     if not out:
         return None
-    return out, _catalog_is_sampled(info, connector_id)
+    # The object's name rides on the catalog: ``_catalog_is_sampled(info, connector_id)``.
+    return out, _catalog_is_sampled({**info, "catalog_table": table}, connector_id)
 
 
 def _catalog_is_sampled(info: Mapping[str, Any], connector_id: str) -> bool:
-    """True for a document source (MongoDB, DynamoDB … ``SCHEMALESS_SOURCE_TYPES``).
+    """True when the catalog may not list every column (round 7: the run's own rule).
 
-    Only there is a field the catalog did not list legitimately possible. A
-    CSV / Parquet / Avro / Excel object lists every column in its header, so a
-    name it lacks is refused as on a SQL source (round 6), even though its
-    types are sampled. The probe's ``sampled`` stamp decides only when the
-    engine is unknown.
+    Completeness is :func:`services.filter_column_presence.columns_are_complete`,
+    the rule the run refuses by: a SQL catalog and a header file (CSV, Parquet,
+    Avro, Excel …) list every column, so a name they lack is refused at save. A
+    document source (MongoDB, DynamoDB …) and a JSON / JSONL / XML object list
+    the fields of the records they sampled, so a sparse field the sample missed
+    is kept as sent, as the run keeps it. The probe's ``sampled`` stamp decides
+    only when the engine is unknown. The object is ``info["catalog_table"]``
+    (the name read), else the catalog's own ``table``.
     """
     from services.dest_schema_authority import CARRIER_SAMPLED
-    from services.filter_column_presence import is_document_engine
+    from services.filter_column_presence import catalog_is_complete
 
     engine = str(info.get("db_type") or info.get("format") or "")
     if not engine:
@@ -103,7 +113,8 @@ def _catalog_is_sampled(info: Mapping[str, Any], connector_id: str) -> bool:
         except Exception:  # noqa: BLE001 - an unknown engine is judged by its catalog
             engine = ""
     if engine:
-        return is_document_engine(engine)
+        table = str(info.get("catalog_table") or info.get("table") or "")
+        return not catalog_is_complete(engine, table)
     authority = info.get("schema_authority")
     return isinstance(authority, Mapping) and any(
         str(v or "").strip().lower() == CARRIER_SAMPLED for v in authority.values()
@@ -139,6 +150,7 @@ def bind_schedule_filter(payload: Mapping[str, Any]) -> dict[str, Any] | None:
     if found is None:
         # The source did not answer (or every name is exact): names keep their
         # spelling, and the run matches them as it reads (exact, else a unique fold).
+        _refuse_stream_without_columns(payload, wanted)
         return _normalised(canonical)
     catalog, sampled = found
     resolved: dict[str, str] = {name: name for name in wanted if name in known}
@@ -174,8 +186,65 @@ def bind_schedule_filter(payload: Mapping[str, Any]) -> dict[str, Any] | None:
             f"{payload.get('source_table')!r} does not have, so no run could apply it. "
             f"Nothing was saved. Columns it has: {listed}."
         )
+    _refuse_stream_without_columns(payload, list(resolved.values()))
     bound, _ = rename_filter_columns(canonical, resolved)
     return _normalised(bound if bound is not None else canonical)
+
+
+def _other_selected_streams(payload: Mapping[str, Any]) -> list[str]:
+    """Selected ``stream_contracts`` names other than ``source_table`` (each read with the run's filter)."""
+    from services.sync_cursor import resolve_selected_sync_contracts
+
+    contracts = payload.get("stream_contracts")
+    if not isinstance(contracts, list) or not contracts:
+        return []
+    primary = str(payload.get("source_table") or "").strip()
+    try:
+        selected = resolve_selected_sync_contracts([c for c in contracts if isinstance(c, Mapping)])
+    except Exception:  # noqa: BLE001 - a malformed contract is refused by its own check
+        return []
+    names = [str(c.name or "").strip() for c in selected]
+    return [n for n in dict.fromkeys(names) if n and n != primary]
+
+
+def _refuse_stream_without_columns(payload: Mapping[str, Any], columns: list[str]) -> None:
+    """422 naming each selected stream whose catalog lacks a filter column (round 7).
+
+    A schedule's one ``source_filter`` applies to every selected stream, so
+    every selected stream must have its column: on a stream without it the
+    predicate compared NULL (``city is_null`` copied the stream whole). Each
+    other stream's catalog is judged as the source table's is: exact, else a
+    unique case fold; two columns that differ only in case are ambiguous; a
+    sampled catalog keeps a name it did not list; a stream that does not answer
+    is left to the run, which refuses it by name before any stream writes.
+    """
+    from services.row_filter import filter_read_column
+
+    wanted = [c for c in dict.fromkeys(columns) if c]
+    if not wanted:
+        return
+    problems: list[str] = []
+    for stream in _other_selected_streams(payload):
+        found = _catalog_columns(payload, stream)
+        if found is None:
+            continue
+        catalog, sampled = found
+        for name in wanted:
+            if filter_read_column(catalog, name):
+                continue
+            _actual, candidates = _resolve(name, catalog)
+            if candidates:
+                problems.append(f"{name!r} matches {', '.join(candidates)} in stream {stream!r} (they differ "
+                                "only in letter case)")
+            elif not sampled:
+                listed = ", ".join(catalog[:20]) + (" …" if len(catalog) > 20 else "")
+                problems.append(f"stream {stream!r} has no column {name!r} (columns it has: {listed})")
+    if problems:
+        raise _refuse(
+            f"source_filter applies to every selected stream, and {'; '.join(problems)}. A run would "
+            "compare those rows against NULL. Nothing was saved. Fix the filter's column name, or "
+            "deselect the stream that lacks it."
+        )
 
 
 def _normalised(spec: dict[str, Any]) -> dict[str, Any]:
