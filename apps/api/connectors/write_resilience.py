@@ -303,6 +303,8 @@ class PgOverwriteTransaction:
             unbind_overwrite_transaction(conn)
             return
         try:
+            if success and _precommit_refusal(self.job_id, conn):
+                success = False  # a requested dedupe would publish duplicates: keep the prior table
             if success:
                 try:
                     # Inside the write transaction: pg_current_xact_id() is
@@ -338,6 +340,30 @@ class PgOverwriteTransaction:
 
 _OVERWRITE_TXNS: dict[int, PgOverwriteTransaction] = {}
 _OVERWRITE_LOCK = threading.Lock()
+#: job id -> check run inside the overwrite transaction before COMMIT (D402 review, M4).
+_PRECOMMIT_CHECKS: dict[str, Any] = {}
+
+
+def register_precommit_check(job_id: str, check: Any) -> None:
+    """``check(conn) -> reason``: a non-empty reason rolls the overwrite back."""
+    if job_id:
+        with _OVERWRITE_LOCK:
+            _PRECOMMIT_CHECKS[str(job_id)] = check
+
+
+def _precommit_refusal(job_id: str, conn: Any) -> str:
+    with _OVERWRITE_LOCK:
+        check = _PRECOMMIT_CHECKS.pop(str(job_id or ""), None)
+    if check is None:
+        return ""
+    try:
+        reason = str(check(conn) or "")
+    except Exception as exc:  # noqa: BLE001 - an unrun check is not a refusal; Gate-8 still grades it
+        logger.warning("pre-commit dedupe check skipped: %s", type(exc).__name__)
+        return ""
+    if reason:
+        logger.error("PostgreSQL overwrite rolled back before commit: %s", reason)
+    return reason
 
 
 def bind_overwrite_transaction(conn: Any, txn: PgOverwriteTransaction) -> None:

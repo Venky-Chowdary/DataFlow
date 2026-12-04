@@ -68,6 +68,14 @@ def stamp_dedupe_request(dest_summary: dict[str, Any], request: Any) -> None:
 
     dest_summary[KEYS_SOURCE] = list(keys)
     dest_summary[KEYS_TARGET] = _target_names(keys, getattr(request, "mappings", None))
+    from services.dedupe_key_columns import NOTE_KEY
+
+    dest_extra = dict(getattr(getattr(request, "destination", None), "extra", None) or {})
+    note = str(dest_extra.get(NOTE_KEY) or "")
+    if note:
+        dest_summary[NOTE_KEY] = note  # a case-only match of the declared key, disclosed
+    if dest_extra.get(PRECOMMIT_KEY):
+        dest_summary[PRECOMMIT_KEY] = str(dest_extra[PRECOMMIT_KEY])
     options = route_duplicate_options(
         dict(getattr(getattr(request, "source", None), "extra", None) or {}),
         dict(getattr(getattr(request, "destination", None), "extra", None) or {}),
@@ -310,6 +318,8 @@ def infile_dedupe_check(
         return None
     equality = str(dest_summary.get("dedupe_key_equality") or EXACT_TEXT)
     base: dict[str, Any] = {"check": "dedupe_key_unique", "keys": keys, "equality": equality}
+    if dest_summary.get(PRECOMMIT_KEY):
+        return {**base, "status": "failed", "duplicates": 1, "detail": str(dest_summary[PRECOMMIT_KEY])}
     if not whole_table:
         # Prior rows were not written by this run; an append keeps every
         # version (R6), so uniqueness is not this run's contract there.
@@ -336,8 +346,14 @@ def infile_dedupe_check(
     return _verdict(base, keys, dups)
 
 
-def apply_infile_dedupe_check(stamped: dict[str, Any], check: dict[str, Any] | None) -> None:
-    """Fold the check into the Gate-8 report: a duplicated key is never green."""
+def apply_infile_dedupe_check(
+    stamped: dict[str, Any], check: dict[str, Any] | None, validation_mode: str = ""
+) -> None:
+    """Fold the check into the Gate-8 report: a duplicated key is never green.
+
+    Unverified is unproven; strict / maximum also fail the job (the business
+    rule convention), unless the operator declined a billed scan.
+    """
     if not check:
         return
     stamped.setdefault("dedupe_checks", []).append(check)
@@ -351,7 +367,77 @@ def apply_infile_dedupe_check(stamped: dict[str, Any], check: dict[str, Any] | N
         stamped["migration_proven"] = False
         stamped["verification_verdict"] = "partial"
         prior = str(stamped.get("message") or "").strip()
+        strict = str(validation_mode or "").strip().lower() in {"strict", "maximum"}
+        if strict and not str(check.get("reason") or "").startswith("dedupe not checked on a billed"):
+            stamped["passed"] = False
+            stamped["verification_verdict"] = "failed"
+            stamped["details"] = {**dict(stamped.get("details") or {}), "reason": "dedupe_unverified"}
         stamped["message"] = (
             f"Dedupe unverified ({check.get('reason')}): one row per key is not proven"
+            + (" — strict validation needs it proven, so the run is not verified" if strict and not stamped.get("passed", True) else "")
             + (f" — {prior}" if prior else "")
         )
+
+
+PRECOMMIT_KEY = "dedupe_precommit_refused"
+
+
+def pg_overwrite_dedupe_guard(destination: Any, table_name: str, schema: str, mappings: Any = None) -> Any:
+    """A check the PostgreSQL overwrite runs inside its transaction before COMMIT (D402 review, M4).
+
+    PostgreSQL empties the table in place inside the load transaction, so a
+    duplicated key found by the post-write check came after the prior rows
+    were already gone. Run before COMMIT, a duplicated declared key rolls the
+    whole overwrite back: the previous table stays, and the job fails with the
+    reason (``PRECOMMIT_KEY`` on ``destination.extra``). ``None`` when no key
+    is declared.
+    """
+    from services.duplicate_policy import declared_dedupe_columns
+
+    if not declared_dedupe_columns(dict(getattr(destination, "extra", None) or {})):
+        return None
+
+    def check(conn: Any) -> str:
+        from psycopg2 import sql
+
+        from services.dedupe_equality import DESTINATION, equality_choice
+        from services.dedupe_key_columns import RESOLVED_KEY, parse_key
+
+        extra = dict(getattr(destination, "extra", None) or {})
+        keys = parse_key(extra.get(RESOLVED_KEY)) or declared_dedupe_columns(extra)
+        names = _target_names(keys, mappings)
+        ref = sql.Identifier(schema or "public", table_name)
+        exact = equality_choice(extra) != DESTINATION
+        with conn.cursor() as cur:
+            cur.execute("SAVEPOINT df_dedupe_guard")
+            try:
+                # Grouped as the collapse compared: text keys as bytes unless the
+                # operator chose the destination's equality (as the post-write check).
+                cur.execute(sql.SQL("SELECT attname FROM pg_attribute WHERE attrelid = {}::regclass "
+                                    "AND attcollation <> 0 AND attnum > 0").format(
+                    sql.Literal(ref.as_string(conn))))
+                text = {str(r[0]) for r in cur.fetchall()} if exact else set()
+                cols = [sql.Identifier(c) for c in names]
+                grouped = [sql.SQL('CAST({} AS TEXT) COLLATE "C"').format(c) if n in text else c
+                           for n, c in zip(names, cols)]
+                stmt = sql.SQL("SELECT {g} FROM {ref} WHERE {nn} GROUP BY {g} HAVING COUNT(*) > 1 LIMIT 3").format(
+                    g=sql.SQL(", ").join(grouped), ref=ref,
+                    nn=sql.SQL(" AND ").join(sql.SQL("{} IS NOT NULL").format(c) for c in cols),
+                )
+                cur.execute(stmt)
+                found = cur.fetchall()
+            except Exception:
+                cur.execute("ROLLBACK TO SAVEPOINT df_dedupe_guard")  # the load stays committable
+                raise
+            cur.execute("RELEASE SAVEPOINT df_dedupe_guard")
+        if not found:
+            return ""
+        shown = ", ".join(str(row[0] if len(row) == 1 else tuple(row)) for row in found)
+        reason = (
+            f"dedupe on {', '.join(keys)} was requested but key(s) {shown} would be held more "
+            "than once; the overwrite was rolled back before commit and the previous table was kept"
+        )
+        destination.extra = {**extra, PRECOMMIT_KEY: reason}
+        return reason
+
+    return check

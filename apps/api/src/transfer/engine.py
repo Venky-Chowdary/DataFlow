@@ -1737,7 +1737,7 @@ class UniversalTransferEngine:
             if request.source_filter:
                 records = apply_row_filter(records, request.source_filter, engine=src_fmt)
             from services.duplicate_policy import keep_last_records
-            records = keep_last_records(request, records)
+            records = keep_last_records(request, records, schema)
             # The batch path reads the source whole, so an incremental mode has
             # to be bounded here or it re-delivers rows already at rest.
             try:
@@ -5390,6 +5390,10 @@ class UniversalTransferEngine:
                 # read; do not turn it into a retried source error here.
                 cursor_column = ""
                 cursor_after = None
+            from services.keep_last_objects import read_keep_last_objects
+
+            if (whole := read_keep_last_objects(request, source_stamp)) is not None:  # D402 M1
+                return whole
             return read_source_database(
                 request.source,
                 cursor_column=cursor_column,

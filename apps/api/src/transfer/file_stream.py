@@ -1255,7 +1255,7 @@ def fingerprint_parsed_file(
         merged = equality_choice(route) == DESTINATION
         full_iter = iter_keep_last(
             full_iter, list(keep_last_key), destination=destination if merged else None,
-            mappings=mappings, extras=(route,),
+            mappings=mappings, extras=(route,), column_types=column_types,
         )
     if incremental and cursor_source_col:
         from services.sync_cursor import cursor_value_coercer, records_after_watermark
@@ -2254,6 +2254,7 @@ def stream_file_to_database(
             batch_iter, keep_last_key, destination=destination, mappings=mappings,
             extras=(dict(getattr(destination, "extra", None) or {}),),
             created_key=_keys_are_contract_key(keep_last_key, contract),
+            column_types=column_types,
         )))
         dest_summary["in_file_dedupe"] = "keep_last"
 

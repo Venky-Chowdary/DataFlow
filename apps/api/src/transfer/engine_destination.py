@@ -393,6 +393,11 @@ def _failed_batch_undo_note_impl(
         dest_summary["partial_batch_undo_note"] = note
         base = message or "Reconciliation failed"
         return base if note in base else f"{base} {note}"
+    from services.dedupe_postwrite import PRECOMMIT_KEY
+
+    if dest_summary.get(PRECOMMIT_KEY):  # rolled back before COMMIT: nothing of this run landed
+        dest_summary["partial_batch_undo"] = "rolled_back"
+        return message or "Reconciliation failed"
     destination = getattr(request, "destination", None)
     if dest_summary.get("multi_stream") and destination is not None:
         from services.batch_undo import keep_failed_validation_for_inspection
@@ -722,6 +727,16 @@ def _forget_cleared_batches(destination: EndpointConfig, job_id: str) -> None:
     )
 
 
+def _job_status_reader(mongo: Any) -> Any:
+    """``job_id -> status`` from the job store: who owns an S3 overwrite backup (D441)."""
+
+    def read(owner: str) -> str:
+        store = mongo if mongo is not None else _engine.get_mongodb_service()
+        return str((store.get_job(owner) or {}).get("status") or "")
+
+    return read
+
+
 def _clear_destination_table(
     destination: EndpointConfig,
     *,
@@ -798,6 +813,12 @@ def _clear_destination_table(
             extra = dict(destination.extra or {})
             extra["pg_overwrite_in_transaction"] = True
             destination.extra = extra
+            from connectors.write_resilience import register_precommit_check
+            from services.dedupe_postwrite import pg_overwrite_dedupe_guard
+
+            # A declared key duplicated by this load rolls it back before COMMIT (D402 M4).
+            if guard := pg_overwrite_dedupe_guard(destination, table_name, schema, mappings):
+                register_precommit_check(job_id, guard)
             return True
         # MySQL TRUNCATE auto-commits. A later refusal used to leave the
         # live table empty. Copy the prior rows aside, empty the live table
@@ -861,6 +882,7 @@ def _clear_destination_table(
             backup = retire_set_aside(
                 aside, cfg, table_name, schema,
                 governance_loss_approved=bool((destination.extra or {}).get(APPROVAL_KEY)),
+                job_id=job_id, job_status=_job_status_reader(mongo),
             )
         except TableDropError as exc:
             logger.error("full_refresh set-aside failed for %s: %s", table_name, exc)
