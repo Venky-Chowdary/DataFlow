@@ -1,7 +1,7 @@
 """Destination rows outside a filtered run's row filter (DW-D442 review, MED 3).
 
 A filtered run is proven on the rows it read: the ladder re-reads the source
-through the same filter (``reconcile_step._filtered_source_reread``). That says
+through the same filter (``proof_source_reader.filtered_source_reread``). That says
 nothing about rows already at the destination. On upsert, append and
 incremental modes an earlier run may have written rows the filter now keeps
 out — a pipeline saved before filters were kept, or a filter narrowed since —

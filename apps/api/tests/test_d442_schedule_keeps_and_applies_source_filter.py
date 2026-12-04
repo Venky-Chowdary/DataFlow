@@ -471,7 +471,7 @@ def test_a_filter_edit_drops_a_stamp_validate_did_not_approve_for_it(tmp_path, m
 
 def test_ladder_source_reread_is_the_filtered_source_and_a_leaked_row_fails():
     from services.verification_ladder import run_five_layer_verification
-    from src.transfer.reconcile_step import _filtered_source_reread
+    from src.transfer.proof_source_reader import filtered_source_reread
 
     table = [{"id": i, "name": f"n{i}"} for i in range(1, 11)]
     seen: list[list[str]] = []
@@ -480,7 +480,7 @@ def test_ladder_source_reread_is_the_filtered_source_and_a_leaked_row_fails():
         seen.append(list(cols))
         return [{c: r[c] for c in cols} for r in table]
 
-    kept = _filtered_source_reread({"source_filter": {"column": "id", "op": "ne", "value": 7}},
+    kept = filtered_source_reread({"source_filter": {"column": "id", "op": "ne", "value": 7}},
                                    "sqlite", ["name"], read)
     assert seen == [["name", "id"]], "the filter column is read, then projected away"
     assert len(kept) == 9 and all(set(r) == {"name"} for r in kept)
