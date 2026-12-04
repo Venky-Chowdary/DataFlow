@@ -475,6 +475,7 @@ def probe_destination_privileges(
                 ssl=ssl,
                 warehouse=warehouse,
                 extra=extra or {},
+                table_exists=table_exists,
             )
         if engine == "kafka":
             from services.copy_kafka_common import kafka_security_options
@@ -3160,6 +3161,7 @@ def _probe_create_on_write(
     ssl: bool,
     warehouse: str,
     extra: dict[str, Any],
+    table_exists: bool | None = None,
 ) -> PrivilegeProbeResult:
     """Dest-only / lakehouse engines have no SQL GRANT catalog.
 
@@ -3203,6 +3205,10 @@ def _probe_create_on_write(
             engine=engine,
             method="test",
         )
+    if engine == "qdrant":
+        denied = _qdrant_key_denied(cfg, table or "dataflow_vectors", table_exists)
+        if denied is not None:
+            return denied
     return PrivilegeProbeResult(
         can_write=True,
         can_create_table=True,
@@ -3213,6 +3219,33 @@ def _probe_create_on_write(
         )[:400],
         engine=engine,
         method="connectivity+create_on_write",
+    )
+
+
+def _qdrant_key_denied(
+    cfg: dict[str, Any], collection: str, exists: bool | None
+) -> PrivilegeProbeResult | None:
+    """A read-only Qdrant key is refused in Qdrant's terms, not SQL's (D445 AC-3)."""
+    from connectors.qdrant_writer import qdrant_write_access
+
+    try:
+        ok, detail = qdrant_write_access(cfg, collection, collection_exists=exists)
+    except Exception as exc:  # noqa: BLE001 — an unmeasured key keeps the reachability verdict
+        logger.info("qdrant write-access check unavailable: %s", exc)
+        return None
+    if ok is not False:
+        return None
+    return PrivilegeProbeResult(
+        can_write=False,
+        can_create_table=False,
+        status="denied",
+        detail=(
+            f"Qdrant API key lacks write access — {detail}. Use a key that can "
+            "upsert points and create collections (the full API key, or a JWT "
+            "with manage access)."
+        )[:400],
+        engine="qdrant",
+        method="qdrant_api_key_access",
     )
 
 

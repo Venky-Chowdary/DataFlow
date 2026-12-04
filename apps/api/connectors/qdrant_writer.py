@@ -233,6 +233,80 @@ def test_qdrant(
         return False, str(exc)
 
 
+def _qdrant_jwt_claims(api_key: str) -> dict[str, Any] | None:
+    """Claims of a Qdrant JWT (RBAC) key, read without verifying the signature.
+
+    Only the server verifies; this reads what access the key *declares* so a
+    read-only token is refused at Validate instead of at the first upsert.
+    """
+    import base64
+
+    parts = api_key.split(".")
+    if len(parts) != 3:
+        return None
+    try:
+        raw = parts[1] + "=" * (-len(parts[1]) % 4)
+        claims = json.loads(base64.urlsafe_b64decode(raw.encode("ascii")))
+    except (ValueError, UnicodeError):
+        return None
+    return claims if isinstance(claims, dict) else None
+
+
+def _jwt_write_verdict(
+    claims: dict[str, Any], collection: str, exists: bool | None
+) -> tuple[bool | None, str]:
+    access = claims.get("access")
+    if isinstance(access, str):
+        if access.strip().lower() == "m":
+            return True, "JWT key declares manage access"
+        return False, "the Qdrant JWT key declares read-only access (access: r)"
+    if isinstance(access, list):
+        for entry in access:
+            if not isinstance(entry, dict) or str(entry.get("collection") or "") != collection:
+                continue
+            if "w" in str(entry.get("access") or "").lower() and exists is not False:
+                return True, f"JWT key grants rw on collection {collection}"
+        if exists is False:
+            return False, (
+                f"the Qdrant JWT key grants collection-level access only; creating "
+                f"collection {collection} needs a key with manage access (access: m)"
+            )
+        return False, f"the Qdrant JWT key grants no write (rw) access on collection {collection}"
+    return None, "the Qdrant JWT key declares no access claim"
+
+
+def qdrant_write_access(
+    cfg: Mapping[str, Any], collection: str, *, collection_exists: bool | None = None
+) -> tuple[bool | None, str]:
+    """Can this key write points (and create the collection)? No data changes.
+
+    * a JWT (RBAC) key: its declared ``access`` claim;
+    * a static key: an empty alias-change batch (``{"actions": []}``) — a
+      write-class endpoint that changes nothing. A read-only key gets 403,
+      a wrong key 401.
+
+    Returns ``(True|False, detail)``; ``(None, detail)`` when not measurable.
+    """
+    api_key = resolve_api_key(cfg)
+    claims = _qdrant_jwt_claims(api_key) if api_key else None
+    if claims is not None:
+        return _jwt_write_verdict(claims, collection, collection_exists)
+    session, base_url, headers = qdrant_rest(cfg)
+    resp = session.post(
+        f"{base_url}/collections/aliases",
+        data=json_dumps_exact_text({"actions": []}),
+        headers=headers,
+        timeout=10,
+    )
+    if resp.status_code == 200:
+        return True, "API key accepted on a write endpoint (empty alias batch)"
+    if resp.status_code == 403:
+        return False, "the Qdrant API key is read-only (write endpoints return 403)"
+    if resp.status_code == 401:
+        return False, "Qdrant rejected the API key (HTTP 401)"
+    return None, f"Qdrant write-access check returned HTTP {resp.status_code}"
+
+
 def _ensure_collection(
     session: Any,
     base_url: str,

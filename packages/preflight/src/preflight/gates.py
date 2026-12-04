@@ -6,7 +6,11 @@ import tempfile
 import time
 from typing import Any, Callable
 
-from preflight.constants import is_schemaless_dest, object_store_put_creates_key
+from preflight.constants import (
+    is_schemaless_dest,
+    non_sql_write_kind,
+    object_store_put_creates_key,
+)
 from preflight.models import (
     ColumnSchema,
     GateId,
@@ -470,7 +474,32 @@ def gate_g2_destination(ctx: PreflightContext) -> GateResult:
             _with_scope(details, evidence_scope(kind="destination_connectivity", coverage="n/a")),
         )
 
-    if not dest.can_write:
+    can_write = bool(dest.can_write)
+    # DW-D445: a check outside the privilege probe (vector embedding provider)
+    # used to flip can_write and surface as "INSERT privilege denied" while the
+    # probe itself said can_write=true. It is its own reason, named as such.
+    write_refusal = probe.get("write_refusal")
+    if isinstance(write_refusal, dict) and str(write_refusal.get("detail") or "").strip():
+        if probe.get("status") == "ok" and probe.get("can_write") is True:
+            details["can_write"] = True  # the privilege verdict stays the probe's
+        details["write_refusal"] = dict(write_refusal)
+        return _block(
+            GateId.G2_DESTINATION,
+            str(write_refusal["detail"]).strip(),
+            start,
+            _with_scope(details, evidence_scope(kind="destination_connectivity", coverage="n/a")),
+        )
+    if (
+        not can_write
+        and status == "ok"
+        and probe.get("can_write") is True
+        and probe.get("privilege_verified") is not False
+    ):
+        # The gate never contradicts its own probe (DW-D445 AC-4).
+        can_write = True
+        details["can_write"] = True
+
+    if not can_write:
         # Prefer probe.detail (engine-specific privilege) over generic SQL wording.
         if probe.get("detail") and probe.get("status") == "denied":
             return _block(
@@ -495,6 +524,15 @@ def gate_g2_destination(ctx: PreflightContext) -> GateResult:
                 start,
                 _with_scope(details, evidence_scope(kind="destination_connectivity", coverage="n/a")),
             )
+        dest_kind = str(getattr(dest, "db_type", "") or getattr(dest, "kind", "") or "")
+        if non_sql_write_kind(dest_kind):
+            return _block(
+                GateId.G2_DESTINATION,
+                "Insufficient write permissions (connected, but the credentials "
+                f"lack write access to this {dest_kind} destination)",
+                start,
+                _with_scope(details, evidence_scope(kind="destination_connectivity", coverage="n/a")),
+            )
         return _block(
             GateId.G2_DESTINATION,
             "Insufficient write permissions "
@@ -513,7 +551,7 @@ def gate_g2_destination(ctx: PreflightContext) -> GateResult:
         getattr(dest, "db_type", "") or getattr(dest, "kind", "")
     )
     if dest.table_exists is False and not dest.can_create_table and not (
-        object_put and dest.can_write
+        object_put and can_write
     ):
         return _block(
             GateId.G2_DESTINATION,
@@ -536,7 +574,7 @@ def gate_g2_destination(ctx: PreflightContext) -> GateResult:
     create_note = ""
     if dest.table_exists is False and dest.can_create_table:
         create_note = "; CREATE table allowed"
-    elif dest.table_exists is False and object_put and dest.can_write:
+    elif dest.table_exists is False and object_put and can_write:
         create_note = "; missing object is created by PUT"
     elif dest.table_exists is True:
         create_note = "; target table exists"
