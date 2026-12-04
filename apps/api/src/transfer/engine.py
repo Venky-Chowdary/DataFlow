@@ -1056,6 +1056,11 @@ class UniversalTransferEngine:
                 )
         except Exception:
             logger.debug("job shell bootstrap skipped for %s", job_id, exc_info=True)
+        from services.duplicate_policy import declared_dedupe_refusal
+
+        if dedupe_refusal := declared_dedupe_refusal(request):  # D402: never write it unhonoured
+            get_mongodb_service().update_job_status(job_id, "failed", error=dedupe_refusal, phase="failed")
+            return TransferResult(success=False, error=dedupe_refusal, operation=request.operation, job_id=job_id)
         # Staging can set the ack on the request, the job root, or both.
         # Execute uses whichever survived (R10-001).
         try:

@@ -453,6 +453,11 @@ class ExecuteTransferRequest(PolicyFieldsModel):
     transform_recipe_params: dict = Field(default_factory=dict)
     # Set-graph identity. Empty matches a recipe with no set nodes.
     approved_set_hash: str = ""
+    # One row per key (D402): a file overwrite keeps the last row of the key;
+    # a route that cannot honour it is a 422, never a run that ignores it.
+    dedupe_key: str = Field("", max_length=512)
+    dedupe_key_equality: str = ""
+    in_file_dedupe: str = ""
 
     @field_validator("destination")
     @classmethod
@@ -1540,6 +1545,16 @@ async def execute_transfer_json(
         backfill_new_fields=request_obj.backfill_new_fields,
         schema_policy=request_obj.schema_policy,
     )
+    from services.execute_dedupe import apply_execute_dedupe
+
+    try:
+        dedupe_disclosure = await asyncio.to_thread(
+            apply_execute_dedupe, request_obj, dedupe_key=body.dedupe_key,
+            dedupe_key_equality=body.dedupe_key_equality, in_file_dedupe=body.in_file_dedupe,
+            workspace_id=workspace_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     from services.dedupe_postwrite import billed_scan_opt_in_refusal
 
     opt_in_refusal = billed_scan_opt_in_refusal(request_obj)
@@ -1693,6 +1708,7 @@ async def execute_transfer_json(
                 if queued
                 else "Transfer started — stream progress at /connectors/jobs/{job_id}/stream"
             ),
+            **({"dedupe": dedupe_disclosure} if dedupe_disclosure else {}),
         }
 
     from services.exit_job_guard import refuse_synchronous_run
@@ -1722,6 +1738,7 @@ async def execute_transfer_json(
         "explanation": getattr(result, "explanation", "") or "",
         "mapping_proof": getattr(result, "mapping_proof", None) or {},
         "row_accounting": getattr(result, "row_accounting", None) or {},
+        **({"dedupe": dedupe_disclosure} if dedupe_disclosure else {}),
     }
 
 
@@ -1858,6 +1875,9 @@ async def run_universal_transfer(
     require_reversibility: str = Form("false"),
     risk_acceptance: str = Form(""),
     risk_acceptance_json: str = Form(""),
+    dedupe_key: str = Form(""),
+    dedupe_key_equality: str = Form(""),
+    in_file_dedupe: str = Form(""),
     request: Request = None,
     workspace_id: str = Header(default="", alias="X-Workspace-Id"),
     idempotency_key: str = Header(default="", alias="Idempotency-Key"),
@@ -2326,6 +2346,16 @@ async def run_universal_transfer(
             public_message="Could not compile the saved transform recipe.",
             status_code=400,
         ) from exc
+    from services.execute_dedupe import apply_execute_dedupe
+
+    try:  # D402: the form's dedupe_key is honoured as /execute honours it
+        dedupe_disclosure = await asyncio.to_thread(
+            apply_execute_dedupe, request_obj, dedupe_key=dedupe_key,
+            dedupe_key_equality=dedupe_key_equality, in_file_dedupe=in_file_dedupe,
+            workspace_id=workspace_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     engine = get_transfer_engine()
     try:
@@ -2406,6 +2436,7 @@ async def run_universal_transfer(
                 if queued
                 else "Transfer started — stream progress at /connectors/jobs/{job_id}/stream"
             ),
+            **({"dedupe": dedupe_disclosure} if dedupe_disclosure else {}),
         }
 
     from services.exit_job_guard import refuse_synchronous_run
@@ -2441,6 +2472,7 @@ async def run_universal_transfer(
         "explanation": result.explanation,
         "mapping_proof": result.mapping_proof or {},
         "row_accounting": getattr(result, "row_accounting", None) or {},
+        **({"dedupe": dedupe_disclosure} if dedupe_disclosure else {}),
     }
 
 

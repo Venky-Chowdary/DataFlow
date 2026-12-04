@@ -48,6 +48,11 @@ copy of the pre-run data: it becomes this run's backup (Snowflake renames it
 back first, since it is the original object). When both exist, nothing can
 tell a failed restore (the backup is the truth) from a failed discard (the
 live object is the truth), so the overwrite is refused with both left in place.
+S3 records that answer (D441): a marker inside the backup prefix says the
+backup is this product's and whether its run committed. A committed run's
+leftover is dropped, an uncommitted one is this run's backup, and a backup
+whose every object equals a live object (a run cut off before it wrote) is
+dropped, since nothing is lost. Anything else still refuses.
 """
 
 from __future__ import annotations
@@ -63,6 +68,8 @@ logger = logging.getLogger(__name__)
 SET_ASIDE_ENGINES = frozenset({"snowflake", "bigquery", "elasticsearch", "s3"})
 
 _SUFFIX = "__df_bak"
+#: Inside an S3 backup prefix: who set it aside and whether its run committed (D441).
+_S3_MARKER = "__df_set_aside.json"
 
 
 def set_aside_engine(db_type: str) -> str:
@@ -133,12 +140,15 @@ def _refuse_ambiguous(table_name: str, backup: str, engine: str = "", known: str
     ``_meta`` record and both document counts), never a guess.
     """
     detail = _AMBIGUOUS_HELP.get(engine, "").format(table=table_name, backup=backup, known=known)
-    return TableDropError(
+    refused = TableDropError(
         table_name,
         f"backup {backup} from an earlier overwrite is still present next to {table_name}. "
         + (detail or "One of them holds the pre-run data and the other a replacement; "
            "drop the one you do not need, then run again."),
     )
+    # The detail is the remedy; "grant DROP/DELETE or append" would not help (D441).
+    refused.remedy = ""
+    return refused
 
 
 def retire_set_aside(
@@ -1183,10 +1193,73 @@ class _S3:
         return f"{base}.{_SUFFIX}/"
 
     def _put_back(self, client: Any, bucket: str, prefix: str) -> None:
+        marker = prefix + _S3_MARKER
         for bkey in self._list(client, bucket, prefix):
-            self._copy(client, bucket, bkey, bkey[len(prefix):])
+            if bkey != marker:
+                self._copy(client, bucket, bkey, bkey[len(prefix):])
         for bkey in self._list(client, bucket, prefix):
             client.delete_object(Bucket=bucket, Key=bkey)
+
+    def _mark(self, client: Any, bucket: str, prefix: str, state: str) -> None:
+        """Record who set the backup aside and whether its run committed (D441)."""
+        import json
+
+        body = json.dumps({"created_by": "datawrap", "state": state}).encode()
+        client.put_object(Bucket=bucket, Key=prefix + _S3_MARKER, Body=body)
+
+    def _marker_state(self, client: Any, bucket: str, prefix: str) -> str:
+        """``set_aside`` / ``committed`` for a backup this product made, else ""."""
+        import json
+
+        try:
+            raw = client.get_object(Bucket=bucket, Key=prefix + _S3_MARKER)["Body"].read()
+            doc = json.loads(raw.decode("utf-8"))
+        except Exception as exc:  # noqa: BLE001 - absent or unreadable: not provably ours
+            if not self._missing(exc, {"404", "NoSuchKey", "NotFound"}) and not isinstance(exc, ValueError):
+                raise
+            return ""
+        state = str(doc.get("state") or "") if isinstance(doc, dict) and doc.get("created_by") == "datawrap" else ""
+        return state if state in {"set_aside", "committed"} else ""
+
+    def _same_bytes(self, client: Any, bucket: str, a: str, b: str) -> bool:
+        ha, hb = client.head_object(Bucket=bucket, Key=a), client.head_object(Bucket=bucket, Key=b)
+        if int(ha.get("ContentLength") or 0) != int(hb.get("ContentLength") or 0):
+            return False
+        if ha.get("ETag") and ha.get("ETag") == hb.get("ETag"):
+            return True
+        import hashlib
+
+        def digest(key: str) -> str:
+            h = hashlib.sha256()
+            for chunk in client.get_object(Bucket=bucket, Key=key)["Body"].iter_chunks(1 << 20):
+                h.update(chunk)
+            return h.hexdigest()
+
+        return digest(a) == digest(b)
+
+    def _backup_mirrors_live(self, client: Any, bucket: str, prefix: str, live: list[str], data: list[str]) -> bool:
+        """Every backup object is a live export object, byte for byte: dropping it loses nothing."""
+        names = [k[len(prefix):] for k in data]
+        if not set(names) <= set(live):
+            return False
+        return all(self._same_bytes(client, bucket, name, prefix + name) for name in names)
+
+    def _settle_leftover(self, client: Any, bucket: str, base: str, prefix: str, live: list[str], stale: list[str]) -> str:
+        """A backup left next to a live export by an earlier run (D441).
+
+        ``discard``: drop it and take a fresh one; ``adopt``: it is the last
+        committed generation and becomes this run's backup. Anything not provably
+        safe (a foreign object, a differing copy no run of ours marked) refuses.
+        """
+        data = [k for k in stale if k != prefix + _S3_MARKER]
+        state = self._marker_state(client, bucket, prefix)
+        if state == "committed" or not data:
+            return "discard"  # its run committed: the live export is the truth
+        if self._backup_mirrors_live(client, bucket, prefix, live, data):
+            return "discard"  # interrupted before the new export was written
+        if state == "set_aside":
+            return "adopt"  # its run never committed: the backup is the truth
+        raise _refuse_ambiguous(base, prefix, "s3")
 
     def retire(self, cfg: dict[str, Any], table_name: str, schema: str | None) -> str | None:
         client = self._client(cfg)
@@ -1199,11 +1272,17 @@ class _S3:
         live = self._export_keys(client, bucket, base)
         stale = self._list(client, bucket, prefix)
         if stale and live:
-            raise _refuse_ambiguous(base, prefix, "s3")
+            if self._settle_leftover(client, bucket, base, prefix, live, stale) == "adopt":
+                return prefix
+            for key in stale:
+                client.delete_object(Bucket=bucket, Key=key)
+            stale = []
         if not live:
             return prefix if stale else None
         for key in live:
             self._copy(client, bucket, key, prefix + key)
+        # Marked once complete: a copy cut short is a subset of live, dropped next run.
+        self._mark(client, bucket, prefix, "set_aside")
         return prefix
 
     def restore(
@@ -1223,7 +1302,12 @@ class _S3:
     ) -> None:
         client = self._client(cfg)
         bucket = self._bucket(cfg)
-        for key in self._list(client, bucket, backup):
+        keys = self._list(client, bucket, backup)
+        if keys:
+            # Committed first: a discard cut short leaves a backup the next run drops.
+            self._mark(client, bucket, backup, "committed")
+        marker = backup + _S3_MARKER
+        for key in [k for k in keys if k != marker] + [marker]:
             client.delete_object(Bucket=bucket, Key=key)
 
 

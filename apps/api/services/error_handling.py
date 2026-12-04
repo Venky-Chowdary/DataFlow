@@ -87,13 +87,18 @@ class FullRefreshDropFailed(Exception):
     operator can reason about.
     """
 
-    def __init__(self, table_name: str, reason: str) -> None:
+    def __init__(self, table_name: str, reason: str, remedy: str | None = None) -> None:
         self.table_name = table_name
         self.reason = reason
-        super().__init__(
-            f"full_refresh could not clear destination table '{table_name}': {reason}. "
+        # A cause that names its own remedy (a leftover overwrite backup, D441)
+        # must not be followed by one that would not help.
+        tail = (
             "Refusing to append onto rows that should have been replaced. "
             "Grant DROP/DELETE on the destination, or switch the sync mode to append."
+            if remedy is None else remedy
+        )
+        super().__init__(
+            f"full_refresh could not clear destination table '{table_name}': {reason}. {tail}".rstrip()
         )
 
 

@@ -138,6 +138,83 @@ def stamp_route_duplicate_options(request: Any) -> None:
     if changed:
         extra.update(changed)
         dest.extra = extra
+    _stamp_declared_dedupe_key(request)
+
+
+def _route_sync_mode(request: Any) -> str:
+    from services.sync_cursor import resolve_effective_sync_mode, resolve_sync_contract
+
+    contract = resolve_sync_contract(getattr(request, "stream_contracts", None))
+    return resolve_effective_sync_mode(
+        str(getattr(request, "sync_mode", "") or ""),
+        getattr(contract, "sync_mode", None) if contract else None,
+    )
+
+
+def _stamp_declared_dedupe_key(request: Any) -> None:
+    """A declared ``dedupe_key`` is honoured on the write, not only proven after it (D402).
+
+    The file writer reads the key from ``destination.extra``; a key declared on
+    the source alone refused a stamped keep_last ("no dedupe key is declared").
+    A record-batch overwrite with the key and no in-file choice keeps the last
+    row of each key, the collapse ``start_transfer`` stamps: a run that named
+    only ``dedupe_key`` wrote every copy and kept them on the destination.
+    """
+    source = getattr(request, "source", None)
+    dest = getattr(request, "destination", None)
+    if source is None or dest is None:
+        return
+    src_extra = dict(getattr(source, "extra", None) or {})
+    dst_extra = dict(getattr(dest, "extra", None) or {})
+    keys = declared_dedupe_columns(dst_extra, src_extra)
+    if not keys:
+        return
+    stamped = {} if str(dst_extra.get("dedupe_key") or "").strip() else {"dedupe_key": ",".join(keys)}
+    equality = str(src_extra.get("dedupe_key_equality") or "").strip()
+    if equality and not str(dst_extra.get("dedupe_key_equality") or "").strip():
+        stamped["dedupe_key_equality"] = equality
+    from services.preflight_source_kind import file_overwrite_keep_last
+
+    if not route_duplicate_options(src_extra, dst_extra).get("in_file_dedupe") and file_overwrite_keep_last(
+        source_kind=str(getattr(source, "kind", "") or ""),
+        source_format=str(getattr(source, "format", "") or ""),
+        sync_mode=_route_sync_mode(request),
+        dedupe_key=",".join(keys),
+    ):
+        stamped["in_file_dedupe"] = "keep_last"
+        source.extra = {**src_extra, "in_file_dedupe": "keep_last"}
+    if stamped:
+        dest.extra = {**dst_extra, **stamped}
+
+
+def declared_dedupe_refusal(request: Any) -> str:
+    """Why a declared ``dedupe_key`` would be written unhonoured, or "" (D402).
+
+    Run after :func:`stamp_route_duplicate_options`. A record-batch source on
+    an insert mode (append) with no in-file choice and no keyed duplicate
+    policy keeps every copy of the key: the run refuses before any write, with
+    the plan's own reason, instead of landing both copies.
+    """
+    source = getattr(request, "source", None)
+    extras = (
+        dict(getattr(source, "extra", None) or {}),
+        dict(getattr(getattr(request, "destination", None), "extra", None) or {}),
+    )
+    keys = declared_dedupe_columns(*extras)
+    if not keys:
+        return ""
+    options = route_duplicate_options(*extras, request_duplicate_option(request))
+    if options.get("in_file_dedupe") or options.get("duplicate_policy") in {"upsert", "dedupe_skip"}:
+        return ""
+    from services.preflight_source_kind import dedupe_key_unhonoured_reason, source_is_record_batch
+
+    kind, fmt = str(getattr(source, "kind", "") or ""), str(getattr(source, "format", "") or "")
+    if not source_is_record_batch(kind, fmt):
+        return ""  # a table: Validate owns that refusal and Gate-8 proves the key
+    return dedupe_key_unhonoured_reason(
+        source_kind=kind, source_format=fmt, sync_mode=_route_sync_mode(request),
+        dedupe_key=",".join(keys), mode_was_explicit=True,
+    )
 
 
 def _same_route_option(extra: dict[str, Any], key: str, value: Any) -> bool:
