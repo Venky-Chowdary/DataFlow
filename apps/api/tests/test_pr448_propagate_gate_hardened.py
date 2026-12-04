@@ -1,0 +1,438 @@
+"""PR #448 review: the propagate / D407 Execute gate must refuse real changes.
+
+Findings (each test here passed the gate on the PR head e90dc2263):
+
+* HIGH 1 — ``_catalog_token`` stripped every COLLATE, so a destination moved
+  to another charset or to a case/accent-folding collation compared equal to
+  the plan. Real MySQL/MariaDB introspection spells a non-default column
+  ``VARCHAR(10) COLLATE latin1_swedish_ci`` (no CHARACTER SET).
+* HIGH 2 — the propagate bypass only checked mapped source names, so a mapped
+  column retyped (``bigint`` → ``numeric(20,6)``) passed; it also opened with
+  no column added at all.
+* MED 3 — the bypass opened when the live destination types were unknown.
+* MED 4 — production's "dest schema drifted" (DW-D344) is the schedule path:
+  a beat sends the approved hash alone, the source fingerprint moved with
+  ``tier``, and MySQL's ``VARCHAR(10) COLLATE utf8mb4_bin`` read back as
+  ``TEXT``, unlike the planned ``VARCHAR(10)``. The PR left that path refusing
+  ("content_hash mismatch").
+* LOW 5 — a widen to TEXT dropped ``utf8mb4_bin``; a PostgreSQL ICU name was
+  upper-cased; a charset in a stamp stopped being a ceiling.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from services.decision_kernel.execute_gate import (
+    build_artifact_from_mappings,
+    enforce_decision_artifact,
+    live_widened_columns,
+    planned_ddl_matches_live,
+)
+from services.schema_fingerprint import (
+    live_dest_schema_fingerprint,
+    live_source_schema_fingerprint,
+)
+
+_CDC = [
+    {"source": "id", "target": "id", "source_type": "BIGINT", "target_type": "BIGINT",
+     "create_new": True},
+    {"source": "qty", "target": "qty", "source_type": "BIGINT", "target_type": "BIGINT",
+     "create_new": True},
+    {"source": "status", "target": "status", "source_type": "VARCHAR(10)",
+     "target_type": "VARCHAR(10)", "create_new": True},
+]
+# What MariaDB introspection reports for Datawrap's own column (utf8mb4_bin is
+# not the database default, so it reads back as COLLATE only).
+_STAMP_LIVE = {"id": "bigint", "qty": "bigint", "status": "VARCHAR(10) COLLATE UTF8MB4_BIN"}
+_SRC_BEFORE = {"id": "bigint", "qty": "bigint", "status": "character varying(10)"}
+_TIER = {**_SRC_BEFORE, "tier": "integer"}
+
+
+def _fp(types):
+    return live_dest_schema_fingerprint(types, destination_table_exists=True, sync_mode="cdc")
+
+
+def _sfp(types):
+    return live_source_schema_fingerprint(types, authoritative=True)
+
+
+def _payload_gate(*, live, src_types=None, stamp_live=None, policy="propagate_columns",
+                  maps=None, dest_db="mysql", pass_live_types=True, create_new=False):
+    """The Studio path: Validate's artifact payload is supplied with the hash."""
+    maps = maps or _CDC
+    src_types = src_types or _SRC_BEFORE
+    art = build_artifact_from_mappings(
+        maps, dest_db=dest_db, source_db="postgresql",
+        source_fingerprint=_sfp(_SRC_BEFORE),
+        dest_fingerprint="" if create_new else _fp(stamp_live or _STAMP_LIVE),
+        sync_mode="cdc", route_id=f"validate:{dest_db}",
+        artifact_id="da_inline", created_at="1970-01-01T00:00:00+00:00",
+    )
+    return enforce_decision_artifact(
+        mappings=maps, dest_db=dest_db, source_db="postgresql",
+        approved_content_hash=art.content_hash, artifact_payload=art.to_dict(),
+        source_fingerprint=_sfp(src_types), dest_fingerprint=_fp(live),
+        destination_table_exists=True, dest_column_names=list(live),
+        source_column_names=list(src_types), source_column_types=dict(src_types),
+        live_column_types=live if pass_live_types else None,
+        sync_mode="cdc", error_policy="quarantine",
+        schema_policy=policy, plan_created_destination=True,
+    )
+
+
+# --- HIGH 1: charset and collation are the column, not spelling -------------
+
+@pytest.mark.parametrize("live", [
+    "VARCHAR(10)",
+    "VARCHAR(10) CHARACTER SET utf8mb4",                          # database default
+    "VARCHAR(10) COLLATE utf8mb4_bin",                            # Datawrap's own stamp
+    "VARCHAR(10) COLLATE UTF8MB4_BIN",
+    "VARCHAR(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin",      # key at the default
+])
+def test_planned_varchar_matches_its_own_mysql_spellings(live):
+    assert planned_ddl_matches_live({"s": "VARCHAR(10)"}, {"s": live}, dest_db="mysql")
+
+
+@pytest.mark.parametrize("planned,live,dest_db", [
+    ("VARCHAR(10)", "VARCHAR(10) COLLATE latin1_swedish_ci", "mysql"),
+    ("VARCHAR(10)", "VARCHAR(10) COLLATE utf8mb3_general_ci", "mysql"),
+    ("VARCHAR(10)", "VARCHAR(10) COLLATE utf8mb3_bin", "mysql"),
+    ("VARCHAR(10)", "VARCHAR(10) COLLATE ascii_bin", "mysql"),
+    ("VARCHAR(10)", "VARCHAR(10) COLLATE ascii_general_ci", "mysql"),
+    ("VARCHAR(10)", "VARCHAR(10) COLLATE utf8mb4_general_ci", "mysql"),
+    ("VARCHAR(10)", "VARCHAR(10) COLLATE utf8mb4_unicode_ci", "mysql"),
+    ("VARCHAR(10)", "VARCHAR(10) CHARACTER SET utf8mb3", "mysql"),
+    ("VARCHAR(10)", "VARCHAR(10) CHARACTER SET latin1", "mysql"),
+    ("VARCHAR(10) COLLATE utf8mb4_bin", "VARCHAR(10) COLLATE utf8mb4_general_ci", "mysql"),
+    ("VARCHAR(10) COLLATE utf8mb4_bin", "VARCHAR(10) CHARACTER SET utf8mb4", "mysql"),
+    ("TEXT", "TEXT COLLATE latin1_swedish_ci", "mysql"),
+    ("VARCHAR2(10 CHAR)", "VARCHAR2(10 CHAR) COLLATE BINARY_CI", "oracle"),
+    ("TEXT", "TEXT COLLATE und-x-icu NONDETERMINISTIC", "postgresql"),
+    ("NVARCHAR(10)", "NVARCHAR(10) COLLATE Latin1_General_CI_AS", "sqlserver"),
+])
+def test_other_charset_or_folding_collation_is_not_the_plan(planned, live, dest_db):
+    assert not planned_ddl_matches_live({"s": planned}, {"s": live}, dest_db=dest_db)
+
+
+def test_a_wider_column_in_another_charset_is_not_a_widening():
+    assert live_widened_columns(
+        {"s": "VARCHAR(10)"}, {"s": "VARCHAR(30) COLLATE latin1_swedish_ci"}, dest_db="mysql",
+    ) is None
+    assert live_widened_columns(
+        {"s": "VARCHAR(10)"}, {"s": "VARCHAR(30) COLLATE utf8mb4_bin"}, dest_db="mysql",
+    ) == {"s"}
+
+
+@pytest.mark.parametrize("policy", ["propagate_columns", "manual_review"])
+@pytest.mark.parametrize("live_status", [
+    "VARCHAR(10) COLLATE latin1_swedish_ci",
+    "VARCHAR(10) COLLATE utf8mb3_general_ci",
+    "VARCHAR(10) COLLATE utf8mb4_general_ci",
+    "VARCHAR(10) COLLATE ascii_general_ci",
+])
+def test_create_new_stamp_refuses_an_outside_charset_or_collation_change(live_status, policy):
+    live = {"id": "bigint", "qty": "bigint", "status": live_status}
+    err, art = _payload_gate(live=live, policy=policy, create_new=True)
+    assert err and "drift" in err.lower(), f"{policy}: create-new stamp held over {live_status!r}"
+    assert art is None
+
+
+def test_create_new_stamp_still_holds_over_datawraps_own_collation():
+    err, art = _payload_gate(live=dict(_STAMP_LIVE), create_new=True)
+    assert err is None, err
+    assert art is not None
+
+
+def test_real_mariadb_spellings_are_judged_by_charset_and_equality():
+    """The spellings above, read back by the real MySQL introspection."""
+    from tests import r13_mapping_harness as h
+
+    cfg = h.mysql_cfg()
+    table = f"pr448_coll_{h.token()}"
+    cols = {
+        "s_default": ("VARCHAR(10)", True),
+        "s_bin": ("VARCHAR(10) COLLATE utf8mb4_bin", True),
+        "s_gci": ("VARCHAR(10) COLLATE utf8mb4_general_ci", None),  # default on MariaDB
+        "s_uci": ("VARCHAR(10) COLLATE utf8mb4_unicode_ci", False),
+        "s_latin1": ("VARCHAR(10) CHARACTER SET latin1", False),
+        "s_utf8": ("VARCHAR(10) CHARACTER SET utf8mb3", False),
+        "s_ascii": ("VARCHAR(10) COLLATE ascii_bin", False),
+    }
+    ddl = ", ".join(f"`{name}` {typ}" for name, (typ, _) in cols.items())
+    h.run_sql("mysql", f"CREATE TABLE `{table}` (id BIGINT PRIMARY KEY, {ddl})")
+    try:
+        from services.schema_introspect import _introspect_mysql
+
+        out = _introspect_mysql(
+            **cfg, table=table, ssl=False, introspect_purpose="destination",
+        )
+        assert out.get("ok"), out
+        live = {c["name"]: c["inferred_type"] for c in out["columns"]}
+        default = str(h.run_sql("mysql", "SELECT @@collation_database")[0][0]).lower()
+        for name, (_typ, expect) in cols.items():
+            if expect is None:
+                # Case-folding unless it is the database default spelling.
+                expect = default == "utf8mb4_general_ci"
+            got = planned_ddl_matches_live(
+                {name: "VARCHAR(10)"}, {name: live[name]}, dest_db="mysql",
+            )
+            assert got is expect, (name, live[name], got)
+    finally:
+        h.drop("mysql", table)
+
+
+# --- HIGH 2 / MED 3: only an actual add of unmapped columns is additive ------
+
+@pytest.mark.parametrize("qty_type", ["numeric(20,6)", "double precision", "boolean"])
+def test_a_retyped_mapped_source_column_is_source_drift(qty_type):
+    src = {**_SRC_BEFORE, "qty": qty_type}
+    err, art = _payload_gate(live=dict(_STAMP_LIVE), src_types=src)
+    assert err and "source schema drifted" in err.lower(), f"qty -> {qty_type} passed: {err}"
+
+
+def test_a_retyped_mapped_source_column_is_source_drift_without_an_add():
+    src = {**_SRC_BEFORE, "status": "integer"}
+    err, _ = _payload_gate(live=dict(_STAMP_LIVE), src_types=src)
+    assert err and "source schema drifted" in err.lower(), err
+
+
+def test_a_retype_hidden_behind_an_added_column_is_source_drift():
+    src = {**_TIER, "qty": "numeric(20,6)"}
+    err, art = _payload_gate(live=dict(_STAMP_LIVE), src_types=src)
+    assert err and "drift" in err.lower(), "qty type change hidden behind an add column"
+    assert art is None
+
+
+def test_the_bypass_never_opens_without_live_destination_types():
+    live = {"id": "bigint", "qty": "bigint", "status": "INT"}
+    err, art = _payload_gate(live=live, pass_live_types=False)
+    assert err and "drift" in err.lower(), "dest status VARCHAR->INT passed with no live types"
+    err, art = _payload_gate(live=dict(_STAMP_LIVE), src_types=_TIER, pass_live_types=False)
+    assert err and "drift" in err.lower(), "source add passed with no live types"
+
+
+def test_an_added_source_column_under_propagate_passes():
+    err, art = _payload_gate(live=dict(_STAMP_LIVE), src_types=_TIER)
+    assert err is None, err
+    assert art is not None
+
+
+def test_an_added_source_column_needs_the_source_types():
+    """Names alone cannot prove the change is additive (HIGH 2)."""
+    art = build_artifact_from_mappings(
+        _CDC, dest_db="mysql", source_db="postgresql", source_fingerprint=_sfp(_SRC_BEFORE),
+        dest_fingerprint=_fp(_STAMP_LIVE), sync_mode="cdc", route_id="validate:mysql",
+        artifact_id="da_inline", created_at="1970-01-01T00:00:00+00:00",
+    )
+    err, _ = enforce_decision_artifact(
+        mappings=_CDC, dest_db="mysql", source_db="postgresql",
+        approved_content_hash=art.content_hash, artifact_payload=art.to_dict(),
+        source_fingerprint=_sfp(_TIER), dest_fingerprint=_fp(_STAMP_LIVE),
+        destination_table_exists=True, dest_column_names=list(_STAMP_LIVE),
+        source_column_names=list(_TIER), live_column_types=dict(_STAMP_LIVE),
+        sync_mode="cdc", error_policy="quarantine", schema_policy="propagate_columns",
+    )
+    assert err and "source schema drifted" in err.lower(), err
+
+
+# --- MED 4: the production path — a schedule beat sends the hash alone -------
+
+_MAPS = [
+    {"source": "id", "target": "id", "source_type": "BIGINT", "target_type": "BIGINT"},
+    {"source": "qty", "target": "qty", "source_type": "BIGINT", "target_type": "BIGINT"},
+    {"source": "status", "target": "status", "source_type": "VARCHAR(10)",
+     "target_type": "VARCHAR(10) COLLATE utf8mb4_bin"},
+]
+# MariaDB/MySQL introspection of the table Datawrap created for _MAPS.
+_LIVE = {"id": "BIGINT", "qty": "BIGINT", "status": "VARCHAR(10) COLLATE utf8mb4_bin"}
+# PostgreSQL introspection of the source before and after ADD COLUMN tier.
+_SRC = {"id": "BIGINT", "qty": "BIGINT", "status": "VARCHAR(10)"}
+_SRC_TIER = {**_SRC, "tier": "INTEGER"}
+
+
+def _schedule_beat(*, src, live=None, policy="propagate_columns", validate_existed=True,
+                   stamp_live=None, pass_live_types=True):
+    """``engine_identity._enforce_decision_artifact_once`` as a schedule beat calls it."""
+    from src.transfer.engine_identity import _enforce_decision_artifact_once
+
+    live = dict(live or _LIVE)
+    stamp = build_artifact_from_mappings(
+        _MAPS, dest_db="mysql", source_db="postgresql", tenant_id="anonymous",
+        route_id="validate:mysql", source_fingerprint=_sfp(_SRC),
+        dest_fingerprint=_fp(stamp_live or _LIVE) if validate_existed else "",
+        sync_mode="cdc", error_policy="quarantine",
+        artifact_id="da_1", created_at="2026-11-10T00:00:00+00:00",
+    )
+    err, _art = _enforce_decision_artifact_once(
+        None, list(_MAPS), dest_db="mysql",
+        approved_decision_artifact_hash=stamp.content_hash,
+        sync_mode="cdc", error_policy="quarantine",
+        destination_column_types=live if pass_live_types else None,
+        destination_table_exists=True,
+        source_column_types=dict(src), source_kind="database", source_format="postgresql",
+        schema_policy=policy, plan_created_destination=True,
+    )
+    return err
+
+
+@pytest.mark.parametrize("validate_existed", [True, False])
+def test_d344_schedule_beat_after_source_add_column_runs(validate_existed):
+    """origin/feature/Cleanup: 'dest schema drifted'; PR head: 'content_hash mismatch'."""
+    assert _schedule_beat(src=_SRC, validate_existed=validate_existed) is None
+    assert _schedule_beat(src=_SRC_TIER, validate_existed=validate_existed) is None
+
+
+@pytest.mark.parametrize("validate_existed", [True, False])
+def test_d344_next_beat_after_tier_was_propagated_runs(validate_existed):
+    live = {**_LIVE, "tier": "INT"}
+    assert _schedule_beat(src=_SRC_TIER, live=live, validate_existed=validate_existed) is None
+
+
+@pytest.mark.parametrize("src", [
+    {**_SRC_TIER, "qty": "NUMERIC(20,6)"},          # retyped behind the add
+    {"id": "BIGINT", "status": "VARCHAR(10)", "tier": "INTEGER"},   # mapped qty dropped
+    {**_SRC, "qty": "BOOLEAN"},                     # retyped, nothing added
+])
+def test_d344_schedule_beat_refuses_a_change_that_is_not_an_add(src):
+    err = _schedule_beat(src=src)
+    assert err and "decision artifact" in err.lower(), err
+
+
+def test_d344_schedule_beat_refuses_the_add_under_manual_review():
+    assert _schedule_beat(src=_SRC_TIER, policy="manual_review")
+
+
+def test_d344_schedule_beat_refuses_the_add_without_live_destination_types():
+    assert _schedule_beat(src=_SRC_TIER, pass_live_types=False)
+
+
+@pytest.mark.parametrize("validate_existed", [True, False])
+@pytest.mark.parametrize("status", [
+    "VARCHAR(10) COLLATE latin1_swedish_ci",
+    "VARCHAR(10) COLLATE utf8mb4_general_ci",
+    "VARCHAR(5) COLLATE utf8mb4_bin",
+])
+def test_d344_schedule_beat_refuses_the_add_over_a_changed_destination(status, validate_existed):
+    live = {**_LIVE, "status": status}
+    err = _schedule_beat(src=_SRC_TIER, live=live, validate_existed=validate_existed)
+    assert err and "drift" in err.lower(), err
+
+
+def test_d344_schedule_beat_on_the_real_mariadb_spelling():
+    """The table as Datawrap creates it, read back by the real introspection."""
+    from tests import r13_mapping_harness as h
+
+    cfg = h.mysql_cfg()
+    table = f"pr448_d344_{h.token()}"
+    h.run_sql("mysql", f"CREATE TABLE `{table}` (id BIGINT PRIMARY KEY, qty BIGINT, "
+                       "status VARCHAR(10) COLLATE utf8mb4_bin)")
+    try:
+        from services.schema_introspect import _introspect_mysql
+
+        out = _introspect_mysql(**cfg, table=table, ssl=False, introspect_purpose="destination")
+        assert out.get("ok"), out
+        live = {c["name"]: c["inferred_type"] for c in out["columns"]}
+        assert live["status"].upper() == "VARCHAR(10) COLLATE UTF8MB4_BIN", live
+        assert _schedule_beat(src=_SRC_TIER, live=live, stamp_live=live) is None
+        assert _schedule_beat(src=_SRC_TIER, live=live, validate_existed=False) is None
+        h.run_sql("mysql", f"ALTER TABLE `{table}` MODIFY status VARCHAR(10) "
+                           "CHARACTER SET latin1 COLLATE latin1_swedish_ci")
+        out = _introspect_mysql(**cfg, table=table, ssl=False, introspect_purpose="destination")
+        moved = {c["name"]: c["inferred_type"] for c in out["columns"]}
+        err = _schedule_beat(src=_SRC_TIER, live=moved, validate_existed=False)
+        assert err and "drift" in err.lower(), (moved, err)
+    finally:
+        h.drop("mysql", table)
+
+
+# --- LOW 5: a widen keeps the column's charset and collation ----------------
+
+def _widen(stamp, live, src, *, dest_db="mysql", owned=True):
+    from services.managed_table import destination_ownership
+    from services.schema_drift import plan_destination_evolution
+
+    row = {"source": "status", "target": "status", "source_type": src, "target_type": stamp,
+           "user_override": True, "confidence": 0.99}
+    with destination_ownership(lambda: owned):
+        _planned, types, applied = plan_destination_evolution(
+            [row], source_columns=["status"], source_schema={"status": src},
+            dest_types={"status": live}, dest_db=dest_db, adopt_unmapped=False,
+        )
+    return types["status"], any(a.get("propagate_reason") == "widen_type" for a in applied)
+
+
+def test_widen_to_text_keeps_the_binary_collation():
+    assert _widen("VARCHAR(10)", "VARCHAR(10) COLLATE utf8mb4_bin", "TEXT") == (
+        "TEXT COLLATE utf8mb4_bin", True,
+    )
+
+
+def test_widen_keeps_a_postgresql_icu_collation_spelling():
+    assert _widen("VARCHAR(10)", "VARCHAR(10) COLLATE en-x-icu", "VARCHAR(30)",
+                  dest_db="postgresql") == ('VARCHAR(30) COLLATE "en-x-icu"', True)
+
+
+@pytest.mark.parametrize("stamp,live", [
+    ("VARCHAR(10) CHARACTER SET utf8mb3", "VARCHAR(10) COLLATE utf8mb4_bin"),
+    ("VARCHAR(10) CHARACTER SET latin1", "VARCHAR(10) COLLATE latin1_swedish_ci"),
+    ("VARCHAR(10)", "VARCHAR(10) COLLATE latin1_swedish_ci"),
+    ("VARCHAR(10)", "VARCHAR(10) COLLATE utf8mb4_general_ci"),
+])
+def test_a_charset_or_folding_collation_stays_a_ceiling(stamp, live):
+    assert _widen(stamp, live, "VARCHAR(30)") == (live, False)
+
+
+# --- Pre-existing on origin/feature/Cleanup (not opened by PR #448) ----------
+# The fingerprints are family-level by design (fingerprint_type_token: no
+# width, charset or collation), and the stamp records nothing finer, so when
+# neither fingerprint moves this gate has nothing to compare. Each of these
+# passes identically on origin/feature/Cleanup 4871b9699. Closing them needs a
+# fingerprint that carries charset/collation class (a stamp format change).
+
+_FP_BLIND = "pre-existing: dest fingerprint is charset/collation/width-blind"
+
+
+@pytest.mark.xfail(strict=True, reason=_FP_BLIND)
+@pytest.mark.parametrize("live_status", [
+    "VARCHAR(10) COLLATE utf8mb4_general_ci",
+    "VARCHAR(10) COLLATE latin1_swedish_ci",
+    "VARCHAR(10) COLLATE utf8mb3_general_ci",
+    "VARCHAR(10) COLLATE utf8mb3_bin",
+    "VARCHAR(10) COLLATE ascii_bin",
+])
+@pytest.mark.parametrize("policy", ["propagate_columns", "manual_review"])
+def test_gap_dest_collation_change_with_unchanged_fingerprint(live_status, policy):
+    live = {"id": "bigint", "qty": "bigint", "status": live_status}
+    err, _ = _payload_gate(live=live, policy=policy)
+    assert err and "drift" in err.lower()
+
+
+@pytest.mark.xfail(strict=True, reason=_FP_BLIND)
+def test_gap_dest_width_change_with_unchanged_fingerprint_and_no_live_types():
+    live = {"id": "bigint", "qty": "bigint", "status": "VARCHAR(5) COLLATE UTF8MB4_BIN"}
+    err, _ = _payload_gate(live=live, pass_live_types=False)
+    assert err and "drift" in err.lower()
+
+
+@pytest.mark.xfail(strict=True, reason=_FP_BLIND)
+def test_gap_sqlserver_cs_to_ci_with_unchanged_fingerprint():
+    maps = [dict(m, target_type=("NVARCHAR(10)" if m["source"] == "status" else m["target_type"]))
+            for m in _CDC]
+    stamp = {"id": "bigint", "qty": "bigint", "status": "NVARCHAR(10) COLLATE Latin1_General_CS_AS"}
+    live = {"id": "bigint", "qty": "bigint", "status": "NVARCHAR(10) COLLATE Latin1_General_CI_AS"}
+    err, _ = _payload_gate(live=live, stamp_live=stamp, maps=maps, dest_db="sqlserver")
+    assert err and "drift" in err.lower()
+
+
+@pytest.mark.parametrize("src", [
+    {**_SRC_BEFORE, "status": "character varying(5)"},
+    {**_SRC_BEFORE, "status": "text"},
+    {**_SRC_BEFORE, "qty": "integer"},
+])
+def test_a_width_change_inside_the_fingerprint_family_reaches_the_planner(src):
+    """Not this gate's call: DW-D334 needs a source widening to reach the widen
+    planner (``dest_widen_proposal``), which widens an owned column and never
+    shrinks one; a narrower source fits the column it lands in."""
+    err, art = _payload_gate(live=dict(_STAMP_LIVE), src_types=src)
+    assert err is None, err

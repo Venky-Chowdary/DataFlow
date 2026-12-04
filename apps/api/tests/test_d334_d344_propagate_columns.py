@@ -19,7 +19,10 @@ from services.decision_kernel.execute_gate import (
 )
 from services.managed_table import destination_ownership
 from services.schema_drift import plan_destination_evolution
-from services.schema_fingerprint import live_dest_schema_fingerprint
+from services.schema_fingerprint import (
+    live_dest_schema_fingerprint,
+    live_source_schema_fingerprint,
+)
 
 _LIVE = "VARCHAR(10) COLLATE UTF8MB4_BIN"
 _WIDE = "VARCHAR(30) COLLATE UTF8MB4_BIN"
@@ -92,9 +95,17 @@ def _validate_dest_fingerprint(types: dict[str, str] | None, *, exists: bool) ->
     )
 
 
+_SRC = {"id": "bigint", "qty": "bigint", "status": "character varying(10)"}
+_SRC_TIER = {**_SRC, "tier": "integer"}
+
+
+def _src_fp(types: dict[str, str]) -> str:
+    return live_source_schema_fingerprint(types, authoritative=True)
+
+
 def _cdc_stamp(dest_fingerprint: str):
     return build_artifact_from_mappings(
-        _CDC, dest_db="mysql", source_db="postgresql", source_fingerprint="src-before",
+        _CDC, dest_db="mysql", source_db="postgresql", source_fingerprint=_src_fp(_SRC),
         dest_fingerprint=dest_fingerprint, sync_mode="cdc", route_id="validate:mysql",
         artifact_id="da_inline", created_at="1970-01-01T00:00:00+00:00",
     )
@@ -111,12 +122,13 @@ def _cdc_gate(*, validate_existed: bool = True, **over):
     )
     art = _cdc_stamp(stamped_fp)
     execute_fp = _validate_dest_fingerprint(live, exists=True)
+    src = over.pop("source_column_types", _SRC_TIER)
     args = dict(
         mappings=_CDC, dest_db="mysql", source_db="postgresql",
         approved_content_hash=art.content_hash, artifact_payload=art.to_dict(),
-        source_fingerprint="src-after-tier", dest_fingerprint=execute_fp,
+        source_fingerprint=_src_fp(src), dest_fingerprint=execute_fp,
         destination_table_exists=True, dest_column_names=list(live),
-        source_column_names=["id", "qty", "status", "tier"],
+        source_column_names=list(src), source_column_types=dict(src),
         live_column_types=live, sync_mode="cdc", error_policy="quarantine",
         schema_policy="propagate_columns", plan_created_destination=True,
     )
@@ -147,7 +159,8 @@ def test_d344_a_changed_live_carrier_still_drifts_under_propagate():
 
 
 def test_d344_a_dropped_mapped_source_column_is_refused():
-    err, art = _cdc_gate(source_column_names=["id", "status", "tier"])
+    err, art = _cdc_gate(source_column_types={"id": "bigint", "status": "character varying(10)",
+                                              "tier": "integer"})
     assert err and "drift" in err.lower(), err
     assert art is None
 
@@ -164,15 +177,20 @@ def test_latin1_charset_is_not_the_planned_varchar():
         {"id": "bigint", "qty": "bigint", "status": "VARCHAR(10) CHARACTER SET latin1"},
         dest_db="mysql",
     )
+    # MySQL/MariaDB introspection's own spelling of a non-default latin1 column.
+    assert not planned_ddl_matches_live(
+        planned,
+        {"id": "bigint", "qty": "bigint", "status": "VARCHAR(10) COLLATE latin1_swedish_ci"},
+        dest_db="mysql",
+    )
     # Create-new Validate stamps an empty dest fingerprint. Execute then sees
     # the live table; a latin1 column is dest drift even under propagate.
-    live = {"id": "bigint", "qty": "bigint", "status": "VARCHAR(10) CHARACTER SET latin1"}
+    live = {"id": "bigint", "qty": "bigint", "status": "VARCHAR(10) COLLATE latin1_swedish_ci"}
     err, art = _cdc_gate(
         validate_existed=False,
         live_column_types=live,
         dest_column_names=list(live),
-        source_column_names=["id", "qty", "status"],
-        source_fingerprint="src-before",
+        source_column_types=dict(_SRC),
     )
     assert err and "drifted" in err.lower(), err
     assert art is None
