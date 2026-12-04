@@ -3,6 +3,7 @@ import { destProvenCount } from "./conservationLedger";
 import type { JobHistory } from "./jobHistory";
 import { jobFilterCounts } from "./jobHistory";
 import { isJobSuccess } from "./uiUtils";
+import { parseServerTimestampMs } from "./jobTheaterProgress";
 
 export interface DayThroughput {
   label: string;
@@ -28,8 +29,9 @@ export function buildThroughputSeries(jobs: TransferJob[], days = 7, now: Date =
     next.setDate(next.getDate() + 1);
 
     const dayJobs = jobs.filter((j) => {
-      const t = new Date(j.created_at).getTime();
-      return t >= d.getTime() && t < next.getTime();
+      // The job store's timestamps are UTC without an offset: never read as local time (D415).
+      const t = parseServerTimestampMs(j.created_at);
+      return t != null && t >= d.getTime() && t < next.getTime();
     });
     // The statuses the jobs list's "completed" filter returns (D415: the badge and the chart count the same runs).
     const completed = dayJobs.filter((j) => isJobSuccess(j.status));

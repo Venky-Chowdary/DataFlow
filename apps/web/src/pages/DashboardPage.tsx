@@ -336,13 +336,15 @@ export function DashboardPage({
                   <p className="df2-overview-v3-card-sub" role="note">{throughputPartialNote(throughput)}</p>
                 )}
               </div>
-              <span className="df2-overview-v3-card-badge">{throughput.total.toLocaleString()} conserved</span>
+              <span className="df2-overview-v3-card-badge">
+                {throughput.loading ? "Counting…" : `${throughput.total.toLocaleString()} conserved`}
+              </span>
             </header>
             <div className="df2-overview-v3-card-body df2-overview-v3-chart-body">
               {hasThroughput ? (
                 <ThroughputChart series={throughputSeries} />
               ) : (
-                <ThroughputChartPlaceholder series={throughputSeries} />
+                <ThroughputChartPlaceholder series={throughputSeries} loading={throughput.loading} />
               )}
             </div>
           </article>

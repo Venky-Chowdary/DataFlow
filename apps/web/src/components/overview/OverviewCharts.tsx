@@ -9,12 +9,16 @@ interface ThroughputChartProps {
 }
 
 /** Zero-state chart — keeps axes/grid so the dashboard still reads as analytics-first. */
-export function ThroughputChartPlaceholder({ series }: ThroughputChartProps) {
+export function ThroughputChartPlaceholder({ series, loading = false }: ThroughputChartProps & { loading?: boolean }) {
   const zeroSeries = series.map((s) => ({ ...s, rows: 0 }));
   return (
-    <div className="df2-chart-placeholder-wrap">
+    <div className="df2-chart-placeholder-wrap" aria-busy={loading || undefined}>
       <ThroughputChart series={zeroSeries} />
-      <p className="df2-chart-placeholder-caption">No throughput yet — completed transfers fill this chart.</p>
+      <p className="df2-chart-placeholder-caption" role={loading ? "status" : undefined}>
+        {loading
+          ? "Counting this week's completed runs…"
+          : "No throughput yet — completed transfers fill this chart."}
+      </p>
     </div>
   );
 }

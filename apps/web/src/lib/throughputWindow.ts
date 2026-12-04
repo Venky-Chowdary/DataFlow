@@ -8,10 +8,11 @@
  * the job history page by page, and the badge is the sum of the plotted days.
  */
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { JobHistory, JobHistoryQuery } from "./jobHistory";
 import { buildThroughputSeries, type DayThroughput } from "./overviewAnalytics";
 import type { TransferJob } from "./types";
+import { WORKSPACE_CHANGED_EVENT } from "./workspace";
 
 export const THROUGHPUT_DAYS = 7;
 /** The jobs list answers at most 100 rows a page. */
@@ -29,6 +30,8 @@ export interface ThroughputWindow {
   partialReason: "truncated" | "unread" | null;
   /** Runs read for the window. */
   runs: number;
+  /** The week has not been read yet: nothing on the card may stand for it (D415 round 78). */
+  loading: boolean;
 }
 
 export function throughputWindow(
@@ -46,6 +49,7 @@ export function throughputWindow(
     partial: partialReason != null,
     partialReason,
     runs: jobs.length,
+    loading: false,
   };
 }
 
@@ -91,8 +95,16 @@ export async function readThroughputRuns(
 
 /**
  * The card's window, re-read when ``refreshKey`` changes (a run completed, the
- * workspace changed). Until the read answers, and if it fails, the recent page
- * stands in; a failed read is marked partial so the card says so.
+ * workspace changed).
+ *
+ * Until the first read answers the card is ``loading``: the recent page (the
+ * newest runs, often all from today) is not the week, and an unread week is not
+ * an empty one (round 78: "only Tuesday", then "No throughput yet" while the
+ * history loaded). A read in flight is never thrown away because the counts
+ * moved: it finishes and is shown, and one more read follows for what changed
+ * meanwhile, so a busy workspace still gets its week drawn. A workspace switch
+ * drops the old workspace's week (and any read for it) at once. If the history
+ * cannot be read, the recent page stands in and the card says so ("unread").
  */
 export function useThroughputWindow(
   recent: TransferJob[],
@@ -100,20 +112,50 @@ export function useThroughputWindow(
   readPage: JobPageReader,
 ): ThroughputWindow {
   const [read, setRead] = useState<{ jobs: TransferJob[]; partial: boolean } | "failed" | null>(null);
-  useEffect(() => {
-    let live = true;
+  const live = useRef(true);
+  const inFlight = useRef(false);
+  const again = useRef(false);
+  const scope = useRef(0);
+  const start = useRef<() => void>(() => {});
+  start.current = () => {
+    inFlight.current = true;
+    again.current = false;
+    const asked = scope.current;
     readThroughputRuns(readPage)
       .then((got) => {
-        if (live) setRead(got);
+        if (live.current && asked === scope.current) setRead(got);
       })
       .catch(() => {
-        if (live) setRead("failed");
+        // A failed re-read keeps the week already drawn; only no week at all is "unread".
+        if (live.current && asked === scope.current) setRead((prev) => (prev && prev !== "failed" ? prev : "failed"));
+      })
+      .finally(() => {
+        inFlight.current = false;
+        if (live.current && (again.current || asked !== scope.current)) start.current();
       });
-    return () => {
-      live = false;
+  };
+  useEffect(() => {
+    live.current = true;
+    const onWorkspace = () => {
+      scope.current += 1;
+      setRead(null);
+      // A read in flight restarts when it settles; otherwise read the new workspace now.
+      if (!inFlight.current) start.current();
     };
+    window.addEventListener(WORKSPACE_CHANGED_EVENT, onWorkspace);
+    return () => {
+      live.current = false;
+      window.removeEventListener(WORKSPACE_CHANGED_EVENT, onWorkspace);
+    };
+  }, []);
+  useEffect(() => {
+    if (inFlight.current) {
+      again.current = true;
+      return;
+    }
+    start.current();
   }, [refreshKey, readPage]);
   if (read && read !== "failed") return throughputWindow(read.jobs, { partialReason: read.partial ? "truncated" : null });
-  // Still reading: the recent page stands in. Unreadable: the same, said on the card.
-  return throughputWindow(recent, { partialReason: read === "failed" ? "unread" : null });
+  if (read === "failed") return throughputWindow(recent, { partialReason: "unread" });
+  return { ...throughputWindow([]), loading: true };
 }
