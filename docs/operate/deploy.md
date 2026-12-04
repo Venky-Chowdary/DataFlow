@@ -131,7 +131,11 @@ not rely on it as shipped at this commit.** What the templates expect:
 - Passwords are referenced as `$(REDIS_PASSWORD)`, `$(POSTGRES_PASSWORD)` and
   `$(MONGODB_PASSWORD)` and are only supplied when `externalSecrets.enabled`
   is true, which is not the default.
-- API probes: liveness `/health`, readiness `/health/ready`.
+- API probes: liveness `/health`, readiness `/health/ready`. The readiness probe has
+  `timeoutSeconds: 2` and `failureThreshold: 3`: a pod whose event loop is blocked
+  answers nothing, the probe fails after 2 s, and three failures in a row (15 s at a
+  5 s period) take it out of rotation. Keep an explicit timeout if you change the
+  probe; `/health/ready` answers a pod that cannot serve well inside it.
 - A read-only root filesystem and a non-root user, with no volume declared in
   the templates. The service writes state files, uploads and exports to disk,
   so it needs a writable data volume.
@@ -154,7 +158,7 @@ its jobs to the lease expiry and the orphan sweep, as after a crash (see
 | Path | Meaning |
 |---|---|
 | `GET /health` and `GET /api/v1/health` | Liveness. Cheap; does not touch MongoDB and takes no thread, so it always answers 200 while the process runs. Reports `status: misconfigured` when production settings are incomplete, while every other route stays closed. Reports `status: degraded` when an API thread pool was slow to start work (`api_pool`, a heartbeat waited over `DATAFLOW_API_POOL_PROBE_SECONDS`, default 0.5 s), when the connector pool or connector lane is saturated or holds a call past its age limit (`connector_pool`, `connector_lane`), or when the process is short of threads (`platform_capacity`). The body carries counts, booleans and fixed sentences only: no workspace, host or port. |
-| `GET /health/ready` | Readiness. Returns 503 until warm-up completes and dependency checks pass, while the process is short of threads, and while an API thread pool is starved: every sample has been slow for `DATAFLOW_API_POOL_NOT_READY_SECONDS` (default 15, at least 3 samples). It is ready again once every sample has been fast for `DATAFLOW_API_POOL_RECOVER_SECONDS` (default 10). Connector pool and connector lane saturation are informational only: they mark the pod `degraded`, are logged when they start and end, and appear in `/metrics`, but never take it out of rotation. Those calls wait on customers' systems, and one customer's unreachable host, retried on every pod, would otherwise drain them all; the per-workspace and per-organization shares refuse that customer's calls instead. |
+| `GET /health/ready` | Readiness. Returns 503 until warm-up completes and dependency checks pass, while the process is short of threads, and while an API thread pool is starved: its starvation has lasted `DATAFLOW_API_POOL_NOT_READY_SECONDS` (default 15) with at least 80% of the samples in that window slow, so a pod starved most of the time cannot slip back in on one fast sample. It is ready again once at least 80% of the samples over `DATAFLOW_API_POOL_RECOVER_SECONDS` (default 10) have been fast. A heartbeat that could not start counts as slow. A pod that cannot serve answers 503 at once, without waiting for the dependency checks. Connector pool and connector lane saturation are informational only: they mark the pod `degraded`, are logged when they start and end, and appear in `/metrics`, but never take it out of rotation. Those calls wait on customers' systems, and one customer's unreachable host, retried on every pod, would otherwise drain them all; the per-workspace and per-organization shares refuse that customer's calls instead. |
 | `GET /metrics` | Prometheus text for job, row and CDC counters. Requires the `workspace.manage` permission. |
 
 The metrics are counters held inside each process. A process that runs no
