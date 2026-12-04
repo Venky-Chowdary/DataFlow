@@ -343,6 +343,35 @@ def test_a_filter_name_two_case_twins_match_is_refused_at_save(world):
     assert "Code (matches CODE, code)" in resp.text
 
 
+def test_mariadb_mappings_saved_in_another_case_than_the_ddl_bind_the_filter(world):
+    """Review round 5: mappings ``ID``/``CODE`` over a MariaDB table declared ``id``/``code``
+    made ``Code`` look like two twin columns (422). One column spelled twice is one
+    column: the filter binds to the DDL's ``code`` and the run copies its rows."""
+    if not mysql_up():
+        pytest.skip("live MySQL/MariaDB not available")
+    cfg, tag, _src_table, dropped = world
+    src_t, dst_t = f"d442_myc_src_{tag}", f"d442_myc_dst_{tag}"
+    dropped += [("my", src_t), ("pg", dst_t)]
+    _my(f"CREATE TABLE `{src_t}` (id INT PRIMARY KEY, code VARCHAR(8))")
+    _my(f"INSERT INTO `{src_t}` VALUES " + ", ".join(
+        f"({i}, '{'x' if i <= 4 else 'y'}')" for i in range(1, 13)))
+    src, dst = _connector("MYC S", "my"), _connector("MYC D", "pg")
+    maps = [{"source": s, "target": t, "confidence": 1.0, "target_type": ty,
+             "assignment_strategy": "identity_passthrough"}
+            for s, t, ty in (("ID", "id", "INTEGER"), ("CODE", "code", "TEXT"))]
+    body = {"name": f"myc {dst_t}", "source_connector_id": src.id, "source_table": src_t,
+            "dest_connector_id": dst.id, "dest_table": dst_t, "interval": "daily",
+            "sync_mode": "full_refresh_overwrite", "primary_key": "id", "enabled": True,
+            "mappings": maps, "source_filter": {"column": "Code", "op": "eq", "value": "x"}}
+    resp = _client().post("/schedules/", json=body)
+    assert resp.status_code == 201, resp.text
+    assert resp.json()["source_filter"] == {"column": "code", "op": "eq", "value": "x"}
+    doc = _run(resp.json()["id"])
+    assert sorted(r[0] for r in _pg(cfg, f'SELECT id FROM "{dst_t}"')) == [1, 2, 3, 4]
+    audit = (doc.get("reconciliation") or {}).get("source_filter_audit") or {}
+    assert audit.get("measured") is True and audit.get("rows_outside_filter") == 0, audit
+
+
 @pytest.mark.parametrize("literal", ["2026-12-01 00:00:10", "2026-12-01T02:00:10+02:00"])
 def test_a_timestamptz_filter_writes_what_postgres_selects(world, literal):
     """Review round 4 (tstz): the audit compares instants, whatever offset the literal carries."""

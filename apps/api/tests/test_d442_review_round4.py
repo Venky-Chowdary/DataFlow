@@ -80,10 +80,11 @@ def test_a_different_filter_still_has_another_identity():
 
 
 def test_a_node_with_op_and_operator_keeps_the_operator_the_run_evaluates():
+    """Two spellings of one operator are one filter (round 5 refuses two different ones)."""
     from services.row_filter import apply_row_filter
     from services.schedule_request_fields import filter_identity_spec
 
-    both = {"column": "id", "op": "eq", "operator": "ne", "value": 7}
+    both = {"column": "id", "op": "!=", "operator": "ne", "value": 7}
     rows = [{"id": 6}, {"id": 7}, {"id": 8}]
     assert filter_identity_spec(both) == ID_NE_7
     assert apply_row_filter(rows, both) == apply_row_filter(rows, filter_identity_spec(both))

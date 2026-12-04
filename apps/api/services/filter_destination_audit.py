@@ -113,24 +113,34 @@ def _resolve_filter_columns(
     *,
     read_as: Mapping[str, str] | None = None,
     run_locale: bool = False,
+    source_columns: Iterable[str] | None = None,
 ) -> tuple[dict[str, str], list[str], list[str]]:
     """``(filter column -> destination column, not copied, every copy rewritten)``.
 
     A filter column copied verbatim to some destination column is measured
     there, even when another mapping also writes a rewritten copy of it
-    (``city -> city`` beside ``upper(city) -> city_up``).
+    (``city -> city`` beside ``upper(city) -> city_up``). A mapping copies the
+    source column its ``source`` reads by the filter's own rule over
+    ``source_columns`` when the run named them (a MySQL mapping saved as
+    ``CODE`` copies the DDL's ``code``; PostgreSQL's ``code`` never copies a
+    twin ``"CODE"``), else the column it names exactly.
     """
-    from services.row_filter import filter_columns
+    from services.row_filter import filter_columns, filter_read_column
     from services.row_filter_typed import lookup_type
 
     copies = _copies(mappings, target_cols)
     sources = sorted({src for src, _, _ in copies})
+    names = [str(c) for c in source_columns or []]
+
+    def _reads(src: str) -> str:
+        return (filter_read_column(names, src) or src) if names else src
+
     to_target: dict[str, str] = {}
     not_copied: list[str] = []
     rewritten: list[str] = []
     for name in dict.fromkeys(c for c in filter_columns(dict(spec or {})) if c):
         actual = _source_column(name, sources, read_as)
-        mine = [(tgt, m) for src, tgt, m in copies if actual and src == actual]
+        mine = [(tgt, m) for src, tgt, m in copies if actual and _reads(src) == actual]
         if not mine:
             not_copied.append(name)
             continue
@@ -243,6 +253,7 @@ def measure(
     source_engine: str = "",
     run_locale: bool = False,
     read_as: Mapping[str, str] | None = None,
+    source_columns: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """Count destination rows outside ``source_filter`` and who wrote them.
 
@@ -258,6 +269,7 @@ def measure(
     mappings = list(mappings or [])
     to_target, unmapped, rewritten = _resolve_filter_columns(
         source_filter, mappings, target_cols, column_types, read_as=read_as, run_locale=run_locale,
+        source_columns=source_columns,
     )
     if unmapped:
         return {
@@ -412,7 +424,7 @@ def audit_filtered_destination(
         key_cols=key_cols, overwrite=overwrite, written=written, dest_engine=dest_engine,
         column_types=types if isinstance(types, Mapping) else None, source_engine=source_engine,
         run_locale=bool(summary.get("source_filter_run_locale")),
-        read_as=_read_as(summary, spec, records),
+        read_as=_read_as(summary, spec, records), source_columns=_source_names(summary, records),
     )
     try:
         from services.schedule_request_fields import source_filter_digest
@@ -423,16 +435,26 @@ def audit_filtered_destination(
     return attach(report, audit, filter_text=filter_text(spec))
 
 
+def _source_names(summary: Mapping[str, Any], records: list[dict] | None) -> list[str] | None:
+    """The source's column names as this run read them: recorded by the page
+    reader, else the keys of the source rows it buffered; None when unknown."""
+    recorded = summary.get("source_filter_source_columns")
+    if isinstance(recorded, (list, tuple)) and recorded:
+        return [str(c) for c in recorded]
+    names: dict[str, None] = {}
+    for row in records or []:
+        if isinstance(row, Mapping):
+            names.update(dict.fromkeys(str(k) for k in row))
+    return list(names) or None
+
+
 def _read_as(summary: Mapping[str, Any], spec: Any, records: list[dict] | None) -> dict[str, str] | None:
     """``{filter column: the source column it read}``: as the run recorded it, else
     by the filter's own rule over the source columns of the rows this run buffered."""
     recorded = summary.get("source_filter_columns")
     if isinstance(recorded, Mapping):
         return {str(k): str(v or "") for k, v in recorded.items()}
-    names: dict[str, None] = {}
-    for row in records or []:
-        if isinstance(row, Mapping):
-            names.update(dict.fromkeys(str(k) for k in row))
+    names = _source_names({}, records)
     if not names:
         return None
     from services.row_filter import filter_columns, filter_read_column

@@ -6,14 +6,16 @@ the filter column under the wrong name and reported a fidelity collapse). The
 Pilot bound its filter through the plan (``_ground_data_rules``); REST did not.
 
 Here every filter column is resolved to the source's spelling: an exact name
-among the schedule's mapping sources, its recorded source schema and the live
-source catalog (read, within the key door's ``PROBE_SECONDS``, whenever a name
-is not an exact hit), else a case-insensitive match only when exactly one
-column across all of them matches. Two columns that differ only in case
-(PostgreSQL ``code`` and ``"CODE"``) are refused as ambiguous, by name and
-with both candidates; a column the catalog does not have is refused with the
-columns it has. A source that did not answer leaves the name as sent: the run
-matches it as it reads (exact, else a unique fold). Operators and keys are
+among the schedule's mapping sources and its recorded source schema is kept;
+any other name is judged against the live source catalog alone (read within
+the key door's ``PROBE_SECONDS``): its exact column, else a case-insensitive
+match only when exactly one catalog column matches. Two catalog columns that
+differ only in case (PostgreSQL ``code`` and ``"CODE"``) are refused as
+ambiguous, by name and with both candidates; a column the catalog does not
+have is refused with the columns it has, unless the catalog is a sample of a
+document source's fields (MongoDB, JSON objects), where it is kept as sent. A
+source that did not answer leaves the name as sent: the run matches it as it
+reads (exact, else a unique fold). Operators and keys are
 written in their canonical form (:func:`filter_identity_spec`).
 """
 
@@ -48,7 +50,13 @@ def _known_columns(payload: Mapping[str, Any]) -> list[str]:
     return [n for n in dict.fromkeys(names) if n]
 
 
-def _catalog_columns(payload: Mapping[str, Any]) -> list[str] | None:
+def _catalog_columns(payload: Mapping[str, Any]) -> tuple[list[str], bool] | None:
+    """``(columns, sampled)`` of the source table, or None when it did not answer.
+
+    ``sampled`` when the names come from a page of documents rather than a
+    catalog (MongoDB's first 100 documents, a JSON object store, any column
+    the probe stamped ``sampled``): a field missing from it may still exist.
+    """
     from services.schedule_source_probe import _callable_source
 
     if _callable_source(dict(payload)):
@@ -67,7 +75,29 @@ def _catalog_columns(payload: Mapping[str, Any]) -> list[str] | None:
         name = str(col.get("name") if isinstance(col, Mapping) else col or "").strip()
         if name:
             out.append(name)
-    return out or None
+    if not out:
+        return None
+    return out, _catalog_is_sampled(info, connector_id)
+
+
+def _catalog_is_sampled(info: Mapping[str, Any], connector_id: str) -> bool:
+    from services.dest_schema_authority import CARRIER_SAMPLED, destination_schema_is_sampled
+
+    authority = info.get("schema_authority")
+    if isinstance(authority, Mapping) and any(
+        str(v or "").strip().lower() == CARRIER_SAMPLED for v in authority.values()
+    ):
+        return True
+    engine = str(info.get("db_type") or info.get("format") or "")
+    if not engine:
+        try:
+            from services.connector_store import get_connector
+
+            saved = get_connector(connector_id)
+            engine = str(getattr(saved, "type", "") or "") if saved is not None else ""
+        except Exception:  # noqa: BLE001 - an unknown engine is judged by its catalog
+            engine = ""
+    return bool(engine) and destination_schema_is_sampled(engine)
 
 
 def bind_schedule_filter(payload: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -90,24 +120,35 @@ def bind_schedule_filter(payload: Mapping[str, Any]) -> dict[str, Any] | None:
     if not wanted:
         return canonical
     known = _known_columns(payload)
-    # A name that is not an exact source column is resolved against the
-    # catalog too, never folded onto a mapped column alone: on PostgreSQL the
-    # mapped ``code`` and an unmapped ``"CODE"`` are different columns.
-    catalog = _catalog_columns(payload) if any(name not in known for name in wanted) else None
-    if catalog is None:
+    # A name that is exactly a mapped or recorded source column is that column.
+    # Any other name is judged against the catalog, never folded onto a mapped
+    # column alone: on PostgreSQL the mapped ``code`` and an unmapped ``"CODE"``
+    # are different columns.
+    pending = [name for name in wanted if name not in known]
+    found = _catalog_columns(payload) if pending else None
+    if found is None:
         # The source did not answer (or every name is exact): names keep their
         # spelling, and the run matches them as it reads (exact, else a unique fold).
         return _normalised(canonical)
-    universe = list(dict.fromkeys([*known, *catalog]))
-    resolved: dict[str, str] = {}
+    catalog, sampled = found
+    resolved: dict[str, str] = {name: name for name in wanted if name in known}
     unknown: list[str] = []
     ambiguous: list[str] = []
-    for name in wanted:
-        actual, candidates = _resolve(name, universe)
+    for name in pending:
+        # Twins are judged within the catalog alone (round 5): the mapping's
+        # ``code`` and Oracle's introspected ``CODE`` are one column spelled
+        # twice, not two columns that make ``Code`` ambiguous.
+        actual, candidates = _resolve(name, catalog)
         if actual:
             resolved[name] = actual
         elif candidates:
             ambiguous.append(f"{name} (matches {', '.join(candidates)})")
+        elif sampled:
+            # A document source's catalog is a sample of its fields: a field
+            # the first documents lack may still exist. Kept as sent; the run
+            # reads it where it is, and the audit cannot measure what it was
+            # not shown.
+            resolved[name] = name
         else:
             unknown.append(name)
     if ambiguous:

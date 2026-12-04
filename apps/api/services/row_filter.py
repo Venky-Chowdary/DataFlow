@@ -126,6 +126,23 @@ def canonical_filter_spec(spec: dict[str, Any] | None) -> dict[str, Any]:
         raise ValueError(
             f"A filter predicate needs a column name. Use {FILTER_SHAPE_HELP}."
         )
+    if node.get("column") and node.get("field") and node["column"] != node["field"]:
+        # DW-D442: readers disagree on which alias wins, so a node carrying
+        # two different columns would filter one and prove another.
+        raise ValueError(
+            f"A filter predicate names two columns: column {node['column']!r} and field "
+            f"{node['field']!r}. Send one of them."
+        )
+    if node.get("op") and node.get("operator"):
+        op, operator = canonical_filter_op(node["op"]), canonical_filter_op(node["operator"])
+        if op != operator:
+            # The evaluator reads ``operator`` first, the SQL pushdown ``op``:
+            # one run would keep one set of rows and prove another.
+            raise ValueError(
+                f"Filter on {column!r} names two operators: op {node['op']!r} and operator "
+                f"{node['operator']!r}. Send one of them."
+            )
+        node["op"] = op
     key = "operator" if node.get("operator") else "op"
     node[key] = canonical_filter_op(node.get(key) or "eq")
     _refuse_null_operand(column, node[key], node.get("value"))

@@ -210,6 +210,8 @@ def _boundary_rows_already_landed(
 SOURCE_FILTER_TYPES = "source_filter_types"
 #: dest_summary map of ``{filter column: the source column it read}`` ("" for none).
 SOURCE_FILTER_COLUMNS = "source_filter_columns"
+#: dest_summary list of the source's column names as the filtered read saw them.
+SOURCE_FILTER_SOURCE_COLUMNS = "source_filter_source_columns"
 
 
 def _source_filter_types(run) -> dict[str, str] | None:
@@ -244,6 +246,9 @@ def _source_filter_types(run) -> dict[str, str] | None:
         summary[SOURCE_FILTER_COLUMNS] = {
             c: filter_read_column(names, c) for c in filter_columns(cfg.source_filter) if c
         }
+        # Which column a mapping's source names is judged by the same rule
+        # (MySQL mappings saved as ``CODE`` copy the DDL's ``code``).
+        summary[SOURCE_FILTER_SOURCE_COLUMNS] = names
     return schema
 
 
