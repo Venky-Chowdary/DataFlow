@@ -260,6 +260,17 @@ def assert_execute_approved(request: Any, *, plan_id: str = "") -> None:
     if not any(_binding_matches(r.get("binding") or {}, current) for r in candidates):
         route = {k: v for k, v in current.items() if k != "row_filter"}
         if any(_binding_matches(r.get("binding") or {}, route) for r in candidates):
+            if plan_rows and current.get("row_filter"):
+                # A plan's Validate reads the source unfiltered (transfer_plan_service
+                # records row_filter "" for every plan), so "Validate again with this
+                # filter" is not something a plan can do.
+                raise _refuse(
+                    "validate_approval_row_filter",
+                    "A transfer plan's Validate reads the source without a row filter, so its "
+                    "approval cannot cover a run with a source_filter. Nothing was run. Run without "
+                    "plan_id: Validate the filtered run with POST /preflight/run (source_config."
+                    "source_filter set to this filter) and send that Validate's approval.",
+                )
             raise _refuse(
                 "validate_approval_row_filter",
                 "Validate approved this run with a different row filter (source_filter) than the one "

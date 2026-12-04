@@ -19,6 +19,7 @@ The independent review's probes, kept as tests (in-process, SQLite):
 from __future__ import annotations
 
 import sqlite3
+import time
 
 import pytest
 
@@ -66,9 +67,22 @@ def _ids(dst_db, table: str) -> set[int]:
 
 
 def _run_doc(sid: str) -> dict:
-    from services import schedule_runner
+    """The run's job doc, once the run has also released the schedule.
 
-    return _wait(schedule_runner._run_schedule(sid, manual=True))
+    The job doc turns terminal before the runner writes ``last_status`` and
+    clears ``running_instance`` on the schedule; a test that reads the stored
+    schedule next must not land between the two.
+    """
+    from services import schedule_runner
+    from services import schedule_store as store
+
+    doc = _wait(schedule_runner._run_schedule(sid, manual=True))
+    for _ in range(400):
+        held = store.get_schedule(sid)
+        if held is None or not held.running_instance:
+            break
+        time.sleep(0.05)
+    return doc
 
 
 # ------------------------------------------------- HIGH 1: echo a read back

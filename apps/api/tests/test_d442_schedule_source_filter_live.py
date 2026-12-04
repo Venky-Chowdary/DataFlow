@@ -287,3 +287,83 @@ def test_timestamp_filter_writes_what_sql_selects_and_the_audit_agrees(world, tm
     audit = (doc.get("reconciliation") or {}).get("source_filter_audit") or {}
     assert audit.get("measured") is True, audit
     assert audit.get("rows_checked") == expected and audit.get("rows_outside_filter") == 0, audit
+
+
+# ------------------------------------------------- review round 4: PostgreSQL case twins, tstz
+
+
+def _twin_table(cfg, tag, dropped) -> tuple[str, str]:
+    src_t, dst_t = f"d442_cs_src_{tag}", f"d442_cs_dst_{tag}"
+    dropped += [("pg", src_t), ("pg", dst_t)]
+    _pg(cfg, f'CREATE TABLE "{src_t}" (id INTEGER PRIMARY KEY, code TEXT, "CODE" TEXT)')
+    # code = 'x' on ids 1-5; "CODE" = 'x' on ids 6-10.
+    _pg(cfg, f'INSERT INTO "{src_t}" VALUES (%s, %s, %s)',
+        [(i, "x" if i <= 5 else "y", "x" if 6 <= i <= 10 else "y") for i in range(1, 21)])
+    return src_t, dst_t
+
+
+def _twin_body(src, dst, src_t, dst_t, column: str) -> dict:
+    maps = [{"source": c, "target": c, "confidence": 1.0, "target_type": t,
+             "assignment_strategy": "identity_passthrough"} for c, t in (("id", "INTEGER"), ("code", "TEXT"))]
+    return {"name": f"cs {dst_t}", "source_connector_id": src.id, "source_table": src_t,
+            "dest_connector_id": dst.id, "dest_table": dst_t, "interval": "daily",
+            "sync_mode": "full_refresh_overwrite", "primary_key": "id", "enabled": True,
+            "mappings": maps, "source_filter": {"column": column, "op": "eq", "value": "x"}}
+
+
+@pytest.mark.parametrize("binder", ["rest", "unbound_store"])
+def test_a_filter_on_an_unmapped_upper_case_twin_reads_that_column(world, monkeypatch, binder):
+    """Review round 4 BLOCKER: ``CODE eq 'x'`` beside a mapped ``code`` was saved as
+    ``code`` and copied ids 1-5, green. It is kept as ``CODE`` and copies 6-10; a
+    filter saved without the binder runs the same, and the audit does not judge
+    ``CODE`` on the copied ``code`` (it says the filter column is not copied)."""
+    cfg, tag, _src_table, dropped = world
+    src_t, dst_t = _twin_table(cfg, tag, dropped)
+    src, dst = _connector("CS S", "pg"), _connector("CS D", "pg")
+    if binder == "unbound_store":
+        import services.schedule_filter_binding as binding
+
+        monkeypatch.setattr(binding, "bind_schedule_filter", lambda payload: None)
+    resp = _client().post("/schedules/", json=_twin_body(src, dst, src_t, dst_t, "CODE"))
+    assert resp.status_code == 201, resp.text
+    assert resp.json()["source_filter"]["column"] == "CODE"
+    doc = _run(resp.json()["id"])
+    assert sorted(r[0] for r in _pg(cfg, f'SELECT id FROM "{dst_t}"')) == [6, 7, 8, 9, 10]
+    audit = (doc.get("reconciliation") or {}).get("source_filter_audit") or {}
+    assert audit == {**audit, "measured": False, "reason": "filter_column_not_copied",
+                     "unmapped_columns": ["CODE"]}
+
+
+def test_a_filter_name_two_case_twins_match_is_refused_at_save(world):
+    cfg, tag, _src_table, dropped = world
+    src_t, dst_t = _twin_table(cfg, tag, dropped)
+    src, dst = _connector("CS S", "pg"), _connector("CS D", "pg")
+    resp = _client().post("/schedules/", json=_twin_body(src, dst, src_t, dst_t, "Code"))
+    assert resp.status_code == 422, resp.text
+    assert "Code (matches CODE, code)" in resp.text
+
+
+@pytest.mark.parametrize("literal", ["2026-12-01 00:00:10", "2026-12-01T02:00:10+02:00"])
+def test_a_timestamptz_filter_writes_what_postgres_selects(world, literal):
+    """Review round 4 (tstz): the audit compares instants, whatever offset the literal carries."""
+    cfg, tag, _src_table, dropped = world
+    src_t, dst_t = f"d442_tz_src_{tag}", f"d442_tz_dst_{tag}"
+    dropped += [("pg", src_t), ("pg", dst_t)]
+    _pg(cfg, f'CREATE TABLE "{src_t}" (id INTEGER PRIMARY KEY, ts TIMESTAMPTZ NOT NULL)')
+    _pg(cfg, f'INSERT INTO "{src_t}" VALUES (%s, %s)', [(i, f"2026-12-01 00:00:{i:02d}+00") for i in range(1, 31)])
+    expected = _pg(cfg, f"""SELECT count(*) FROM "{src_t}" WHERE ts >= '{literal}'""")[0][0]
+    src, dst = _connector("TZ S", "pg"), _connector("TZ D", "pg")
+    maps = [{"source": "id", "target": "id", "confidence": 1.0, "target_type": "INTEGER",
+             "assignment_strategy": "identity_passthrough"},
+            {"source": "ts", "target": "ts", "confidence": 1.0, "target_type": "TIMESTAMPTZ",
+             "assignment_strategy": "identity_passthrough"}]
+    body = {"name": f"tz {dst_t}", "source_connector_id": src.id, "source_table": src_t,
+            "dest_connector_id": dst.id, "dest_table": dst_t, "interval": "daily",
+            "sync_mode": "upsert", "primary_key": "id", "enabled": True,
+            "mappings": maps, "source_filter": {"column": "ts", "op": "gte", "value": literal}}
+    resp = _client().post("/schedules/", json=body)
+    assert resp.status_code == 201, resp.text
+    doc = _run(resp.json()["id"])
+    assert _pg(cfg, f'SELECT count(*) FROM "{dst_t}"')[0][0] == expected == 21
+    audit = (doc.get("reconciliation") or {}).get("source_filter_audit") or {}
+    assert audit.get("measured") is True and audit.get("rows_outside_filter") == 0, audit

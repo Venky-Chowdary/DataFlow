@@ -457,19 +457,31 @@ def _compare_values(
     return False
 
 
-def _cell_for(record: dict[str, Any], column: str) -> Any:
-    """``record[column]``; a unique case-insensitive match when the exact name is absent.
+def filter_read_column(names: Any, column: str) -> str:
+    """The name among ``names`` a filter on ``column`` reads, or "" for none.
 
-    SQL folds an unquoted ``QTY`` to the column ``qty`` (and MySQL column
-    names never depend on case). Reading the absent exact key as NULL dropped
-    every row from ``QTY is_not_null``. Two names that differ only in case
-    stay ambiguous and read as absent.
+    The exact name, else a unique case-insensitive match. SQL folds an
+    unquoted ``QTY`` to the column ``qty`` (and MySQL column names never
+    depend on case). Two names that differ only in case (PostgreSQL ``code``
+    and ``"CODE"``) stay ambiguous and read as absent.
+    """
+    if column in names:
+        return column
+    low = column.lower()
+    hits = [k for k in names if isinstance(k, str) and k.lower() == low]
+    return hits[0] if len(hits) == 1 else ""
+
+
+def _cell_for(record: dict[str, Any], column: str) -> Any:
+    """``record[column]`` by :func:`filter_read_column`; absent reads as None.
+
+    Reading an absent exact key as NULL dropped every row from ``QTY
+    is_not_null`` when the source spelled it ``qty``.
     """
     if column in record:
         return record.get(column)
-    low = column.lower()
-    hits = [k for k in record if isinstance(k, str) and k.lower() == low]
-    return record.get(hits[0]) if len(hits) == 1 else None
+    name = filter_read_column(record, column)
+    return record.get(name) if name else None
 
 
 def _matches(

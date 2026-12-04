@@ -208,6 +208,8 @@ def _boundary_rows_already_landed(
 
 #: dest_summary map of ``{source column: declared type}`` the filter compared by.
 SOURCE_FILTER_TYPES = "source_filter_types"
+#: dest_summary map of ``{filter column: the source column it read}`` ("" for none).
+SOURCE_FILTER_COLUMNS = "source_filter_columns"
 
 
 def _source_filter_types(run) -> dict[str, str] | None:
@@ -232,6 +234,16 @@ def _source_filter_types(run) -> dict[str, str] | None:
     summary = getattr(getattr(run, "tally", None), "dest_summary", None)
     if isinstance(summary, dict) and types and SOURCE_FILTER_TYPES not in summary:
         summary[SOURCE_FILTER_TYPES] = dict(types)
+    if isinstance(summary, dict) and SOURCE_FILTER_COLUMNS not in summary:
+        # DW-D442: which source column each filter column read, by the rule the
+        # filter applies to a read row (exact name, else a unique case-fold),
+        # so the destination audit never folds ``CODE`` onto a twin ``code``.
+        from services.row_filter import filter_read_column
+
+        names = [str(k) for k in schema]
+        summary[SOURCE_FILTER_COLUMNS] = {
+            c: filter_read_column(names, c) for c in filter_columns(cfg.source_filter) if c
+        }
     return schema
 
 

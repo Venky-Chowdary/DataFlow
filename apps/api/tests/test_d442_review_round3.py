@@ -392,7 +392,9 @@ def test_a_case_mismatched_filter_patch_is_bound_too(tmp_path, monkeypatch):
 
 
 def test_a_filter_column_the_catalog_could_not_answer_for_is_kept_as_sent(monkeypatch):
-    """A source that did not answer within the probe budget is never a refusal."""
+    """A source that did not answer within the probe budget is never a refusal, and
+    never a guess: without the catalog ``ID`` is not folded onto the mapped ``id``
+    (round 4 — it could be a twin column); the run matches it as it reads."""
     import services.upsert_key_door as door
     from services.schedule_filter_binding import bind_schedule_filter
 
@@ -401,7 +403,7 @@ def test_a_filter_column_the_catalog_could_not_answer_for_is_kept_as_sent(monkey
                                   "mappings": [{"source": "id", "target": "id"}],
                                   "source_filter": {"and": [{"column": "ID", "op": "!=", "value": 7},
                                                             {"column": "Region", "op": "eq", "value": "eu"}]}})
-    assert bound == {"and": [{"column": "id", "op": "ne", "value": 7},
+    assert bound == {"and": [{"column": "ID", "op": "ne", "value": 7},
                              {"column": "Region", "op": "eq", "value": "eu"}]}
 
 

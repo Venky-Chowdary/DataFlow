@@ -244,14 +244,43 @@ def schedule_filter_refusal(
     return source_filter_refusal(dict(source_filter), sync_mode, stream_contracts)
 
 
+def _identity_node(node: Mapping[str, Any]) -> dict[str, Any]:
+    for joiner in ("and", "or"):
+        if joiner in node:
+            children = [_identity_node(child) for child in node[joiner]]
+            return children[0] if len(children) == 1 else {joiner: children}
+    out: dict[str, Any] = {
+        "column": node.get("column") or node.get("field"),
+        # The evaluator reads ``operator`` first (row_filter._matches).
+        "op": node.get("operator") or node.get("op") or "eq",
+    }
+    if "value" in node:
+        out["value"] = node["value"]
+    return out
+
+
+def filter_identity_spec(source_filter: Any) -> dict[str, Any]:
+    """One spelling of a row filter: ``column`` / ``op`` keys, word operators, and an
+    ``and`` / ``or`` of one predicate written as that predicate.
+
+    ``{"field": "id", "operator": "!=", "value": 7}``, ``{"and": [{"column": "id",
+    "op": "ne", "value": 7}]}`` and ``{"column": "id", "op": "ne", "value": 7}`` keep
+    the same rows, so they are one filter to an approval and a schedule (DW-D442).
+    ValueError when the filter is not one the row filter can evaluate.
+    """
+    if not source_filter:
+        return {}
+    from services.row_filter import canonical_filter_spec
+
+    return _identity_node(canonical_filter_spec(dict(source_filter)))
+
+
 def source_filter_digest(source_filter: Any) -> str:
     """A stable identity of a row filter ("" for none), for approval bindings."""
     if not source_filter:
         return ""
     try:
-        from services.row_filter import canonical_filter_spec
-
-        spec: Any = canonical_filter_spec(dict(source_filter))
+        spec: Any = filter_identity_spec(source_filter)
     except (TypeError, ValueError):
         spec = source_filter
     text = json.dumps(spec, sort_keys=True, default=str, separators=(",", ":"))
@@ -275,6 +304,7 @@ def stored_source_filter(data: Mapping[str, Any]) -> dict[str, Any]:
 
 
 __all__ = [
+    "filter_identity_spec",
     "FILTER_CHANGE_APPEND_NO_BACKFILL",
     "FILTER_CHANGE_FULL_PASS",
     "IDENTITY_READ_ONLY",

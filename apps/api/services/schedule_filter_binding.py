@@ -5,13 +5,16 @@ A filter saved as typed — ``{"column": "ID", "op": "!="}`` against a column
 the filter column under the wrong name and reported a fidelity collapse). The
 Pilot bound its filter through the plan (``_ground_data_rules``); REST did not.
 
-Here every filter column is resolved to the source's spelling — exactly, then
-by a unique case-insensitive match — against the schedule's mapping sources,
-its recorded source schema and, for a name neither holds, the live source
-catalog (read within the key door's ``PROBE_SECONDS``). Operators are written
-in their canonical form. A column the catalog was read without is refused by
-name with the columns it has; a source that did not answer leaves the name to
-the run, which matches it the same way.
+Here every filter column is resolved to the source's spelling: an exact name
+among the schedule's mapping sources, its recorded source schema and the live
+source catalog (read, within the key door's ``PROBE_SECONDS``, whenever a name
+is not an exact hit), else a case-insensitive match only when exactly one
+column across all of them matches. Two columns that differ only in case
+(PostgreSQL ``code`` and ``"CODE"``) are refused as ambiguous, by name and
+with both candidates; a column the catalog does not have is refused with the
+columns it has. A source that did not answer leaves the name as sent: the run
+matches it as it reads (exact, else a unique fold). Operators and keys are
+written in their canonical form (:func:`filter_identity_spec`).
 """
 
 from __future__ import annotations
@@ -26,28 +29,13 @@ def _refuse(message: str) -> SchedulePlanBlocked:
     return SchedulePlanBlocked(422, SOURCE_FILTER_REFUSED_CODE, message, extra={"field": "source_filter"})
 
 
-def _index(names: list[str]) -> dict[str, str]:
-    """``{name: name, lower: name}``, leaving out lower-case names two columns share."""
-    out = {n: n for n in names}
-    lowered: dict[str, set[str]] = {}
-    for n in names:
-        lowered.setdefault(n.lower(), set()).add(n)
-    for low, spellings in lowered.items():
-        if len(spellings) == 1:
-            out.setdefault(low, next(iter(spellings)))
-    return out
-
-
-def _resolve(wanted: list[str], index: Mapping[str, str]) -> tuple[dict[str, str], list[str]]:
-    resolved: dict[str, str] = {}
-    missing: list[str] = []
-    for name in wanted:
-        actual = index.get(name) or index.get(name.lower())
-        if actual:
-            resolved[name] = actual
-        else:
-            missing.append(name)
-    return resolved, missing
+def _resolve(name: str, universe: list[str]) -> tuple[str, list[str]]:
+    """``(column, [])`` for an exact name or a case-fold unique in ``universe``;
+    ``("", candidates)`` otherwise (none, or two columns that differ only in case)."""
+    if name in universe:
+        return name, []
+    folded = sorted({n for n in universe if n.lower() == name.lower()})
+    return (folded[0], []) if len(folded) == 1 else ("", folded)
 
 
 def _known_columns(payload: Mapping[str, Any]) -> list[str]:
@@ -101,23 +89,48 @@ def bind_schedule_filter(payload: Mapping[str, Any]) -> dict[str, Any] | None:
     wanted = [c for c in dict.fromkeys(filter_columns(canonical)) if c]
     if not wanted:
         return canonical
-    resolved, missing = _resolve(wanted, _index(_known_columns(payload)))
-    if missing:
-        catalog = _catalog_columns(payload)
-        if catalog is not None:
-            more, missing = _resolve(missing, _index(catalog))
-            resolved.update(more)
-            if missing:
-                listed = ", ".join(catalog[:20]) + (" …" if len(catalog) > 20 else "")
-                raise _refuse(
-                    f"source_filter names column(s) {', '.join(missing)} that source table "
-                    f"{payload.get('source_table')!r} does not have, so no run could apply it. "
-                    f"Nothing was saved. Columns it has: {listed}."
-                )
-    # Columns the source did not answer for keep their spelling; the run matches
-    # them the same way (a unique case-insensitive match).
-    bound, _ = rename_filter_columns(canonical, {**{m: m for m in missing}, **resolved})
-    return bound if bound is not None else canonical
+    known = _known_columns(payload)
+    # A name that is not an exact source column is resolved against the
+    # catalog too, never folded onto a mapped column alone: on PostgreSQL the
+    # mapped ``code`` and an unmapped ``"CODE"`` are different columns.
+    catalog = _catalog_columns(payload) if any(name not in known for name in wanted) else None
+    if catalog is None:
+        # The source did not answer (or every name is exact): names keep their
+        # spelling, and the run matches them as it reads (exact, else a unique fold).
+        return _normalised(canonical)
+    universe = list(dict.fromkeys([*known, *catalog]))
+    resolved: dict[str, str] = {}
+    unknown: list[str] = []
+    ambiguous: list[str] = []
+    for name in wanted:
+        actual, candidates = _resolve(name, universe)
+        if actual:
+            resolved[name] = actual
+        elif candidates:
+            ambiguous.append(f"{name} (matches {', '.join(candidates)})")
+        else:
+            unknown.append(name)
+    if ambiguous:
+        raise _refuse(
+            f"source_filter names {'; '.join(ambiguous)} in source table {payload.get('source_table')!r}: "
+            "those columns differ only in letter case, so the filter could apply to either. Nothing "
+            "was saved. Name the column exactly as the source spells it."
+        )
+    if unknown:
+        listed = ", ".join(catalog[:20]) + (" …" if len(catalog) > 20 else "")
+        raise _refuse(
+            f"source_filter names column(s) {', '.join(unknown)} that source table "
+            f"{payload.get('source_table')!r} does not have, so no run could apply it. "
+            f"Nothing was saved. Columns it has: {listed}."
+        )
+    bound, _ = rename_filter_columns(canonical, resolved)
+    return _normalised(bound if bound is not None else canonical)
+
+
+def _normalised(spec: dict[str, Any]) -> dict[str, Any]:
+    from services.schedule_request_fields import filter_identity_spec
+
+    return filter_identity_spec(spec)
 
 
 __all__ = ["bind_schedule_filter"]

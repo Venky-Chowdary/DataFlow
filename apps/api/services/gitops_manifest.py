@@ -610,6 +610,14 @@ def apply_manifest(
                 )
                 if irreversible:
                     raise ValueError(irreversible)
+                sent_filter = apply_spec.get("source_filter")
+                if sent_filter and (not existing or sent_filter != dict(existing.source_filter or {})):
+                    # The same binding as REST (DW-D442): the source's own column,
+                    # or a refusal naming an unknown or case-ambiguous one.
+                    from services.schedule_filter_binding import bind_schedule_filter
+
+                    merged = {**existing.to_dict(), **apply_spec} if existing else apply_spec
+                    apply_spec["source_filter"] = bind_schedule_filter(merged) or sent_filter
                 if sid and existing:
                     updated = update_schedule(sid, apply_spec, refuse_unrunnable_mappings=True)
                     results.append({
