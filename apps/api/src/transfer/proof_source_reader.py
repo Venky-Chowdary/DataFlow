@@ -197,21 +197,30 @@ def filter_columns_to_read(columns: list[str] | None, dest_summary: Any) -> tupl
     A verification re-read of the source has to judge the rows the write
     judged (D331 / D439 / D442): the filter's columns are read even when the
     mapping does not carry them, then dropped again by
-    :func:`apply_declared_source_filter`. A filter column already read under
-    another letter case (``QTY`` for ``qty``) is not read twice.
+    :func:`apply_declared_source_filter`. Names are matched exactly: a source
+    can hold ``code`` and ``CODE`` as two columns, and a filter on ``CODE``
+    judged by ``code`` kept the wrong rows. Where the source folds names
+    (``QTY`` is ``qty``), :func:`filtered_source_reread` falls back to the
+    projected spelling and the evaluator's exact-else-unique-fold lookup.
     """
     from services.row_filter import filter_columns
 
     spec = _declared_filter(dest_summary)
     if not spec or not columns:
         return columns, []
-    have = {str(c).lower() for c in columns}
+    have = {str(c) for c in columns}
     extra: list[str] = []
     for c in filter_columns(spec):
-        if c and c.lower() not in have:
-            have.add(c.lower())
+        if c and c not in have:
+            have.add(c)
             extra.append(c)
     return [*columns, *extra], extra
+
+
+def _case_twins(columns: list[str] | None, extra: list[str]) -> list[str]:
+    """The added filter columns that differ from a projected one only in letter case."""
+    low = {str(c).lower() for c in columns or []}
+    return [c for c in extra if c.lower() in low]
 
 
 def apply_declared_source_filter(
@@ -262,7 +271,9 @@ _PUSHDOWN = {
 }
 
 
-def source_where(dest_summary: Any, src_type: str) -> tuple[str, list[Any]] | None:
+def source_where(
+    dest_summary: Any, src_type: str, *, column_types: dict[str, str] | None = None
+) -> tuple[str, list[Any]] | None:
     """The declared filter as the source's own parameterised WHERE, or None.
 
     Compiled by the CDC snapshot filter compiler (validated identifiers,
@@ -271,7 +282,9 @@ def source_where(dest_summary: Any, src_type: str) -> tuple[str, list[Any]] | No
     evaluator: a row the writer kept that SQL does not keep is a row on the
     destination the source does not have, and the ladder fails on it.
     None when there is no filter, the engine's reader takes no WHERE, or the
-    filter has no SQL form (``regex``).
+    filter has no SQL form (``regex``). Each literal binds as its column's
+    declared type (:func:`declared_filter_types`, else ``column_types``): an
+    untyped string made MariaDB read ``b = 'true'`` as ``b = 0`` (MED-1).
     """
     spec = _declared_filter(dest_summary)
     target = _PUSHDOWN.get(str(src_type or "").strip().lower())
@@ -285,12 +298,34 @@ def source_where(dest_summary: Any, src_type: str) -> tuple[str, list[Any]] | No
 
     dialect, quote = target
     try:
+        normalized = normalize_snapshot_filter(dict(spec))
         sql, params = compile_snapshot_filter_sql(
-            normalize_snapshot_filter(dict(spec)), dialect=dialect, quote_char=quote
+            _typed_binds(normalized, declared_filter_types(dest_summary, column_types), src_type),
+            dialect=dialect, quote_char=quote,
         )
     except SnapshotFilterError:
         return None
     return (sql, list(params)) if sql else None
+
+
+def _typed_binds(node: Any, types: dict[str, str] | None, engine: str) -> Any:
+    """The normalized filter with each comparison literal bound as its column's type."""
+    if not types or not isinstance(node, dict):
+        return node
+    for key in ("and", "or"):
+        if key in node:
+            return {key: [_typed_binds(c, types, engine) for c in node[key]]}
+    if "value" not in node or node.get("op") in {"contains", "startswith", "endswith"}:
+        return node
+    from services.row_filter_typed import lookup_type, typed_bind_value
+
+    ddl = lookup_type(types, str(node.get("column") or ""))
+    value = node["value"]
+    if isinstance(value, list):
+        value = [typed_bind_value(v, ddl, engine=engine) for v in value]
+    else:
+        value = typed_bind_value(value, ddl, engine=engine)
+    return {**node, "value": value}
 
 
 def filtered_source_reread(
@@ -314,7 +349,7 @@ def filtered_source_reread(
     """
     if not _declared_filter(dest_summary):
         return read(columns)
-    where = source_where(dest_summary, src_type) if read_where is not None else None
+    where = source_where(dest_summary, src_type, column_types=column_types) if read_where is not None else None
     if where is not None:
         try:
             rows = read_where(columns, where)
@@ -329,8 +364,19 @@ def filtered_source_reread(
                 report["source_filter_reread"] = "source_where"
             return rows
     cols, extra = filter_columns_to_read(columns, dest_summary)
+    try:
+        rows = read(cols)
+    except Exception:
+        twins = _case_twins(columns, extra)
+        if not twins:
+            raise
+        # The source folds names: ``QTY`` is the projected ``qty``. The
+        # evaluator reads it there (exact, else the one case-insensitive match).
+        extra = [c for c in extra if c not in twins]
+        cols = [c for c in cols if c not in twins]
+        rows = read(cols)
     kept = apply_declared_source_filter(
-        read(cols), dest_summary, extra, engine=src_type, column_types=column_types
+        rows, dest_summary, extra, engine=src_type, column_types=column_types
     )
     if report is not None:
         report["source_filter_reread"] = "evaluator"

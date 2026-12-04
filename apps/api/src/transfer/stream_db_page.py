@@ -452,7 +452,7 @@ def _filter_batch(run, batch):
         before = len(batch.rows)
         filter_types = _source_filter_types(run)
         batch.rows = apply_row_filter_to_matrix(
-            batch.headers, batch.rows, cfg.source_filter, column_types=filter_types
+            batch.headers, batch.rows, cfg.source_filter, column_types=filter_types, engine=cfg.src_type
         )
         removed = before - len(batch.rows)
         try:

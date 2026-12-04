@@ -18,9 +18,14 @@ the source database compares it:
   (PostgreSQL truncates it, MySQL compares it as a datetime).
 * ``time``, numeric (exact ``Decimal``), boolean, ``uuid`` and ``inet``
   (PostgreSQL's network order: ``10.0.0.4`` equals ``10.0.0.4/32``).
-* text: a ``*_ci`` collation folds case (``_ai`` also folds accents), and a
-  PAD SPACE collation or a ``CHAR(n)`` column ignores trailing blanks in
-  ``=`` and ordering, never in ``LIKE``-style matches.
+* text: compared exactly as held, blanks included. A ``*_ci`` collation
+  folds case (``_ai`` also folds accents), and a PAD SPACE collation or a
+  ``CHAR(n)`` column ignores trailing blanks in ``=`` and ordering, never in
+  ``LIKE``-style matches. A number on a text column is refused (MySQL casts
+  both to numbers, PostgreSQL refuses).
+* a timestamp or time literal with more than 6 fractional digits is refused
+  (engines round the extra digits differently), and so is an integer on a
+  boolean column outside MySQL/MariaDB (where BOOLEAN is TINYINT(1)).
 
 A literal that does not parse for the column's type is refused with a
 message; it is never compared as text instead. A column with no declared type
@@ -115,6 +120,24 @@ def _text(value: Any) -> str:
     from services.value_serializer import present_cell_text
 
     return (present_cell_text(value) or "").strip()
+
+
+def _exact_text(value: Any) -> str:
+    """A text cell or literal exactly as the source holds it: never stripped.
+
+    ``present_cell_text`` strips, which made ``'Name5 '`` equal ``'Name5'`` on
+    every engine (HIGH-2); only a PAD SPACE collation or ``CHAR(n)`` ignores
+    trailing blanks, and nothing ignores leading ones.
+    """
+    from services.value_serializer import present_cell_text, unescape_wire_text
+
+    if isinstance(value, str):
+        return unescape_wire_text(value)
+    return present_cell_text(value) or ""
+
+
+_MICROS = 6
+_FRACTION_RE = re.compile(r"[.,](\d+)")
 
 
 def _iso(text: str) -> datetime:
@@ -245,11 +268,34 @@ _KIND = {
     "bool": "a boolean",
     "uuid": "a UUID",
     "inet": "an IP address",
+    "text": "text",
 }
 
 
-def _parse_literal(family: str, column: str, ddl: str, value: Any) -> Any:
+def _check_literal_kind(family: str, value: Any, engine: str | None) -> None:
+    """Refuse a literal whose Python kind the engines read differently."""
+    if family == "text" and isinstance(value, (int, float, Decimal)) and not isinstance(value, bool):
+        raise FilterLiteralError(
+            "is a number, but the column holds text; MySQL compares the two as numbers "
+            "('01' = 1) and PostgreSQL refuses the comparison, so write the value as text"
+        )
+    if family == "bool" and isinstance(value, (int, float, Decimal)) and not isinstance(value, bool):
+        if str(engine or "").strip().lower() not in {"mysql", "mariadb"}:
+            raise FilterLiteralError("is a number, but the column is a boolean; write true or false")
+    if family in {"timestamp", "timestamptz", "time"} and isinstance(value, str):
+        m = _FRACTION_RE.search(value)
+        if m and len(m.group(1)) > _MICROS:
+            raise FilterLiteralError(
+                f"has {len(m.group(1))} fractional-second digits; the column holds at most "
+                f"{_MICROS}, and engines round the extra digits differently, so write at most {_MICROS}"
+            )
+
+
+def _parse_literal(family: str, column: str, ddl: str, value: Any, engine: str | None = None) -> Any:
     try:
+        _check_literal_kind(family, value, engine)
+        if family == "text":
+            return _exact_text(value)
         return _PARSERS[family](value, literal=True)
     except FilterLiteralError as exc:
         raise FilterLiteralError(f"Filter on {column!r}: {value!r} {exc} ({_base_type(ddl)}).") from None
@@ -326,11 +372,11 @@ def _text_folder(ddl: str, engine: str | None) -> tuple[Callable[[str], str], bo
 
 
 def _text_compare(rv: Any, fv: Any, op: str, ddl: str, engine: str | None) -> bool | None:
-    from services.row_filter import _cell_text
-
     fold, pad = _text_folder(ddl, engine)
-    r, f = fold(_cell_text(rv)), fold(_cell_text(fv))
+    r, f = fold(_exact_text(rv)), fold(_exact_text(fv))
     if op in {"contains", "startswith", "endswith"}:
+        # LIKE never pads: the value as read (PostgreSQL hands CHAR(n) back
+        # padded and matches it padded; MySQL stores CHAR without the blanks).
         return {"contains": f in r, "startswith": r.startswith(f), "endswith": r.endswith(f)}[op]
     if op in _ORDER_OPS:
         if pad:
@@ -340,12 +386,10 @@ def _text_compare(rv: Any, fv: Any, op: str, ddl: str, engine: str | None) -> bo
 
 
 def text_in(rv: Any, items: list[Any], ddl: str, engine: str | None) -> bool:
-    from services.row_filter import _cell_text
-
     fold, pad = _text_folder(ddl, engine)
     norm = (lambda s: fold(s).rstrip(" ")) if pad else fold  # noqa: E731
-    r = norm(_cell_text(rv))
-    return any(norm(_cell_text(item)) == r for item in items)
+    r = norm(_exact_text(rv))
+    return any(norm(_exact_text(item)) == r for item in items)
 
 
 # --- entry point -----------------------------------------------------------------
@@ -367,8 +411,12 @@ def typed_compare(
     if family == "text":
         if op in {"in", "not_in"}:
             items = list(filter_value) if isinstance(filter_value, (list, tuple, set)) else [filter_value]
+            for item in items:
+                _parse_literal(family, column, str(ddl), item, engine)
             hit = text_in(row_value, items, str(ddl), engine)
             return hit if op == "in" else not hit
+        if op in _ORDER_OPS:
+            _parse_literal(family, column, str(ddl), filter_value, engine)
         return _text_compare(row_value, filter_value, op, str(ddl), engine)
     if op not in _ORDER_OPS and op not in {"in", "not_in"}:
         if op in {"contains", "startswith", "endswith"} and family in {"timestamp", "timestamptz"}:
@@ -382,9 +430,9 @@ def typed_compare(
         return None
     if op in {"in", "not_in"}:
         items = list(filter_value) if isinstance(filter_value, (list, tuple, set)) else [filter_value]
-        lits = [_parse_literal(family, column, str(ddl), item) for item in items]
+        lits = [_parse_literal(family, column, str(ddl), item, engine) for item in items]
     else:
-        lits = [_parse_literal(family, column, str(ddl), filter_value)]
+        lits = [_parse_literal(family, column, str(ddl), filter_value, engine)]
     try:
         rv = _PARSERS[family](row_value, literal=False)
     except (ValueError, TypeError, ArithmeticError, FilterLiteralError):
@@ -401,14 +449,14 @@ def typed_compare(
     return _decide(_cmp(rv, lit, family), op)
 
 
-def check_filter_literals(spec: Any, column_types: dict[str, str] | None) -> None:
+def check_filter_literals(spec: Any, column_types: dict[str, str] | None, *, engine: str | None = None) -> None:
     """Refuse, before any row is read, a literal its column's type cannot hold."""
     if not isinstance(spec, dict) or not spec or not column_types:
         return
     for key in ("and", "or"):
         if key in spec:
             for child in spec.get(key) or []:
-                check_filter_literals(child, column_types)
+                check_filter_literals(child, column_types, engine=engine)
             return
     from services.row_filter import canonical_filter_op
 
@@ -416,14 +464,36 @@ def check_filter_literals(spec: Any, column_types: dict[str, str] | None) -> Non
     ddl = lookup_type(column_types, column)
     family = column_family(ddl)
     op = canonical_filter_op(spec.get("operator") or spec.get("op") or "eq")
-    if family in (None, "text") or op not in _ORDER_OPS | {"in", "not_in"}:
+    if family is None or op not in _ORDER_OPS | {"in", "not_in"}:
         return
     value = spec.get("value")
     items = list(value) if op in {"in", "not_in"} and isinstance(value, (list, tuple, set)) else [value]
     for item in items:
         if isinstance(item, list) and len(item) == 1:
             item = item[0]
-        _parse_literal(family, column, str(ddl), item)
+        if item is None:
+            continue
+        _parse_literal(family, column, str(ddl), item, engine)
+
+
+def typed_bind_value(value: Any, ddl: str | None, *, engine: str | None = None) -> Any:
+    """A literal as a driver bind of its column's type, for a source-side WHERE.
+
+    An untyped string bind is compared by the engine's own coercion: MariaDB
+    reads ``b = 'true'`` as ``b = 0`` and ``n = '5.4999999999999999999999999'``
+    as a double (MED-1). Booleans bind as booleans and numbers as exact
+    ``Decimal``; every other value is passed through unchanged.
+    """
+    family = column_family(ddl)
+    if family not in {"bool", "numeric"} or value is None:
+        return value
+    try:
+        parsed = _PARSERS[family](value, literal=True)
+    except (ValueError, TypeError, ArithmeticError):
+        return value
+    if family == "bool":
+        return bool(parsed)
+    return value if parsed.is_nan() else parsed
 
 
 def lookup_type(column_types: dict[str, str] | None, column: str) -> str | None:

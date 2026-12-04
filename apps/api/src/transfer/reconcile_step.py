@@ -1660,6 +1660,11 @@ def _transform_applied_proof_impl(
     # hold it (the write never consumed it). A key this run did write is
     # graded as always, so a doubled or wrong boundary write still fails.
     # Keys live in the proof store on disk, not in memory (F3).
+    # 5c: the proof does not take the dedupe's word that the copy is the same
+    # row. Each left-out peer is shaped as the write would shape it and must
+    # equal the destination's copy at the seed on the columns the dedupe
+    # matched (the columns the table held, so a column added since does not
+    # count); an edit made without moving the cursor fails, naming the key.
     _landed_tie_n = 0
     _landed_tie_sample: list[str] = []
     _pin_src_keys = list((pin_meta or {}).get("key_columns") or []) if keyed else []
@@ -1670,9 +1675,48 @@ def _transform_applied_proof_impl(
         and len(_pin_src_keys) == len(pin_key_cols)
         and dest_summary.get("incremental_window_landed_keys")
     )
+    _tie_rec = dest_summary.get("incremental_boundary_tie") or {}
+    _tie_rec = _tie_rec if isinstance(_tie_rec, dict) else {}
+    _pair_cols = [c for c in _tie_rec.get("match_columns") or [] if c in digest_cols]
+    # A column the destination gained after the seed copy was written: a NULL
+    # in it on that copy is "not written yet", not an edit (MED-B).
+    _pair_gained = {c for c in _tie_rec.get("gained_columns") or [] if c in _pair_cols}
+
+    # The write side's own cell rule (stream_boundary_keyed.boundary_cell), with
+    # the engine and types it compared under: the two sides never disagree.
+    _pair_dialect = str(_tie_rec.get("dialect") or dest_db_type or "")
+    _pair_types = dict(_tie_rec.get("types") or dest_types or {})
+
+    def _pair_image(row: dict[str, Any]) -> str:
+        from .stream_boundary_keyed import boundary_cell
+
+        return json.dumps(
+            [None if row.get(c) is None else boundary_cell(row.get(c), c, _pair_dialect, _pair_types)
+             for c in _pair_cols]
+        )
+
+    def _peer_image(row: dict[str, Any]) -> str | None:
+        # The left-out peer as the write would have shaped and mapped it; a
+        # fork, so the run's own runner state is untouched. None: no image
+        # (no columns to compare, or no single row out of the recipe).
+        if not _pair_cols:
+            return None
+        probe = runner.fork()
+        outs = list(probe.records([{k: v for k, v in row.items() if k in read_cols}]))
+        outs += list(probe.drain() or [])
+        if len(outs) != 1:
+            return None
+        written = _map_stage(outs)[0]
+        if written is None:
+            return None
+        return _pair_image(
+            {**{map_source_to_target(k, mappings): v for k, v in outs[0].items()}, **written}
+        )
+
     if _landed_on:
         pin_store.db.execute("CREATE TABLE IF NOT EXISTS lnamed (k TEXT PRIMARY KEY)")
-        pin_store.db.execute("CREATE TABLE IF NOT EXISTS ltie (k TEXT PRIMARY KEY)")
+        pin_store.db.execute("CREATE TABLE IF NOT EXISTS ltie (k TEXT PRIMARY KEY, img TEXT)")
+        pin_store.db.execute("CREATE TABLE IF NOT EXISTS ltie_dst (k TEXT, img TEXT)")
         pin_store.db.executemany(
             "INSERT OR IGNORE INTO lnamed VALUES (?)",
             (
@@ -1697,7 +1741,9 @@ def _transform_applied_proof_impl(
         wire = "\x1f".join(_src_norm(row.get(c), _src_ddl(c)) for c in _pin_src_keys)
         if pin_store.db.execute("SELECT 1 FROM pin WHERE k IN (?, ?)", (k, wire)).fetchone():
             return False
-        if pin_store.db.execute("INSERT OR IGNORE INTO ltie VALUES (?)", (k,)).rowcount:
+        if pin_store.db.execute(
+            "INSERT OR IGNORE INTO ltie VALUES (?, ?)", (k, _peer_image(row))
+        ).rowcount:
             _landed_tie_n += 1
             if len(_landed_tie_sample) < 32:
                 _landed_tie_sample.append(k)
@@ -1708,14 +1754,49 @@ def _transform_applied_proof_impl(
         if _dest_window is not None:
             if _dest_window.position(row, tiebreak_at_max=False) != IN_WINDOW:
                 return False
-            return not (
-                _landed_tie_n
-                and at_seed_tie(_dest_window, row)
-                and pin_store.db.execute(
-                    "SELECT 1 FROM ltie WHERE k = ?", (_kkey(row, pin_key_cols),)
-                ).fetchone()
-            )
+            if not (_landed_tie_n and at_seed_tie(_dest_window, row)):
+                return True
+            k = _kkey(row, pin_key_cols)
+            if not pin_store.db.execute("SELECT 1 FROM ltie WHERE k = ?", (k,)).fetchone():
+                return True
+            pin_store.db.execute("INSERT INTO ltie_dst VALUES (?, ?)", (k, _pair_image(row)))
+            return False
         return True
+
+    def _landed_tie_changed() -> tuple[list[Any], list[Any]]:
+        """``([count, sample], [count, sample])``: changed / unverified left-out peers.
+
+        Changed: the destination's copy at the seed does not hold the peer's
+        image. Unverified: the peer has no image to compare (HIGH-A), so it
+        is named, never left out silently.
+        """
+        changed: list[Any] = [0, []]
+        unverified: list[Any] = [0, []]
+        if not _landed_tie_n:
+            return changed, unverified
+
+        def note(acc: list[Any], k: str) -> None:
+            acc[0] += 1
+            if len(acc[1]) < 32:
+                acc[1].append(k)
+
+        gained = [c in _pair_gained for c in _pair_cols]
+        # MED-D: a mark written before the boundary_columns record counts every
+        # column as gained, so a NULL-only difference may be an edit: named.
+        legacy = _tie_rec.get("boundary_columns_recorded") is False
+        for k, img in pin_store.db.execute("SELECT k, img FROM ltie ORDER BY k"):
+            if img is None:
+                note(unverified, k)
+                continue
+            want = json.loads(img)
+            copies = [json.loads(h) for (h,) in pin_store.db.execute("SELECT img FROM ltie_dst WHERE k = ?", (k,))]
+            if not any(
+                all(e == d or (g and d is None) for e, d, g in zip(want, have, gained)) for have in copies
+            ):
+                note(changed, k)
+            elif legacy and not any(want == have for have in copies):
+                note(unverified, k)
+        return changed, unverified
 
     from services.primary_key import sync_collapses_in_file_duplicates
 
@@ -2643,6 +2724,34 @@ def _transform_applied_proof_impl(
         except Exception:
             scd2_provenance = ""
 
+    (_changed_n, _changed_keys), (_unverified_n, _unverified_keys) = _landed_tie_changed()
+    if _changed_n:
+        return {
+            "status": "failed",
+            "reason": (
+                f"{_changed_n} boundary row(s) at the watermark instant changed without "
+                "advancing the cursor: the source no longer equals the destination's "
+                f"earlier copy (key {', '.join(_changed_keys[:8])}), and the run did not write "
+                "the edit"
+            )[:300],
+            "recipe_hash": str(dest_summary.get("shape_recipe_hash") or ""),
+            "culprit_steps": ["boundary tie"],
+            "provenance": "source re-read vs the destination's copy at the seed",
+        }
+    if _unverified_n:
+        return {
+            "status": "unverifiable",
+            "reason": (
+                f"{_unverified_n} boundary row(s) at the watermark instant were left out "
+                "as an earlier run's copy, but could not be compared with that copy, or "
+                "differ only where it holds NULL on a mark older than its column record (key "
+                f"{', '.join(_unverified_keys[:8])}), so an edit made there without moving "
+                "the cursor is not ruled out"
+            )[:400],
+            "recipe_hash": str(dest_summary.get("shape_recipe_hash") or ""),
+            "earlier_boundary_keys_unverified": _unverified_keys,
+            "earlier_boundary_keys_unverified_count": _unverified_n,
+        }
     if expected_checksum == actual_checksum and actual_rows == exp_n:
         verified = {
             "status": "verified",

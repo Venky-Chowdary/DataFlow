@@ -5,7 +5,8 @@ src_type, columns, read)`` is the call D442's ``_filtered_source_reread`` made
 (same positional signature), so D442's AC-4 test runs against it unchanged;
 ``filter_columns_to_read`` / ``apply_declared_source_filter`` stay its parts.
 It adds: the source engine (Oracle's ``''`` is NULL), D442's dict-only guard,
-one read of a filter column named in another letter case, the declared types
+a filter column read by its exact name (a case twin is another column; a
+source that folds names falls back to the projected spelling), the declared types
 the writer recorded (F1), and a SQL source's own WHERE when a ``read_where``
 is given (verification independent of the writer's evaluator).
 """
@@ -53,17 +54,47 @@ def test_the_source_engine_decides_whether_empty_text_is_null():
     assert [r["id"] for r in filtered_source_reread(spec, "oracle", ["id", "name"], _reader(table, []))] == [2]
 
 
-def test_a_filter_column_in_another_letter_case_is_read_once():
+def test_a_filter_column_is_read_by_its_exact_name_beside_a_case_twin():
+    """D442 review: ``code`` and ``CODE`` are two columns (Oracle, Snowflake, Mongo, files).
+
+    A filter on ``CODE`` with ``code`` projected reads ``CODE`` too and judges
+    by it; folding it onto ``code`` kept ids 1-5 where the run kept 6-10.
+    """
     from src.transfer.proof_source_reader import filter_columns_to_read, filtered_source_reread
+
+    summary = {"source_filter": {"column": "CODE", "op": "eq", "value": "x"}}
+    assert filter_columns_to_read(["id", "code"], summary) == (["id", "code", "CODE"], ["CODE"])
+    table = [{"id": i, "code": "x" if i <= 5 else "y", "CODE": "x" if 6 <= i <= 10 else "y"} for i in range(1, 21)]
+    seen: list[list[str]] = []
+
+    def read(cols):
+        seen.append(list(cols))
+        return [{c: r[c] for c in cols if c in r} for r in table]
+
+    kept = filtered_source_reread(summary, "oracle", ["id", "code"], read)
+    assert sorted(r["id"] for r in kept) == [6, 7, 8, 9, 10]
+    assert seen == [["id", "code", "CODE"]] and all(set(r) == {"id", "code"} for r in kept)
+
+
+def test_a_source_that_folds_names_reads_the_filter_column_under_the_projected_spelling():
+    """``QTY`` on a source whose column is ``qty``: the exact read is refused, the fold is used."""
+    from src.transfer.proof_source_reader import filtered_source_reread
 
     table = [{"id": 1, "qty": None}, {"id": 2, "qty": 5}]
     summary = {"source_filter": {"and": [{"column": "QTY", "op": "is_not_null"},
                                          {"column": "Qty", "op": "gt", "value": 1}]}}
-    assert filter_columns_to_read(["id", "qty"], summary) == (["id", "qty"], [])
-    assert filter_columns_to_read(["id"], summary) == (["id", "QTY"], ["QTY"])
     seen: list[list[str]] = []
-    kept = filtered_source_reread(summary, "postgresql", ["id", "qty"], _reader(table, seen))
-    assert seen == [["id", "qty"]] and [r["id"] for r in kept] == [2]
+
+    def read(cols):
+        seen.append(list(cols))
+        missing = [c for c in cols if c not in table[0]]
+        if missing:
+            raise KeyError(f"no such column {missing}")
+        return [{c: r[c] for c in cols} for r in table]
+
+    kept = filtered_source_reread(summary, "oracle", ["id", "qty"], read)
+    assert seen == [["id", "qty", "QTY", "Qty"], ["id", "qty"]]
+    assert [r["id"] for r in kept] == [2]
 
 
 def test_declared_types_the_writer_recorded_are_used():

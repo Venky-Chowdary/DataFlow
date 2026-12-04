@@ -70,6 +70,9 @@ def restore_route_watermark_after_undo(dest_summary: dict[str, Any]) -> str:
                 )
             return ""
         restored_meta: dict[str, object] = {
+            # The pre-run mark's own metadata (cursor column, tie-break, census,
+            # quarantine, ...), then what this restore says about itself.
+            **(restore.get("metadata") if isinstance(restore.get("metadata"), dict) else {}),
             "watermark_restore": "batch_undo",
             "job_id": str(dest_summary.get("job_id") or ""),
         }
@@ -78,6 +81,10 @@ def restore_route_watermark_after_undo(dest_summary: dict[str, Any]) -> str:
             # put back the one the pre-run watermark was stored with, so the
             # next run looks for late commits from there again.
             restored_meta["commit_horizon"] = dict(restore.get("commit_horizon") or {})
+        if isinstance(restore.get("boundary_columns"), dict) and restore["boundary_columns"]:
+            # The columns the pre-run mark's rows were written with: without
+            # it every column reads as gained after the mark (MED-B / MED-D).
+            restored_meta["boundary_columns"] = dict(restore["boundary_columns"])
         set_watermark(cursor_key, str(prior), metadata=restored_meta)
         return (
             " The incremental watermark was rolled back to its pre-run value "
