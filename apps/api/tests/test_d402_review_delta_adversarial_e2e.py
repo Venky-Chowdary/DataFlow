@@ -206,11 +206,13 @@ def test_precommit_checks_are_per_table_and_leave_with_the_job():
     wr.register_precommit_check("j-reg", lambda _c: seen.append("a") or "", table="a", schema="public")
     wr.register_precommit_check("j-reg", lambda _c: seen.append("b") or "dup in b", table="b", schema="public")
     try:
-        assert set(wr._PRECOMMIT_CHECKS["j-reg"]) == {("public", "a"), ("public", "b")}
+        assert set(wr._PRECOMMIT_CHECKS["j-reg"]) == {("", "public", "a"), ("", "public", "b")}
         assert wr._precommit_refusal("j-reg", None) == "dup in b" and seen == ["a", "b"]
         with pytest.raises(wr.PrecommitDedupeRefused, match="dup in b"):
-            wr.refuse_staged_overwrite_duplicates(None, "public", "b")
-        wr.refuse_staged_overwrite_duplicates(None, "public", "a")  # another table's check passes
+            wr.refuse_staged_overwrite_duplicates(None, "public", "b", job_id="j-reg")
+        wr.refuse_staged_overwrite_duplicates(None, "public", "a", job_id="j-reg")  # another table's passes
+        wr.refuse_staged_overwrite_duplicates(None, "public", "b", job_id="j-other")  # another job's never runs
+        wr.refuse_staged_overwrite_duplicates(None, "other", "b", job_id="j-reg")  # nor another schema's
     finally:
         wr.discard_precommit_checks("j-reg")
     assert "j-reg" not in wr._PRECOMMIT_CHECKS

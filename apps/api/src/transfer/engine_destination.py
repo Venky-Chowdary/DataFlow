@@ -826,7 +826,8 @@ def _clear_destination_table(
 
             # A declared key duplicated by this load rolls it back before COMMIT (D402 M4).
             if guard := pg_overwrite_dedupe_guard(destination, table_name, schema, mappings):
-                register_precommit_check(job_id, guard, table=table_name, schema=str(schema or ""))
+                register_precommit_check(job_id, guard, table=table_name, schema=str(schema or "public"),
+                                         database=str(cfg.get("database") or ""))
             return True
         # MySQL TRUNCATE auto-commits. A later refusal used to leave the
         # live table empty. Copy the prior rows aside, empty the live table

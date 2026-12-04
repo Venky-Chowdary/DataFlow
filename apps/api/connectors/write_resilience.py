@@ -341,16 +341,23 @@ class PgOverwriteTransaction:
 
 _OVERWRITE_TXNS: dict[int, PgOverwriteTransaction] = {}
 _OVERWRITE_LOCK = threading.Lock()
-#: job id -> {(schema, table): check} run inside the overwrite transaction
-#: before COMMIT (D402 review, M4). Entries leave on finish and at job end.
-_PRECOMMIT_CHECKS: dict[str, dict[tuple[str, str], Any]] = {}
+#: job id -> {(database, schema, table): check} run inside the overwrite
+#: transaction before COMMIT (D402 review, M4). Entries leave on finish and at job end.
+_PRECOMMIT_CHECKS: dict[str, dict[tuple[str, str, str], Any]] = {}
 
 
-def register_precommit_check(job_id: str, check: Any, *, table: str = "", schema: str = "") -> None:
-    """``check(conn) -> reason``: a non-empty reason rolls the overwrite back."""
+def register_precommit_check(
+    job_id: str, check: Any, *, table: str = "", schema: str = "", database: str = ""
+) -> None:
+    """``check(conn) -> reason``: a non-empty reason rolls the overwrite back.
+
+    ``schema`` is the resolved schema (``public`` when none was named), so a
+    check only ever matches the table it was made for.
+    """
     if job_id:
         with _OVERWRITE_LOCK:
-            _PRECOMMIT_CHECKS.setdefault(str(job_id), {})[(str(schema or ""), str(table or ""))] = check
+            _PRECOMMIT_CHECKS.setdefault(str(job_id), {})[
+                (str(database or ""), str(schema or ""), str(table or ""))] = check
 
 
 def discard_precommit_checks(job_id: str) -> None:
@@ -384,18 +391,26 @@ class PrecommitDedupeRefused(ValueError):
     """A staged overwrite would publish a declared key more than once (never a fast-path fallback)."""
 
 
-def refuse_staged_overwrite_duplicates(cur: Any, schema: str, table: str) -> None:
-    """On a COPY overwrite's swap, before COMMIT: raise when a check for this table refuses.
+def refuse_staged_overwrite_duplicates(cur: Any, schema: str, table: str, *, job_id: str = "") -> None:
+    """On a COPY overwrite's swap, before COMMIT: raise when this load's check refuses.
 
-    ``cur`` is the swap's cursor (its connection runs the check). One writer
-    holds a destination table at a time, so the checks registered for
-    ``schema.table`` are this load's.
+    ``cur`` is the swap's cursor (its connection runs the check). Only the
+    swapping job's checks for exactly this database, schema and table run;
+    the job is the one ``execute_tracked`` bound (``bound_job_id``) unless
+    ``job_id`` names it. Another job's check never grades this load.
     """
+    from services.auto_create_lifecycle import bound_job_id
+
+    job = str(job_id or bound_job_id() or "")
+    if not job:
+        return  # not a tracked run: nothing was registered for it
+    conn = getattr(cur, "connection", cur)
+    database = str(getattr(getattr(conn, "info", None), "dbname", "") or "")
     with _OVERWRITE_LOCK:
-        checks = [c for per_job in _PRECOMMIT_CHECKS.values() for (sch, tbl), c in per_job.items()
-                  if tbl == table and sch in {"", schema}]
+        checks = [check for (db, sch, tbl), check in _PRECOMMIT_CHECKS.get(job, {}).items()
+                  if tbl == table and sch == schema and (not db or not database or db == database)]
     for check in checks:
-        if reason := _run_check(check, getattr(cur, "connection", cur)):
+        if reason := _run_check(check, conn):
             raise PrecommitDedupeRefused(reason)
 
 

@@ -192,6 +192,23 @@ def _text_columns(conn: Any, dialect: str, *, schema: str, table: str) -> set[st
     return out
 
 
+def _pg_json_columns(conn: Any, dialect: str, *, schema: str, table: str) -> set[str]:
+    """Lower-cased names of a PostgreSQL table's ``json`` (not ``jsonb``) columns."""
+    if dialect != "postgresql":
+        return set()
+    import sqlalchemy as sa
+
+    try:
+        columns = sa.inspect(conn).get_columns(table, schema=schema or None)
+    except Exception:  # noqa: BLE001 - unread types: json keys stay as they are
+        logger.debug("dedupe check: column types unread for %s", table)
+        return set()
+    from sqlalchemy.dialects.postgresql import JSONB
+
+    return {str(c.get("name") or "").lower() for c in columns
+            if isinstance(c.get("type"), sa.JSON) and not isinstance(c.get("type"), JSONB)}
+
+
 class _AllText(set):
     def __contains__(self, _item: object) -> bool:
         return True
@@ -229,10 +246,13 @@ def count_duplicate_keys(
                                   table=table, columns=columns):
                 return None
             text_cols = _text_columns(conn, dialect, schema=schema, table=table)
+            json_cols = _pg_json_columns(conn, dialect, schema=schema, table=table)
             # Exact bytes only for text: a numeric, date/time, uuid or binary key
             # is one value however it is spelled ('1.0' = '1.00'), so it groups natively.
             keys = ", ".join(
-                _key_expr(dialect, q, exact and name.lower() in text_cols)
+                # PostgreSQL json has no equality operator: it groups as jsonb.
+                f"CAST({q} AS jsonb)" if name.lower() in json_cols
+                else _key_expr(dialect, q, exact and name.lower() in text_cols)
                 for name, q in zip(columns, cols)
             )
             where = " AND ".join(f"{c} IS NOT NULL" for c in cols)
@@ -382,6 +402,15 @@ def apply_infile_dedupe_check(
 PRECOMMIT_KEY = "dedupe_precommit_refused"
 
 
+def _pg_group_expr(sql: Any, col: Any, kind: str, exact: bool) -> Any:
+    """A key column as the guard groups it: text as bytes (exact), json as jsonb (json has no ``=``)."""
+    if kind == "text" and exact:
+        return sql.SQL('CAST({} AS TEXT) COLLATE "C"').format(col)
+    if kind == "json":
+        return sql.SQL("CAST({} AS jsonb)").format(col)
+    return col
+
+
 def pg_overwrite_dedupe_guard(destination: Any, table_name: str, schema: str, mappings: Any = None) -> Any:
     """A check the PostgreSQL overwrite runs inside its transaction before COMMIT (D402 review, M4).
 
@@ -419,13 +448,12 @@ def pg_overwrite_dedupe_guard(destination: Any, table_name: str, schema: str, ma
             try:
                 # Grouped as the collapse compared: text keys as bytes unless the
                 # operator chose the destination's equality (as the post-write check).
-                cur.execute(sql.SQL("SELECT attname FROM pg_attribute WHERE attrelid = {}::regclass "
-                                    "AND attcollation <> 0 AND attnum > 0").format(
-                    sql.Literal(ref.as_string(conn))))
-                text = {str(r[0]) for r in cur.fetchall()} if exact else set()
+                cur.execute(sql.SQL("SELECT attname, attcollation <> 0, format_type(atttypid, NULL) "
+                                    "FROM pg_attribute WHERE attrelid = {}::regclass AND attnum > 0 "
+                                    "AND NOT attisdropped").format(sql.Literal(ref.as_string(conn))))
+                kinds = {str(r[0]): ("text" if r[1] else str(r[2])) for r in cur.fetchall()}
                 cols = [sql.Identifier(c) for c in names]
-                grouped = [sql.SQL('CAST({} AS TEXT) COLLATE "C"').format(c) if n in text else c
-                           for n, c in zip(names, cols)]
+                grouped = [_pg_group_expr(sql, c, kinds.get(n, ""), exact) for n, c in zip(names, cols)]
                 stmt = sql.SQL("SELECT {g} FROM {ref} WHERE {nn} GROUP BY {g} HAVING COUNT(*) > 1 LIMIT 3").format(
                     g=sql.SQL(", ").join(grouped), ref=ref,
                     nn=sql.SQL(" AND ").join(sql.SQL("{} IS NOT NULL").format(c) for c in cols),

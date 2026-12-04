@@ -356,7 +356,7 @@ def pg_kept_columns_narrower(
 
 def pg_swap_staged_dest(
     cur: Any, *, schema: str, dest_table: str, staging_table: str,
-    trash_table: str = "", quote,
+    trash_table: str = "", quote, job_id: str = "",
 ) -> None:
     """Replace the live table's rows with staging's inside the caller's txn.
 
@@ -413,7 +413,8 @@ def pg_swap_staged_dest(
     from connectors.write_resilience import refuse_staged_overwrite_duplicates
 
     # Still inside the caller's txn: a declared key held twice never commits (D402).
-    refuse_staged_overwrite_duplicates(cur, schema, dest_table)
+    # Only this job's check for this table runs (job_id, else the run's bound job).
+    refuse_staged_overwrite_duplicates(cur, schema, dest_table, job_id=job_id)
 
 
 def sqlserver_swap_staged_dest(
