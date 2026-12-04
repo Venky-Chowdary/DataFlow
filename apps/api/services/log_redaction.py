@@ -149,13 +149,16 @@ _VENDOR_TOKEN_PATTERNS = (
 _SENSITIVE_QUERY = re.compile(
     r"""(?i)([?&](?:code|session_state|key|apikey|api_key|access_token)=)[^&\s#"']+"""
 )
-#: Longest field name read as a key; nothing sensitive is spelled longer.
+#: Longest field name judged by its name. A longer one (``"x"*125 + "_password"``)
+#: has its value redacted whatever it says: past this the name is not read.
 _MAX_KEY_LEN = 128
 #: Nested ``a=b:c=...`` levels a value is re-read for; deeper is redacted.
 _MAX_NESTED_ASSIGNMENTS = 8
 _KEY_VALUE_ASSIGNMENT = re.compile(
-    (r"""(?P<key_open>["']?)(?<![A-Za-z0-9_.-])(?P<key>[A-Za-z0-9_.-]{1,%d})""" % _MAX_KEY_LEN)
-    + r"""(?P<key_close>["']?)"""
+    # The lookbehind starts a key only where its token starts, so each token is
+    # scanned once whatever its length (linear).
+    r"""(?P<key_open>["']?)(?<![A-Za-z0-9_.-])(?P<key>[A-Za-z0-9_.-]+)"""
+    r"""(?P<key_close>["']?)"""
     r"""(?P<separator>\s*[:=]\s*)(?P<value_open>["']?)"""
     r"""(?P<value>[^\s,;&"'})\]]+)"""
 )
@@ -226,6 +229,8 @@ def _redact_assignment(match: re.Match[str], depth: int = 0) -> str:
         + match.group("separator")
         + match.group("value_open")
     )
+    if len(match.group("key")) > _MAX_KEY_LEN:
+        return prefix + REDACTED
     if not is_sensitive_key(match.group("key")):
         if depth >= _MAX_NESTED_ASSIGNMENTS:
             # ``a=a=a=...``: re-reading every suffix is quadratic (and used to

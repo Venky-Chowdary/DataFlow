@@ -143,3 +143,57 @@ def test_strict_run_with_a_300kb_poison_fails_fast_with_no_payload(broker, tmp_p
     assert "123-45-6789" not in err
     assert encoded[:16] not in err and encoded[4000:4016] not in err
     assert len(err) < 2000, len(err)
+
+
+# ------------------------------------------------- delta review (556af87d9) N1/N2
+
+
+@pytest.mark.parametrize("key", ["x" * 125 + "_password", "y" * 190 + "_password", "z" * 300])
+def test_a_key_past_the_length_cap_has_its_value_redacted(key):
+    """N1: 556af87d9 bounded keys to 128 characters and leaked the value of a
+    longer one; 50320da62 redacted it. Past the cap the name is not read, the
+    value is redacted whatever it says."""
+    out = redact_log_text(f"{key}=s3cr3tVALUE rest")
+    assert "s3cr3tVALUE" not in out and out.endswith("=*** rest"), out[-40:]
+
+
+def test_a_long_key_token_is_still_linear():
+    small = min(_seconds("k" * 100_000 + "=v") for _ in range(2))
+    large = _seconds("k" * _MB + "=v")
+    assert large < 10.0 and large < 30 * small + 0.5, (small, large)
+
+
+@pytest.mark.parametrize("row,expected,absent", [
+    ({"id": 4}, "id=4", None),
+    ({"id": "4"}, "id=4", None),
+    ({"key": "ann.lee@example.com"}, "key=a***@e***.com", "ann.lee"),
+    ({"id": "4111111111111111"}, "id=4***#", "4111111111111111"),
+    ({"id": 4111111111111111}, "id=4***#", "4111111111111111"),
+    ({"_id": "123-45-6789"}, "_id=1***#", "123-45-6789"),
+    ({"pk": "ORD-77812"}, "pk=O***#", "ORD-77812"),
+    ("doc-abc-1", "d***#", "doc-abc-1"),
+    (12, "12", None),
+])
+def test_reject_row_ref_masks_ids_that_are_not_integer_keys(row, expected, absent):
+    """N2: ids and keys were printed verbatim (``key=ann.lee@example.com``,
+    ``id=4111111111111111``). An integer surrogate key stays; anything else is
+    masked, and the same value always masks the same way."""
+    ref = reject_row_ref(row)
+    assert ref.startswith(expected), ref
+    if absent:
+        assert absent not in ref
+    assert reject_row_ref(row) == ref
+
+
+def test_a_reject_reason_masks_quoted_pii_values():
+    details = [
+        {"column": "ssn", "row": 3, "reason": "Invalid integer: '123-45-6789…'"},
+        {"column": "email", "row": 4, "reason": 'value "ann.lee@example.com" too long for VARCHAR(8)'},
+        {"column": "qty", "row": 5, "reason": "Invalid integer: 'abc' for 'INTEGER'"},
+    ]
+    text = summarize_reject_findings(details)
+    assert "123-45-6789" not in text and "ann.lee" not in text
+    assert "ssn (row 3): Invalid integer: '1***#" in text
+    assert '"a***@e***.com"' in text
+    # Not PII: the operator still sees what was refused, and as what.
+    assert "qty (row 5): Invalid integer: 'abc' for 'INTEGER'" in text

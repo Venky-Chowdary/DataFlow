@@ -1673,7 +1673,7 @@ def summarize_reject_findings(
     correct action (fix the mapping, widen the destination, allow quarantine)
     is obvious from the run itself.
     """
-    from connectors.reject_row_ref import reject_row_ref
+    from connectors.reject_row_ref import mask_reason, reject_row_ref
 
     seen: list[str] = []
     for d in rejected_details or []:
@@ -1681,7 +1681,7 @@ def summarize_reject_findings(
         # the cell. Preferring the table named the whole sink on every finding
         # and left the operator to guess which column was bad.
         col = str(d.get("column") or d.get("target") or "").strip()
-        reason = " ".join(str(d.get("reason") or "").split())[:180]
+        reason = " ".join(mask_reason(d.get("reason")).split())[:180]  # PII values masked (D286)
         if not col and not reason:
             continue
         row = reject_row_ref(d.get("row"))
