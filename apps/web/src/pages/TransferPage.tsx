@@ -26,6 +26,7 @@ import { performOracleEmptyAction, STUDIO_ORACLE_EMPTY_KINDS } from "../lib/orac
 import { CONTINUITY_GATE_ID } from "../components/transfer/ContinuityRecoveryForm";
 import { PERMISSIONS, useWriteGate } from "../lib/PermissionsContext";
 import { MAPPING_TIMEOUT_MS, mappingErrorSummary, mappingTimeoutCopy, withEgressHint } from "../lib/mappingError";
+import { mapProbeFallbackNotes } from "../lib/errorCopy";
 import { PermissionNotice } from "../components/PermissionNotice";
 import { PlanConflictDialog } from "../components/transfer/PlanConflictDialog";
 import {
@@ -2103,6 +2104,12 @@ export function TransferPage({
           });
         } else {
           setShapeContract(null);
+        }
+        // D321: a destination read Map could not make (server busy, timeout)
+        // is named, with what Map did instead, rather than passed over.
+        const probeNotes = mapProbeFallbackNotes(result);
+        if (probeNotes.length) {
+          toast({ title: "Map could not check the destination", message: probeNotes.join(" "), tone: "warning" });
         }
         return commitMappings(
           mapped,

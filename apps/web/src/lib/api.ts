@@ -15,7 +15,13 @@ import { apiBearerToken, apiUnauthorizedEndsSession, clearSession, getSessionAct
 import { planWriteResponse, type PlanView } from "./planConcurrency";
 import { getActiveWorkspaceId } from "./workspace";
 import { permissionFromRefusal, refusalSentence } from "./permissionCopy";
-import { readErrorEnvelope, type ErrorCopy } from "./errorCopy";
+import {
+  CONNECTOR_LANE_BUSY,
+  connectorLaneBusyCopy,
+  readErrorEnvelope,
+  retryAfterSeconds,
+  type ErrorCopy,
+} from "./errorCopy";
 import { readOptionsPayload } from "./readOptions";
 import { neutralizeFormulaCell } from "./csvSafety";
 import type { RecipeBindingWire } from "./recipeBindingWire";
@@ -160,8 +166,10 @@ async function readApiRefusal(
   let permission = "";
   let role = "";
   let code = "";
+  let body: unknown = null;
   try {
     const data = await res.clone().json();
+    body = data;
     permission = typeof data?.required_permission === "string" ? data.required_permission : "";
     role = typeof data?.effective_role === "string" ? data.effective_role : "";
     // The taxonomy envelope (services/error_taxonomy.py): pages decide on the code.
@@ -188,6 +196,13 @@ async function readApiRefusal(
   // UX-1: the header-level workspace refusals name an HTTP header, not a next step.
   const workspaceCopy = workspaceRefusalCopy(detail);
   if (workspaceCopy) detail = workspaceCopy;
+  if (code === CONNECTOR_LANE_BUSY) {
+    // D321: nothing was started; say so and give the wait the server asked for.
+    detail = connectorLaneBusyCopy(
+      detail === fallback ? "" : detail,
+      retryAfterSeconds(res.headers?.get?.("Retry-After"), body),
+    );
+  }
   if (res.status === 502 || res.status === 504) {
     if (detail === fallback || /<html/i.test(detail)) {
       // ERR-36: name the operation the caller was running, not always Validate.
