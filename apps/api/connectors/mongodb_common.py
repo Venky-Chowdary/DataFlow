@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import threading
+import time
 from typing import Any
 from urllib.parse import parse_qs, urlencode
 
@@ -10,6 +12,17 @@ from urllib.parse import parse_qs, urlencode
 # single client per connection string removes per-batch connection handshake
 # overhead, which is the dominant cost for large streaming transfers.
 _mongo_client_cache: dict[str, Any] = {}
+#: When each cached client was last asked for (monotonic seconds).
+_mongo_client_used: dict[str, float] = {}
+_cache_lock = threading.Lock()
+#: Every MongoClient runs a monitor and a kill-cursors thread per server for as
+#: long as it lives. The cache kept one per connection string ever used (each
+#: connector, password and authSource) for the life of the process, so its
+#: threads only ever grew (D447). It is bounded: beyond the limit, a client no
+#: one has asked for in the idle window is closed (one asked for recently may be
+#: in the middle of a transfer and is kept).
+_CACHE_MAX_DEFAULT = 32
+_CACHE_IDLE_DEFAULT = 900.0
 
 logger = logging.getLogger(__name__)
 
@@ -80,24 +93,77 @@ def _mongo_client(conn_str: str) -> Any:
     close`` client. This makes the shared pool robust even when a sibling job
     (e.g. a CDC stream on an older build) closes a client it did not own.
     """
-    cached = _mongo_client_cache.get(conn_str)
-    if cached is not None and not _client_is_closed(cached):
-        return cached
-    if cached is not None:
-        _mongo_client_cache.pop(conn_str, None)
+    with _cache_lock:
+        cached = _mongo_client_cache.get(conn_str)
+        if cached is not None and not _client_is_closed(cached):
+            _mongo_client_used[conn_str] = time.monotonic()
+            return cached
+        if cached is not None:
+            _mongo_client_cache.pop(conn_str, None)
     client = _new_mongo_client(conn_str)
-    _mongo_client_cache[conn_str] = client
+    with _cache_lock:
+        raced = _mongo_client_cache.get(conn_str)
+        if raced is not None and not _client_is_closed(raced):
+            # Another thread built one first: keep that one, close ours.
+            _mongo_client_used[conn_str] = time.monotonic()
+            spare, client = client, raced
+        else:
+            spare = None
+            _mongo_client_cache[conn_str] = client
+            _mongo_client_used[conn_str] = time.monotonic()
+        dropped = _evict_idle_locked(keep=conn_str)
+    for old in ([spare] if spare is not None else []) + dropped:
+        _close_quietly(old)
     return client
+
+
+def _cache_setting(name: str, default: float) -> float:
+    from services.brand_env import getenv_brand
+
+    raw = str(getenv_brand(name, "") or "").strip()
+    try:
+        value = float(raw) if raw else default
+    except ValueError:
+        return default
+    return value if value >= 0 else default
+
+
+def _evict_idle_locked(*, keep: str) -> list[Any]:
+    """Drop least recently used clients past the limit that sat idle long enough."""
+    limit = max(1, int(_cache_setting("DATAFLOW_MONGO_CLIENT_CACHE_MAX", _CACHE_MAX_DEFAULT)))
+    idle = _cache_setting("DATAFLOW_MONGO_CLIENT_IDLE_SECONDS", _CACHE_IDLE_DEFAULT)
+    excess = len(_mongo_client_cache) - limit
+    if excess <= 0:
+        return []
+    now = time.monotonic()
+    oldest = sorted(
+        (k for k in _mongo_client_cache if k != keep),
+        key=lambda k: _mongo_client_used.get(k, 0.0),
+    )
+    dropped: list[Any] = []
+    for key in oldest:
+        if excess <= 0 or now - _mongo_client_used.get(key, 0.0) < idle:
+            break
+        dropped.append(_mongo_client_cache.pop(key))
+        _mongo_client_used.pop(key, None)
+        excess -= 1
+    return dropped
+
+
+def _close_quietly(client: Any) -> None:
+    try:
+        client.close()
+    except Exception as exc:  # pragma: no cover — teardown must not raise
+        logger.warning("Exception suppressed during mongo client close: %s", exc)
 
 
 def close_mongo_client(conn_str: str) -> None:
     """Close and evict the pooled client for ``conn_str`` (never leave it dead)."""
-    client = _mongo_client_cache.pop(conn_str, None)
+    with _cache_lock:
+        client = _mongo_client_cache.pop(conn_str, None)
+        _mongo_client_used.pop(conn_str, None)
     if client is not None:
-        try:
-            client.close()
-        except Exception as exc:  # pragma: no cover — teardown must not raise
-            logger.warning("Exception suppressed during mongo client close: %s", exc)
+        _close_quietly(client)
 
 
 def _is_localhost(uri: str) -> bool:
