@@ -962,6 +962,7 @@ class _ConnectorLabels:
             conn = get_connector(cid, workspace_id=workspace_id or None)
         except Exception:  # noqa: BLE001 - an unreadable store is not a deleted connector
             _logger.debug("inbox connector label unavailable for %s", cid, exc_info=True)
+            out["unavailable"] = True
             return out
         if conn is None:
             from services.connector_delete_guard import platform_connector
@@ -970,6 +971,7 @@ class _ConnectorLabels:
                 legacy = platform_connector(cid)
             except Exception:  # noqa: BLE001 - unreadable is not deleted
                 _logger.debug("inbox platform connector unavailable for %s", cid, exc_info=True)
+                out["unavailable"] = True
                 return out
             from services.connector_delete_guard import connector_unavailable_to
 
@@ -986,6 +988,9 @@ def _route_end_label(connector: dict[str, Any], table: str) -> str:
     """The route end in words, "QAR72-MY · r72_up_src2": current name and table (D435)."""
     if connector.get("deleted"):
         name = "Connection deleted"
+    elif connector.get("unavailable"):
+        # The connector store could not be read: the name is unknown, not empty.
+        name = "Connection name unavailable"
     else:
         name = str(connector.get("name") or "").strip() or "Unnamed connection"
     return " · ".join(part for part in (name, str(table or "").strip()) if part)
@@ -1049,13 +1054,13 @@ def open_approvals(
             "schedule_id": sched.id,
             "schedule_name": sched.name,
             "workspace_id": sched.workspace_id or "",
-            # D435 (round 78): the route lines read in names, never connector ids.
-            "source": source_line,
-            "destination": destination_line,
+            # Kept for API clients: the raw "<connector id>:<table>" route.
+            "source": f"{sched.source_connector_id}:{sched.source_table}",
+            "destination": f"{sched.dest_connector_id}:{sched.dest_table}",
+            # D435 (round 78): the route lines in names, never connector ids.
+            "source_label": source_line,
+            "destination_label": destination_line,
             "route": f"{source_line} → {destination_line}",
-            # For API clients and support: the raw "<connector id>:<table>" route.
-            "source_ref": f"{sched.source_connector_id}:{sched.source_table}",
-            "destination_ref": f"{sched.dest_connector_id}:{sched.dest_table}",
             # D435: the route in names an operator recognises.
             "source_connector": source,
             "source_table": sched.source_table,

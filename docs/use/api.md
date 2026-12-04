@@ -103,11 +103,12 @@ with no extra step. `DELETE /api/v1/connectors/{id}`, the MCP
 ### Schedules waiting on a decision
 
 `GET /api/v1/schedules/approvals/open` lists each parked schedule's route in
-words: `source` and `destination` are the connection's current name and the
-table (for example `Orders MySQL · orders`, or `Connection deleted · orders`),
-and `route` joins them with an arrow. The connector ids are in
-`source_connector.id` and `destination_connector.id`, and the raw
-`<connector id>:<table>` form is in `source_ref` and `destination_ref`.
+words: `source_label` and `destination_label` are the connection's current
+name and the table (for example `Orders MySQL · orders`, `Connection deleted ·
+orders`, or `Connection name unavailable · orders` when the connection list
+could not be read), and `route` joins them with an arrow. `source` and
+`destination` keep the raw `<connector id>:<table>` form, and the connector
+ids are also in `source_connector.id` and `destination_connector.id`.
 `remedy` names the fix for a connection finding (host, port or sign-in) or a
 deleted connection, and is empty for any other finding.
 
