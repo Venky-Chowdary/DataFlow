@@ -433,7 +433,16 @@ def _is_dialect_sanctioned_carrier(
     except Exception:
         return False
     target_logical = _logical_type(target_type)
-    return any(e and _logical_type(e) == target_logical for e in expected)
+    if any(e and _logical_type(e) == target_logical for e in expected):
+        return True
+    if target_logical in {"string", "text"} and any(e and _logical_type(e) == "decimal" for e in expected):
+        # Kafka writes its decimal carrier as the exact JSON text and samples
+        # it back as VARCHAR: that is run 1's own field, not a cross-family
+        # guess (D418). Engines with a real fixed-point column do not qualify.
+        from services.type_system import dest_lacks_fixed_point_decimal
+
+        return dest_lacks_fixed_point_decimal(dest_db)
+    return False
 
 
 #: Engines whose existing-table column types are catalog DDL, not a profile.
