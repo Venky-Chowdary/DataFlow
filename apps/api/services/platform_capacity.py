@@ -37,8 +37,10 @@ Settings (``DATAWRAP_*`` is read before ``DATAFLOW_*``):
 ``DATAFLOW_RESOURCE_FAILURE_WINDOW_SECONDS``
                                     how long a seen failure keeps health
                                     degraded (default 120)
-``DATAFLOW_ABANDONED_HELPER_MAX``   abandoned helper threads of every kind and
-                                    workspace together (default 32)
+``DATAFLOW_ABANDONED_HELPER_MAX``   helper threads of every kind and workspace
+                                    together beyond each workspace's floor
+                                    (default 32); twice this is the hard
+                                    ceiling, floors included
 """
 
 from __future__ import annotations
@@ -72,7 +74,10 @@ _LOCK = threading.Lock()
 _SLOTS = threading.Condition(_LOCK)
 _LAST_FAILURE: dict[str, tuple[float, str]] = {}  # resource -> (when, log reference)
 _SPAWN_CHECK: dict[str, Any] = {"at": 0.0, "ok": True}
-_ABANDONED: dict[tuple[str, str], int] = {}  # (helper, workspace) -> still running
+_ABANDONED: dict[tuple[str, str], int] = {}  # (helper, workspace) -> abandoned, still running
+#: (helper, workspace) -> helper threads alive: the ones a caller still waits
+#: on and the abandoned ones. Slots are counted on these (D447 round 3).
+_LIVE: dict[tuple[str, str], int] = {}
 _BOUNDED_REFUSED: dict[str, int] = {}
 
 
@@ -492,19 +497,39 @@ def _total_abandoned() -> int:
     return sum(_ABANDONED.values())
 
 
-#: Abandoned helpers a workspace may hold before the global ceiling applies to
-#: it: a quiet workspace always gets its check, however many other tenants'
-#: checks are hanging (D447 re-review).
+def helper_hard_max() -> int:
+    """Helper threads of every kind and workspace together, never exceeded."""
+    return 2 * abandoned_helper_max()
+
+
+#: Helpers a workspace may hold before the shared ceiling applies to it: a
+#: quiet workspace gets its check however many other tenants' checks hang
+#: (D447 re-review), within the hard ceiling (D447 round 3: the floors alone
+#: used to be unbounded, 100 workspaces x 2 = 200 hung threads).
 WORKSPACE_FLOOR = 2
 
 
 def _no_slot_locked(key: tuple[str, str], cap: int) -> str:
-    """``""`` when ``key`` may start a helper; else ``busy`` (its own workspace's
-    abandoned helpers) or ``server_busy`` (every workspace's, past the ceiling)."""
-    if _ABANDONED.get(key, 0) >= cap:
+    """``""`` when ``key`` may start a helper; else ``busy`` or ``server_busy``.
+
+    Counted on live helpers (waited on or abandoned), so a burst of
+    concurrent callers cannot start more than ``cap`` of one kind per
+    workspace either. Beyond its first ``WORKSPACE_FLOOR`` helpers a
+    workspace shares :func:`abandoned_helper_max` with every other; the
+    floors are reserved on top of that, up to :func:`helper_hard_max`.
+
+    What remains: a quiet workspace is refused (``server_busy``) only once
+    the hard ceiling is reached, i.e. when more than
+    ``abandoned_helper_max() / WORKSPACE_FLOOR`` other workspaces each hold
+    their floor of hanging checks on top of a full shared share.
+    """
+    if _LIVE.get(key, 0) >= cap:
         return "busy"
-    own = sum(n for (_name, scope), n in _ABANDONED.items() if scope == key[1])
-    if own >= WORKSPACE_FLOOR and _total_abandoned() >= abandoned_helper_max():
+    total = sum(_LIVE.values())
+    if total >= helper_hard_max():
+        return "server_busy"
+    own = sum(n for (_name, scope), n in _LIVE.items() if scope == key[1])
+    if own >= WORKSPACE_FLOOR and total >= abandoned_helper_max():
         return "server_busy"
     return ""
 
@@ -520,12 +545,12 @@ def run_bounded(
     """Run ``fn`` on a helper thread for at most ``seconds``; ``(finished, value)``.
 
     A helper the caller stopped waiting for keeps running until ``fn`` returns
-    (its socket times out). Only those *abandoned* helpers count: at most
-    ``limit`` of one ``name`` per workspace ``scope``, and
-    :func:`abandoned_helper_max` of every kind together. A helper its caller
-    is still waiting on never counts, so concurrent callers each get their
-    answer. When the abandoned ones hold every slot the caller waits for one
-    until its own deadline, then gets ``Bounded(False, None, "busy")``.
+    (its socket times out). Every live helper counts, waited on or
+    abandoned: at most ``limit`` of one ``name`` per workspace ``scope``, and
+    the shared and hard ceilings of every kind together (see
+    :func:`_no_slot_locked`). When they hold every slot the caller waits for
+    one until its own deadline, then gets ``Bounded(False, None, "busy")`` (or
+    ``"server_busy"``).
     An exception ``fn`` raises in time is raised to the caller.
     """
     deadline = time.monotonic() + max(0.0, float(seconds))
@@ -540,13 +565,14 @@ def run_bounded(
             if left <= 0:
                 _BOUNDED_REFUSED[name] = _BOUNDED_REFUSED.get(name, 0) + 1
                 logger.warning(
-                    "%s not run (%s): %d earlier %s check(s) of this workspace and %d of all "
-                    "workspaces are still waiting on slow systems (limits %d and %d)",
-                    name, why, _ABANDONED.get(key, 0), name, _total_abandoned(), cap,
-                    abandoned_helper_max(),
+                    "%s not run (%s): %d %s check(s) of this workspace and %d of all "
+                    "workspaces are still running (limits %d, %d shared, %d hard)",
+                    name, why, _LIVE.get(key, 0), name, sum(_LIVE.values()), cap,
+                    abandoned_helper_max(), helper_hard_max(),
                 )
                 return Bounded(False, None, why)
             _SLOTS.wait(left)
+        _LIVE[key] = _LIVE.get(key, 0) + 1  # taken before the lock is let go
     box: dict[str, Any] = {}
     state = {"done": False, "abandoned": False}
 
@@ -558,15 +584,15 @@ def run_bounded(
         finally:
             with _SLOTS:
                 state["done"] = True
-                if state["abandoned"]:
-                    _ABANDONED[key] = max(0, _ABANDONED.get(key, 1) - 1)
-                    _SLOTS.notify_all()
+                _free_slot_locked(key, abandoned=state["abandoned"])
 
     worker = threading.Thread(target=_run, name=f"df-{name}", daemon=True)
     try:
         worker.start()
     except RuntimeError as exc:
         note_spawn_failure(exc)
+        with _SLOTS:
+            _free_slot_locked(key, abandoned=False)
         return Bounded(False, None, "no_thread")
     worker.join(max(0.0, deadline - time.monotonic()))
     with _SLOTS:
@@ -577,6 +603,15 @@ def run_bounded(
         state["abandoned"] = True
         _ABANDONED[key] = _ABANDONED.get(key, 0) + 1
     return Bounded(False, None, "timeout")
+
+
+def _free_slot_locked(key: tuple[str, str], *, abandoned: bool) -> None:
+    _LIVE[key] = max(0, _LIVE.get(key, 1) - 1)
+    if not _LIVE[key]:
+        _LIVE.pop(key, None)
+    if abandoned:
+        _ABANDONED[key] = max(0, _ABANDONED.get(key, 1) - 1)
+    _SLOTS.notify_all()
 
 
 def raise_unless_finished(result: Bounded, *, what: str, slow: str) -> Any:
@@ -622,5 +657,6 @@ def reset_for_tests() -> None:
     with _LOCK:
         _LAST_FAILURE.clear()
         _ABANDONED.clear()
+        _LIVE.clear()
         _BOUNDED_REFUSED.clear()
         _SPAWN_CHECK.update(at=0.0, ok=True)
