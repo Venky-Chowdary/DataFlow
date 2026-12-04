@@ -315,6 +315,60 @@ def test_a_failed_copy_leaves_the_destination_as_it_was(pg):
         tables.drop()
 
 
+def test_a_rolled_back_failure_carries_the_route_evidence(pg):
+    """The destination transaction never committed: the failure says so."""
+    tables = _Tables(pg, "id bigint, note text")
+    try:
+        tables.insert("INSERT INTO {src} VALUES (1, 'a'), (2, 'b')")
+        assert _copy(tables, [("id", "id"), ("note", "note")]).verified
+        with pytest.raises(Exception) as caught:
+            _copy(tables, [("id", "id"), ("nope", "nope")])
+        assert getattr(caught.value, "write_rolled_back", None) is True
+        assert tables.count(tables.dst) == 2
+    finally:
+        tables.drop()
+
+
+class _SourceCommitFails:
+    """A live connection whose ``commit`` fails, after the destination's has run."""
+
+    def __init__(self, conn):
+        object.__setattr__(self, "_conn", conn)
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+    def __setattr__(self, name, value):
+        setattr(self._conn, name, value)
+
+    def commit(self):
+        raise RuntimeError("source connection lost at commit")
+
+
+def test_a_failure_after_the_destination_committed_is_not_called_rolled_back(pg, monkeypatch):
+    import services.copy_fast_path as fast_path
+
+    real_connect = fast_path._connect
+    calls: list[int] = []
+
+    def _connect(cfg):
+        conn = real_connect(cfg)
+        calls.append(1)
+        return _SourceCommitFails(conn) if len(calls) == 1 else conn
+
+    monkeypatch.setattr(fast_path, "_connect", _connect)
+    tables = _Tables(pg, "id bigint, note text")
+    try:
+        tables.insert("INSERT INTO {src} VALUES (1, 'a'), (2, 'b')")
+        with pytest.raises(RuntimeError, match="source connection lost") as caught:
+            _copy(tables, [("id", "id"), ("note", "note")])
+        # The destination committed both rows; a later rollback is a no-op.
+        assert tables.count(tables.dst) == 2
+        assert getattr(caught.value, "write_rolled_back", None) is not True
+    finally:
+        tables.drop()
+
+
 def test_replace_destination_false_appends(pg):
     tables = _Tables(pg, "id bigint, note text")
     try:

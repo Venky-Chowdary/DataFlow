@@ -252,6 +252,9 @@ def keep_failed_validation_for_inspection(
 #: Stamped on the summary of a failed run whose rows stayed: the measured
 #: number of rows it committed (destination COUNT(*) now minus before).
 ROWS_COMMITTED_KEY = "rows_committed_before_failure"
+#: Set on the summary from the failure when its route marked the write as
+#: rolled back (``job_status.mark_write_rolled_back``) - evidence, not a guess.
+WRITE_ROLLED_BACK_KEY = "write_rolled_back"
 
 
 def _account_retained_append(
@@ -281,7 +284,13 @@ def _account_retained_append(
         # undo could not remove its rows (a full disk) is counted too.
         before = 0 if existed is False else None
     appending_to_rows = mode == "full_refresh_append" and isinstance(before, int) and before > 0
-    if not isinstance(before, int):
+    # The route's own evidence that its write transaction never committed
+    # (``mark_write_rolled_back``). A recount alone cannot say that: an
+    # overwrite or upsert can replace or update rows and keep the count.
+    route_rolled_back = dest_summary.get(WRITE_ROLLED_BACK_KEY) is True
+    if not isinstance(before, int) or (
+        before > 0 and not appending_to_rows and not route_rolled_back
+    ):
         return note
     if before == 0 and (dest_summary.get("partial_batch_removed") or "resume_rows_before" in dest_summary):
         return note
@@ -301,14 +310,20 @@ def _account_retained_append(
     if not isinstance(now, int) or now < before:
         return note
     committed = now - before
+    if before > 0 and not appending_to_rows:
+        # Reached only with the route's rollback evidence. The recount must
+        # agree with it before the note says nothing was written.
+        if committed != 0:
+            return note
+        dest_summary[ROWS_COMMITTED_KEY] = 0
+        return (
+            "Nothing was written: the route rolled its write transaction back, "
+            f"and a recount finds '{table}' still holds the {before:,} row(s) "
+            "it held before this run."
+        )
     dest_summary[ROWS_COMMITTED_KEY] = committed
     if committed == 0:
-        return (
-            f"Nothing was written. The write transaction rolled back; "
-            f"'{table}' still holds the {before:,} row(s) it held before this run."
-        )
-    if not appending_to_rows:
-        return note
+        return f"{note} No row of this run is in the table: it still holds {before:,} row(s)."
     recorded = False
     if appending_to_rows:
         from services.append_continuity import record_unfinished_append

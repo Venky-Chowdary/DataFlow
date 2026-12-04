@@ -187,8 +187,12 @@ def _undo_failed_write(run: Any, exc: BaseException) -> BaseException:
     leaving it makes the next run bind to a table nobody approved (D258).
     """
     try:
-        from services.batch_undo import undo_failed_batch_if_dest_was_empty
+        from services.batch_undo import WRITE_ROLLED_BACK_KEY, undo_failed_batch_if_dest_was_empty
 
+        summary = run.tally.dest_summary
+        if isinstance(summary, dict) and getattr(exc, "write_rolled_back", None) is True:
+            # The route's rollback evidence; the undo still recounts first.
+            summary[WRITE_ROLLED_BACK_KEY] = True
         note = undo_failed_batch_if_dest_was_empty(
             destination=run.cfg.destination,
             dest_summary=run.tally.dest_summary,

@@ -1686,6 +1686,7 @@ def copy_between_postgres(
 
     source_conn = _connect(source_cfg)
     dest_conn = _connect(dest_cfg)
+    dest_committed = False
     try:
         source_conn.autocommit = False
         dest_conn.autocommit = False
@@ -2064,21 +2065,21 @@ def copy_between_postgres(
                 f"{result.target_checksum})"
             )
         dest_conn.commit()
+        dest_committed = True
         source_conn.commit()
         return result
     except Exception as failure:
-        rolled_back = True
+        # A rollback after the destination committed is a no-op, not evidence.
+        rolled_back = not dest_committed
         for conn in (dest_conn, source_conn):
             try:
                 conn.rollback()
             except Exception as exc:
                 rolled_back = False
                 logger.debug("rollback after fast-path failure: %s", exc)
-        from services.error_handling import TransferCancelled
-
         if rolled_back:
-            # The whole copy was one transaction and it rolled back, including
-            # a CHECK failure. The table still holds what it held before.
+            # The whole copy was one uncommitted transaction and it rolled
+            # back, including a CHECK failure. Consumers still recount.
             from services.job_status import mark_write_rolled_back
 
             mark_write_rolled_back(failure)
