@@ -325,3 +325,48 @@ def test_check_lookup_normalises_schema_and_table_on_both_sides(reg_schema, reg_
             wr.refuse_staged_overwrite_duplicates(_Cur(), schema, table, job_id=job)
     finally:
         wr._PRECOMMIT_CHECKS.pop(job, None)
+
+
+@pytest.mark.parametrize("leftover_staging", [False, True])
+def test_a_crashed_runs_staging_table_never_refuses_the_next_incremental_copy(tmp_path, leftover_staging):
+    """The backstop guards a user's table, never ``_df_stg_<dest>`` (D402 round 5 review MED).
+
+    An incremental COPY loads into ``_df_stg_<dest>`` with replace_destination.
+    A staging table a crashed run left behind is swapped, and no check is
+    registered for it. Refusing that swap would refuse every later run, since
+    nothing reaps the staging table.
+    """
+    from connectors import write_resilience as wr
+    from services.auto_create_lifecycle import bind_auto_create_job
+    from services.copy_incremental import copy_sqlite_to_postgres_incremental
+    from services.copy_upsert import staging_table_name
+
+    db = tmp_path / "inc.db"
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)")
+    conn.executemany("INSERT INTO t VALUES (?, ?)", [(1, "a"), (2, "b"), (3, "c")])
+    conn.commit()
+    conn.close()
+    dest = f"d402r5s_{uuid.uuid4().hex[:8]}"
+    stg = staging_table_name(dest)
+    _sql(f'CREATE TABLE public."{dest}" (id bigint primary key, name text)',
+         f"INSERT INTO public.\"{dest}\" VALUES (0,'z')")
+    if leftover_staging:
+        _sql(f'CREATE TABLE public."{stg}" (id bigint, name text)')
+    job = "d402r5s" + uuid.uuid4().hex[:10]
+    pg = pg_test_cfg()
+    dest_cfg = {"host": pg["host"], "port": pg["port"], "database": pg["database"],
+                "username": pg["username"], "password": pg["password"], "schema": "public", "ssl": False}
+    wr.declare_dedupe_key(job, ["id"])  # as open_job_shell does for a declared key
+    try:
+        with bind_auto_create_job(job):
+            copy_sqlite_to_postgres_incremental(
+                source_cfg={"database": str(db)}, source_table="t", dest_cfg=dest_cfg,
+                dest_schema="public", dest_table=dest, pairs=[("id", "id"), ("name", "name")],
+                pg_ddls=["BIGINT", "TEXT"], sync_mode="incremental_append", cursor_column="id",
+                watermark="0", pk_column="id")
+    finally:
+        wr.discard_precommit_checks(job, job_done=True)
+        _sql(f'DROP TABLE IF EXISTS public."{stg}"')
+        rows = _rows_and_drop(dest)
+    assert rows == [(0, "z"), (1, "a"), (2, "b"), (3, "c")]

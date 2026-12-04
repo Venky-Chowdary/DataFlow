@@ -375,6 +375,19 @@ def _table_key(database: Any, schema: Any, table: Any) -> tuple[str, str, str]:
 _DECLARED_DEDUPE: dict[str, list[str]] = {}
 
 
+def _is_internal_staging(table: str) -> bool:
+    """A Datawrap staging table (``_df_stg_<dest>``), never the table a user overwrites.
+
+    An incremental COPY loads into it with ``replace_destination``, so a table
+    a crashed run left behind is swapped, not created. Its rows reach the
+    destination only through the merge. Nothing reaps it, so refusing here
+    would refuse every later run of that route.
+    """
+    from services.copy_upsert import STAGING_PREFIX
+
+    return table.startswith(_ident(STAGING_PREFIX))
+
+
 def declare_dedupe_key(job_id: str, keys: Any) -> None:
     """Record the dedupe key this job's request declared (set at job start)."""
     if job_id and keys:
@@ -437,7 +450,7 @@ def refuse_staged_overwrite_duplicates(cur: Any, schema: str, table: str, *, job
                   if (sch, tbl) == (want_schema, want_table)
                   and (not db or not database or db == database)]
         declared = list(_DECLARED_DEDUPE.get(job, []))
-    if declared and not checks:
+    if declared and not checks and not _is_internal_staging(want_table):
         # The check was skipped somewhere upstream: never publish an unchecked
         # declared key over the prior table (D402 round 5 backstop).
         reason = (f"dedupe_key ({', '.join(declared)}) is declared for this run, but no "
