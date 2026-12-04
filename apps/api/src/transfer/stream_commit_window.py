@@ -126,6 +126,7 @@ def bind_commit_window(run: Any, scope: Any, catalog: tuple | None, contract: An
     """Plan this run's window once and return the scope that reads through it."""
     cfg = run.cfg
     cfg.route_watermark = scope.watermark
+    cfg.route_boundary_columns = dict(getattr(scope, "boundary_columns", None) or {})
     cfg.route_quarantine_previous = (
         list(getattr(scope, "quarantined_keys", None) or []),
         bool(getattr(scope, "quarantined_keys_complete", True)),
@@ -383,7 +384,7 @@ def _note_route_quarantine(run: Any) -> None:
     cfg.route_quarantine = (keys, complete and was_complete)
 
 
-def _metadata(cfg: Any, horizon: dict[str, Any] | None) -> dict[str, Any]:
+def _metadata(cfg: Any, horizon: dict[str, Any] | None, final: Any = None) -> dict[str, Any]:
     meta: dict[str, Any] = {
         "job_id": cfg.job_id,
         "sync_mode": cfg.effective_sync,
@@ -409,6 +410,11 @@ def _metadata(cfg: Any, horizon: dict[str, Any] | None) -> dict[str, Any]:
     every, _due, counter = getattr(cfg, "census_plan", None) or (0, False, 0)
     if every:
         meta["runs_since_key_census"] = counter
+    from .stream_boundary_keyed import boundary_columns_record
+
+    seeded = boundary_columns_record(cfg, final)
+    if seeded:
+        meta["boundary_columns"] = seeded
     return meta
 
 
@@ -467,7 +473,8 @@ def persist_batch_watermark(run: Any, cursor_key: str, running_cursor: Any, befo
     # anything) already holds for every row at or below a committed batch.
     horizon = (window.previous_bound or window.bound) if window is not None else None
     set_watermark(
-        cursor_key, _never_behind(cfg, running_cursor), metadata=_metadata(cfg, horizon)
+        cursor_key, _never_behind(cfg, running_cursor),
+        metadata=_metadata(cfg, horizon, _never_behind(cfg, running_cursor)),
     )
     # D110 — batch undo restores the watermark to this pre-run value when it
     # removes the rows this advance stood for.
@@ -495,7 +502,7 @@ def persist_final_watermark(run: Any, cursor_key: str, running_cursor: Any, befo
         horizon and horizon != dict(window.previous_bound or {})
     ):
         return
-    set_watermark(cursor_key, str(final), metadata=_metadata(cfg, horizon))
+    set_watermark(cursor_key, str(final), metadata=_metadata(cfg, horizon, final))
     run.tally.dest_summary.setdefault("watermark_restore_point", _restore_point(cfg, cursor_key, before))
 
 
@@ -517,7 +524,7 @@ def persist_copy_watermark(run: Any, cursor_key: str, high: str | None, before: 
         horizon and horizon != dict(window.previous_bound or {})
     ):
         return str(final)
-    set_watermark(cursor_key, str(final), metadata=_metadata(cfg, horizon))
+    set_watermark(cursor_key, str(final), metadata=_metadata(cfg, horizon, final))
     if high:
         run.tally.dest_summary.setdefault(
             "watermark_restore_point", _restore_point(cfg, cursor_key, before)

@@ -679,6 +679,9 @@ class IncrementalReadScope:
     runs_since_key_census: int = 0
     #: Last every-row confirmation of a text cursor's shape (``{}`` when none).
     text_shape_check: Mapping[str, Any] = field(default_factory=dict)
+    #: Destination columns the stored watermark's rows were written with
+    #: (``{"watermark", "columns"}``; ``{}`` when unrecorded).
+    boundary_columns: Mapping[str, Any] = field(default_factory=dict)
     #: Source keys this route quarantined (services.incremental_census).
     quarantined_keys: list = field(default_factory=list)
     quarantined_keys_complete: bool = True
@@ -814,6 +817,7 @@ def resolve_incremental_read_scope(
         commit_horizon=dict(metadata.get("commit_horizon") or {}),
         runs_since_key_census=int(metadata.get("runs_since_key_census") or 0),
         text_shape_check=dict(metadata.get("text_shape_check") or {}),
+        boundary_columns=dict(metadata.get("boundary_columns") or {}),
         quarantined_keys=list(metadata.get("quarantined_keys") or []),
         quarantined_keys_complete=bool(metadata.get("quarantined_keys_complete", True)),
     )

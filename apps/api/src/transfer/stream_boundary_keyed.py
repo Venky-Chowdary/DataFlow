@@ -330,12 +330,15 @@ def _landed(run, headers, rows, *, cursor_dest_col, watermark, keyed, record):
     return landed
 
 
-def _keyed_value_cols(run, targets, key_cols, cursor_dest_col, dialect) -> list[str]:
-    """The columns a stored copy of a key must equal for the peer to be landed.
+def _keyed_value_cols(run, targets, key_cols, cursor_dest_col, dialect) -> tuple[list[str], list[str]]:
+    """``(columns, gained)``: what a stored copy of a key must equal for the peer to land.
 
-    Chosen as the keyless match is: every column the table holds now besides
-    the cursor and the run-stamped ones. A non-SQL destination (no column
-    list) keeps the key-only match.
+    The columns the table holds now (a destination with no column list: the
+    mapped targets), less the cursor, the key and the run-stamped ones.
+    ``gained`` are those the destination did not hold when the stored
+    watermark's rows were written (``boundary_columns`` on the watermark
+    record; every column when the record predates it): a NULL there on the
+    stored copy is "not written yet", not an edit (MED-B).
     """
     state = run.cur._boundary_fps_state
     if "keyed_value_cols" not in state:
@@ -343,13 +346,68 @@ def _keyed_value_cols(run, targets, key_cols, cursor_dest_col, dialect) -> list[
 
         cfg = run.cfg
         stamped = {c.lower() for c in run_stamped_targets(getattr(cfg, "shape_runner", None), cfg.mappings)}
-        live = live_columns(dialect=dialect, dest_cfg=cfg.dest_cfg, table=cfg.dest_table) or set()
+        live = live_columns(dialect=dialect, dest_cfg=cfg.dest_cfg, table=cfg.dest_table)
+        held = live if live is not None else {c.lower() for c in targets}  # HIGH-A: no column list
         keys = {c.lower() for c in key_cols}
-        state["keyed_value_cols"] = [
+        cols = [
             c for c in targets
-            if c.lower() in live and c != cursor_dest_col and c.lower() not in stamped and c.lower() not in keys
+            if c.lower() in held and c != cursor_dest_col and c.lower() not in stamped and c.lower() not in keys
         ]
-    return list(state["keyed_value_cols"])
+        seed = seed_columns(cfg)
+        state["keyed_value_cols"] = (cols, [c for c in cols if seed is None or c.lower() not in seed])
+    cols, gained = state["keyed_value_cols"]
+    return list(cols), list(gained)
+
+
+def _cursor_part(watermark: Any) -> str:
+    # A composite mark (cursor, tie-break) moves its tie-break inside one
+    # instant; the rows at the instant are what the record is about.
+    from services.keyset_pagination import split_cursor_bookmark
+
+    return split_cursor_bookmark(None if watermark is None else str(watermark), has_tiebreak=True)[0]
+
+
+def seed_columns(cfg: Any) -> set[str] | None:
+    """Lower-cased columns the destination held when the stored watermark was set, or None."""
+    record = getattr(cfg, "route_boundary_columns", None) or {}
+    stored = getattr(cfg, "route_watermark", None)
+    if not isinstance(record, dict) or stored in (None, ""):
+        return None
+    if str(record.get("watermark")) != _cursor_part(stored):
+        return None
+    return {str(c).lower() for c in record.get("columns") or []}
+
+
+def boundary_columns_record(cfg: Any, final: Any) -> dict[str, Any]:
+    """The ``boundary_columns`` a watermark write carries: kept while the mark stays.
+
+    A new mark is set by rows written with this run's columns. An unmoved one
+    keeps the record of the run that set it; with none, nothing is invented.
+    """
+    if final in (None, ""):
+        return {}
+    stored = getattr(cfg, "route_watermark", None)
+    if stored not in (None, "") and _cursor_part(final) == _cursor_part(stored):
+        record = getattr(cfg, "route_boundary_columns", None) or {}
+        return dict(record) if seed_columns(cfg) is not None else {}
+    cols = [str(c) for c in (getattr(cfg, "target_cols", None) or [])]
+    if not cols:
+        return {}
+    from connectors.cursor_bind import declared_type_is_zone_bearing
+
+    if declared_type_is_zone_bearing(str((getattr(cfg, "schema", None) or {}).get(cfg.cursor_source_col) or "")):
+        from services.sync_cursor import canonical_cursor_bookmark  # stored as set_watermark stores it
+
+        final = canonical_cursor_bookmark(str(final))
+    return {"watermark": _cursor_part(final), "columns": cols}
+
+
+def _same_copy(stored: tuple, peer: tuple, gained: list[bool]) -> bool:
+    """Every column equal, but a gained column the stored copy holds NULL in.
+
+    ``stored`` is ``(fingerprint, is NULL)`` per column, ``peer`` fingerprints.
+    """
+    return all(s == p or (g and null) for (s, null), p, g in zip(stored, peer, gained))
 
 
 def _keyed_shaped(run, headers, rows, targets):
@@ -380,14 +438,19 @@ def _keyed_landed(run, headers, rows, mapped, tie, *, dialect, types, cursor_des
     shaped = _keyed_shaped(run, headers, rows, targets)
     # Recorded either way: the transform proof compares a left-out peer with
     # the stored copy on these columns itself, without this verdict.
-    match_cols = _keyed_value_cols(run, targets, key_cols, cursor_dest_col, dialect)
+    match_cols, gained_cols = _keyed_value_cols(run, targets, key_cols, cursor_dest_col, dialect)
     vcols = match_cols if shaped is not None else []
+    gained = [c in gained_cols for c in vcols]
+
+    def cell(v: Any, c: str) -> str:
+        return _fp((v,), [c], dialect, types)
+
     cache: dict[str, int] = state.setdefault("keyed_dest", {})
-    vcache: dict[str, dict[str, int]] = state.setdefault("keyed_dest_values", {})
+    vcache: dict[str, list[tuple]] = state.setdefault("keyed_dest_values", {})
     todo = [k for k in keys if _key_token(k) not in cache]
     if todo:
         by_fp: dict[str, int] = {}
-        by_val: dict[str, dict[str, int]] = {}
+        by_val: dict[str, list[tuple]] = {}
         for r in read_candidates(
             dialect=dialect, dest_cfg=cfg.dest_cfg, table=cfg.dest_table,
             cursor_col=cursor_dest_col, watermark=str(watermark), key_cols=key_cols,
@@ -396,12 +459,13 @@ def _keyed_landed(run, headers, rows, mapped, tie, *, dialect, types, cursor_des
             kfp = _fp(tuple(r.get(c.lower()) for c in key_cols), key_cols, dialect, types)
             by_fp[kfp] = by_fp.get(kfp, 0) + 1
             if vcols:
-                vfp = _fp(tuple(r.get(c.lower()) for c in vcols), vcols, dialect, types)
-                by_val.setdefault(kfp, {})[vfp] = by_val.get(kfp, {}).get(vfp, 0) + 1
+                by_val.setdefault(kfp, []).append(
+                    tuple((cell(r.get(c.lower()), c), r.get(c.lower()) is None) for c in vcols)
+                )
         for k in todo:
             kfp = _fp(tuple(k.get(c) for c in key_cols), key_cols, dialect, types)
             cache[_key_token(k)] = by_fp.get(kfp, 0)
-            vcache[_key_token(k)] = dict(by_val.get(kfp) or {})
+            vcache[_key_token(k)] = list(by_val.get(kfp) or [])
     pos = [targets.index(c) for c in vcols]
     landed: set[int] = set()
     for i, row in enumerate(mapped):
@@ -410,14 +474,15 @@ def _keyed_landed(run, headers, rows, mapped, tie, *, dialect, types, cursor_des
         if tie is not None:
             tie["key_columns"] = key_cols
             tie["match_columns"] = match_cols
+            tie["gained_columns"] = gained_cols
             if keys[i] not in tie.setdefault("keys", []):
                 tie["keys"].append(keys[i])
             tie.setdefault("pre_copies", {})[token] = copies
         if row is None or not copies:
             continue
         if vcols and shaped[i] is not None:
-            vfp = _fp(tuple(shaped[i][p] for p in pos), vcols, dialect, types)
-            if not vcache.get(token, {}).get(vfp):
+            peer = tuple(cell(shaped[i][p], c) for p, c in zip(pos, vcols))
+            if not any(_same_copy(stored, peer, gained) for stored in vcache.get(token, [])):
                 if _writer_merges(cfg):
                     continue  # an upsert rewrites the key with the edit
                 raise BoundaryRowChanged(_changed_message(keys[i], watermark, cursor_dest_col))

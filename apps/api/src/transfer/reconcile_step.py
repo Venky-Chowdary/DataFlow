@@ -1669,19 +1669,21 @@ def _transform_applied_proof_impl(
         and dest_summary.get("incremental_window_landed_keys")
     )
     _tie_rec = dest_summary.get("incremental_boundary_tie") or {}
-    _pair_cols = [
-        c for c in (_tie_rec.get("match_columns") or [] if isinstance(_tie_rec, dict) else [])
-        if c in digest_cols
-    ]
+    _tie_rec = _tie_rec if isinstance(_tie_rec, dict) else {}
+    _pair_cols = [c for c in _tie_rec.get("match_columns") or [] if c in digest_cols]
+    # A column the destination gained after the seed copy was written: a NULL
+    # in it on that copy is "not written yet", not an edit (MED-B).
+    _pair_gained = {c for c in _tie_rec.get("gained_columns") or [] if c in _pair_cols}
 
-    def _pair_hash(row: dict[str, Any]) -> str:
-        return hashlib.sha256(
-            "\x1f".join(_val_norm(row.get(c), _val_ddl(c), c) for c in _pair_cols).encode()
-        ).hexdigest()[:16]
+    def _pair_image(row: dict[str, Any]) -> str:
+        return json.dumps(
+            [None if row.get(c) is None else _val_norm(row.get(c), _val_ddl(c), c) for c in _pair_cols]
+        )
 
-    def _peer_image_hash(row: dict[str, Any]) -> str | None:
+    def _peer_image(row: dict[str, Any]) -> str | None:
         # The left-out peer as the write would have shaped and mapped it; a
-        # fork, so the run's own runner state is untouched.
+        # fork, so the run's own runner state is untouched. None: no image
+        # (no columns to compare, or no single row out of the recipe).
         if not _pair_cols:
             return None
         probe = runner.fork()
@@ -1692,14 +1694,14 @@ def _transform_applied_proof_impl(
         written = _map_stage(outs)[0]
         if written is None:
             return None
-        return _pair_hash(
+        return _pair_image(
             {**{map_source_to_target(k, mappings): v for k, v in outs[0].items()}, **written}
         )
 
     if _landed_on:
         pin_store.db.execute("CREATE TABLE IF NOT EXISTS lnamed (k TEXT PRIMARY KEY)")
-        pin_store.db.execute("CREATE TABLE IF NOT EXISTS ltie (k TEXT PRIMARY KEY, h TEXT)")
-        pin_store.db.execute("CREATE TABLE IF NOT EXISTS ltie_dst (k TEXT, h TEXT)")
+        pin_store.db.execute("CREATE TABLE IF NOT EXISTS ltie (k TEXT PRIMARY KEY, img TEXT)")
+        pin_store.db.execute("CREATE TABLE IF NOT EXISTS ltie_dst (k TEXT, img TEXT)")
         pin_store.db.executemany(
             "INSERT OR IGNORE INTO lnamed VALUES (?)",
             (
@@ -1725,7 +1727,7 @@ def _transform_applied_proof_impl(
         if pin_store.db.execute("SELECT 1 FROM pin WHERE k IN (?, ?)", (k, wire)).fetchone():
             return False
         if pin_store.db.execute(
-            "INSERT OR IGNORE INTO ltie VALUES (?, ?)", (k, _peer_image_hash(row))
+            "INSERT OR IGNORE INTO ltie VALUES (?, ?)", (k, _peer_image(row))
         ).rowcount:
             _landed_tie_n += 1
             if len(_landed_tie_sample) < 32:
@@ -1742,21 +1744,39 @@ def _transform_applied_proof_impl(
             k = _kkey(row, pin_key_cols)
             if not pin_store.db.execute("SELECT 1 FROM ltie WHERE k = ?", (k,)).fetchone():
                 return True
-            pin_store.db.execute("INSERT INTO ltie_dst VALUES (?, ?)", (k, _pair_hash(row)))
+            pin_store.db.execute("INSERT INTO ltie_dst VALUES (?, ?)", (k, _pair_image(row)))
             return False
         return True
 
-    def _landed_tie_changed() -> tuple[int, list[str]]:
-        """Left-out peers whose image the destination's copy at the seed does not hold."""
+    def _landed_tie_changed() -> tuple[list[Any], list[Any]]:
+        """``([count, sample], [count, sample])``: changed / unverified left-out peers.
+
+        Changed: the destination's copy at the seed does not hold the peer's
+        image. Unverified: the peer has no image to compare (HIGH-A), so it
+        is named, never left out silently.
+        """
+        changed: list[Any] = [0, []]
+        unverified: list[Any] = [0, []]
         if not _landed_tie_n:
-            return 0, []
-        q = (
-            "FROM ltie e WHERE e.h IS NOT NULL AND NOT EXISTS "
-            "(SELECT 1 FROM ltie_dst d WHERE d.k = e.k AND d.h = e.h)"
-        )
-        n = pin_store.db.execute("SELECT count(*) " + q).fetchone()[0]  # nosec B608 - constant
-        keys = [r[0] for r in pin_store.db.execute("SELECT e.k " + q + " ORDER BY e.k LIMIT 8")]  # nosec B608
-        return int(n), keys
+            return changed, unverified
+
+        def note(acc: list[Any], k: str) -> None:
+            acc[0] += 1
+            if len(acc[1]) < 32:
+                acc[1].append(k)
+
+        gained = [c in _pair_gained for c in _pair_cols]
+        for k, img in pin_store.db.execute("SELECT k, img FROM ltie ORDER BY k"):
+            if img is None:
+                note(unverified, k)
+                continue
+            want = json.loads(img)
+            if not any(
+                all(e == d or (g and d is None) for e, d, g in zip(want, json.loads(have), gained))
+                for (have,) in pin_store.db.execute("SELECT img FROM ltie_dst WHERE k = ?", (k,))
+            ):
+                note(changed, k)
+        return changed, unverified
 
     from services.primary_key import sync_collapses_in_file_duplicates
 
@@ -2684,19 +2704,32 @@ def _transform_applied_proof_impl(
         except Exception:
             scd2_provenance = ""
 
-    _changed_n, _changed_keys = _landed_tie_changed()
+    (_changed_n, _changed_keys), (_unverified_n, _unverified_keys) = _landed_tie_changed()
     if _changed_n:
         return {
             "status": "failed",
             "reason": (
                 f"{_changed_n} boundary row(s) at the watermark instant changed without "
                 "advancing the cursor: the source no longer equals the destination's "
-                f"earlier copy (key {', '.join(_changed_keys)}), and the run did not write "
+                f"earlier copy (key {', '.join(_changed_keys[:8])}), and the run did not write "
                 "the edit"
             )[:300],
             "recipe_hash": str(dest_summary.get("shape_recipe_hash") or ""),
             "culprit_steps": ["boundary tie"],
             "provenance": "source re-read vs the destination's copy at the seed",
+        }
+    if _unverified_n:
+        return {
+            "status": "unverifiable",
+            "reason": (
+                f"{_unverified_n} boundary row(s) at the watermark instant were left out "
+                "as an earlier run's copy, but could not be compared with that copy (key "
+                f"{', '.join(_unverified_keys[:8])}), so an edit made there without moving "
+                "the cursor is not ruled out"
+            )[:300],
+            "recipe_hash": str(dest_summary.get("shape_recipe_hash") or ""),
+            "earlier_boundary_keys_unverified": _unverified_keys,
+            "earlier_boundary_keys_unverified_count": _unverified_n,
         }
     if expected_checksum == actual_checksum and actual_rows == exp_n:
         verified = {
