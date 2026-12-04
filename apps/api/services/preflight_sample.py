@@ -28,11 +28,11 @@ _SAMPLED_KINDS = frozenset({"database", "cloud"})
 #: Relational sources whose raw preview query cannot carry what the Execute
 #: reader carries. MySQL ``TIMESTAMP`` digits are a stored UTC instant: the
 #: reader attaches UTC, the preview returns them as a naive wall clock, and
-#: ``TIMESTAMPTZ`` refuses a naive value (D171). SQL Server ``datetime2(7)``:
-#: the reader keeps the seventh fractional digit (``connectors.sqlserver_tick``),
-#: the preview's ``SELECT *`` does not, so the plan judged ``.1234567`` as
-#: ``.123456`` and passed a carrier Execute then blocked as lossy (D372).
-PREVIEW_UNFAITHFUL_SOURCE_TYPES = frozenset({"mysql", "sqlserver"})
+#: ``TIMESTAMPTZ`` refuses a naive value (D171). SQL Server stays on its
+#: bounded ``TOP n`` preview: the reader sorts a heap and counts the table. The
+#: preview carries DATETIME2(7)'s seventh digit itself
+#: (``connectors.sqlserver_tick.seven_digit_sample_sql``, D372).
+PREVIEW_UNFAITHFUL_SOURCE_TYPES = frozenset({"mysql"})
 
 
 @dataclass(frozen=True)

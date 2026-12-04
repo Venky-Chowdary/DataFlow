@@ -236,3 +236,39 @@ def driver_select_list(cur: Any, table_ref: str) -> str:
     if not str(module).startswith("pymssql"):
         return "*"
     return full_precision_select_list(cur, table_ref, None)
+
+
+#: The plan's table preview (``dialect_profiles.sample_select_sql``): ``TOP n``
+#: over one bracketed or plain table reference, no predicate, no ordering.
+_SAMPLE_PART = r"(?:\[(?:[^\]]|\]\])+\]|[A-Za-z_@#][\w@$#]*)"
+_TOP_STAR_SAMPLE_RE = re.compile(
+    rf"^\s*SELECT\s+TOP\s+(\d+)\s+\*\s+FROM\s+({_SAMPLE_PART}(?:\.{_SAMPLE_PART}){{0,3}})\s*;?\s*$",
+    re.IGNORECASE,
+)
+
+
+def seven_digit_sample_sql(conn: Any, sql: str) -> str:
+    """The preview's ``SELECT TOP n *`` reading DATETIME2(7) as Execute's reader does.
+
+    The plan samples SQL Server with the bounded ``TOP n`` preview (no sort, no
+    ``COUNT(*)``). Under pymssql its ``*`` read DATETIME2(7) at six digits, so
+    the plan judged ``.123456`` where Execute's reader (``seven_digit_projection``)
+    reads ``.1234567`` (D372). This is the same style-121 text, through one
+    ``sys.columns`` lookup. pyodbc keeps ``*``: its output converter carries the
+    digit, and ``sanitize_json_value`` spells it. Any other statement is unchanged.
+    """
+    dialect = getattr(conn, "dialect", None)
+    if getattr(dialect, "name", "") != "mssql" or getattr(dialect, "driver", "") != "pymssql":
+        return sql
+    match = _TOP_STAR_SAMPLE_RE.match(sql or "")
+    if match is None:
+        return sql
+    top, table_ref = match.group(1), match.group(2)
+    cur = conn.connection.cursor()
+    try:
+        select_list = full_precision_select_list(cur, table_ref, None)
+    finally:
+        cur.close()
+    if select_list == "*":
+        return sql
+    return "SELECT TOP " + top + " " + select_list + " FROM " + table_ref  # nosec B608

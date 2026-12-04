@@ -2268,6 +2268,11 @@ def _run_sql_query_once(
 
                 restore_json = exact_pg_json_numbers(conn)
 
+            if json_engine_text and _is_sqlserver_dialect(dialect):
+                # The plan's TOP-n sample reads DATETIME2(7) as Execute does (D372).
+                from connectors.sqlserver_tick import seven_digit_sample_sql
+
+                clean_query = seven_digit_sample_sql(conn, clean_query)
             tz_positions: frozenset[int] = frozenset()
             if _is_oracle_connector(connector.type):
                 # python-oracledb reads TIMESTAMP WITH [LOCAL] TIME ZONE naive,

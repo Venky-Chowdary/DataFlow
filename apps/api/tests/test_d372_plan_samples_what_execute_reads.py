@@ -10,8 +10,10 @@ Server through the query preview, whose ``SELECT *`` under pymssql reads six
 digits and whose JSON cells (``isoformat``) dropped the digit pyodbc carried.
 So the plan measured ``.123456`` and Execute ``.1234567``.
 
-Now the plan samples SQL Server through the Execute reader, and the preview's
-cells and Map's evidence text keep the digit.
+The plan keeps the bounded ``TOP n`` preview (the reader sorts a heap and
+counts the table); the preview now reads DATETIME2(7) as the reader does
+(pymssql: style-121 text; pyodbc: the converter's digit, spelled by its JSON
+cells), and Map's evidence text keeps the digit.
 """
 
 from __future__ import annotations
@@ -96,27 +98,114 @@ def test_map_evidence_text_keeps_the_seventh_digit() -> None:
     assert evidence_text(plain) == str(plain)
 
 
-def test_plan_samples_sql_server_through_the_execute_reader(monkeypatch) -> None:
-    """The plan's SQL Server sample is the Execute reader's, not the preview's."""
+def test_plan_samples_sql_server_through_the_bounded_preview(monkeypatch) -> None:
+    """The plan's SQL Server sample is the TOP-n preview, never the reader.
+
+    The reader orders a heap by its first column (a full sort) and counts the
+    table: no plan budget holds that on a large table (review of D372).
+    """
     import services.preflight_sample as preflight_sample
     import src.ai.copilot.query_tools as query_tools
     from src.ai.copilot.transfer_tools import _sample_rows
 
-    reader = _reader_rows()
     calls: list[str] = []
 
-    def _engine(**kw):
-        calls.append(f"reader:{kw.get('source_format')}:{kw.get('source_table')}")
-        return preflight_sample.EngineSample(rows=reader, attempted=True)
+    def _engine(**_kw):
+        calls.append("reader")
+        raise AssertionError("the reader sorts and counts the table")
 
-    def _preview(**_kw):
-        calls.append("preview")
-        raise AssertionError("the preview query drops the 7th digit; the plan must not judge it")
+    class _Res:
+        success = True
+        error = ""
+        output = {"rows": [{"id": 1, "dt": "2026-01-01T00:00:00.1234567"}]}
+
+    def _preview(**kw):
+        calls.append(f"preview:{kw.get('limit')}")
+        return _Res()
 
     monkeypatch.setattr(preflight_sample, "engine_sample_rows", _engine)
     monkeypatch.setattr(query_tools, "sample_connector_object", _preview)
     for ctype in ("sqlserver", "mssql", "azure_sql"):
         calls.clear()
         rows = _sample_rows({"id": "c1", "type": ctype}, "dbo.q3_tiny")
-        assert rows == reader
-        assert calls == [f"reader:{ctype}:dbo.q3_tiny"]
+        assert rows == _Res.output["rows"]
+        assert calls == ["preview:50"]
+
+
+class _Cursor:
+    def __init__(self, catalog: list[tuple], seen: list[str]):
+        self.catalog, self.seen = catalog, seen
+
+    def execute(self, sql: str) -> None:
+        self.seen.append(sql)
+
+    def fetchall(self) -> list[tuple]:
+        return self.catalog
+
+    def close(self) -> None:
+        pass
+
+
+class _Conn:
+    def __init__(self, driver: str, catalog: list[tuple], seen: list[str]):
+        from types import SimpleNamespace
+
+        self.dialect = SimpleNamespace(name="mssql", driver=driver)
+        self.connection = SimpleNamespace(cursor=lambda: _Cursor(catalog, seen))
+
+
+_CATALOG = [("id", "int", 0), ("dt", "datetime2", 7), ("d6", "datetime2", 6)]
+
+
+def test_pymssql_preview_reads_datetime2_7_as_the_readers_text() -> None:
+    """pymssql: the TOP-n preview projects the reader's own style-121 text.
+
+    Execute's reader (``seven_digit_projection``) reads a DATETIME2(7) column as
+    ``CONVERT(varchar(27), col, 121)``; the preview now reads the same
+    expression, so the plan sees the cell Execute writes from. One sys.columns
+    lookup; no ORDER BY, no COUNT(*).
+    """
+    import sqlalchemy as sa
+    from sqlalchemy.dialects import mssql
+
+    from connectors.sqlserver_tick import seven_digit_projection, seven_digit_sample_sql
+
+    seen: list[str] = []
+    sql = seven_digit_sample_sql(_Conn("pymssql", _CATALOG, seen), "SELECT TOP 50 * FROM [dbo].[q3_tiny]")
+    assert sql == (
+        "SELECT TOP 50 [id], CONVERT(varchar(27), [dt], 121) AS [dt], [d6] FROM [dbo].[q3_tiny]"
+    )
+    assert len(seen) == 1 and "sys.columns" in seen[0]
+    assert not any("COUNT(" in s.upper() or "FROM [dbo].[q3_tiny]" in s for s in seen)
+
+    table = sa.Table("q3_tiny", sa.MetaData(), sa.Column("dt", mssql.DATETIME2(precision=7)))
+    engine = type("E", (), {"dialect": type("D", (), {"name": "mssql", "driver": "pymssql"})()})()
+    reader = str(seven_digit_projection([table.c.dt], engine)[0].compile(dialect=mssql.dialect()))
+    assert "convert(varchar(27), q3_tiny.dt, 121)" in reader.lower()
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT TOP 50 * FROM [dbo].[t] WHERE x = 1",
+        "SELECT * FROM [t]",
+        "SELECT TOP 50 a FROM [t]",
+        "SELECT TOP 5 * FROM [t]; DROP TABLE [t]",
+    ],
+)
+def test_preview_projection_leaves_any_other_statement_alone(sql: str) -> None:
+    from connectors.sqlserver_tick import seven_digit_sample_sql
+
+    seen: list[str] = []
+    assert seven_digit_sample_sql(_Conn("pymssql", _CATALOG, seen), sql) == sql
+    assert seen == []
+
+
+def test_pyodbc_preview_keeps_select_star() -> None:
+    """pyodbc's converter carries the digit; sanitize_json_value spells it."""
+    from connectors.sqlserver_tick import seven_digit_sample_sql
+
+    seen: list[str] = []
+    sql = "SELECT TOP 50 * FROM [dbo].[q3_tiny]"
+    assert seven_digit_sample_sql(_Conn("pyodbc", _CATALOG, seen), sql) == sql
+    assert seen == []

@@ -171,8 +171,10 @@ def test_live_sqlserver_datetimeoffset_into_pg_wall_clock_is_refused(isolated, m
 # .1234567 / .0000001 into MySQL DATETIME(6) / PostgreSQL TIMESTAMP(6), and
 # Execute blocked "Lossy / fidelity collapse". The plan sampled SQL Server
 # through the query preview, which read six digits; Execute's reader reads
-# seven. One route, one verdict: the plan now flags what Execute flags (AC-1),
-# and a 7th digit of zero plans safe and lands exact (AC-2). Both drivers run.
+# seven. The plan keeps the bounded TOP-n preview, which now reads the cells
+# Execute reads. One route, one verdict: the plan flags what Execute flags
+# (AC-1), and a 7th digit of zero plans safe and lands exact (AC-2). Both
+# drivers run.
 
 
 @pytest.fixture
@@ -263,3 +265,22 @@ def test_live_d372_unused_seventh_digit_plans_safe_and_lands(mcp_client, mssql_t
     else:
         got = mysql_sql(f"SELECT id, DATE_FORMAT(at, '%%H:%%i:%%s.%%f') FROM {table} ORDER BY id", fetch=True)
     assert [tuple(r) for r in got] == [(1, "10:00:00.123456"), (2, "10:00:01.000000")]
+
+
+def test_live_d372_plan_preview_reads_the_cells_execute_reads(mcp_client, mssql_table):
+    """The plan's TOP-n sample and Execute's reader see the same datetime2(7) cells."""
+    from services.value_serializer import sanitize_json_value
+    from src.ai.copilot.transfer_tools import _sample_rows
+    from src.transfer.adapters import read_source_database
+
+    table = mssql_table(
+        "id INT, at DATETIME2(7)",  # a heap: the preview must not sort it
+        "(1, '2024-01-01 10:00:00.1234567'), (2, '2024-01-01 10:00:01.0000001')",
+    )
+    source_id, _dest_id = _d372_connectors("postgresql")
+    plan_rows = _sample_rows({"id": source_id, "type": "sqlserver"}, table)
+    records, _headers, _schema = read_source_database(_endpoint(table))
+    plan_cells = sorted((int(r["id"]), r["at"]) for r in plan_rows)
+    execute_cells = sorted((int(r["id"]), sanitize_json_value(r["at"])) for r in records)
+    assert plan_cells == execute_cells
+    assert [c[1][-7:] for c in plan_cells] == ["1234567", "0000001"]
