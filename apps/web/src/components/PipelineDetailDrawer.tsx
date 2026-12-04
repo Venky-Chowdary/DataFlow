@@ -11,7 +11,7 @@ import {
   continuityRebaselineDestination,
   destinationRecoveryOffered,
   historyRefreshKey,
-  isDestinationContinuityFailure,
+  jobBaselineAcceptOffer,
   nextRunView,
   type ContinuityJobRef,
   type DestinationRecoveryAction,
@@ -147,6 +147,8 @@ export function PipelineDetailDrawer({
   // Resetting a contract breaker is an editor-level write on the contract; every
   // other write in this drawer is refused before the click, so this one is too.
   const breakerReset = useWriteGate(PERMISSIONS.connectorWrite);
+  // D204: the rebaseline endpoint enforces connector.write.
+  const baselineGate = useWriteGate(PERMISSIONS.connectorWrite, "accept the destination as the baseline");
 
   useEffect(() => {
     if (!open || !sched?.id) {
@@ -234,7 +236,7 @@ export function PipelineDetailDrawer({
   // when the schedule is stalled on the finding; a caller who may not manage
   // the schedule is not offered it.
   const scheduleRecovers = destinationRecoveryOffered(sched) && Boolean(onRecoverDestination);
-  const lastJobBaseline = isDestinationContinuityFailure(lastJob)
+  const lastJobBaseline = jobBaselineAcceptOffer(lastJob as ContinuityJobRef | null, baselineGate.allowed) === "offer"
     ? continuityRebaselineDestination(lastJob as ContinuityJobRef | null)
     : null;
   const showBaselineAccept = !manageRefusal

@@ -192,6 +192,21 @@ export function continuityRebaselineDestination(
   return out;
 }
 
+/**
+ * Whether a failed job offers "Accept current destination as baseline".
+ * `refused` when the caller lacks `connector.write`, the permission the
+ * rebaseline endpoint enforces: the control is replaced by the refusal.
+ */
+export type BaselineAcceptOffer = "offer" | "refused" | "none";
+
+export function jobBaselineAcceptOffer(
+  job: (ContinuityJobRef & Parameters<typeof isDestinationContinuityFailure>[0]) | null | undefined,
+  canWriteConnector: boolean,
+): BaselineAcceptOffer {
+  if (!job || !isDestinationContinuityFailure(job) || !continuityRebaselineDestination(job)) return "none";
+  return canWriteConnector ? "offer" : "refused";
+}
+
 export type DestinationRecoveryAction = "rebaseline" | "rebuild";
 
 /** Whether the schedule is parked on a destination change it can recover from. */

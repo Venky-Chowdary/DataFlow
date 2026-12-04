@@ -39,7 +39,7 @@ import { ContinuityRecoveryForm } from "../components/transfer/ContinuityRecover
 import {
   ACCEPT_DESTINATION_BASELINE_LABEL,
   continuityRebaselineDestination,
-  isDestinationContinuityFailure,
+  jobBaselineAcceptOffer,
 } from "../lib/scheduleRunStatus";
 import { useConfirm } from "../components/ui/ConfirmDialog";
 import { useActiveData } from "../lib/DataContext";
@@ -991,6 +991,9 @@ export function JobsPage({ jobs: recentJobs, history: recentHistory, onRefresh, 
     setMobileListOpen(false);
   }, []);
   const jobRunGate = useWriteGate(PERMISSIONS.jobRun);
+  // D204: the rebaseline endpoint enforces connector.write; so does the control.
+  const baselineGate = useWriteGate(PERMISSIONS.connectorWrite, "accept the destination as the baseline");
+  const baselineOffer = jobBaselineAcceptOffer(liveJob, baselineGate.allowed);
   const pickJob = useCallback((jobId: string) => {
     setSelectedId(jobId);
     setExplicitPick(true);
@@ -2196,7 +2199,12 @@ export function JobsPage({ jobs: recentJobs, history: recentHistory, onRefresh, 
                             )}
                           </div>
                         )}
-                        {detailTab === "detail" && selected.status === "failed" && isDestinationContinuityFailure(liveJob) && rebaselineTarget && (
+                        {detailTab === "detail" && selected.status === "failed" && baselineOffer === "refused" && (
+                          <p className="df2-permission-inline" data-testid="jobs-baseline-refusal" {...baselineGate.attrs}>
+                            {baselineGate.reason}
+                          </p>
+                        )}
+                        {detailTab === "detail" && selected.status === "failed" && baselineOffer === "offer" && rebaselineTarget && (
                           <ContinuityRecoveryForm
                             missing={liveJob?.error_details?.mismatch === "destination_missing"}
                             acceptLabel={ACCEPT_DESTINATION_BASELINE_LABEL}

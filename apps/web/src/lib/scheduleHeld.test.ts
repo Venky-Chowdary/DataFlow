@@ -15,6 +15,7 @@ import {
   destinationRecoveryOffered,
   historyRefreshKey,
   isDestinationContinuityFailure,
+  jobBaselineAcceptOffer,
   nextRunView,
   scheduleStatusBadge,
   schedulesPollMs,
@@ -123,6 +124,26 @@ describe("the table a job's baseline accept names (D204)", () => {
       transfer_request: { destination: { kind: "file", connector_id: "conn-a", table: "x" } },
     }), null);
     assert.equal(continuityRebaselineDestination(null), null);
+  });
+});
+
+describe("who is offered the job's baseline accept (review LOW-4)", () => {
+  const failed = {
+    error_code: "DESTINATION_CONTINUITY",
+    dest_connector_id: "conn-a",
+    destination_type: "postgresql",
+    destination_collection: "late_out",
+  };
+
+  it("offers it only with connector.write, the permission the endpoint enforces", () => {
+    assert.equal(jobBaselineAcceptOffer(failed, true), "offer");
+    assert.equal(jobBaselineAcceptOffer(failed, false), "refused");
+  });
+
+  it("offers nothing for another failure or a job with no table to name", () => {
+    assert.equal(jobBaselineAcceptOffer({ ...failed, error_code: "CHECK" }, true), "none");
+    assert.equal(jobBaselineAcceptOffer({ ...failed, dest_connector_id: "" }, true), "none");
+    assert.equal(jobBaselineAcceptOffer(null, true), "none");
   });
 });
 

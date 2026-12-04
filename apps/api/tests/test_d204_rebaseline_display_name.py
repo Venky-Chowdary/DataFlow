@@ -89,3 +89,21 @@ def test_the_preview_names_the_connector_confirm_acts_on(monkeypatch):
     assert result.success, result.error
     assert result.output["preview"]["connector"] == "Analytics Postgres"
     assert result.output["name"] == "analytics_pg_internal"
+
+
+def test_a_name_passed_as_the_id_never_resolves_another_workspace(monkeypatch):
+    """Review LOW-4: the id-as-name fallback listed every workspace's connectors."""
+    other = _Saved()
+    other.workspace_id = "ws-b"
+
+    def _list(role=None, workspace_id=None):
+        return [c for c in (other,) if workspace_id in (None, c.workspace_id)]
+
+    monkeypatch.setattr("services.connector_store.list_connectors", _list)
+    monkeypatch.setattr("services.connector_store.get_connector", lambda cid, workspace_id=None: None)
+    monkeypatch.setattr("services.connector_access.caller_workspace_id", lambda: "ws-a")
+    result = stage_rebaseline_transfer(
+        connector_id="Analytics Postgres", table="late_out", reason="checked",
+    )
+    assert result.success is False, result.output
+    assert "conn-analytics" not in str(result.error or ""), result.error
