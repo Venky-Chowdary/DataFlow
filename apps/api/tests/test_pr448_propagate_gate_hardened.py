@@ -412,6 +412,113 @@ def test_a_propagated_column_retyped_later_refuses(retyped, path):
     assert err and "drift" in err.lower(), err
 
 
+# --- Delta review D-1: the source spelling is not read by the dest catalog ----
+# The destination's mappers do not know source spellings and read them back as
+# TEXT (MySQL also reads TIMESTAMP_NTZ as TIMESTAMPTZ), so an outsider's column
+# in another family passed as propagated. The source spelling now matches only
+# by its dialect-neutral token; the dest catalog reads only the create-new
+# carrier. Source spellings are the real ones ``_pg_to_logical`` emits.
+
+_D1_OUTSIDER = [
+    ("INT4", "TEXT"),
+    ("INT4", "TEXT CHARACTER SET utf8mb4"),
+    ("BYTEA", "TEXT CHARACTER SET utf8mb4"),
+    ("INTERVAL", "TEXT"),
+    ("TIMESTAMP_NTZ", "TIMESTAMPTZ"),
+]
+_D1_CONTROL = [
+    ("INT4", "INT"),
+    ("INT4", "INT(11)"),
+    ("INT4", "BIGINT"),
+    ("TIMESTAMP_NTZ(6)", "TIMESTAMP_NTZ(6)"),
+]
+
+
+@pytest.mark.parametrize("path", sorted(_GATE_PATHS))
+@pytest.mark.parametrize("src_t,live_t", _D1_OUTSIDER, ids=[f"{a}->{b}" for a, b in _D1_OUTSIDER])
+def test_d1_outsider_column_in_another_family_refuses(src_t, live_t, path):
+    err = _GATE_PATHS[path](src={**_SRC, "tier": src_t}, live={**_LIVE, "tier": live_t})
+    assert err and "drift" in err.lower(), err
+
+
+@pytest.mark.parametrize("path", sorted(_GATE_PATHS))
+@pytest.mark.parametrize("src_t,live_t", _D1_CONTROL, ids=[f"{a}->{b}" for a, b in _D1_CONTROL])
+def test_d1_propagated_column_on_its_carrier_passes(src_t, live_t, path):
+    assert _GATE_PATHS[path](src={**_SRC, "tier": src_t}, live={**_LIVE, "tier": live_t}) is None
+
+
+@pytest.mark.parametrize("source_type,live_type,dest_db", [
+    ("INT4", "VARCHAR(MAX)", "sqlserver"),
+    ("INTERVAL", "NVARCHAR(MAX)", "sqlserver"),
+    ("INT4", "CLOB", "oracle"),
+    ("BYTEA", "CLOB", "oracle"),
+    ("INT4", "TEXT", "snowflake"),
+    ("BYTEA", "TEXT", "snowflake"),
+    ("NUMERIC", "DECIMAL", "mysql"),          # bare: DECIMAL(10,0) on MySQL
+    ("NUMERIC(10,2)", "NUMBER(10)", "oracle"),  # scale 2 -> 0
+])
+def test_d1_carrier_is_not_read_through_the_dest_catalog(source_type, live_type, dest_db):
+    from services.decision_kernel.execute_gate import _propagated_carrier_holds
+
+    assert not _propagated_carrier_holds(source_type, live_type, dest_db, "postgresql")
+
+
+@pytest.mark.parametrize("source_type,live_type,dest_db", [
+    ("INT4", "INT", "mysql"),
+    ("INTEGER", "INT", "mysql"),
+    ("INT4", "BIGINT", "mysql"),
+    ("NUMERIC(12,2)", "DECIMAL(12,2)", "mysql"),
+    ("NUMERIC(12,2)", "DECIMAL(14,2)", "mysql"),
+    ("NUMERIC(10,2)", "NUMBER(10,2)", "oracle"),
+    ("VARCHAR(10)", "VARCHAR(10)", "mysql"),
+])
+def test_d1_carrier_controls_hold(source_type, live_type, dest_db):
+    from services.decision_kernel.execute_gate import _propagated_carrier_holds
+
+    assert _propagated_carrier_holds(source_type, live_type, dest_db, "postgresql")
+
+
+# --- Delta review LOW: a lower decimal scale is never a widening -------------
+
+@pytest.mark.parametrize("dest_db", ["mysql", "postgresql", "oracle", "sqlserver", "snowflake"])
+@pytest.mark.parametrize("have,want", [
+    ("DECIMAL(10,2)", "DECIMAL(10)"),
+    ("DECIMAL(10,2)", "DECIMAL(12,1)"),
+    ("DECIMAL(10,2)", "DECIMAL(10,0)"),
+    ("NUMBER(10,2)", "NUMBER(10)"),
+    ("DECIMAL(12,2)", "DECIMAL(11,2)"),
+])
+def test_a_lower_decimal_scale_is_never_a_widening(have, want, dest_db):
+    from services.create_width_adopt import _is_widening
+
+    assert not _is_widening(have, want, dest_db)
+
+
+@pytest.mark.parametrize("dest_db", ["mysql", "mariadb", "sqlserver"])
+def test_a_bare_decimal_is_a_fixed_scale_0_carrier(dest_db):
+    from services.create_width_adopt import _is_widening
+
+    assert not _is_widening("DECIMAL(10,2)", "DECIMAL", dest_db)
+    assert not _is_widening("DECIMAL(38,15)", "DECIMAL", dest_db)
+
+
+@pytest.mark.parametrize("dest_db", ["mysql", "postgresql", "oracle"])
+def test_a_real_decimal_widening_still_is_one(dest_db):
+    from services.create_width_adopt import _is_widening
+
+    assert _is_widening("DECIMAL(10,2)", "DECIMAL(12,2)", dest_db)
+    assert _is_widening("DECIMAL(10,2)", "DECIMAL(13,4)", dest_db)
+
+
+def test_live_widened_columns_refuses_a_dropped_scale():
+    from services.decision_kernel.execute_gate import live_widened_columns
+
+    planned = {"amt": "DECIMAL(10,2)"}
+    assert live_widened_columns(planned, {"amt": "DECIMAL(10)"}, dest_db="mysql") is None
+    assert live_widened_columns(planned, {"amt": "DECIMAL"}, dest_db="mysql") is None
+    assert live_widened_columns(planned, {"amt": "DECIMAL(12,2)"}, dest_db="mysql") == {"amt"}
+
+
 # --- LOW 5: a widen keeps the column's charset and collation ----------------
 
 def _widen(stamp, live, src, *, dest_db="mysql", owned=True):

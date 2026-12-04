@@ -16,9 +16,52 @@ never a narrower or different-family type, never over an operator's choice.
 
 from __future__ import annotations
 
+import re
 from typing import Any, Mapping
 
 _TYPE_KEYS = ("target_type", "dest_type", "destination_type", "destType")
+
+
+_DECIMAL_SPELLING = re.compile(
+    r"^\s*(?:DECIMAL|NUMERIC|NUMBER|DEC)\s*(?:\(\s*(\d+)\s*(?:,\s*(-?\d+)\s*)?\))?\s*$",
+    re.I,
+)
+
+
+# A bare DECIMAL/NUMBER is a fixed precision on these engines; elsewhere
+# (PostgreSQL NUMERIC, Oracle NUMBER) it is unbounded.
+_BARE_DECIMAL_DIGITS: dict[str, tuple[int, int]] = {
+    "mysql": (10, 0), "mariadb": (10, 0), "sqlserver": (18, 0), "mssql": (18, 0),
+    "snowflake": (38, 0),
+}
+
+
+def _decimal_digits(type_sql: str, dest_db: str) -> tuple[int, int] | None | bool:
+    """``(integer digits, scale)`` of a decimal spelling; None when unbounded.
+
+    False when ``type_sql`` is not a decimal spelling. ``DECIMAL(p)`` is scale
+    0, and a bare ``DECIMAL`` is ``DECIMAL(10,0)`` on MySQL/MariaDB, (18,0) on
+    SQL Server and (38,0) on Snowflake (unbounded on PostgreSQL and Oracle).
+    """
+    m = _DECIMAL_SPELLING.match(str(type_sql or ""))
+    if not m:
+        return False
+    if m.group(1) is None:
+        return _BARE_DECIMAL_DIGITS.get((dest_db or "").strip().lower())
+    precision, scale = int(m.group(1)), int(m.group(2) or 0)
+    return precision - scale, scale
+
+
+def _decimal_narrows(have: str, want: str, dest_db: str) -> bool:
+    """True when ``want`` drops integer digits or scale ``have`` holds."""
+    h, w = _decimal_digits(have, dest_db), _decimal_digits(want, dest_db)
+    if not isinstance(w, tuple):
+        return False  # not a decimal, or unbounded: nothing is dropped
+    if h is None:
+        return True  # unbounded into a fixed precision
+    if not isinstance(h, tuple):
+        return False
+    return w[0] < h[0] or w[1] < h[1]
 
 
 def _is_widening(have: str, want: str, dest_db: str) -> bool:
@@ -29,6 +72,9 @@ def _is_widening(have: str, want: str, dest_db: str) -> bool:
     if not have:
         return False
     if normalize_logical_type(have) != normalize_logical_type(want):
+        return False
+    # DECIMAL(10,2) -> DECIMAL(10) loses the scale: never a widening.
+    if _decimal_narrows(have, want, dest_db):
         return False
     try:
         return not is_lossy_coercion(have, want, dest_db=dest_db) and is_lossy_coercion(

@@ -331,38 +331,43 @@ def _propagated_carrier_holds(
 ) -> bool:
     """True when ``live_type`` is the column propagate creates for ``source_type``.
 
-    Either spelling the add can take (the source's own type, or the create-new
-    carrier Map invents for it), or a same-family widening of one, in the same
-    charset and equality (``carrier_equality``). A column of that name an
-    outsider created, or retyped after the add, is not Datawrap's (PR #448
-    re-review MED 1).
+    Either spelling the add can take, in the same charset and equality
+    (``carrier_equality``): the source's own type emitted verbatim, matched
+    only by its dialect-neutral token (``INT4`` lands as ``INT``), or the
+    create-new carrier Map invents for it, which is real destination DDL and
+    so is read through the destination catalog (and may be widened). The
+    source spelling is never read through the destination's catalog: its
+    mappers do not know source spellings and fall back to TEXT (PR #448
+    delta review D-1). A column of that name an outsider created, or retyped
+    after the add, is not Datawrap's (PR #448 re-review MED 1).
     """
     if not str(source_type or "").strip() or not str(live_type or "").strip():
         return False
-    from services.create_width_adopt import _is_widening
+    from services.create_width_adopt import _decimal_digits, _is_widening
     from services.decision_kernel.carrier_equality import (
         split_text_attributes,
         text_attributes_match,
     )
     from services.decision_kernel.type_invent import create_new_mapping_target_type
 
-    candidates = [str(source_type)]
-    invented = create_new_mapping_target_type(str(source_type), dest_db, source_db=source_db)
-    if invented and invented not in candidates:
-        candidates.append(invented)
+    source_type, live_type = str(source_type), str(live_type)
+    source_base = split_text_attributes(source_type).base
     have = _ddl_compare_token(split_text_attributes(live_type).base)
-    for want in candidates:
-        if _same_carrier(want, live_type, dest_db):
-            return True
-        if not text_attributes_match(want, live_type, dest_db):
-            continue
-        # The source's own spelling, emitted verbatim (``INTEGER`` lands as
-        # ``INT``), is not a catalog spelling ``catalog_read_back`` knows.
-        if _ddl_compare_token(split_text_attributes(want).base) == have:
-            return True
-        if _is_widening(want, live_type, dest_db):
-            return True
-    return False
+    # A bare NUMERIC means something different on each engine (unbounded on
+    # PostgreSQL, DECIMAL(10,0) on MySQL): only the invented carrier speaks.
+    bare_decimal = _decimal_digits(source_base, "") is None
+    if not bare_decimal and _ddl_compare_token(source_base) == have and (
+        text_attributes_match(source_type, live_type, dest_db)
+    ):
+        return True
+    invented = create_new_mapping_target_type(source_type, dest_db, source_db=source_db)
+    if not invented:
+        return False
+    if _same_carrier(invented, live_type, dest_db):
+        return True
+    return text_attributes_match(invented, live_type, dest_db) and _is_widening(
+        invented, live_type, dest_db
+    )
 
 
 def planned_ddl_matches_live(
