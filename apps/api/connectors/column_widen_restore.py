@@ -40,6 +40,12 @@ _RESTORE_BUCKET: ContextVar[list[str] | None] = ContextVar(
 _RESTORE_CURSOR: ContextVar[Any] = ContextVar("df_column_restore_cursor", default=None)
 
 _COLLATION_NAME = re.compile(r"[A-Za-z0-9_]+")
+#: A PostgreSQL collation name, emitted double-quoted: ICU names carry
+#: hyphens and case (``"en-x-icu"``, ``"und-u-ks-level2"``).
+_PG_COLLATION_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.@-]*")
+_PG_COLLATE_DIALECTS = frozenset({
+    "postgresql", "postgres", "cockroachdb", "yugabyte", "timescale", "supabase", "neon",
+})
 
 
 class WidenRestoreError(RuntimeError):
@@ -163,7 +169,7 @@ def column_null_and_collation(existing: dict[str, Any]) -> tuple[bool | None, st
     typ = existing.get("type")
     if not collation and typ is not None:
         collation = str(getattr(typ, "collation", None) or "").strip()
-    if collation and not _COLLATION_NAME.fullmatch(collation):
+    if collation and not _PG_COLLATION_NAME.fullmatch(collation):
         collation = ""
     return nullable, collation
 
@@ -192,7 +198,14 @@ def restate_column_ddl(
         dialect, schema, table_name, col, type_sql, existing_type or type_sql
     )
     name = (dialect or "").lower()
-    coll = collation if collation and _COLLATION_NAME.fullmatch(collation) else ""
+    if name in _PG_COLLATE_DIALECTS:
+        # Quoted, so an ICU name keeps its case and hyphens (PR #448 review).
+        coll = (
+            f'"{collation}"'
+            if collation and _PG_COLLATION_NAME.fullmatch(collation) else ""
+        )
+    else:
+        coll = collation if collation and _COLLATION_NAME.fullmatch(collation) else ""
     col_q = _quote_col(name, col)
     if name in {"sqlserver", "mssql"}:
         # The compiled type already carries COLLATE (SQLAlchemy

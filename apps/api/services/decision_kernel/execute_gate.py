@@ -326,6 +326,45 @@ def _same_carrier(planned: str, live: str, dest_db: str) -> bool:
     )
 
 
+def _propagated_carrier_holds(
+    source_type: str, live_type: str, dest_db: str, source_db: str = "",
+) -> bool:
+    """True when ``live_type`` is the column propagate creates for ``source_type``.
+
+    Either spelling the add can take (the source's own type, or the create-new
+    carrier Map invents for it), or a same-family widening of one, in the same
+    charset and equality (``carrier_equality``). A column of that name an
+    outsider created, or retyped after the add, is not Datawrap's (PR #448
+    re-review MED 1).
+    """
+    if not str(source_type or "").strip() or not str(live_type or "").strip():
+        return False
+    from services.create_width_adopt import _is_widening
+    from services.decision_kernel.carrier_equality import (
+        split_text_attributes,
+        text_attributes_match,
+    )
+    from services.decision_kernel.type_invent import create_new_mapping_target_type
+
+    candidates = [str(source_type)]
+    invented = create_new_mapping_target_type(str(source_type), dest_db, source_db=source_db)
+    if invented and invented not in candidates:
+        candidates.append(invented)
+    have = _ddl_compare_token(split_text_attributes(live_type).base)
+    for want in candidates:
+        if _same_carrier(want, live_type, dest_db):
+            return True
+        if not text_attributes_match(want, live_type, dest_db):
+            continue
+        # The source's own spelling, emitted verbatim (``INTEGER`` lands as
+        # ``INT``), is not a catalog spelling ``catalog_read_back`` knows.
+        if _ddl_compare_token(split_text_attributes(want).base) == have:
+            return True
+        if _is_widening(want, live_type, dest_db):
+            return True
+    return False
+
+
 def planned_ddl_matches_live(
     planned: Mapping[str, str] | None,
     live: Mapping[str, str] | None,
@@ -783,6 +822,21 @@ def enforce_decision_artifact(
             ) if known else [])
         return additive_memo[0]
 
+    def _propagated(added: frozenset[str]) -> frozenset[str] | None:
+        """The added columns already on the destination, each as propagate made it.
+
+        None when one is not: a column of that name someone else created, or
+        retyped after the add. Checked on every run, not only the first.
+        """
+        present = propagated_dest_columns(added, live_column_types)
+        live = {str(k).strip().casefold(): str(v) for k, v in (live_column_types or {}).items()}
+        src = {str(k).strip().casefold(): str(v) for k, v in (source_column_types or {}).items()}
+        for col in present:
+            if not _propagated_carrier_holds(src.get(col, ""), live.get(col, ""), dest_db,
+                                             (source_db or "").strip().lower()):
+                return None
+        return present
+
     def _additive_refusal(planned: Mapping[str, str], propagated: frozenset[str]) -> str:
         """'' when the destination is still the plan, plus what propagate added."""
         if _live_drifted(planned, allow_widening=True, also_owned=propagated):
@@ -871,9 +925,12 @@ def enforce_decision_artifact(
                     (cols for fp, cols in _additive() if fp == supplied.source_fingerprint),
                     None,
                 )
-            propagated = (
-                propagated_dest_columns(added, live_column_types) if added else frozenset()
-            )
+            propagated: frozenset[str] = frozenset()
+            if added:
+                on_carrier = _propagated(added)
+                if on_carrier is None:
+                    return (drift_msg, None)
+                propagated = on_carrier
             dest_fp_cmp: str | None = dest_fp
             if propagated:
                 # A previous run already added them to the destination.
@@ -1071,7 +1128,10 @@ def enforce_decision_artifact(
         # over the source before propagate's add (and, once a run added them,
         # the destination without those columns).
         for pre_fp, added in _additive():
-            propagated = propagated_dest_columns(added, live_column_types)
+            on_carrier = _propagated(added)
+            if on_carrier is None:
+                continue
+            propagated = on_carrier
             pre_dest = dest_fingerprint_before_propagation(
                 dest_fingerprint=dest_fp_now, live_column_types=live_column_types,
                 propagated=propagated, sync_mode=sync_mode,

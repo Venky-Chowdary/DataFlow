@@ -346,6 +346,72 @@ def test_d344_schedule_beat_on_the_real_mariadb_spelling():
         h.drop("mysql", table)
 
 
+# --- Re-review MED 1: an added column counts as propagated only on its carrier --
+# A live destination column named like an added source column was trusted with
+# no type check, and the trust was permanent. It now counts only when its live
+# type is the carrier propagate would create (or a same-family widening of it,
+# in the same charset/folding), re-checked on every beat.
+
+_OUTSIDER_TIER = [
+    "DATE",
+    "VARCHAR(1) COLLATE latin1_swedish_ci",
+    "TINYINT",
+]
+
+
+def _payload_beat(*, src, live, create_new=False, policy="propagate_columns"):
+    art = build_artifact_from_mappings(
+        _MAPS, dest_db="mysql", source_db="postgresql", source_fingerprint=_sfp(_SRC),
+        dest_fingerprint="" if create_new else _fp(_LIVE), sync_mode="cdc",
+        route_id="validate:mysql", artifact_id="da_inline",
+        created_at="1970-01-01T00:00:00+00:00",
+    )
+    err, _ = enforce_decision_artifact(
+        mappings=_MAPS, dest_db="mysql", source_db="postgresql",
+        approved_content_hash=art.content_hash, artifact_payload=art.to_dict(),
+        source_fingerprint=_sfp(src), dest_fingerprint=_fp(live),
+        destination_table_exists=True, dest_column_names=list(live),
+        source_column_names=list(src), source_column_types=dict(src),
+        live_column_types=dict(live), sync_mode="cdc", error_policy="quarantine",
+        schema_policy=policy, plan_created_destination=True,
+    )
+    return err
+
+
+_GATE_PATHS = {
+    "beat": lambda **k: _schedule_beat(**k),
+    "beat_create_new": lambda **k: _schedule_beat(validate_existed=False, **k),
+    "payload": lambda **k: _payload_beat(**k),
+    "payload_create_new": lambda **k: _payload_beat(create_new=True, **k),
+}
+
+
+@pytest.mark.parametrize("path", sorted(_GATE_PATHS))
+@pytest.mark.parametrize("tier", _OUTSIDER_TIER)
+def test_dest_outsider_tier_plus_add_refuses(tier, path):
+    """An outsider created dest ``tier`` in another type as the source added it."""
+    err = _GATE_PATHS[path](src=_SRC_TIER, live={**_LIVE, "tier": tier})
+    assert err and "drift" in err.lower(), err
+
+
+@pytest.mark.parametrize("path", sorted(_GATE_PATHS))
+@pytest.mark.parametrize("tier", ["INT", "BIGINT", "INT(11)"])
+def test_dest_propagated_tier_on_its_carrier_passes(tier, path):
+    """Control: a plain ``tier`` add, then the next beat over the column it made."""
+    assert _GATE_PATHS[path](src=_SRC_TIER, live=_LIVE) is None
+    assert _GATE_PATHS[path](src=_SRC_TIER, live={**_LIVE, "tier": tier}) is None
+
+
+@pytest.mark.parametrize("path", sorted(_GATE_PATHS))
+@pytest.mark.parametrize("retyped", _OUTSIDER_TIER)
+def test_a_propagated_column_retyped_later_refuses(retyped, path):
+    """The trust is not permanent: each beat re-checks the propagated column."""
+    gate = _GATE_PATHS[path]
+    assert gate(src=_SRC_TIER, live={**_LIVE, "tier": "INT"}) is None
+    err = gate(src=_SRC_TIER, live={**_LIVE, "tier": retyped})
+    assert err and "drift" in err.lower(), err
+
+
 # --- LOW 5: a widen keeps the column's charset and collation ----------------
 
 def _widen(stamp, live, src, *, dest_db="mysql", owned=True):
@@ -373,6 +439,36 @@ def test_widen_keeps_a_postgresql_icu_collation_spelling():
                   dest_db="postgresql") == ('VARCHAR(30) COLLATE "en-x-icu"', True)
 
 
+@pytest.mark.parametrize("dialect", ["postgresql", "postgres"])
+def test_postgresql_widen_ddl_keeps_a_quoted_icu_collation(dialect):
+    from connectors.schema_drift import _build_widen_ddl
+
+    ddl = _build_widen_ddl(dialect, "public", "orders", "s",
+                           'VARCHAR(30) COLLATE "en-x-icu"', "VARCHAR(10)")
+    assert 'TYPE VARCHAR(30) COLLATE "en-x-icu"' in ddl, ddl
+
+
+def test_postgresql_widen_ddl_refuses_an_unsafe_collation_name():
+    from connectors.schema_drift import _build_widen_ddl
+
+    with pytest.raises(ValueError):
+        _build_widen_ddl("postgresql", "public", "orders", "s",
+                         'VARCHAR(30) COLLATE "x"; DROP TABLE t; --"', "VARCHAR(10)")
+
+
+def test_postgresql_restore_restates_a_quoted_icu_collation():
+    from connectors.column_widen_restore import column_null_and_collation, restate_column_ddl
+
+    nullable, collation = column_null_and_collation({"nullable": False, "collation": "en-x-icu"})
+    assert collation == "en-x-icu"
+    sql = restate_column_ddl("postgresql", "public", "orders", "s", "VARCHAR(30)",
+                             nullable=nullable, collation=collation, existing_type="VARCHAR(10)")
+    assert 'COLLATE "en-x-icu"' in sql and "SET NOT NULL" in sql, sql
+    mysql = restate_column_ddl("mysql", None, "orders", "s", "VARCHAR(30)",
+                               nullable=None, collation="en-x-icu", existing_type="VARCHAR(10)")
+    assert "en-x-icu" not in mysql, mysql
+
+
 @pytest.mark.parametrize("stamp,live", [
     ("VARCHAR(10) CHARACTER SET utf8mb3", "VARCHAR(10) COLLATE utf8mb4_bin"),
     ("VARCHAR(10) CHARACTER SET latin1", "VARCHAR(10) COLLATE latin1_swedish_ci"),
@@ -390,7 +486,13 @@ def test_a_charset_or_folding_collation_stays_a_ceiling(stamp, live):
 # passes identically on origin/feature/Cleanup 4871b9699. Closing them needs a
 # fingerprint that carries charset/collation class (a stamp format change).
 
-_FP_BLIND = "pre-existing: dest fingerprint is charset/collation/width-blind"
+_FP_BLIND = (
+    "pre-existing: dest fingerprint is charset/collation/width-blind. Planned "
+    "close (reviewer's design): an optional per-column text-attributes digest "
+    "in the Decision Artifact, outside the content hash or under a new stamp "
+    "format version, compared when present and skipped on legacy stamps; "
+    "fingerprint_type_token stays family-level"
+)
 
 
 @pytest.mark.xfail(strict=True, reason=_FP_BLIND)
