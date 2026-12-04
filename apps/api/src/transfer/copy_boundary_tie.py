@@ -62,7 +62,7 @@ class CopyTieCheck:
 
 
 def _compare(cfg: Any, sql: Any) -> dict[str, Any] | None:
-    from services.value_serializer import present_cell_text
+    from services.value_serializer import key_identity_text
 
     from .stream import _source_name, resolve_dest_table
 
@@ -93,7 +93,7 @@ def _compare(cfg: Any, sql: Any) -> dict[str, Any] | None:
         return boundary_cell(v, c, dialect, types)
 
     def key_of(k: Any) -> dict[str, Any]:
-        return {sql.key_col: present_cell_text(k)}
+        return {sql.key_col: key_identity_text(k)}  # exact: Gate-8 re-reads 'c ' by it
 
     unverified: list[dict[str, Any]] = []
     flagged = [k for k, copies, differs in group if copies and differs]

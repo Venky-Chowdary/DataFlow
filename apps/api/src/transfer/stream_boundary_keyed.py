@@ -163,7 +163,7 @@ def _key_token(key: dict[str, Any]) -> str:
 def source_key_texts(cfg: Any, headers: list[str], rows: list[list[Any]]) -> list[dict[str, Any]] | None:
     """``{target key column: source text}`` per row, or None when a key is not on the page."""
     from services.keyset_pagination import header_column_index
-    from services.value_serializer import SQL_NULL_SENTINEL, present_cell_text
+    from services.value_serializer import SQL_NULL_SENTINEL, key_identity_text
 
     to_source = {
         str(m.get("target") or ""): str(m.get("source") or "")
@@ -180,7 +180,9 @@ def source_key_texts(cfg: Any, headers: list[str], rows: list[list[Any]]) -> lis
     for row in rows:
         key = {}
         for c, i in pos.items():
-            text = present_cell_text(row[i]) if i < len(row) else None
+            # Exact key text: ``present_cell_text`` stripped ``'c '`` to ``'c'``,
+            # so the destination lookup missed the stored copy and re-appended it.
+            text = key_identity_text(row[i]) if i < len(row) else None
             key[c] = None if text in (None, SQL_NULL_SENTINEL) else text
         out.append(key)
     return out
