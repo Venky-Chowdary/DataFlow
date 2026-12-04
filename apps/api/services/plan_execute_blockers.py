@@ -380,8 +380,7 @@ def schedule_plan_refusal(payload: Mapping[str, Any]) -> str:
 
     Judged on the request the schedule replays: its sync mode, stream contracts
     (the schedule's ``cursor_column`` is the primary stream's cursor), recipe
-    and stored Map rows, with the same function Execute asks; a CDC schedule
-    also meets the plan's change-log gate (``g9c_cdc_log_capture``).
+    and stored Map rows, with the same function Execute asks.
     """
     from types import SimpleNamespace
 
@@ -401,12 +400,4 @@ def schedule_plan_refusal(payload: Mapping[str, Any]) -> str:
         mappings=list(payload.get("mappings") or []),
         destination=None,
     )
-    refusal = execute_plan_refusal(request)
-    if refusal:
-        return refusal
-    # The plan's g9c gate asks the source server itself (bounded; an
-    # undecided probe never refuses): a CDC route with no change log (D422).
-    from services.schedule_cdc_log_guard import schedule_cdc_log_capture_refusal
-
-    message, gate_id = schedule_cdc_log_capture_refusal(payload)
-    return BlockerRefusal(message, gate_id) if message else ""
+    return execute_plan_refusal(request)

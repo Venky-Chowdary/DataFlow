@@ -157,8 +157,42 @@ def test_unreachable_source_is_a_condition_of_the_moment_and_saves(tmp_path, mon
     assert resp.status_code == 201, resp.text
 
 
-def _sqlserver(monkeypatch, *, native, tracking=False):
+class SignedIn:
+    """A SQL Server session that signed in and answers its own CDC question (CDC off)."""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def cursor(self):
+        return self
+
+    def execute(self, sql, *args):
+        self.sql = sql
+
+    def fetchone(self):
+        return (0,)
+
+    def close(self):
+        pass
+
+
+def _sqlserver(monkeypatch, *, native, tracking=False, session=SignedIn):
+    """Stub the run's readers' answers; ``session`` is the login they would get.
+
+    The guard keeps a SQL Server "off" only when the server answered signed
+    in (review M2), so a refusal needs ``session`` to open.
+    """
     from connectors import sqlserver_cdc_native, sqlserver_change_stream
+
+    def _login(self):
+        if isinstance(session, BaseException):
+            raise session
+        return session()
+
+    monkeypatch.setattr(sqlserver_cdc_native.SqlServerNativeCdc, "_conn", _login)
 
     def _answer(value):
         def _is_available(self):

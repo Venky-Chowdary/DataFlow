@@ -1002,7 +1002,9 @@ async def create_pipeline_schedule(
         raise HTTPException(status_code=422, detail=reversible)
     try:
         payload.update(_acknowledgment_fields(request, payload))
-        sched = create_schedule(
+        # Off the event loop: the save may ask the source server (D422 review H2).
+        sched = await asyncio.to_thread(
+            create_schedule,
             payload,
             # Only an explicit enabled:true is a request to arm (QA SC7); an
             # omitted flag saves an unmapped schedule as a draft and says so.
@@ -1074,8 +1076,8 @@ async def patch_pipeline_schedule(
         reversible = schedule_reversibility_block({**existing.to_dict(), **data})
         if reversible:
             raise HTTPException(status_code=422, detail=reversible)
-        updated = update_schedule(
-            schedule_id, data, warnings=warnings, refuse_unrunnable_mappings=True
+        updated = await asyncio.to_thread(
+            update_schedule, schedule_id, data, warnings=warnings, refuse_unrunnable_mappings=True
         )
     except ApiError:
         raise
@@ -1646,7 +1648,9 @@ async def plan_schedule_mappings(
     if reversible:
         raise HTTPException(status_code=422, detail=reversible)
     try:
-        updated = update_schedule(schedule_id, planned, refuse_unrunnable_mappings=True)
+        updated = await asyncio.to_thread(
+            update_schedule, schedule_id, planned, refuse_unrunnable_mappings=True
+        )
     except ApiError:
         raise
     except PermissionError as exc:  # as PATCH: a refused write is 403, not 500

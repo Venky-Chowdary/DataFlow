@@ -2059,9 +2059,12 @@ def create_schedule(
         enabled_note = ""
     if enabled_note and warnings is not None:
         warnings.append(enabled_note)
+    from services.schedule_cdc_log_guard import assert_schedule_cdc_log_capture
     from services.schedule_source_probe import assert_schedule_source
 
     # Outside the name lock: a catalog round trip must not serialise saves.
+    # A replayed save returned above, after its own (single) probe.
+    assert_schedule_cdc_log_capture({**payload, "sync_mode": sync_mode})
     assert_schedule_source(payload, armed=enabled, warnings=warnings)
     with _NAME_LOCK:
         _assert_unique_schedule_name_locked(str(payload.get("name") or ""))
@@ -2351,6 +2354,22 @@ def _normalize_zone_if_unchanged(schedule_id: str, invalid_zone: str) -> bool | 
     return None
 
 
+#: What the change-log question (g9c) is judged on, besides the sync mode.
+_CDC_LOG_KEYS = frozenset({*_PLAN_ROUTE_KEYS, "primary_key", "cursor_semantics"})
+
+
+def _cdc_log_question_changed(
+    current: PipelineSchedule, data: Mapping[str, Any], merged: Mapping[str, Any], enabling: bool
+) -> bool:
+    """Enabling a CDC route, editing what g9c reads, or turning a route into CDC."""
+    from services.schedule_cdc_log_guard import is_cdc_schedule
+
+    if not is_cdc_schedule(merged):
+        return False
+    edited = any(key in data and data[key] != getattr(current, key, None) for key in _CDC_LOG_KEYS)
+    return enabling or edited or not is_cdc_schedule(current.to_dict())
+
+
 def update_schedule(
     schedule_id: str,
     data: dict[str, Any],
@@ -2382,6 +2401,11 @@ def update_schedule(
             from services.schedule_source_probe import assert_schedule_source
 
             assert_schedule_source(merged, armed=armed, warnings=warnings)
+        if _cdc_log_question_changed(current, data, merged, enabling):
+            from services.schedule_cdc_log_guard import assert_schedule_cdc_log_capture
+
+            # The source's change log, asked outside the lock (D422 review H1).
+            assert_schedule_cdc_log_capture(merged)
         plan_changed = any(
             key in data and data[key] != getattr(current, key, None)
             for key in ("mappings", "validation_mode")
