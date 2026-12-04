@@ -219,10 +219,13 @@ def refuse_unchosen_embedding_provider(probe: dict[str, Any], endpoint: Any) -> 
     probe["message"] = reason
     # G2 reads this, not can_write alone: without it the gate fell through to
     # "INSERT privilege denied" while the probe said can_write=true (DW-D445).
-    probe["privilege_probe"] = {
-        **dict(probe.get("privilege_probe") or {}),
-        "write_refusal": {"check": "embedding_provider", "detail": reason},
-    }
+    # Appended, never replacing: a key or vector-type denial stays listed (L3).
+    privilege = dict(probe.get("privilege_probe") or {})
+    privilege["write_refusals"] = [
+        *list(privilege.get("write_refusals") or []),
+        {"check": "embedding_provider", "detail": reason},
+    ]
+    probe["privilege_probe"] = privilege
 
 
 @lru_cache(maxsize=8)

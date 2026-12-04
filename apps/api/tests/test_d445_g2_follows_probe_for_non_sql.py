@@ -80,7 +80,13 @@ def _ok_probe(engine: str) -> PrivilegeProbeResult:
     )
 
 
-def _inspect(db_type: str, extra: dict | None = None) -> dict:
+def _inspect(
+    db_type: str,
+    extra: dict | None = None,
+    *,
+    probe: PrivilegeProbeResult | None = None,
+    vector_refusal: str | None = None,
+) -> dict:
     from services.preflight_destination import inspect_destination_for_preflight
 
     with patch(
@@ -88,9 +94,9 @@ def _inspect(db_type: str, extra: dict | None = None) -> dict:
         return_value={"connected": True, "schema": {}, "table_exists": False},
     ), patch(
         "services.destination_privilege_probe.probe_destination_privileges",
-        return_value=_ok_probe(db_type),
+        return_value=probe or _ok_probe(db_type),
     ), patch(
-        "connectors.pgvector_extension.vector_extension_refusal", return_value=None
+        "connectors.pgvector_extension.vector_extension_refusal", return_value=vector_refusal
     ):
         return inspect_destination_for_preflight(
             dest_type=db_type,
@@ -109,9 +115,40 @@ def test_qdrant_without_a_runnable_model_is_refused_for_that_reason_not_insert(n
     assert result.status == GateStatus.BLOCK
     assert "INSERT" not in result.message
     assert "embedding" in result.message.lower()
-    # AC-4: the gate's can_write agrees with the probe's privilege verdict.
-    assert result.details["can_write"] is True
-    assert result.details["write_refusal"]["check"] == "embedding_provider"
+    # AC-4: no unexplained contradiction — the probe's privilege verdict stays
+    # writable, and the gate's refusal names the check that refused.
+    assert result.details["privilege_probe"]["can_write"] is True
+    assert result.details["can_write"] is False
+    assert [r["check"] for r in result.details["write_refusals"]] == ["embedding_provider"]
+
+
+_RO_KEY = PrivilegeProbeResult(
+    can_write=False,
+    can_create_table=False,
+    status="denied",
+    detail="Qdrant API key lacks write access — the key is read-only.",
+    engine="qdrant",
+    method="qdrant_api_key_access",
+)
+
+
+def test_embedding_refusal_does_not_hide_a_read_only_qdrant_key(no_minilm):
+    """Review L3: every refusal is listed, not only the first one found."""
+    result = _gate(_inspect("qdrant", probe=_RO_KEY), "qdrant")
+    assert result.status == GateStatus.BLOCK
+    assert "Qdrant API key lacks write access" in result.message
+    assert "embedding" in result.message.lower()
+    checks = [r["check"] for r in result.details["write_refusals"]]
+    assert checks == ["qdrant_api_key_access", "embedding_provider"]
+
+
+def test_embedding_refusal_does_not_hide_a_missing_pgvector_type(no_minilm):
+    reason = "The vector type is not installed and this role cannot create the extension."
+    result = _gate(_inspect("pgvector", vector_refusal=reason), "pgvector")
+    assert result.status == GateStatus.BLOCK
+    assert reason in result.message
+    assert "embedding" in result.message.lower()
+    assert len(result.details["write_refusals"]) == 2
 
 
 @pytest.mark.parametrize("db_type", _NON_SQL)
@@ -126,8 +163,10 @@ def test_every_non_sql_destination_whose_probe_says_writable_passes_g2(no_minilm
 
 
 @pytest.mark.parametrize("db_type", [*_NON_SQL, "postgresql"])
-def test_gate_follows_a_writable_probe_even_when_the_host_flag_disagrees(db_type):
-    """A stray can_write=False never overrides a verified can_write=true probe."""
+def test_a_writable_probe_never_overrides_can_write_false(db_type):
+    """Review M2: fail closed. A probe saying ok/can_write=true does not turn a
+    can_write=False destination into PASS; the block says the verdicts disagree
+    and never invents a missing grant."""
     meta = {
         "connected": True,
         "can_write": False,
@@ -136,8 +175,10 @@ def test_gate_follows_a_writable_probe_even_when_the_host_flag_disagrees(db_type
         "privilege_probe": {**_ok_probe(db_type).to_dict(), "privilege_verified": True},
     }
     result = _gate(meta, db_type)
-    assert result.status == GateStatus.PASS, result.message
-    assert result.details["can_write"] is True
+    assert result.status == GateStatus.BLOCK, result.message
+    assert result.details["can_write"] is False
+    assert "INSERT" not in result.message
+    assert "without naming a reason" in result.message
 
 
 @pytest.mark.parametrize("db_type", _NON_SQL)

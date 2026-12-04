@@ -416,6 +416,33 @@ def gate_g1_source(ctx: PreflightContext) -> GateResult:
     )
 
 
+def write_refusal_reasons(probe: dict) -> list[dict]:
+    """Every named reason the destination refuses the write, in check order.
+
+    ``status: denied`` + ``detail`` is the privilege probe's own (engine-specific)
+    refusal; ``write_refusals`` are other checks (embedding provider, …) that
+    refuse the write while the privileges may be fine. ``write_refusal`` (one
+    dict) is the earlier single-reason spelling.
+    """
+    out: list[dict] = []
+    seen: set[str] = set()
+
+    def add(check: str, detail: object) -> None:
+        text = str(detail or "").strip()
+        if text and text not in seen:
+            seen.add(text)
+            out.append({"check": check, "detail": text})
+
+    if str(probe.get("status") or "").strip() == "denied":
+        add(str(probe.get("method") or "privilege"), probe.get("detail"))
+    listed = probe.get("write_refusals")
+    single = probe.get("write_refusal")
+    for item in [*(listed if isinstance(listed, list) else []), single]:
+        if isinstance(item, dict):
+            add(str(item.get("check") or "write"), item.get("detail"))
+    return out
+
+
 def gate_g2_destination(ctx: PreflightContext) -> GateResult:
     start = time.perf_counter()
     dest = ctx.plan.destination
@@ -477,37 +504,38 @@ def gate_g2_destination(ctx: PreflightContext) -> GateResult:
     can_write = bool(dest.can_write)
     # DW-D445: a check outside the privilege probe (vector embedding provider)
     # used to flip can_write and surface as "INSERT privilege denied" while the
-    # probe itself said can_write=true. It is its own reason, named as such.
-    write_refusal = probe.get("write_refusal")
-    if isinstance(write_refusal, dict) and str(write_refusal.get("detail") or "").strip():
-        if probe.get("status") == "ok" and probe.get("can_write") is True:
-            details["can_write"] = True  # the privilege verdict stays the probe's
-        details["write_refusal"] = dict(write_refusal)
+    # probe itself said can_write=true. Every check that refuses the write names
+    # itself, and the gate lists them all — a pgvector type or read-only key
+    # denial is never hidden behind the first refusal found (review L3).
+    refusals = write_refusal_reasons(probe)
+    if refusals:
+        details["can_write"] = False
+        details["write_refusals"] = refusals
+        message = refusals[0]["detail"]
+        if len(refusals) > 1:
+            message += " Also: " + " Also: ".join(r["detail"] for r in refusals[1:])
         return _block(
             GateId.G2_DESTINATION,
-            str(write_refusal["detail"]).strip(),
+            message,
             start,
             _with_scope(details, evidence_scope(kind="destination_connectivity", coverage="n/a")),
         )
-    if (
-        not can_write
-        and status == "ok"
-        and probe.get("can_write") is True
-        and probe.get("privilege_verified") is not False
-    ):
-        # The gate never contradicts its own probe (DW-D445 AC-4).
-        can_write = True
-        details["can_write"] = True
+    # Fail closed: a writable probe never overrides can_write=False (review M2).
+    # When nothing named why, say that the verdicts disagree instead of
+    # inventing a privilege the probe did not report missing.
+    if not can_write and status == "ok" and probe.get("can_write") is True:
+        dest_kind = str(getattr(dest, "db_type", "") or getattr(dest, "kind", "") or "destination")
+        return _block(
+            GateId.G2_DESTINATION,
+            f"Write not proven: the {dest_kind} privilege probe reports the destination "
+            "writable, but a later destination check refused the write without naming "
+            "a reason. Datawrap does not write on a contradicted check — re-run Validate; "
+            "if it repeats, report it with this job.",
+            start,
+            _with_scope(details, evidence_scope(kind="destination_connectivity", coverage="n/a")),
+        )
 
     if not can_write:
-        # Prefer probe.detail (engine-specific privilege) over generic SQL wording.
-        if probe.get("detail") and probe.get("status") == "denied":
-            return _block(
-                GateId.G2_DESTINATION,
-                str(probe["detail"]),
-                start,
-                _with_scope(details, evidence_scope(kind="destination_connectivity", coverage="n/a")),
-            )
         if dest.table_exists is False and not dest.can_create_table:
             return _block(
                 GateId.G2_DESTINATION,
