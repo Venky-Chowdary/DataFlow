@@ -2366,12 +2366,31 @@ def _cdc_log_question_changed(
 
     if not is_cdc_schedule(merged):
         return False
-    edited = any(key in data and data[key] != getattr(current, key, None) for key in _CDC_LOG_KEYS)
-    return enabling or edited or not is_cdc_schedule(current.to_dict())
+    return enabling or _cdc_log_inputs_edited(current, data) or not is_cdc_schedule(current.to_dict())
+
+
+def _cdc_log_inputs_edited(current: PipelineSchedule, data: Mapping[str, Any]) -> bool:
+    """The edit changes something the change-log answer is given for."""
+    return any(
+        key in data and data[key] != getattr(current, key, None)
+        for key in (*_CDC_LOG_KEYS, "sync_mode")
+    )
 
 
 #: The code of a CDC edit whose route moved while its change log was asked.
 CDC_ROUTE_MOVED_CODE = "SCHEDULE_CHANGED_DURING_SAVE"
+
+#: How a moved change-log input is named to the operator.
+_CDC_LOG_KEY_LABELS = {
+    "mappings": "column mappings",
+    "stream_contracts": "stream contracts",
+    "cursor_column": "cursor column",
+    "source_connector_id": "source connection",
+    "source_table": "source table",
+    "primary_key": "primary key",
+    "cursor_semantics": "cursor semantics",
+    "sync_mode": "sync mode",
+}
 
 
 def _cdc_log_basis(merged: Mapping[str, Any]) -> list[tuple[str, Any]]:
@@ -2393,16 +2412,22 @@ def _refuse_moved_cdc_route(
     from services.schedule_cdc_log_guard import is_cdc_schedule
 
     merged = {**current.to_dict(), **data}
-    if not is_cdc_schedule(merged) or _cdc_log_basis(merged) == basis:
+    if not is_cdc_schedule(merged):
+        return
+    moved = [key for (key, was), (_, now) in zip(basis, _cdc_log_basis(merged)) if was != now]
+    if not moved:
         return
     from services.api_errors import ApiError
 
+    names = [_CDC_LOG_KEY_LABELS.get(key, key) for key in moved]
+    named = names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
     raise ApiError(
         409,
         CDC_ROUTE_MOVED_CODE,
-        "This edit was not saved, because another edit changed this schedule's source or "
-        "sync mode while its change log was being checked. Reload the schedule and save "
-        "your edit again.",
+        f"This edit was not saved, because another edit changed this schedule's {named} "
+        "while its source's change log was being checked for this edit. Reload the "
+        "schedule and save your edit again.",
+        extra={"changed_fields": moved},
     )
 
 
@@ -2429,7 +2454,6 @@ def update_schedule(
     basis = None
     if current is not None:
         merged = {**current.to_dict(), **data}
-        basis = _cdc_log_basis(merged)
         armed = bool(merged.get("enabled"))
         enabling = armed and not current.enabled
         source_changed = any(
@@ -2439,6 +2463,12 @@ def update_schedule(
             from services.schedule_source_probe import assert_schedule_source
 
             assert_schedule_source(merged, armed=armed, warnings=warnings)
+        if enabling or _cdc_log_inputs_edited(current, data):
+            # Only an edit that moves what the change log is judged on is held to
+            # the row it read: bookkeeping, a rename or a pause racing a mapping
+            # edit is not refused (D422 final review). That covers the edit that
+            # was probed and the one that moved a route not yet CDC when read.
+            basis = _cdc_log_basis(merged)
         if _cdc_log_question_changed(current, data, merged, enabling):
             from services.schedule_cdc_log_guard import assert_schedule_cdc_log_capture
 

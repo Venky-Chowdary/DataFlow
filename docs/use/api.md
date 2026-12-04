@@ -183,6 +183,16 @@ Status codes you will meet: 400 (bad request), 401, 403, 404, 409 (conflict,
 for example a Trust Report that changed while you were acting on it), 422,
 429 (rate limited) and 503 (not ready).
 
+Two schedule-save answers are safe to retry. `409`
+`SCHEDULE_CHANGED_DURING_SAVE` means your edit changed what a CDC schedule's
+change-log check is judged on (source, table, mappings, keys, sync mode, or
+enabling it) while another edit changed one of those first; `error.message`
+and `error.changed_fields` name what the other edit changed. Reload and save
+again. Edits that touch none of those (a rename, a pause) are not refused.
+`503` `SCHEDULE_SAVES_BUSY` means every schedule-save slot stayed busy for 10
+seconds, usually because other saves are waiting on slow sources; nothing was
+saved, and `Retry-After` says when to try again.
+
 ## Pagination
 
 There is no single pagination scheme.

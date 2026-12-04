@@ -765,8 +765,9 @@ async def gitops_apply_manifest(
 
     ws = resolve_write_workspace(request, workspace_id)
     try:
-        # Off the loop: the ownership check reads the connector and plan stores.
-        result = await asyncio.to_thread(
+        # Off the loop, on the save pool: the ownership check reads the connector
+        # and plan stores, and each schedule save may ask its source (D422).
+        result = await run_schedule_save(
             apply_manifest,
             payload,
             dry_run=dry_run,
@@ -1187,8 +1188,9 @@ async def import_pipeline_schedule(
     from services.gitops_manifest import WorkspaceScopeError
 
     try:
-        # Off the loop: the ownership check reads the connector and plan stores.
-        result = await asyncio.to_thread(
+        # Off the loop, on the save pool: the ownership check reads the connector
+        # and plan stores, and each schedule save may ask its source (D422).
+        result = await run_schedule_save(
             apply_manifest,
             payload,
             dry_run=False,

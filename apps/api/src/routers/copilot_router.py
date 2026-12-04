@@ -1081,11 +1081,14 @@ async def copilot_confirm(
             # The store owns cadence, sync-mode and signed-contract validation —
             # chat supplies the payload, it does not get its own rule set.
             # Off the event loop: the save may ask the source server (D422).
-            from services.schedule_save_pool import run_schedule_save
+            from services.schedule_save_pool import ScheduleSavesBusy, run_schedule_save
 
             sched = await run_schedule_save(
                 store_create_schedule, schedule_payload, refuse_unrunnable_mappings=True
             )
+        except ScheduleSavesBusy:
+            ledger.release_claim(ack_id)
+            raise  # retriable 503, not a refused payload
         except ValueError as exc:
             ledger.release_claim(ack_id)
             raise HTTPException(status_code=400, detail=str(exc)) from exc
