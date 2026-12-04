@@ -100,6 +100,17 @@ and the answer is 404. What happened is audited as
 with no extra step. `DELETE /api/v1/connectors/{id}`, the MCP
 `delete_connector` tool and the app's delete follow the same rule.
 
+### Schedules waiting on a decision
+
+`GET /api/v1/schedules/approvals/open` lists each parked schedule's route in
+words: `source` and `destination` are the connection's current name and the
+table (for example `Orders MySQL · orders`, or `Connection deleted · orders`),
+and `route` joins them with an arrow. The connector ids are in
+`source_connector.id` and `destination_connector.id`, and the raw
+`<connector id>:<table>` form is in `source_ref` and `destination_ref`.
+`remedy` names the fix for a connection finding (host, port or sign-in) or a
+deleted connection, and is empty for any other finding.
+
 ## Errors
 
 Four shapes are in use. Handle all four, and read `detail` as a string when
@@ -160,7 +171,9 @@ unauthenticated limiter) send `Retry-After` with a plain `detail`.
 Many routes still answer a refusal this way. Do not parse the text.
 
 Request validation failures (HTTP 422) use the framework's standard list of
-field errors under `detail`.
+field errors under `detail`, and `error.message` names each field and what is
+wrong with it, missing fields first (for example "The request was not
+accepted: password is required."). The submitted values are never echoed.
 
 Status codes you will meet: 400 (bad request), 401, 403, 404, 409 (conflict,
 for example a Trust Report that changed while you were acting on it), 422,

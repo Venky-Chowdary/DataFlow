@@ -88,7 +88,9 @@ function rawRouteEnd(raw: string): { id: string; table: string } {
  */
 export function inboxRouteEnd(item: ScheduleApprovalInboxItem, side: "source" | "destination"): InboxRouteEnd {
   const connector = side === "source" ? item.source_connector : item.destination_connector;
-  const raw = rawRouteEnd(side === "source" ? item.source : item.destination);
+  const raw = rawRouteEnd(
+    side === "source" ? item.source_ref ?? item.source : item.destination_ref ?? item.destination,
+  );
   const table = (side === "source" ? item.source_table : item.dest_table) ?? raw.table;
   const id = connector?.id || raw.id;
   const deleted = Boolean(connector?.deleted);

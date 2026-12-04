@@ -315,3 +315,17 @@ test("an inbox item from an API without names still hides the raw id", async () 
   assert.equal(end.label, "r72_up_src2");
   assert.match(end.title, /c81fd66d/);
 });
+
+test("the API's named route lines and raw refs: the label never shows the id (D435 round 78)", async () => {
+  const { inboxRouteEnd } = await import("./scheduleApprovalCta");
+  const item = parkedOnDns({
+    source: "QAR72-MY · r72_up_src2",
+    destination: "QAR72-ORA · R72_UP_ORA2",
+    source_ref: "c81fd66d-be79-4cf2-8720-5987b9e26069:r72_up_src2",
+    destination_ref: "42ca781c-83ec-4afa-9dba-60bf69983083:R72_UP_ORA2",
+  });
+  assert.equal(inboxRouteEnd(item, "source").label, "QAR72-MY · r72_up_src2");
+  const bare = inboxRouteEnd({ ...item, source_connector: undefined, source_table: undefined }, "source");
+  assert.equal(bare.label, "r72_up_src2");
+  assert.match(bare.title, /c81fd66d/);
+});

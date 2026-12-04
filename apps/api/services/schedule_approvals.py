@@ -982,6 +982,15 @@ class _ConnectorLabels:
         return out
 
 
+def _route_end_label(connector: dict[str, Any], table: str) -> str:
+    """The route end in words, "QAR72-MY · r72_up_src2": current name and table (D435)."""
+    if connector.get("deleted"):
+        name = "Connection deleted"
+    else:
+        name = str(connector.get("name") or "").strip() or "Unnamed connection"
+    return " · ".join(part for part in (name, str(table or "").strip()) if part)
+
+
 def open_approvals(
     workspace_id: str = "", *, workspace_filter: WorkspaceFilter | None = None
 ) -> list[dict[str, Any]]:
@@ -1034,13 +1043,19 @@ def open_approvals(
 
             remedy = {"target": "connection_deleted", "code": "", "sides": ",".join(deleted),
                       "corrective_action": connection_deleted_reason(deleted)}
+        source_line = _route_end_label(source, sched.source_table)
+        destination_line = _route_end_label(destination, sched.dest_table)
         out.append({
             "schedule_id": sched.id,
             "schedule_name": sched.name,
             "workspace_id": sched.workspace_id or "",
-            # Kept for API clients: the raw "<connector id>:<table>" route.
-            "source": f"{sched.source_connector_id}:{sched.source_table}",
-            "destination": f"{sched.dest_connector_id}:{sched.dest_table}",
+            # D435 (round 78): the route lines read in names, never connector ids.
+            "source": source_line,
+            "destination": destination_line,
+            "route": f"{source_line} → {destination_line}",
+            # For API clients and support: the raw "<connector id>:<table>" route.
+            "source_ref": f"{sched.source_connector_id}:{sched.source_table}",
+            "destination_ref": f"{sched.dest_connector_id}:{sched.dest_table}",
             # D435: the route in names an operator recognises.
             "source_connector": source,
             "source_table": sched.source_table,
