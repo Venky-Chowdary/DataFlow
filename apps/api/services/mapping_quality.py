@@ -496,7 +496,9 @@ def own_generated_identifier(source: str, target: str) -> bool:
 
     The same normalizer (``create_new_target_name``): accents transliterated,
     spaces and dashes become underscores, and the name is cut at the engine
-    limit. A later run onto that column is the identity, not a fuzzy rename (D55).
+    limit. A later run onto that column is the *name* identity, not a fuzzy
+    rename (D55). It says nothing about the types: the pair's type path, its
+    carrier and every create-new cap still decide the overall confidence.
     """
     from services.semantic_mapper import create_new_target_name
 
@@ -553,10 +555,12 @@ def classify_mapping_confidence(
     # confidence floor (D55); the sanitiser's own mapping is the identity.
     from connectors.sql_identifiers import sanitized_spellings
 
+    own_generated = own_generated_identifier(src, tgt)
     name_exact = (
         src_l == tgt_l
         or src_l.replace("_", "") == tgt_l.replace("_", "")
         or tgt_l in sanitized_spellings(src)
+        or own_generated
     )
     # VARCHAR onto an unbounded TEXT column is the same text carrier, not a
     # promotion: exact name + compatible type is the exact band (D159).
@@ -637,7 +641,10 @@ def classify_mapping_confidence(
         else 0.88 if not has_custom_xf
         else (0.55 if sparse else 0.72)
     )
-    own_generated = own_generated_identifier(src, tgt)
+    # D55: only the name axis knows the destination column is the identifier
+    # create-new generated for this source. Mapping, transform and the overall
+    # score stay with the type path (a lossy pair onto its own name is still
+    # held for review; a create-new projection keeps its cap).
     semantic_axis = 1.0 if own_generated else min(
         1.0, max(0.15, pattern if pattern > 0 else (0.85 if name_exact else 0.45))
     )
@@ -679,12 +686,6 @@ def apply_confidence_class(
     anchor = float(classification.get("anchor") or confidence)
     cls = str(classification.get("confidence_class") or "")
     conf = float(confidence)
-    if classification.get("own_generated_identifier"):
-        conv = str(classification.get("type_path_class") or "").lower()
-        if conv not in {"narrowing", "lossy", "incompatible"}:
-            # The destination column is the identifier this product generated
-            # for the source. That pair is the identity on a later run (D55).
-            return 1.0
     if cls == "create_new_projected":
         conv = str(classification.get("type_path_class") or "").lower()
         expression = "(" in str(classification.get("source_expr") or "")
