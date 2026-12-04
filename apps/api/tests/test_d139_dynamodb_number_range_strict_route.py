@@ -117,9 +117,12 @@ def test_out_of_range_double_is_quarantined_in_lenient(client, moto_endpoint):  
     assert int(job.get("rejected_rows") or 0) == 2, job.get("rejected_rows")
 
 
-def test_gate8_readback_does_not_verify_an_s_attribute_under_a_numeric_column(moto_endpoint):  # noqa: F811
+@pytest.mark.parametrize("column_type", ["N", "DOUBLE PRECISION", "NUMERIC(12,6)", "FLOAT8"])
+def test_gate8_readback_does_not_verify_an_s_attribute_under_a_numeric_column(moto_endpoint, column_type):  # noqa: F811
     """Gate-8 compared deserialized values: ``{'S': '1e+300'}`` read back equal
-    to the N the column holds, so a type-changed store verified green."""
+    to the N the column holds, so a type-changed store verified green. The
+    numeric family counts, not the exact spelling (review of 720560bc4: S
+    under NUMERIC(12,6) or DOUBLE PRECISION was not flagged)."""
     import boto3
 
     from connectors.dynamodb_writer import dynamodb_client_cfg
@@ -137,7 +140,7 @@ def test_gate8_readback_does_not_verify_an_s_attribute_under_a_numeric_column(mo
         ddb.put_item(TableName=table, Item={"id": {"N": "1"}, "dbl": dbl, "note": {"NULL": True}})
         cfg = dynamodb_client_cfg({"host": "127.0.0.1", "port": port, "username": "test", "password": "test"})
         count, chk = verify_dynamodb_table(cfg=cfg, table_name=table, target_columns=["id", "dbl", "note"],
-                                           dest_types={"id": "N", "dbl": "N", "note": "N"})
+                                           dest_types={"id": "N", "dbl": column_type, "note": column_type})
         assert count == 1 and chk, (count, chk)
         sums[name] = chk
     # A numeric column: the S-stored item never fingerprints like the N one
@@ -172,3 +175,81 @@ def test_values_outside_the_number_range_are_refused_never_text(text, wire):
         return
     with pytest.raises(DynamoNumberRangeError):
         _to_attr(text, wire)
+
+
+# -- review of 720560bc4: parameterized numeric spellings, non-text values ---
+
+
+@pytest.mark.parametrize("value, wire", [
+    (1e300, "DOUBLE PRECISION"),
+    (1e300, "FLOAT8"),
+    (Decimal("1E+300"), "FLOAT8"),
+    (Decimal("-1E+200"), "DOUBLE PRECISION"),
+    (Decimal("1E-140"), "FLOAT4"),
+])
+def test_parameterized_numeric_non_text_value_gets_the_range_check(value, wire):
+    """A float/Decimal under FLOAT8 / DOUBLE PRECISION skipped ``dynamo_number``
+    and boto3 raised Overflow/TypeError in the middle of the write."""
+    from connectors.dynamodb_writer import DynamoNumberRangeError, _to_attr
+
+    with pytest.raises(DynamoNumberRangeError, match="outside the Number range"):
+        _to_attr(value, wire)
+
+
+@pytest.mark.parametrize("value, wire, expected", [
+    (2.5, "DOUBLE PRECISION", "2.5"),
+    (0.1, "FLOAT8", "0.1"),
+    (Decimal("12.500000"), "NUMERIC(12,6)", "12.500000"),
+    (7, "NUMERIC(10,0)", "7"),
+])
+def test_parameterized_numeric_non_text_value_in_range_lands_as_n(value, wire, expected):
+    from connectors.dynamodb_writer import _to_attr
+
+    attr = _to_attr(value, wire)
+    assert set(attr) == {"N"} and Decimal(attr["N"]) == Decimal(expected), attr
+
+
+def _hold_out(rows, types, policy):
+    from connectors.dynamodb_writer import _quarantine_unfit_dynamo_numbers
+
+    details: list[dict] = []
+    kept = _quarantine_unfit_dynamo_numbers(
+        rows, ["id", "v"], ["N", *types], details, policy, key_cols={"id"},
+    )
+    return kept, details
+
+
+@pytest.mark.parametrize("bad, wire", [
+    (1e300, "DOUBLE PRECISION"),
+    (Decimal("1E+300"), "FLOAT8"),
+    (Decimal("1E+200"), "NUMERIC(12,6)"),  # the declared fit refuses it
+])
+def test_parameterized_numeric_unfit_row_is_held_out_before_any_write(bad, wire):
+    """Lenient quarantines the row; strict refuses the batch cleanly (the
+    writers' ``reject_on_strict_policy``), before the first item is put."""
+    from connectors.writer_common import reject_on_strict_policy
+
+    rows = [[1, Decimal("2.5")], [2, bad], [3, Decimal("-4")]]
+    kept, details = _hold_out(rows, [wire], "quarantine")
+    assert [r[0] for r in kept] == [1, 3]
+    assert len(details) == 1 and details[0]["column"] == "v", details
+    assert reject_on_strict_policy("quarantine", details, "DynamoDB") is None
+    _kept, strict_details = _hold_out(rows, [wire], "fail")
+    abort = reject_on_strict_policy("fail", strict_details, "DynamoDB")
+    assert abort and "strict error policy blocks partial write" in abort, abort
+
+
+@pytest.mark.parametrize("attr, column_type, off", [
+    ({"S": "1.50"}, "NUMERIC(12,6)", True),
+    ({"S": "1e+300"}, "DOUBLE PRECISION", True),
+    ({"S": "1"}, "FLOAT8", True),
+    ({"S": "1"}, "DECIMAL(38, 0)", True),
+    ({"N": "1.5"}, "NUMERIC(12,6)", False),
+    ({"NULL": True}, "DOUBLE PRECISION", False),
+    ({"S": "1.50"}, "VARCHAR(10)", False),
+    ({"S": "1.50"}, "TEXT", False),
+])
+def test_gate8_off_type_matches_the_numeric_family(attr, column_type, off):
+    from connectors.dynamodb_writer import dynamo_attr_off_type
+
+    assert dynamo_attr_off_type(attr, column_type) is off

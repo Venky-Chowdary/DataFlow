@@ -351,7 +351,9 @@ def dynamo_attr_off_type(attr: Any, column_type: str | None) -> bool:
     """
     if not isinstance(attr, dict) or len(attr) != 1:
         return False
-    if str(column_type or "").strip().upper() not in _DYNAMO_NUMERIC_WIRE:
+    # The numeric family, not the exact spellings: S under NUMERIC(12,6) or
+    # DOUBLE PRECISION is as off-type as S under DOUBLE.
+    if not is_dynamo_numeric_wire(str(column_type or "")):
         return False
     return next(iter(attr)) not in {"N", "NULL"}
 
@@ -483,9 +485,13 @@ def _to_dynamo_value(value: Any, source_type: str) -> Any:
 
         # Fail-closed — never UTF-8-invent bytes (Airbyte/Fivetran class).
         return coerce_binary_wire(value)
-    if isinstance(value, str) and is_dynamo_numeric_wire(upper):
-        # A parameterized numeric spelling (NUMERIC(12,6), DOUBLE PRECISION):
-        # numeric text is still a number, never an S attribute.
+    if is_dynamo_numeric_wire(upper):
+        # A parameterized numeric spelling (NUMERIC(12,6), DOUBLE PRECISION,
+        # FLOAT8) is a number too. A float or Decimal skipped the range check
+        # and boto3 raised Overflow/TypeError mid-write (D139 review); numeric
+        # text is still a number, never an S attribute.
+        if not isinstance(value, str):
+            return _to_dynamo_number(value, upper)
         from services.transform_engine import decimal_wire_value
 
         if decimal_wire_value(value.strip()) is not None:
@@ -526,7 +532,10 @@ def _quarantine_unfit_dynamo_numbers(
                 continue
             try:
                 _to_dynamo_value(value, target_types[i])
-            except DynamoNumberRangeError as exc:
+            except ValueError as exc:
+                # DynamoNumberRangeError, or a value the declared numeric type
+                # refuses (NUMERIC(12,6) fit, a bool): held out before the
+                # first item is written, never raised from the middle of it.
                 refused = (i, value, str(exc))
                 break
         if refused is None:
