@@ -341,3 +341,163 @@ def test_a_mariadb_statement_is_stopped_at_the_tool_budget():
     assert took < 4.5, (took, outcome)
     with engine.connect() as conn:
         assert float(conn.execute(sa.text("SELECT @@SESSION.max_statement_time")).scalar()) == 0.0
+
+
+# --------------------------------------------------------------------------- #
+# A shared session carries nothing from one borrower to the next (review 2)
+# --------------------------------------------------------------------------- #
+
+_STATE = (
+    "SELECT @@SESSION.max_statement_time, @@SESSION.sql_mode, @@SESSION.foreign_key_checks, "
+    "@@SESSION.unique_checks, @@SESSION.tx_isolation, @@SESSION.autocommit, DATABASE(), "
+    "@@SESSION.character_set_client, @d308_uservar, @@SESSION.time_zone"
+)
+
+
+def _kw(c: dict[str, Any], **over: Any) -> dict[str, Any]:
+    kw = dict(host=c["host"], port=int(c["port"]), database=c["database"], username=c["username"],
+              password=c["password"], connection_string="", ssl=False)
+    kw.update(over)
+    return kw
+
+
+@pytest.mark.parametrize(
+    "first,second",
+    [("read", "read"), ("introspect", "read"), ("read", "introspect"), ("probe", "read"), ("ddl", "read")],
+)
+def test_state_left_by_one_borrower_never_reaches_the_next(monkeypatch, first, second):
+    from connectors.mysql_conn import get_connection
+    from services.endpoint_session import endpoint_session_scope
+
+    c = _maria()
+    wire = _Wire(monkeypatch)
+    with endpoint_session_scope():  # a tool call's scope: these purposes share one login
+        a = get_connection(purpose=first, **_kw(c))
+        with a.cursor() as cur:
+            cur.execute("SET SESSION max_statement_time = 0.5, sql_mode = 'ANSI_QUOTES', "
+                        "foreign_key_checks = 0, unique_checks = 0, "
+                        "tx_isolation = 'READ-UNCOMMITTED', character_set_client = 'latin1'")
+            cur.execute("SET @d308_uservar = 'tenantA-secret'")
+            cur.execute("CREATE TEMPORARY TABLE IF NOT EXISTS d308_tmp (x int)")
+        a.close()
+        b = get_connection(purpose=second, **_kw(c))
+        with b.cursor() as cur:
+            cur.execute(_STATE)
+            state = cur.fetchone()
+            try:
+                cur.execute("SELECT COUNT(*) FROM d308_tmp")
+                tmp = "temp table visible"
+            except Exception:  # noqa: BLE001 - the expected outcome
+                tmp = "temp table gone"
+        b.close()
+    assert wire.logins == 1, wire.logins  # still one login: the session was reset, not replaced
+    assert float(state[0]) == 0.0, state
+    assert "ANSI_QUOTES" not in str(state[1]) and "STRICT" in str(state[1]), state
+    assert int(state[2]) == 1 and int(state[3]) == 1, state
+    assert str(state[4]) != "READ-UNCOMMITTED", state
+    assert str(state[7]).startswith("utf8mb4"), state
+    assert state[8] is None, state
+    assert str(state[9]) in ("+00:00", "UTC"), state
+    assert tmp == "temp table gone"
+
+
+def test_an_untouched_read_session_is_handed_on_without_setup(monkeypatch):
+    """The D308 saving stays: plain reads leave nothing, so nothing is redone."""
+    from connectors.mysql_conn import get_connection
+    from services.endpoint_session import endpoint_session_scope
+
+    c = _maria()
+    wire = _Wire(monkeypatch)
+    with endpoint_session_scope():
+        a = get_connection(purpose="read", **_kw(c))
+        with a.cursor() as cur:
+            cur.execute("SELECT 1")
+        a.close()
+        wire.commands.clear()
+        b = get_connection(purpose="read", **_kw(c))
+        b.close()
+    sent = [s for _c, s in wire.commands]
+    assert wire.logins == 1
+    assert not any(s.startswith("SET") or "@@" in s for s in sent), sent
+
+
+def test_a_wrong_password_is_never_served_a_session_opened_with_the_right_one():
+    import pymysql
+
+    from connectors.mysql_conn import get_connection
+    from services.endpoint_session import endpoint_session_scope
+
+    c = _maria()
+    with endpoint_session_scope():
+        a = get_connection(purpose="introspect", **_kw(c))
+        a.close()
+        wrong = _kw(c, password=c["password"] + "-WRONG")
+        with pytest.raises(pymysql.err.OperationalError) as refused:
+            b = get_connection(purpose="read", **wrong)
+            with b.cursor() as cur:
+                cur.execute("SELECT CURRENT_USER()")
+                served = cur.fetchone()
+            b.close()
+            pytest.fail(f"a wrong password was served the open session: {served}")
+    assert refused.value.args[0] == 1045, refused.value  # Access denied: the server checked it
+
+
+def test_a_transfer_jobs_row_reads_keep_their_own_sessions(monkeypatch):
+    from connectors.mysql_conn import get_connection
+    from services.endpoint_session import endpoint_session_scope
+
+    c = _maria()
+    wire = _Wire(monkeypatch)
+    # src.transfer.job_scope: a job shares its SFTP/MySQL catalog logins, not its reads.
+    with endpoint_session_scope(engines=("sftp", "mysql", "mariadb"), share_reads=False):
+        for _ in range(2):
+            conn = get_connection(purpose="read", **_kw(c))
+            conn.close()
+    assert wire.logins == 2, wire.logins
+
+
+def test_borrow_keys_hold_no_secret():
+    from services import endpoint_session
+
+    secret = "s3cr3t-password-value"
+    with endpoint_session.endpoint_session_scope():
+        conn, release = endpoint_session.borrow("x", ("h", 1, "u", secret), lambda: object(),
+                                                close=lambda _c: None)
+        release()
+        scope = endpoint_session._scope.get()
+        assert secret not in repr(list(scope.pools))
+
+
+def test_write_ddl_and_bulk_statements_never_run_under_the_mariadb_read_budget():
+    """MariaDB's max_statement_time cuts DML/DDL part-way (Aria/MyISAM keep the
+    half): only reads carry the tool call's budget."""
+    c = _maria()
+    import sqlalchemy as sa
+
+    from connectors.generic_sql import _engine
+    from connectors.mysql_conn import get_connection
+    from src.ai.copilot.tool_deadline import deadline_scope
+
+    cfg = {"type": "mysql", "host": c["host"], "port": int(c["port"]), "database": c["database"],
+           "username": c["username"], "password": c["password"], "ssl": False}
+    engine = _engine(cfg)
+    table = f"d308w_{uuid.uuid4().hex[:8]}"
+    try:
+        with deadline_scope(1.5):
+            with engine.begin() as conn:
+                conn.execute(sa.text(f"CREATE TABLE {table} ENGINE=Aria AS SELECT SLEEP(2.2) AS s"))
+                conn.execute(sa.text(f"INSERT INTO {table} SELECT SLEEP(2.2)"))
+                assert float(conn.execute(sa.text("SELECT @@SESSION.max_statement_time")).scalar()) > 0
+            for purpose in ("write", "bulk", "ddl"):
+                raw = get_connection(purpose=purpose, **_kw(c))
+                try:
+                    with raw.cursor() as cur:
+                        cur.execute("SELECT @@SESSION.max_statement_time")
+                        assert float(cur.fetchone()[0]) == 0.0, purpose
+                finally:
+                    raw.close()
+        with engine.connect() as conn:
+            assert conn.execute(sa.text(f"SELECT COUNT(*) FROM {table}")).scalar() == 2
+    finally:
+        with engine.begin() as conn:
+            conn.execute(sa.text(f"DROP TABLE IF EXISTS {table}"))

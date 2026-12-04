@@ -38,13 +38,6 @@ class ObjectIdentity:
     #: Stored column name -> the dialect's reflected type (SQLAlchemy reflection
     #: only; empty where the catalog read did not return types).
     column_types: dict[str, Any] = field(default_factory=dict)
-    #: Stored column name -> declared nullable, for a base table only (a view
-    #: column's reported nullability is not a constraint on its rows).
-    table_column_nullable: dict[str, bool] = field(default_factory=dict)
-
-    def declared_not_null(self, stored_column: str) -> bool:
-        """The catalog declares the base-table column NOT NULL: no row holds NULL."""
-        return self.table_column_nullable.get(stored_column) is False
 
     @property
     def known_missing(self) -> bool:
@@ -260,8 +253,7 @@ def _resolve_identity(
             stored_schema = want_schema
 
     try:
-        base_tables = list(insp.get_table_names(schema=stored_schema))
-        names = list(base_tables)
+        names = list(insp.get_table_names(schema=stored_schema))
         try:
             names += list(insp.get_view_names(schema=stored_schema))
         except Exception:
@@ -275,7 +267,6 @@ def _resolve_identity(
 
     col_map: dict[str, str] = {}
     col_types: dict[str, Any] = {}
-    col_nullable: dict[str, bool] = {}
     if columns:
         try:
             reflected = list(insp.get_columns(stored_table, schema=stored_schema))
@@ -291,12 +282,6 @@ def _resolve_identity(
             for c in reflected
             if str(c.get("name")) in col_map.values() and c.get("type") is not None
         }
-        if stored_table in base_tables:
-            col_nullable = {
-                str(c.get("name")): bool(c.get("nullable"))
-                for c in reflected
-                if str(c.get("name")) in col_map.values() and isinstance(c.get("nullable"), bool)
-            }
 
     if _dialect_name(engine) == "snowflake":
         # SQLAlchemy's Snowflake inspector reports a stored ``ID`` as ``id``;
@@ -305,11 +290,9 @@ def _resolve_identity(
         stored_schema = _snowflake_stored(engine, stored_schema)
         stored_table = _snowflake_stored(engine, stored_table)
         col_types = {_snowflake_stored(engine, k): v for k, v in col_types.items()}
-        col_nullable = {_snowflake_stored(engine, k): v for k, v in col_nullable.items()}
         col_map = {k: _snowflake_stored(engine, v) for k, v in col_map.items()}
     return ObjectIdentity(
-        stored_schema, stored_table, True, columns=col_map, column_types=col_types,
-        table_column_nullable=col_nullable,
+        stored_schema, stored_table, True, columns=col_map, column_types=col_types
     )
 
 

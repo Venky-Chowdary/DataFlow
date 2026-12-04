@@ -11,11 +11,12 @@ cProfile of ``run_mapping_pipeline``):
   plus round trips at tunnel latency, inside a step that says it waits on
   neither system. The pin is now read in the parallel "reading destination
   table" step, and the mapping step binds what was read.
-* ``map_columns`` scored every pair from scratch. 60 columns into 60: 3,541
-  pair scores ran 6,852 ``is_lossy_coercion`` calls (60 distinct type pairs),
-  ~7.5 s of a 9.0 s pipeline. The pure per-pair helpers are now memoised for
-  one ``map_columns`` call: 800 calls, map_columns 2.9 s, pipeline 4.6 s,
-  with byte-identical mappings.
+* ``map_columns`` scored every pair from scratch. 60 columns into 60 with
+  12 real declared types (144 distinct type pairs): 6,835
+  ``is_lossy_coercion`` calls. The name-free type-pair helpers and the
+  one-name helpers are now memoised for one ``map_columns`` call, keyed on the
+  run context they read: one lossy check per type pair per helper, 333 calls
+  in all, with identical mappings.
 """
 
 from __future__ import annotations
@@ -26,7 +27,9 @@ from typing import Any
 
 import pytest
 
-_TYPES = ["VARCHAR(40)", "INTEGER", "DECIMAL(12,2)", "TIMESTAMP", "TEXT", "BOOLEAN", "DATE", "JSON"]
+# Real, varied declared types: ``map_columns`` reads ``inferred_type``.
+_TYPES = ["VARCHAR(40)", "INTEGER", "DECIMAL(12,2)", "TIMESTAMP", "TEXT", "BOOLEAN", "DATE", "JSON",
+          "BIGINT", "NUMERIC(38,10)", "TIMESTAMP WITH TIME ZONE", "DOUBLE"]
 _NAMES = [
     "cust_id", "customer_name", "email_addr", "phone_no", "created_at", "order_dt", "txn_amt",
     "qty", "unit_price", "discount_pct", "is_active", "zip", "country_cd", "notes", "payload",
@@ -43,9 +46,9 @@ def _wide(n: int = 60) -> tuple[list[dict], list[dict]]:
     for i in range(n):
         base, other = _NAMES[i % len(_NAMES)], _TARGETS[i % len(_TARGETS)]
         sfx = "" if i < len(_NAMES) else f"_{i // len(_NAMES)}"
-        src.append({"name": base + sfx, "type": _TYPES[i % len(_TYPES)],
+        src.append({"name": base + sfx, "inferred_type": _TYPES[i % len(_TYPES)],
                     "samples": [str(i), str(i + 1), str(i + 2)]})
-        tgt.append({"name": other + sfx, "type": _TYPES[(i + 1) % len(_TYPES)]})
+        tgt.append({"name": other + sfx, "inferred_type": _TYPES[(i * 5 + 1) % len(_TYPES)]})
     return src, tgt
 
 
@@ -70,29 +73,92 @@ class _NoMemo:
         return None
 
 
-def test_wide_map_scores_each_type_pair_once_not_each_column_pair(monkeypatch):
+def _count_lossy_calls(monkeypatch, src: list[dict], tgt: list[dict]) -> tuple[list[dict], dict]:
+    """Map once; count ``is_lossy_coercion`` calls by the function that made them."""
+    import sys
+
+    import services.decision_kernel as dk
     import services.type_coercion as tc
 
-    src, tgt = _wide(60)
-    distinct_types = {(s["type"], t["type"]) for s in src for t in tgt}
-    calls = {"n": 0}
-    real = tc.is_lossy_coercion
+    calls: dict[str, int] = {}
+    real = dk.is_lossy_coercion
 
     def counting(*a: Any, **k: Any) -> Any:
-        calls["n"] += 1
+        caller = sys._getframe(1).f_code.co_name
+        calls[caller] = calls.get(caller, 0) + 1
         return real(*a, **k)
 
-    monkeypatch.setattr(tc, "is_lossy_coercion", counting)
-    import services.decision_kernel as dk
+    monkeypatch.setattr(tc, "is_lossy_coercion", counting, raising=False)
+    monkeypatch.setattr(dk, "is_lossy_coercion", counting)
+    try:
+        return _map(src, tgt), calls
+    finally:
+        monkeypatch.setattr(dk, "is_lossy_coercion", real)
 
-    monkeypatch.setattr(dk, "is_lossy_coercion", counting, raising=False)
-    mapped = _map(src, tgt)
-    assert mapped
-    print(f"\nis_lossy_coercion calls={calls['n']} distinct type pairs={len(distinct_types)}")
-    # Before: one call per helper per column pair (3,600 pairs -> ~7,000 calls).
-    # Now: per distinct (type, type, source) question, a few hundred at most.
-    assert calls["n"] <= 5 * len(distinct_types), (calls["n"], len(distinct_types))
-    assert calls["n"] < len(src) * len(tgt), calls["n"]
+
+def test_wide_map_scores_each_type_pair_once_not_each_column_pair(monkeypatch):
+    import services.pair_score_memo as memo
+
+    src, tgt = _wide(60)
+    distinct_types = {(s["inferred_type"], t["inferred_type"]) for s in src for t in tgt}
+    assert len(distinct_types) == 144  # the types vary: 12 source x 12 target
+    mapped, calls = _count_lossy_calls(monkeypatch, src, tgt)
+    monkeypatch.setattr(memo, "_MEMO", _NoMemo())
+    unmemoised, calls_without = _count_lossy_calls(monkeypatch, src, tgt)
+    total, total_without = sum(calls.values()), sum(calls_without.values())
+    print(f"\nis_lossy_coercion calls={total} (without memo {total_without}) "
+          f"distinct type pairs={len(distinct_types)} by caller={calls}")
+    assert mapped and mapped == unmemoised
+    # Each type-pair helper asks once per distinct type pair, not per column pair.
+    type_pair_helpers = ("_type_pair_penalty", "_type_aware_boost")
+    for helper in type_pair_helpers:
+        assert 0 < calls.get(helper, 0) <= len(distinct_types), (helper, calls)
+        assert calls_without.get(helper, 0) > len(src) * len(tgt) // 2, (helper, calls_without)
+    # The per-column call sites are untouched by the memo, and stay per column.
+    per_column = {k: v for k, v in calls.items() if k not in type_pair_helpers}
+    assert per_column == {k: v for k, v in calls_without.items() if k not in type_pair_helpers}
+    assert sum(per_column.values()) <= 2 * len(src), per_column
+    assert total <= 2 * len(distinct_types) + 2 * len(src) < total_without // 10, (total, total_without)
+
+
+def test_memo_keys_on_the_run_context_the_helpers_read():
+    """One type pair asked under a different context is a different question."""
+    import services.oracle_session_scope as oss
+    import services.pair_score_memo as memo
+    import services.transform_engine as te
+    from services.decision_kernel.legacy_rules import legacy_plan_rules
+    from services.semantic_mapper import _type_aware_boost
+
+    switches = [
+        lambda: te._DATE_LOCALE_VAR.set("DMY"),
+        lambda: te._NUMBER_LOCALE_VAR.set("EU"),
+        lambda: te._STRICT_NUMBER_VAR.set(True),
+        lambda: oss._PIN.set((True, "pinned for the test")),
+        lambda: oss._SERVER_SIDE.set(True),
+    ]
+
+    @memo.scoped
+    def ask() -> list[int]:
+        sizes = []
+        _type_aware_boost("DECIMAL(12,2)", "INTEGER", dest_db="oracle")
+        sizes.append(memo.memo_size())
+        with legacy_plan_rules():
+            _type_aware_boost("DECIMAL(12,2)", "INTEGER", dest_db="oracle")
+            sizes.append(memo.memo_size())
+        for switch in switches:
+            switch()  # this scope's own context copy: reset when it closes
+            _type_aware_boost("DECIMAL(12,2)", "INTEGER", dest_db="oracle")
+            sizes.append(memo.memo_size())
+        _type_aware_boost("DECIMAL(12,2)", "INTEGER", dest_db="oracle")
+        sizes.append(memo.memo_size())  # same context again: a hit
+        return sizes
+
+    import contextvars
+
+    sizes = contextvars.copy_context().run(ask)
+    # legacy rules, date locale, number locale, strict numbers, UTC pin and
+    # server-side copy each make a new entry; repeating the last context does not.
+    assert sizes == [1, 2, 3, 4, 5, 6, 7, 7], sizes
 
 
 def test_memo_changes_no_mapping(monkeypatch):

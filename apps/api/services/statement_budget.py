@@ -20,6 +20,7 @@ they are opened (``connectors.write_resilience.apply_postgres_session_guards``,
 from __future__ import annotations
 
 import logging
+import re
 import threading
 from typing import Any
 
@@ -99,11 +100,11 @@ def _on_checkout(dbapi_connection: Any, record: Any, _proxy: Any) -> None:
                 outside_transaction=True,
             )
         elif family == "mysql" and _is_mariadb(dbapi_connection):
-            # MariaDB has no MAX_EXECUTION_TIME: the statement was sent, it
-            # failed, and every MariaDB statement of a tool call ran unbounded
-            # (D423: a NULL-cursor COUNT outlived the plan that asked for it).
-            _execute(dbapi_connection, f"SET SESSION max_statement_time = {seconds:.3f}")
-            family = "mariadb"
+            # MariaDB has no MAX_EXECUTION_TIME, and its max_statement_time
+            # also cuts DML and DDL (half-applied on Aria/MyISAM). Nothing is
+            # set on the session: each read carries the budget itself
+            # (``_bound_mariadb_read``).
+            return
         elif family == "mysql":
             _execute(dbapi_connection, f"SET SESSION MAX_EXECUTION_TIME = {millis}")
         elif family == "pyodbc":
@@ -114,6 +115,32 @@ def _on_checkout(dbapi_connection: Any, record: Any, _proxy: Any) -> None:
         record.info[_FLAG] = family
     except Exception as exc:  # noqa: BLE001 - a bound is best effort
         logger.debug("statement budget not applied (%s): %s", family, exc)
+
+
+_READ = re.compile(r"^\s*(?:/\*.*?\*/\s*|--[^\n]*\n\s*)*(select|with)\b", re.I | re.S)
+_NOT_A_PLAIN_READ = re.compile(r"\binto\b|\bfor\s+update\b|:=", re.I)
+
+
+def _bound_mariadb_read(
+    _conn: Any, cursor: Any, statement: str, parameters: Any, _context: Any, executemany: bool
+) -> tuple[str, Any]:
+    """A MariaDB read inside a tool call carries the call's budget, and only a read.
+
+    ``SET STATEMENT max_statement_time=N FOR SELECT ...`` bounds that one
+    statement on the server (D423: the NULL-cursor COUNT ran unbounded on
+    MariaDB) without leaving anything on the session, so a write, DDL or bulk
+    statement on the same or a later checkout never runs under a limit that
+    would cut it part-way.
+    """
+    if executemany or not _READ.match(statement or "") or _NOT_A_PLAIN_READ.search(statement):
+        return statement, parameters
+    from src.ai.copilot.tool_deadline import statement_timeout_seconds
+
+    seconds = statement_timeout_seconds()
+    dbapi_connection = getattr(cursor, "connection", None)
+    if seconds is None or _family(dbapi_connection) != "mysql" or not _is_mariadb(dbapi_connection):
+        return statement, parameters
+    return f"SET STATEMENT max_statement_time={seconds:.3f} FOR {statement}", parameters
 
 
 def _on_connect(dbapi_connection: Any, _record: Any) -> None:
@@ -144,8 +171,6 @@ def _on_checkin(dbapi_connection: Any, record: Any) -> None:
             if getattr(dbapi_connection, "closed", 0):
                 return
             _execute(dbapi_connection, "RESET statement_timeout", outside_transaction=True)
-        elif family == "mariadb":
-            _execute(dbapi_connection, "SET SESSION max_statement_time = 0")
         elif family == "mysql":
             _execute(dbapi_connection, "SET SESSION MAX_EXECUTION_TIME = 0")
         elif family == "pyodbc":
@@ -216,6 +241,7 @@ def install() -> None:
             return
         try:
             from sqlalchemy import event
+            from sqlalchemy.engine import Engine
             from sqlalchemy.engine.default import DefaultDialect
             from sqlalchemy.pool import Pool
         except ImportError:  # pragma: no cover - SQLAlchemy is a dependency
@@ -228,4 +254,5 @@ def install() -> None:
         event.listen(Pool, "close_detached", _on_gone)
         event.listen(Pool, "invalidate", _on_gone)
         event.listen(DefaultDialect, "do_connect", _on_do_connect)
+        event.listen(Engine, "before_cursor_execute", _bound_mariadb_read, retval=True)
         _installed = True

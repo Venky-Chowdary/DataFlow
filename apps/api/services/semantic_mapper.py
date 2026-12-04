@@ -107,11 +107,11 @@ from services.semantic_abbreviations import ABBREVIATIONS  # noqa: E402
 from services.mapping_assignment_policy import (  # noqa: E402
     pin_decisive_pairs, presented_mappings, rescore_pairs, solver_moves, suggestion_policy,
 )
-from services.pair_score_memo import memoized, scoped  # noqa: E402  (D444 per-call memo)
+from services.pair_score_memo import memoized, pure, scoped  # noqa: E402  (D444 per-call memo)
 
 
 
-@memoized
+@pure
 def _normalize(name: str) -> str:
     s = name.strip()
     s = re.sub(r"([a-z])([A-Z])", r"\1_\2", s)
@@ -222,7 +222,6 @@ def _exact_name_unambiguous(
     return sum(1 for t in target_columns if name_identical(source, t)) == 1
 
 
-@memoized
 def name_identical(source: str, target: str) -> bool:
     """True when ``target`` is ``source``'s own name on the destination.
 
@@ -318,7 +317,7 @@ def _semantic_tokens(name: str) -> list[str]:
     return deduped
 
 
-@memoized
+@pure
 def _semantic_form(name: str) -> str:
     return "_".join(_semantic_tokens(name))
 
@@ -483,7 +482,7 @@ _STEM_IRREGULAR: dict[str, str] = {
 }
 
 
-@memoized
+@pure
 def _light_stem(token: str) -> str:
     t = (token or "").strip().lower()
     if not t:
@@ -525,7 +524,6 @@ def _qualifiers_compatible(source: str, target: str) -> bool:
     return _qualifier_stems_overlap(src_q, tgt_q)
 
 
-@memoized
 def _entity_agreement(source: str, target: str) -> float:
     """1.0 shared entity, 0.5 asymmetric/generic, 0.0 hard conflict."""
     src_q = _qualifier_tokens(source)
@@ -563,7 +561,6 @@ def _measure_kind_tokens(name: str) -> set[str]:
     return {t for t in _semantic_form(name).split("_") if t} & _MEASURE_KIND_TOKENS
 
 
-@memoized
 def _measure_kind_mismatch(source: str, target: str) -> bool:
     """True when the source is a typed measure the destination does not share.
 
@@ -595,7 +592,6 @@ def _shared_money_family(source: str, target: str) -> bool:
     return bool(_money_leaves(source) and _money_leaves(target))
 
 
-@memoized
 def _entity_conflict_requires_review(source: str, target: str) -> bool:
     """True when both sides name different entities (user ≠ customer).
 
@@ -758,7 +754,6 @@ def _identity_onto_numeric_landmine(source: str, src_type: str, tgt_type: str) -
     return form in {"_id", "id", "objectid", "object_id", "oid", "mongo_id"}
 
 
-@memoized
 def _type_compat_penalty(
     src_type: str,
     tgt_type: str,
@@ -771,13 +766,19 @@ def _type_compat_penalty(
     Lossy pairs must not clear Map auto-approve / G4 after an Exact-name boost —
     demote hard enough that calibrated confidence stays ≤0.84.
     """
-    from services.decision_kernel import is_lossy_coercion, normalize_logical_type
-
     if not src_type or not tgt_type:
         return 0.0
     if source_name and _identity_onto_numeric_landmine(source_name, src_type, tgt_type):
         # Stronger than generic lossy — must lose to create-new text path.
         return 0.92
+    return _type_pair_penalty(src_type, tgt_type, dest_db=dest_db)
+
+
+@memoized
+def _type_pair_penalty(src_type: str, tgt_type: str, *, dest_db: str = "") -> float:
+    """The name-free part of ``_type_compat_penalty``: one answer per type pair."""
+    from services.decision_kernel import is_lossy_coercion, normalize_logical_type
+
     if is_lossy_coercion(src_type, tgt_type, dest_db=dest_db):
         src = normalize_logical_type(src_type)
         tgt = normalize_logical_type(tgt_type)

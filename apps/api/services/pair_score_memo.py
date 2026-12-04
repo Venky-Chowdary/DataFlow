@@ -7,11 +7,19 @@ from scratch: 6,852 ``is_lossy_coercion`` calls for 60 distinct type pairs.
 That quadratic recomputation ate the plan's "mapping the source columns" step
 on wide tables (D444).
 
-The helpers memoized here are pure functions of their arguments plus the
-source engine bound for the call, so a cached answer is the answer the helper
-would compute again. The memo lives only for one ``map_columns`` call
-(``scoped``); outside a scope every helper runs exactly as before, so callers
-and tests that use the helpers directly see no change.
+Only two kinds of helper are memoised, so the memo stays small (it grows
+with columns plus type pairs, not with column pairs):
+
+* ``pure``: a function of one name (``_normalize``, ``_semantic_form``,
+  ``_light_stem``). Keyed on its arguments.
+* ``memoized``: a function of the (source type, destination type) pair, which
+  also reads the run's context. Keyed on its arguments *and* that context:
+  the bound source engine, the Oracle destination's UTC pin and server-side
+  copy, the date and number locales, strict-number mode and the legacy-rules
+  switch, so a cached answer is the answer the helper would compute again.
+
+The memo lives only for one ``map_columns`` call (``scoped``); outside a
+scope every helper runs exactly as before.
 """
 
 from __future__ import annotations
@@ -33,10 +41,22 @@ def _frozen(value: Any) -> Any:
     return value
 
 
-def _engine() -> str:
+def _context() -> tuple:
+    """Everything outside its arguments that a type-pair helper reads."""
+    from services.decision_kernel.legacy_rules import legacy_rules_active
+    from services.oracle_session_scope import oracle_same_instance, oracle_utc_pin
     from services.source_engine_scope import active_source_engine
+    from services.transform_engine import (
+        _STRICT_NUMBER_VAR,
+        _active_date_locale,
+        _active_number_locale,
+    )
 
-    return str(active_source_engine() or "")
+    return (
+        str(active_source_engine() or ""), oracle_utc_pin(), oracle_same_instance(),
+        _active_date_locale(), _active_number_locale(), bool(_STRICT_NUMBER_VAR.get()),
+        legacy_rules_active(),
+    )
 
 
 def scoped(fn: F) -> F:
@@ -55,8 +75,17 @@ def scoped(fn: F) -> F:
     return wrapper  # type: ignore[return-value]
 
 
+def pure(fn: F) -> F:
+    """Cache a function of its arguments alone (one name) inside an open scope."""
+    return _cached(fn, contextual=False)
+
+
 def memoized(fn: F) -> F:
-    """Cache ``fn``'s answer inside an open scope; pass through outside one."""
+    """Cache a type-pair helper on its arguments and the run's context."""
+    return _cached(fn, contextual=True)
+
+
+def _cached(fn: F, *, contextual: bool) -> F:
     name = f"{fn.__module__}.{fn.__qualname__}"
 
     @functools.wraps(fn)
@@ -65,7 +94,7 @@ def memoized(fn: F) -> F:
         if memo is None:
             return fn(*args, **kwargs)
         try:
-            key = (name, _engine(), _frozen(args), _frozen(kwargs))
+            key = (name, _context() if contextual else (), _frozen(args), _frozen(kwargs))
             hash(key)
         except TypeError:
             return fn(*args, **kwargs)

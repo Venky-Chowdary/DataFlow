@@ -281,25 +281,37 @@ def get_connection(
 
         return opened
 
-    from services.endpoint_session import borrow, in_scope
+    from services.endpoint_session import borrow, in_scope, scope_shares_reads
 
     # Preflight used to open a fresh TLS session for every catalog read (D308).
-    # Inside a tool-call scope every read shares one login per endpoint: a
-    # plan's sample and its population walk opened two more (D308 round 79).
-    if in_scope("mysql") and purpose_l in SCOPE_SHARED_PURPOSES:
+    # Inside a tool call's scope a plan's row reads (sample, population walk)
+    # share that login too; a transfer job's reads keep their own sessions.
+    if in_scope("mysql") and (
+        purpose_l in SCOPE_SHARED_PURPOSES or (purpose_l == "read" and scope_shares_reads("mysql"))
+    ):
         # Purpose is not part of the identity. Probe, introspect, reconcile
-        # and DDL on one endpoint are one login (D308).
+        # and DDL on one endpoint are one login (D308). The credential and the
+        # TLS plan are: a different password or TLS plan is a different login
+        # (``borrow`` keeps the key only as a keyed digest).
         key = (
             kwargs["host"],
             kwargs["port"],
             kwargs["user"],
             kwargs["database"] or "",
             bool(ssl),
+            str(kwargs.get("password") or ""),
+            str(connection_string or ""),
+            repr(tls_plan),
         )
-        # No ``reset`` on the way out of the scope: every release goes through
-        # ``_MysqlHandback.close``, which already ended the read's transaction,
-        # so a second ROLLBACK here was one more round trip per borrow.
-        shared, release = borrow("mysql", key, _open, alive=_mysql_session_alive)
+        from connectors import mysql_session_hygiene as hygiene
+
+        # The next borrower never inherits a transaction or session state
+        # (``mysql_session_hygiene``): rolled back, and reset when touched.
+        shared, release = borrow(
+            "mysql", key, _open, alive=_mysql_session_alive,
+            reset=lambda c: hygiene.borrow_reset(c, tuned_attr=_TUNED_ATTR),
+        )
+        hygiene.track(shared)
         # A login opened for a schema read has a 40s client timeout and may
         # not have STRICT. Reconcile and DDL re-apply their own limits and
         # check that they stuck; a mismatch opens a new login (D308). The
@@ -326,6 +338,7 @@ def get_connection(
                 require_strict=purpose_l in {"write", "bulk", "ddl", "setup", "drop"},
             )
             release = None
+        hygiene.mark_untouched(shared)
         if release is not None:
             return _MysqlHandback(shared, release)
         return shared
@@ -345,8 +358,8 @@ def get_connection(
 
 #: Purposes that share the scope's one login per endpoint (D308). Writes and
 #: bulk loads keep their own sessions: LOCAL INFILE and long write timeouts
-#: are per-connection, and a tool call never writes customer rows.
-SCOPE_SHARED_PURPOSES = frozenset({"introspect", "probe", "reconcile", "ddl", "read"})
+#: are per-connection. ``read`` shares only inside a tool call's scope.
+SCOPE_SHARED_PURPOSES = frozenset({"introspect", "probe", "reconcile", "ddl"})
 #: ``(io_timeout, lock_wait)`` the session was last tuned and read back with.
 _TUNED_ATTR = "_df_scope_tuning"
 
@@ -366,7 +379,9 @@ class _MysqlHandback:
             # scope (R10). An idle session that had read a table holds its
             # metadata lock, and the writer's own ALTER (widen) then waited
             # out lock_wait_timeout behind it.
-            _mysql_session_reset(self._conn)
+            from connectors.mysql_session_hygiene import release
+
+            release(self._conn)
             self._release()
 
     def __enter__(self) -> "_MysqlHandback":
@@ -436,13 +451,6 @@ def _mysql_session_alive(conn: Any) -> bool:
         return True
     except Exception:
         return False
-
-
-def _mysql_session_reset(conn: Any) -> None:
-    try:
-        conn.rollback()
-    except Exception:
-        return None
 
 
 def enable_autocommit(conn: Any) -> None:

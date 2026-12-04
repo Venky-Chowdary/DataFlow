@@ -145,6 +145,9 @@ class _Progress:
 
     started: float = field(default_factory=time.monotonic)
     limit: float = 0.0
+    #: The tool call this budget belongs to; ``""`` for a ``deadline_scope``
+    #: (Execute preflight, REST Validate).
+    tool: str = ""
     slots: dict[int, _Slot] = field(default_factory=dict)
     lock: threading.Lock = field(default_factory=threading.Lock)
     #: Driver connections opened for this call, per worker thread, so an
@@ -207,6 +210,12 @@ def remaining_seconds() -> float | None:
     if step_end is not None:
         left = min(left, step_end - time.monotonic())
     return max(0.0, left)
+
+
+def current_tool() -> str:
+    """The tool call this thread works for; ``""`` outside one (or under ``deadline_scope``)."""
+    progress = _progress.get()
+    return progress.tool if progress is not None else ""
 
 
 def step_seconds(cap: float, *, reserve: float = ANSWER_RESERVE_SECONDS) -> float:
@@ -812,7 +821,7 @@ def run_with_deadline(
 
     statement_budget.install()
     limit = deadline_seconds(tool) if seconds is None else seconds
-    progress = _Progress(limit=limit)
+    progress = _Progress(limit=limit, tool=tool)
 
     def work() -> Any:
         # ``_progress`` is set on the worker's copy of the caller's context, so
