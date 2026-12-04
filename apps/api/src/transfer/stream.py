@@ -2603,7 +2603,7 @@ def _stream_database_transfer_impl(
         checkpoint.es_search_after = run.cur.es_search_after
         checkpoint.redis_scan_state = run.cur.redis_scan_state
         checkpoint.dynamodb_cursor = run.cur.ddb_cursor
-        checkpoint.kafka_cursor = run.cur.kafka_cursor
+        _kafka_landed_page(run, idx, checkpoint, result)  # D85/D286: only what was applied
         checkpoint.qdrant_offset = run.cur.qdrant_offset
         checkpoint.checksum = last_checksum
         checkpoint.phase = "writing"
@@ -2633,17 +2633,6 @@ def _stream_database_transfer_impl(
                 ) from wm_exc
         # Fail-closed: no durable resume point ⇒ abort (do not keep writing).
         checkpoint_service.require_save(checkpoint)
-        if run.cfg.src_type == "kafka" and run.cur.kafka_cursor:
-            # D85 — never commit consumer offsets inside the run. Accumulate the
-            # per-partition end offsets in the checkpoint cursor so a crash
-            # resumes the full uncommitted range; the engine commits the group
-            # offsets exactly once, only after the job is accepted (reconcile
-            # passed + destination committed). A failure/cancel leaves the
-            # broker position untouched, so the next run re-reads every
-            # uncommitted message (at-least-once).
-            run.cur.kafka_cursor = _kafka_accumulate_offsets(run.tally.dest_summary, run.cur.kafka_cursor)
-            checkpoint.kafka_cursor = run.cur.kafka_cursor
-            checkpoint_service.require_save(checkpoint)
         if run.cfg.total_rows and int(run.tally.written or 0) >= int(run.cfg.total_rows):
             mark_write_complete(run.cfg.destination, str(run.cfg.dest_table or ""))  # every row committed (D302)
         if on_checkpoint:
@@ -3804,6 +3793,7 @@ def __getattr__(name: str):
 from src.transfer.stream_kafka import (  # noqa: E402,F401 - re-export
     _kafka_accumulate_offsets,
     _kafka_failure_offset_note,
+    _kafka_landed_page,
 )
 
 

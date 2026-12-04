@@ -184,10 +184,14 @@ def commit_kafka_offsets_landed_on_failure(request: Any, exc: BaseException, *, 
     destination but the group offsets at the start, so the next run re-read and
     re-appended them (every row twice). D85 stays: nothing past what landed is
     committed. The stream stamps ``exc.kafka_landed_offsets`` only for a mode
-    that keeps earlier pages and an undo that removed nothing; this runs after
-    the engine's own rollback, so a restored backup or a multi-table undo
-    commits nothing. A commit error keeps the failure (and the at-least-once
-    re-read) and is named on it. Never raises.
+    that keeps earlier pages and an undo that removed nothing; its offsets are
+    those of the contiguous prefix of applied pages (a parallel destination may
+    also have written pages past the failed one: those are re-read, never
+    skipped). This runs after the engine's own rollback
+    (:func:`engine_finish._settle_backup_after_error`, ``_settle_blocked_write``),
+    so a restored backup or a multi-table undo commits nothing. A commit error
+    keeps the failure (and the at-least-once re-read) and is named on it.
+    Never raises.
     """
     landed = getattr(exc, "kafka_landed_offsets", None)
     if (
@@ -224,12 +228,12 @@ def _landed_wording(arg: Any, pending: list | None, kept: Any) -> Any:
     if not isinstance(arg, str):
         return arg
     if pending is not None and arg.startswith("Kafka consumer offsets NOT committed"):
-        return (f"Kafka consumer offsets committed up to the last page written (committed: {pending}); "
-                "the next run starts after the rows this run kept.")
+        return (f"Kafka consumer offsets committed through the last page written in order (committed: "
+                f"{pending}); the next run re-reads from there.")
     if isinstance(kept, int) and "strict error policy blocks partial write" in arg:
         return arg.replace(
             "strict error policy blocks partial write",
-            f"strict error policy stopped the run at this page ({kept:,} row(s) from earlier pages were kept)",
+            f"strict error policy stopped the run at this page ({kept:,} row(s) this run wrote were kept)",
             1,
         )
     return arg

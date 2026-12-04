@@ -100,8 +100,8 @@ def test_strict_poison_on_page3_commits_up_to_the_pages_written(broker, tmp_path
     assert _offsets(broker, topic) == {(topic, 0): 6}
     assert _max_landed_offset(dst) + 1 == 6
     err = str(res.error)
-    assert "6 row(s) from earlier pages were kept" in err
-    assert "committed up to the last page written" in err
+    assert "6 row(s) this run wrote were kept" in err
+    assert "committed through the last page written in order" in err
     assert "NOT committed" not in err
     assert "topic " + topic + " partition 0 offset 7" in err
 
@@ -125,7 +125,7 @@ def test_incremental_strict_writer_refusal_then_rerun_does_not_duplicate(broker,
     assert first.success is False
     assert _ids(dst) == [1, 2, 3, 4, 5, 6, 100]
     assert _offsets(broker, topic) == {(topic, 0): 6}
-    assert "6 row(s) from earlier pages were kept" in str(first.error)
+    assert "6 row(s) this run wrote were kept" in str(first.error)
     assert _run(topic, dst, "incremental_append", "lenient").success is True
     assert _ids(dst) == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 100]
 
@@ -260,5 +260,5 @@ def test_commit_error_keeps_the_failure_and_says_so(monkeypatch):
     commit_kafka_offsets_landed_on_failure(_kafka_req(), exc)
     text = str(exc)
     assert "NOT committed" in text and "failed (ConnectionError)" in text
-    assert "6 row(s) from earlier pages were kept" in text
+    assert "6 row(s) this run wrote were kept" in text
     assert not hasattr(exc, "kafka_committed_offsets")

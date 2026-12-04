@@ -128,6 +128,8 @@ class ReadCursors:
     keyset_after: Any = None
     keyset_run_seed: Any = None
     kafka_cursor: Any = None
+    #: Read position after each prepared, not yet applied page (D286 review).
+    kafka_page_cursors: dict = field(default_factory=dict)
     ddb_cursor: Any = None
     ddb_total: Any = None
     es_search_after: Any = None
