@@ -167,6 +167,8 @@ def open_execute_shape(
                         source_columns=list(columns),
                         source_types=dict(schema or {}),
                     )
+                    if plan.design_runner is not None:
+                        plan.design_runner.observe_flatten_record(flatten_record)
                 except ShapeError as exc:
                     shape_refusal = f"{primary_name}: {exc}"
                     plan.design_runner = None

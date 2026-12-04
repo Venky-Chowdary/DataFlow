@@ -581,3 +581,53 @@ def test_live_mongodb_validate_honours_flatten_nested_off(mongo_coll, api_client
     recipe = {"steps": [{"op": "drop_column", "column": "payload"}]}
     image = _validate_image(api_client, mongo_coll, docs, recipe, flatten_nested=False)
     assert "payload_k" in image["columns"] and "payload" not in image["columns"]
+
+
+def test_live_mongodb_multi_collection_recipe_drops_each_streams_children(mongo_coll, engine_jobs):
+    """Delta review gap (b): with two collections selected, each stream's own
+    runner (and the design runner) folds the reader's flatten record — before,
+    every row failed on "mapped source column 'payload_k' not found"."""
+    from src.transfer.engine import UniversalTransferEngine
+    from tests.test_d190_d194_d197_declared_string_types_e2e import PG, _pg
+
+    other = mongo_coll.database[mongo_coll.name + "_b"]
+    names = [mongo_coll.name, other.name]
+    mongo_coll.insert_many(_docs())
+    other.insert_many(_docs())
+    _pg().close()
+    recipe = {
+        "steps": [{"op": "drop_column", "column": "payload", "source_table": n} for n in names]
+    }
+    request = TransferRequest(
+        source=EndpointConfig(
+            kind="database", format="mongodb", connection_string="mongodb://127.0.0.1:27017",
+            database="dataflow_test", collection=names[0],
+        ),
+        destination=EndpointConfig(
+            kind="database", format="postgresql", host=PG["host"], port=PG["port"],
+            database=PG["dbname"], username=PG["user"], password=PG["password"],
+            schema="public", table=names[0] + "_pg",
+        ),
+        sync_mode="full_refresh_overwrite",
+        skip_preflight=True,
+        validation_mode="balanced",
+        shape_recipe=recipe,
+        stream_contracts=[
+            {"name": n, "selected": True, "sync_mode": "full_refresh_overwrite"} for n in names
+        ],
+    )
+    job_id = "d443" + uuid.uuid4().hex[:12]
+    engine_jobs.update_job_status(job_id, "pending", transfer_request={})
+    try:
+        result = UniversalTransferEngine().execute_tracked(request, job_id)
+        assert result.success, result.error
+        for name in names:
+            columns = _columns(name)
+            assert columns, f"{name} was not written"
+            assert not (CHILDREN | {"payload"}) & columns, (name, sorted(columns))
+            assert {"id", "payload_id", "note"} <= columns
+    finally:
+        other.drop()
+        for name in names:
+            _drop_pg(name)
+            _drop_pg(name + "_pg")

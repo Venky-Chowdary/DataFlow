@@ -138,8 +138,13 @@ def runner_for_stream_steps(
     workspace_id: str = "",
     source_types: dict | None = None,
     typed_values: bool = False,
+    flatten_record: dict | None = None,
 ) -> Any:
-    """Build this stream's recipe runner. ``None`` when the stream has no steps."""
+    """Build this stream's recipe runner. ``None`` when the stream has no steps.
+
+    ``flatten_record`` is the stream's first page's document flatten record
+    (D443); later pages fold theirs in as they are read.
+    """
     if not steps:
         return None
     from services.shape_apply import build_shape_runner
@@ -155,6 +160,8 @@ def runner_for_stream_steps(
             workspace_id=workspace_id,
             typed_values=typed_values,
         )
+        if built is not None:
+            built.observe_flatten_record(flatten_record)
     except ShapeError as exc:
         raise ValueError(f"{table}: {exc}") from exc
     if built is None:

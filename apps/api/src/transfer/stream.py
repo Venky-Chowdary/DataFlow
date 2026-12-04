@@ -1525,6 +1525,7 @@ def _stream_database_transfer_impl(
             workspace_id=run.cfg.workspace_id,
             source_types=dict(run.cfg.schema or {}),
             typed_values=_typed_value_source(run.cfg.src_read_type),
+            flatten_record=(getattr(probe, "meta", None) or {}).get("flatten_record"),
         )
     # G-1d: pin every keyed raw row the write consumed so the post-write
     # proof can pin source stability per key instead of inferring drift.
