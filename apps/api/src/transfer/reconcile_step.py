@@ -1675,9 +1675,17 @@ def _transform_applied_proof_impl(
     # in it on that copy is "not written yet", not an edit (MED-B).
     _pair_gained = {c for c in _tie_rec.get("gained_columns") or [] if c in _pair_cols}
 
+    # The write side's own cell rule (stream_boundary_keyed.boundary_cell), with
+    # the engine and types it compared under: the two sides never disagree.
+    _pair_dialect = str(_tie_rec.get("dialect") or dest_db_type or "")
+    _pair_types = dict(_tie_rec.get("types") or dest_types or {})
+
     def _pair_image(row: dict[str, Any]) -> str:
+        from .stream_boundary_keyed import boundary_cell
+
         return json.dumps(
-            [None if row.get(c) is None else _val_norm(row.get(c), _val_ddl(c), c) for c in _pair_cols]
+            [None if row.get(c) is None else boundary_cell(row.get(c), c, _pair_dialect, _pair_types)
+             for c in _pair_cols]
         )
 
     def _peer_image(row: dict[str, Any]) -> str | None:

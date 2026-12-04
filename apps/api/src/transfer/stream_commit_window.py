@@ -127,6 +127,7 @@ def bind_commit_window(run: Any, scope: Any, catalog: tuple | None, contract: An
     cfg = run.cfg
     cfg.route_watermark = scope.watermark
     cfg.route_boundary_columns = dict(getattr(scope, "boundary_columns", None) or {})
+    cfg.route_watermark_metadata = _stored_metadata(str(getattr(scope, "cursor_key", "") or ""))
     cfg.route_quarantine_previous = (
         list(getattr(scope, "quarantined_keys", None) or []),
         bool(getattr(scope, "quarantined_keys_complete", True)),
@@ -447,8 +448,24 @@ def _never_behind(cfg: Any, candidate: str | None) -> str | None:
     return moved if advanced else str(stored)
 
 
+def _stored_metadata(cursor_key: str) -> dict[str, Any]:
+    """The stored mark's metadata as this run found it (batch undo puts it back whole)."""
+    if not cursor_key:
+        return {}
+    try:
+        from services.sync_cursor import get_watermark_record
+
+        return dict(get_watermark_record(cursor_key)[1] or {})
+    except Exception:  # noqa: BLE001 - the undo then restores what the point itself carries
+        logger.debug("pre-run watermark metadata unread for %s", cursor_key, exc_info=True)
+        return {}
+
+
 def _restore_point(cfg: Any, cursor_key: str, before: Any) -> dict[str, Any]:
     point: dict[str, Any] = {"cursor_key": cursor_key, "watermark": before}
+    meta = getattr(cfg, "route_watermark_metadata", None)
+    if isinstance(meta, dict) and meta:
+        point["metadata"] = dict(meta)
     window = getattr(cfg, "commit_window", None)
     if window is not None and window.bound:
         # Batch undo removes this run's rows: the bound they were read under

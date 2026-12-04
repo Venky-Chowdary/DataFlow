@@ -70,6 +70,9 @@ def restore_route_watermark_after_undo(dest_summary: dict[str, Any]) -> str:
                 )
             return ""
         restored_meta: dict[str, object] = {
+            # The pre-run mark's own metadata (cursor column, tie-break, census,
+            # quarantine, ...), then what this restore says about itself.
+            **(restore.get("metadata") if isinstance(restore.get("metadata"), dict) else {}),
             "watermark_restore": "batch_undo",
             "job_id": str(dest_summary.get("job_id") or ""),
         }

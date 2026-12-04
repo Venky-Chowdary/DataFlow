@@ -778,6 +778,9 @@ def _stream_database_transfer_impl(
     # and the row path counts its own from the same mark (62,528 of 40,000).
     _progress_mark = progress_mark()
     fast = None
+    from .copy_boundary_tie import CopyTieCheck
+
+    _tie_check = CopyTieCheck(run)  # 5c on the COPY route's tie group
     try:
         from services.export_dialect import tsv_null_from
 
@@ -832,8 +835,10 @@ def _stream_database_transfer_impl(
             progress_rewind(_progress_mark)
         reset_copy_decline_capture(_decline_token)
         reset_fast_path_create_scope(_create_scope_token)
+        _tie_check.reset()
     if fast is not None:
         rows_copied, run.cfg.ddl_log, run.tally.dest_summary, run.cfg.columns = fast
+        _tie_check.note()
         run.tally.dest_summary["copy_fast_path"] = "used"
         mark_write_complete(run.cfg.destination, str(run.cfg.dest_table or ""))  # D302: kept on a later cancel
         if run.cfg.coverage_record:  # this table's verdict (multi-table run, own map)

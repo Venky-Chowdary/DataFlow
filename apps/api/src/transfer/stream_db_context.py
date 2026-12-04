@@ -88,6 +88,7 @@ class RunConfig:
     route_quarantine_previous: Any = None
     #: ``boundary_columns`` of the stored watermark record (MED-B).
     route_boundary_columns: Any = None
+    route_watermark_metadata: Any = None  # the stored mark's whole metadata, before this run
     route_quarantine: Any = None
     backfill_new_fields: Any = None
     batch_quality_enabled: Any = None

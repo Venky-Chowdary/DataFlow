@@ -143,6 +143,19 @@ def _fp(values: tuple, cols: list[str], dialect: str, types: dict) -> str:
     )
 
 
+def boundary_cell(value: Any, col: str, dialect: str, types: dict) -> str:
+    """One cell of the tie-group compare, in its canonical form.
+
+    The single rule for every side that asks "does the stored copy hold this
+    peer's value": the write-side dedupe (``_keyed_landed``), the COPY route
+    (``copy_boundary_tie``) and the transform proof (``_landed_tie_changed``).
+    It is the write-side fingerprint (destination engine and column type):
+    CHAR(n) padding, DECIMAL scale and temporal precision fold exactly as
+    Gate-8 folds them, and nowhere else.
+    """
+    return _fp((value,), [col], dialect, types)
+
+
 def _key_token(key: dict[str, Any]) -> str:
     return json.dumps({str(k): (None if v is None else str(v)) for k, v in key.items()}, sort_keys=True)
 
@@ -268,7 +281,7 @@ def _landed(run, headers, rows, *, cursor_dest_col, watermark, keyed, record):
     tie = None
     if summary is not None and record:
         tie = summary.setdefault(BOUNDARY_TIE_KEY, {})
-        tie.update(cursor_column=cursor_dest_col, watermark=str(watermark), types=types,
+        tie.update(cursor_column=cursor_dest_col, watermark=str(watermark), types=types, dialect=dialect,
                    mode="keyed" if keyed else "keyless", table=str(cfg.dest_table or ""))
     if keyed:
         return _keyed_landed(run, headers, rows, mapped, tie, dialect=dialect, types=types,
@@ -342,21 +355,25 @@ def _keyed_value_cols(run, targets, key_cols, cursor_dest_col, dialect) -> tuple
     """
     state = run.cur._boundary_fps_state
     if "keyed_value_cols" not in state:
-        from .stream_boundary_recipe import run_stamped_targets
-
-        cfg = run.cfg
-        stamped = {c.lower() for c in run_stamped_targets(getattr(cfg, "shape_runner", None), cfg.mappings)}
-        live = live_columns(dialect=dialect, dest_cfg=cfg.dest_cfg, table=cfg.dest_table)
-        held = live if live is not None else {c.lower() for c in targets}  # HIGH-A: no column list
-        keys = {c.lower() for c in key_cols}
-        cols = [
-            c for c in targets
-            if c.lower() in held and c != cursor_dest_col and c.lower() not in stamped and c.lower() not in keys
-        ]
-        seed = seed_columns(cfg)
-        state["keyed_value_cols"] = (cols, [c for c in cols if seed is None or c.lower() not in seed])
+        state["keyed_value_cols"] = keyed_value_columns(run.cfg, targets, key_cols, cursor_dest_col, dialect)
     cols, gained = state["keyed_value_cols"]
     return list(cols), list(gained)
+
+
+def keyed_value_columns(cfg, targets, key_cols, cursor_dest_col, dialect, table=None) -> tuple[list[str], list[str]]:
+    """:func:`_keyed_value_cols` uncached - the one rule, for the COPY route too."""
+    from .stream_boundary_recipe import run_stamped_targets
+
+    stamped = {c.lower() for c in run_stamped_targets(getattr(cfg, "shape_runner", None), cfg.mappings)}
+    live = live_columns(dialect=dialect, dest_cfg=cfg.dest_cfg, table=table or cfg.dest_table)
+    held = live if live is not None else {c.lower() for c in targets}  # HIGH-A: no column list
+    keys = {c.lower() for c in key_cols}
+    cols = [
+        c for c in targets
+        if c.lower() in held and c != cursor_dest_col and c.lower() not in stamped and c.lower() not in keys
+    ]
+    seed = seed_columns(cfg)
+    return cols, [c for c in cols if seed is None or c.lower() not in seed]
 
 
 def _cursor_part(watermark: Any) -> str:
@@ -390,7 +407,10 @@ def boundary_columns_record(cfg: Any, final: Any) -> dict[str, Any]:
     if stored not in (None, "") and _cursor_part(final) == _cursor_part(stored):
         record = getattr(cfg, "route_boundary_columns", None) or {}
         return dict(record) if seed_columns(cfg) is not None else {}
-    cols = [str(c) for c in (getattr(cfg, "target_cols", None) or [])]
+    cols = [str(c) for c in (getattr(cfg, "target_cols", None) or [])] or [
+        # The COPY route writes the mapped targets; it sets no target_cols.
+        str(m.get("target")) for m in getattr(cfg, "mappings", None) or [] if isinstance(m, dict) and m.get("target")
+    ]
     if not cols:
         return {}
     from connectors.cursor_bind import declared_type_is_zone_bearing
@@ -447,7 +467,7 @@ def _keyed_landed(run, headers, rows, mapped, tie, *, dialect, types, cursor_des
     recorded = seed_columns(cfg) is not None
 
     def cell(v: Any, c: str) -> str:
-        return _fp((v,), [c], dialect, types)
+        return boundary_cell(v, c, dialect, types)
 
     cache: dict[str, int] = state.setdefault("keyed_dest", {})
     vcache: dict[str, list[tuple]] = state.setdefault("keyed_dest_values", {})
