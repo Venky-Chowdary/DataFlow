@@ -108,7 +108,7 @@ def mc(monkeypatch):
     import services.egress_guard as eg
 
     monkeypatch.setattr(eg, "assert_connector_dial_allowed", lambda *a, **k: None)
-    common._mongo_client_cache.clear()
+    common.reset_client_cache_for_tests()
     made: list = []
     real_new = common._new_mongo_client
 
@@ -124,7 +124,7 @@ def mc(monkeypatch):
             client.close()
         except Exception:  # noqa: BLE001
             pass
-    common._mongo_client_cache.clear()
+    common.reset_client_cache_for_tests()
 
 
 def test_cache_eviction_never_closes_a_client_still_in_use(mc, monkeypatch):
@@ -203,10 +203,14 @@ def test_the_long_mongo_readers_hold_a_lease(monkeypatch):
     import connectors.mongodb_common as common
 
     seen: list[int] = []
+    made: list = []
+
+    def _leases() -> int:
+        return sum(common.client_lease_count(c) for c in made)
 
     class _Coll:
         def find(self, *_a, **_k):
-            seen.append(sum(common._mongo_client_leases.values()))
+            seen.append(_leases())
             return self
 
         def sort(self, *_a, **_k):
@@ -225,7 +229,7 @@ def test_the_long_mongo_readers_hold_a_lease(monkeypatch):
             return 0
 
         def aggregate(self, *_a, **_k):
-            seen.append(sum(common._mongo_client_leases.values()))
+            seen.append(_leases())
             return []
 
         def find_one(self, *_a, **_k):
@@ -239,8 +243,8 @@ def test_the_long_mongo_readers_hold_a_lease(monkeypatch):
         def __getitem__(self, _name):
             return _Db()
 
-    monkeypatch.setattr(common, "_new_mongo_client", lambda _c: _Client())
-    common._mongo_client_cache.clear()
+    monkeypatch.setattr(common, "_new_mongo_client", lambda _c: made.append(_Client()) or made[-1])
+    common.reset_client_cache_for_tests()
     try:
         from services import continuity_digest, dedupe_postwrite, reconciliation_readback
 
@@ -248,9 +252,9 @@ def test_the_long_mongo_readers_hold_a_lease(monkeypatch):
         reconciliation_readback.verify_mongodb_collection(host="h", database="d", table_name="t")
         dedupe_postwrite._mongo_duplicate_keys({"host": "h", "database": "d"}, "t", ["k"])
         assert seen and all(n >= 1 for n in seen), seen
-        assert sum(common._mongo_client_leases.values()) == 0  # every lease released
+        assert made and _leases() == 0  # every lease released
     finally:
-        common._mongo_client_cache.clear()
+        common.reset_client_cache_for_tests()
 
 
 # -- 3. health degrades only on a live failure, never waits on a thread ----------------
@@ -563,8 +567,14 @@ def test_abandoned_probes_stop_at_the_global_ceiling(monkeypatch):
     try:
         for ws in ("a", "b", "c"):
             platform_capacity.run_bounded("probe", lambda: hung.wait(30), seconds=0.01, limit=4, scope=ws)
-        refused = platform_capacity.run_bounded("probe", lambda: "ok", seconds=0.05, limit=4, scope="d")
-        assert refused.why == "busy"
+        # Round 2: a quiet workspace is served however full the ceiling is ...
+        served = platform_capacity.run_bounded("probe", lambda: "ok", seconds=0.5, limit=4, scope="d")
+        assert tuple(served) == (True, "ok")
+        # ... one already holding its floor of hanging checks is refused, and told it is the server.
+        platform_capacity.run_bounded("probe", lambda: hung.wait(30), seconds=0.01, limit=4, scope="a")
+        refused = platform_capacity.run_bounded("probe", lambda: "ok", seconds=0.05, limit=4, scope="a")
+        assert refused.why == "server_busy"
+        assert "on this server" in platform_capacity.busy_reason(refused.why, "the check")
     finally:
         hung.set()
     deadline = time.monotonic() + 5
@@ -761,7 +771,10 @@ def test_threads_stay_flat_while_fifty_jobs_queue_behind_busy_workers(monkeypatc
         for i in range(50):
             futures.append(transfer_scheduler.submit(f"queued-{i}", lambda: "ok"))
         time.sleep(0.3)
-        assert threading.active_count() <= baseline + 1, threading.active_count() - baseline
+        # The shared beater's small pool, never a thread per queued job (round 2).
+        from services.lease_heartbeat import BEAT_WORKERS
+
+        assert threading.active_count() <= baseline + BEAT_WORKERS + 1, threading.active_count() - baseline
         # Every queued job's lease is still extended while it waits.
         assert all(leases.beats.get(f"queued-{i}") for i in range(50))
         gate.set()
@@ -836,7 +849,7 @@ def test_plan_preflight_runs_share_a_bounded_pool_and_superseded_runs_never_star
     ):
         time.sleep(0.05)
     states = [ppj.get_plan_preflight_job(r["plan_id"], r["run_id"]) for r in runs]
-    assert all(s["status"] in {"complete", "failed"} for s in states), states
+    assert all(s["status"] in {"complete", "superseded"} for s in states), states
     # Each plan's newest run completed; replaced ones that had not started never ran.
     for i in range(5):
         assert ppj.get_plan_preflight_job(f"plan-{i}")["status"] == "complete"
@@ -876,9 +889,11 @@ def test_the_export_bucket_probe_answers_at_its_deadline_and_is_bounded(monkeypa
     before = threading.active_count()
     try:
         started = time.monotonic()
-        for _ in range(6):
-            with pytest.raises(ValueError, match="did not answer|still waiting"):
+        for _ in range(2):
+            with pytest.raises(ValueError, match="did not answer"):
                 et.probe_bucket(target, timeout=0.1)
+        for _ in range(4):  # no slot: not measured, a warning, never a refusal (round 2, item 5)
+            assert "still waiting" in et.probe_bucket(target, timeout=0.1)
         assert time.monotonic() - started < 3
         assert threading.active_count() - before <= 2
     finally:
