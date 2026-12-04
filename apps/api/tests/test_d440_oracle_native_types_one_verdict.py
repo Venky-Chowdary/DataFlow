@@ -1,0 +1,308 @@
+"""D440: an Oracle-source plan classifies the same column the same way every time.
+
+QA R78-R80 (Oracle ``RATIO BINARY_DOUBLE`` / ``TSTZ TIMESTAMP(6) WITH TIME
+ZONE`` into MySQL / PostgreSQL / SFTP): some plans typed RATIO ``FLOAT``
+(confidence 0.7, needs_user_approval, a Risk Contract demanded, the job then
+failed "1 mapping(s) require review"), others ``BINARY_DOUBLE`` (lossless,
+safe_to_start, 30/30 exact). The generic plans lined up with slow Oracle reads.
+
+Root cause: ``_introspect_oracle`` answered any failure of its catalog read
+(a dropped tunnel, ORA-01013 at the plan budget) with SQLAlchemy reflection,
+whose types are generic: BINARY_DOUBLE -> FLOAT, TIMESTAMP WITH TIME ZONE ->
+timestamptz. The plan then classified columns from those, silently.
+
+Now a failed native read is re-read once (not after a cancel / timeout: the
+budget is spent) and otherwise refused with its cause and the remedy
+("could not be read natively ... retry the plan"); no column is ever
+classified from generic fallback types (AC-1). Unit tests use the repo's
+Oracle catalog fakes; the live leg runs in the CI Oracle job.
+"""
+
+from __future__ import annotations
+
+import uuid
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+pytestmark = pytest.mark.timeout(900)
+
+# (column_name, data_type, precision, scale, nullable, char_length, char_used,
+#  virtual, identity, generation, default) as ALL_TAB_COLS returns them.
+_CATALOG = [
+    ("ID", "NUMBER", 10, 0, "N", None, None, "NO", "NO", None, None),
+    ("RATIO", "BINARY_DOUBLE", None, None, "Y", None, None, "NO", "NO", None, None),
+    ("TSTZ", "TIMESTAMP(6) WITH TIME ZONE", None, 6, "Y", None, None, "NO", "NO", None, None),
+]
+
+
+class _Result:
+    def __init__(self, rows):
+        self._rows = rows
+
+    def fetchall(self):
+        return self._rows
+
+
+def _engine(failures: list[str]) -> MagicMock:
+    """A fake Oracle engine whose column reads raise ``failures`` (one per connect)."""
+    state = {"connects": 0}
+
+    def connect():
+        state["connects"] += 1
+        failure = failures[state["connects"] - 1] if state["connects"] <= len(failures) else ""
+
+        def execute(stmt, params=None):
+            sql = str(stmt).upper()
+            if "FROM ALL_TAB_COL" in sql:
+                if failure:
+                    raise RuntimeError(failure)
+                return _Result(list(_CATALOG))
+            return _Result([])
+
+        conn = MagicMock()
+        conn.execute.side_effect = execute
+        cm = MagicMock()
+        cm.__enter__.return_value = conn
+        cm.__exit__.return_value = False
+        return cm
+
+    engine = MagicMock()
+    engine.connect.side_effect = connect
+    engine.state = state
+    return engine
+
+
+def _generic_reflection(calls: list[str]):
+    """What the old fallback returned: SQLAlchemy's generic Oracle types."""
+
+    def reflect(cfg, table):
+        calls.append(table)
+        return {
+            "ok": True,
+            "columns": [
+                {"name": "ID", "inferred_type": "integer"},
+                {"name": "RATIO", "inferred_type": "float"},
+                {"name": "TSTZ", "inferred_type": "timestamptz"},
+            ],
+        }
+
+    return reflect
+
+
+def _introspect(failures: list[str]):
+    from services.schema_introspect_enterprise import _introspect_oracle
+
+    engine = _engine(failures)
+    reflected: list[str] = []
+    with patch("connectors.generic_sql._engine", return_value=engine), patch(
+        "connectors.generic_sql.introspect_table_schema", _generic_reflection(reflected)
+    ), patch(
+        "services.sql_object_identity.resolve_object_identity",
+        return_value=SimpleNamespace(exists=True, table="R78_ORA", schema="QA"),
+    ):
+        info = _introspect_oracle(
+            host="h", port=1521, database="ORCL", username="qa", password="p",
+            schema="QA", connection_string="", table="R78_ORA",
+        )
+    return info, reflected, engine.state["connects"]
+
+
+def _types(info: dict) -> dict[str, str]:
+    return {c["name"]: c["data_type"] for c in info.get("columns") or []}
+
+
+def test_native_read_gives_native_types() -> None:
+    info, reflected, _ = _introspect([])
+    assert info["ok"] is True
+    assert _types(info)["RATIO"] == "BINARY_DOUBLE"
+    assert "WITH TIME ZONE" in _types(info)["TSTZ"]
+    assert reflected == []
+
+
+def test_a_transient_failure_is_re_read_natively_never_reflected() -> None:
+    """AC-1/AC-2: the slow / dropped read re-reads; RATIO stays BINARY_DOUBLE."""
+    info, reflected, connects = _introspect(["ORA-03113: end-of-file on communication channel"])
+    assert reflected == [], "generic reflection must never type an Oracle column"
+    assert info["ok"] is True, info
+    assert _types(info)["RATIO"] == "BINARY_DOUBLE"
+    assert connects == 2
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "ORA-01013: user requested cancel of current operation",
+        "DPY-4024: call timeout of 45000 ms exceeded",
+    ],
+)
+def test_a_read_cancelled_at_the_budget_is_refused_by_name(failure: str) -> None:
+    """AC-1: say "could not be read natively", retriable, and classify nothing."""
+    info, reflected, connects = _introspect([failure])
+    assert reflected == []
+    assert connects == 1, "a cancelled read is not re-read inside the spent budget"
+    assert info["ok"] is False
+    assert info["columns"] == []
+    assert info["native_types_unavailable"] is True and info["retriable"] is True
+    assert "could not be read natively" in info["error"]
+    assert "retry the plan" in info["error"]
+    assert failure.split(":")[0] in info["error"]
+
+
+def test_a_read_failing_twice_is_refused_not_reflected() -> None:
+    info, reflected, connects = _introspect(["ORA-03113: eof", "ORA-03113: eof"])
+    assert reflected == [] and connects == 2
+    assert info["ok"] is False and info["native_types_unavailable"] is True
+
+
+def test_the_plan_refusal_names_the_cause_and_the_retry() -> None:
+    """The plan says why (types unread) and the remedy, not "list tables"."""
+    from services.schema_introspect_enterprise import oracle_native_types_unavailable
+    from src.ai.copilot.transfer_tools import _source_read_error
+
+    detail = oracle_native_types_unavailable(
+        RuntimeError("ORA-01013: user requested cancel of current operation"), "R78_ORA"
+    )["error"]
+    message = _source_read_error({"name": "QAR78-ORA", "type": "oracle"}, "R78_ORA", detail, types_unread=True)
+    assert "could not be read natively" in message and "retry the plan" in message
+    assert "list tables" not in message
+    assert "Nothing was staged" in message
+
+
+@pytest.mark.parametrize(("dest", "carrier"), [("mysql", "DOUBLE"), ("postgresql", "DOUBLE PRECISION")])
+def test_native_binary_double_is_lossless_every_plan_and_narrowing_still_reviews(dest, carrier) -> None:
+    """AC-2: the native verdict is stable; AC-4: a real narrowing is still flagged."""
+    from services.mapping_pipeline import run_mapping_pipeline
+
+    def plan(source_type: str, target_type: str | None) -> dict:
+        out = run_mapping_pipeline(
+            ["RATIO"], ["RATIO"] if target_type else [],
+            source_schemas=[{"name": "RATIO", "inferred_type": source_type, "native_type": source_type}],
+            target_schemas=[{"name": "RATIO", "inferred_type": target_type}] if target_type else None,
+            use_llm=False, source_samples={"RATIO": ["0.5", "0.14285714285714285"]},
+            destination_db_type=dest, source_db_type="oracle", sync_mode="full_refresh_overwrite",
+            destination_table_exists=bool(target_type), source_types_authoritative=True,
+        )
+        return out["mappings"][0]
+
+    verdicts = {
+        (m.get("conversion_class"), bool(m.get("requires_review")))
+        for m in (plan("BINARY_DOUBLE", carrier) for _ in range(5))
+    }
+    assert verdicts == {("lossless", False)}, verdicts
+    narrowing = plan("NUMBER(12,4)", "DECIMAL(6,2)")
+    assert narrowing.get("requires_review") is True, narrowing
+
+
+# --- live (CI Oracle job): the QA route, planned repeatedly and with a slow read ---
+
+
+@pytest.fixture
+def client(tmp_path, monkeypatch):
+    from tests import r4_route_harness as h
+
+    h.isolate(tmp_path, monkeypatch)
+    monkeypatch.setenv("DATAFLOW_SEED_DEMO", "false")
+    monkeypatch.setenv("DATAFLOW_TRAINING", "off")
+    from fastapi.testclient import TestClient
+
+    from src.main import app
+
+    with TestClient(app) as c:
+        yield c
+
+
+def _oracle_exec(cfg: dict, statements: list[str]) -> None:
+    import oracledb
+
+    conn = oracledb.connect(
+        user=cfg["username"], password=cfg["password"],
+        dsn=f"{cfg['host']}:{cfg['port']}/{cfg['database']}",
+    )
+    try:
+        cur = conn.cursor()
+        for stmt in statements:
+            cur.execute(stmt)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_live_oracle_binary_double_plans_one_verdict_and_lands(client, monkeypatch):
+    """Oracle -> PostgreSQL overwrite of RATIO BINARY_DOUBLE / TSTZ, as QA ran it."""
+    import services.schema_introspect_enterprise as ent
+    from services.connector_store import create_connector
+    from tests import r4_route_harness as h
+    from tests.test_d357_oracle_plan_type_matches_created_column import _oracle_cfg
+
+    ora = _oracle_cfg()
+    table = f"D440_{uuid.uuid4().hex[:8].upper()}"
+    owner = str(ora["schema"]).upper()
+    _oracle_exec(ora, [
+        f'CREATE TABLE "{owner}"."{table}" (ID NUMBER(10) PRIMARY KEY, RATIO BINARY_DOUBLE, '
+        "TSTZ TIMESTAMP(6) WITH TIME ZONE)",
+        *[
+            f'INSERT INTO "{owner}"."{table}" VALUES ({i}, {i}/7, '  # nosec B608
+            f"TIMESTAMP '2026-01-0{1 + i % 8} 10:00:00.{i:06d} +02:00')"
+            for i in range(1, 31)
+        ],
+    ])
+    dest_table = table.lower()
+    h.drop_table("postgresql", dest_table)
+    try:
+        src = create_connector({"name": f"d440-ora-{table}", "role": "source", "workspace_id": "", "ssl": False, **ora}).id
+        dst = create_connector({"name": f"d440-pg-{table}", "role": "destination", "workspace_id": "", "ssl": False,
+                                **h.dest_config("postgresql")}).id
+        args = {"source_connector_id": src, "source_table": table, "dest_connector_id": dst,
+                "dest_table": dest_table, "sync_mode": "full_refresh_overwrite"}
+
+        def ratio_verdict() -> tuple:
+            ok, plan = h.mcp_call(client, "plan_transfer", args)
+            assert ok, plan
+            ratio = next(m for m in plan["mappings"] if str(m.get("source")).upper() == "RATIO")
+            return (str(ratio.get("source_type")).upper(), ratio.get("conversion_class"),
+                    bool(ratio.get("requires_review")), plan.get("safe_to_start"))
+
+        first = ratio_verdict()
+        assert first[0] == "BINARY_DOUBLE" and first[1:3] == ("lossless", False), first
+
+        # A slow / dropped first read: the native read is repeated, same verdict.
+        real_once = ent._introspect_oracle_once
+        faults = {"left": 1}
+
+        def flaky(**kw):
+            if kw.get("table") and faults["left"]:
+                faults["left"] -= 1
+                return ent.oracle_native_types_unavailable(
+                    RuntimeError("ORA-03113: end-of-file on communication channel"), kw["table"]
+                )
+            return real_once(**kw)
+
+        monkeypatch.setattr(ent, "_introspect_oracle_once", flaky)
+        assert ratio_verdict() == first
+        assert ratio_verdict() == first
+
+        # Cancelled at the budget: an explicit retriable refusal, never a Risk Contract.
+        def cancelled(**kw):
+            if kw.get("table"):
+                return ent.oracle_native_types_unavailable(
+                    RuntimeError("ORA-01013: user requested cancel of current operation"), kw["table"]
+                )
+            return real_once(**kw)
+
+        monkeypatch.setattr(ent, "_introspect_oracle_once", cancelled)
+        ok, refused = h.mcp_call(client, "plan_transfer", args)
+        text = str(refused)
+        assert "could not be read natively" in text and "retry the plan" in text, refused
+        assert "Risk Contract" not in text
+        monkeypatch.setattr(ent, "_introspect_oracle_once", real_once)
+
+        assert ratio_verdict() == first
+        h.stage_and_run(client, "start_transfer", args)
+        got = h.query("postgresql", f'SELECT count(*), sum(ratio) FROM "{dest_table}"')  # nosec B608
+        assert got[0][0] == 30
+        assert abs(float(got[0][1]) - sum(i / 7 for i in range(1, 31))) < 1e-9
+    finally:
+        h.drop_table("postgresql", dest_table)
+        _oracle_exec(ora, [f'DROP TABLE "{owner}"."{table}" PURGE'])

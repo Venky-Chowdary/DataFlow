@@ -265,7 +265,49 @@ def _sqlserver_to_logical(dtype: str) -> str:
     return "TEXT"
 
 
+#: Driver / server signals that the read was cancelled or ran out of time
+#: (ORA-01013 user cancel at the plan budget, python-oracledb call timeouts).
+#: Re-reading inside the same spent budget only repeats the wait.
+_ORACLE_CANCELLED = ("ora-01013", "dpi-1067", "dpy-4024", "dpy-4011", "timed out", "timeout")
+
+
+def oracle_native_types_unavailable(exc: BaseException, table: str) -> dict[str, Any]:
+    """The refusal for an Oracle catalog read that did not complete (D440).
+
+    The plan used to fall back to SQLAlchemy reflection here: BINARY_DOUBLE
+    read as ``FLOAT``, TIMESTAMP WITH TIME ZONE as ``timestamptz``, and the
+    same lossless column was graded "needs approval" on a slow read and
+    lossless on the next. A route has one classification, so a column whose
+    native type was not read is not classified at all: the read says so and
+    names the remedy.
+    """
+    cause = f"{type(exc).__name__}: {exc}".strip()
+    return {
+        "ok": False,
+        "error": (
+            f"Oracle column types for {table or 'the table'} could not be read "
+            f"natively ({cause[:300]}). No column was classified from generic "
+            "fallback types; retry the plan."
+        ),
+        "columns": [],
+        "tables": [],
+        "native_types_unavailable": True,
+        "retriable": True,
+    }
+
+
 def _introspect_oracle(**kwargs) -> dict[str, Any]:
+    """Oracle catalog read; a failed native read is re-read once or refused (D440)."""
+    info = _introspect_oracle_once(**kwargs)
+    if not info.get("native_types_unavailable"):
+        return info
+    if any(signal in str(info.get("error") or "").lower() for signal in _ORACLE_CANCELLED):
+        return info
+    logger.info("oracle native column read failed once; re-reading: %s", info.get("error"))
+    return _introspect_oracle_once(**kwargs)
+
+
+def _introspect_oracle_once(**kwargs) -> dict[str, Any]:
     """Oracle ALL_TAB_COLUMNS introspect with NUMBER(p,s) / FLOAT honesty."""
     try:
         import sqlalchemy as sa
@@ -514,21 +556,11 @@ def _introspect_oracle(**kwargs) -> dict[str, Any]:
             }
     except Exception as exc:
         logger.warning("oracle introspect failed", exc_info=True)
-        try:
-            from connectors.generic_sql import introspect_table_schema
-
-            info = introspect_table_schema(cfg, table)
-            if info.get("ok") and info.get("columns"):
-                for col in info["columns"]:
-                    inferred = str(col.get("inferred_type") or "").lower()
-                    if inferred in {"float", "double"}:
-                        col["inferred_type"] = "FLOAT"
-                    elif inferred.startswith("decimal"):
-                        col["inferred_type"] = col["inferred_type"].upper() if "(" in inferred else "DECIMAL"
-                return info
-        except Exception as exc:
-            logging.getLogger(__name__).warning("Exception suppressed: %s", exc, exc_info=exc)
-        return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "columns": [], "tables": []}
+        if not table:
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "columns": [], "tables": []}
+        # Never reflect generic types in its place (D440): see
+        # oracle_native_types_unavailable.
+        return oracle_native_types_unavailable(exc, table)
     finally:
         try:
             release_engine(engine)
