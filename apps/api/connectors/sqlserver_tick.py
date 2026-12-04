@@ -247,8 +247,12 @@ _TOP_STAR_SAMPLE_RE = re.compile(
 )
 
 
-def seven_digit_sample_sql(conn: Any, sql: str) -> str:
+def seven_digit_sample_sql(conn: Any, sql: str, *, plan_sample: bool = False) -> str:
     """The preview's ``SELECT TOP n *`` reading DATETIME2(7) as Execute's reader does.
+
+    ``plan_sample`` must be passed by the one caller that generated ``sql``
+    itself (``sample_connector_object``): a user's own query or export with the
+    same spelling keeps the columns and types it asked for.
 
     The plan samples SQL Server with the bounded ``TOP n`` preview (no sort, no
     ``COUNT(*)``). Under pymssql its ``*`` read DATETIME2(7) at six digits, so
@@ -257,6 +261,8 @@ def seven_digit_sample_sql(conn: Any, sql: str) -> str:
     ``sys.columns`` lookup. pyodbc keeps ``*``: its output converter carries the
     digit, and ``sanitize_json_value`` spells it. Any other statement is unchanged.
     """
+    if not plan_sample:
+        return sql
     dialect = getattr(conn, "dialect", None)
     if getattr(dialect, "name", "") != "mssql" or getattr(dialect, "driver", "") != "pymssql":
         return sql

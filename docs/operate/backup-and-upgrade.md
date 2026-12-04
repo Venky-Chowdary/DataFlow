@@ -467,8 +467,8 @@ until every process runs this build.
   reads `DATETIME2(7)` columns as SQL Server's own style-121 text
   (`2024-01-01 10:00:00.1234567`), the text Execute's reader uses, so a plan
   flags a used seventh digit going into a six-digit column before Execute
-  does. The same applies to an export whose query is exactly
-  `SELECT TOP n * FROM <table>`.
+  does. Only the sampler's own statement is read this way: a query, export
+  or playground statement you write is never rewritten.
 - **What a re-run notices.** Rows written by an earlier release can hold six
   digits where the source has seven. A re-run of the same route that
   compares what it writes with what an earlier run wrote can see such a value

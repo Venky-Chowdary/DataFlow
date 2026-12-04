@@ -171,7 +171,9 @@ def test_pymssql_preview_reads_datetime2_7_as_the_readers_text() -> None:
     from connectors.sqlserver_tick import seven_digit_projection, seven_digit_sample_sql
 
     seen: list[str] = []
-    sql = seven_digit_sample_sql(_Conn("pymssql", _CATALOG, seen), "SELECT TOP 50 * FROM [dbo].[q3_tiny]")
+    sql = seven_digit_sample_sql(
+        _Conn("pymssql", _CATALOG, seen), "SELECT TOP 50 * FROM [dbo].[q3_tiny]", plan_sample=True
+    )
     assert sql == (
         "SELECT TOP 50 [id], CONVERT(varchar(27), [dt], 121) AS [dt], [d6] FROM [dbo].[q3_tiny]"
     )
@@ -197,7 +199,7 @@ def test_preview_projection_leaves_any_other_statement_alone(sql: str) -> None:
     from connectors.sqlserver_tick import seven_digit_sample_sql
 
     seen: list[str] = []
-    assert seven_digit_sample_sql(_Conn("pymssql", _CATALOG, seen), sql) == sql
+    assert seven_digit_sample_sql(_Conn("pymssql", _CATALOG, seen), sql, plan_sample=True) == sql
     assert seen == []
 
 
@@ -207,5 +209,69 @@ def test_pyodbc_preview_keeps_select_star() -> None:
 
     seen: list[str] = []
     sql = "SELECT TOP 50 * FROM [dbo].[q3_tiny]"
-    assert seven_digit_sample_sql(_Conn("pyodbc", _CATALOG, seen), sql) == sql
+    assert seven_digit_sample_sql(_Conn("pyodbc", _CATALOG, seen), sql, plan_sample=True) == sql
     assert seen == []
+
+
+@pytest.mark.parametrize(("plan_sample", "rewritten"), [(False, False), (True, True)])
+def test_only_the_plan_sample_reaches_the_rewrite(monkeypatch, tmp_path, plan_sample, rewritten) -> None:
+    """Exports pass json_engine_text too; only sample_connector_object passes plan_sample.
+
+    Delta review of D372: a user's ``SELECT TOP n *`` export came back as
+    style-121 text because the rewrite keyed on json_engine_text.
+    """
+    from types import SimpleNamespace
+
+    import sqlalchemy as sa
+
+    import connectors.generic_sql as gs
+    import connectors.sqlserver_tick as tick
+    from src.routers import query_router
+
+    engine = sa.create_engine(f"sqlite:///{tmp_path / 'q.db'}")
+    with engine.begin() as c:
+        c.execute(sa.text("CREATE TABLE t (id INTEGER)"))
+        c.execute(sa.text("INSERT INTO t VALUES (1)"))
+    calls: list[tuple[str, bool]] = []
+
+    def _spy(conn, sql, *, plan_sample=False):
+        calls.append((sql, plan_sample))
+        return sql
+
+    monkeypatch.setattr(gs, "get_sqlalchemy_engine", lambda cfg: engine)
+    monkeypatch.setattr(tick, "seven_digit_sample_sql", _spy)
+    connector = SimpleNamespace(
+        type="sqlserver", host="h", port=1433, database="d", username="u", password="p",
+        connection_string="", schema="dbo", warehouse="", ssl=False, extra={}, workspace_id="",
+        auth_mode="",
+    )
+    # SQLite stands in for the server: no TOP, so the statement is passed unbounded.
+    body = query_router.QueryExecuteRequest(connector_id="c1", query="SELECT * FROM t", limit=5)
+    rows, *_ = query_router._run_sql_query(
+        connector, body, json_engine_text=True, apply_limit=False, plan_sample=plan_sample
+    )
+    assert rows == [{"id": 1}]
+    assert calls == ([("SELECT * FROM t", True)] if rewritten else [])
+
+
+def test_sample_connector_object_marks_its_own_statement(monkeypatch) -> None:
+    """The copilot sampler is the one caller that passes plan_sample=True."""
+    import services.connector_store as store
+    import src.ai.copilot.query_tools as query_tools
+    from src.routers import query_router
+
+    seen: list[dict] = []
+
+    def _run_query(saved, body, **kw):
+        seen.append({"query": body.query, **kw})
+        return [{"id": 1}], ["id"], {"id": "int"}, False
+
+    conn = {"id": "c1", "type": "sqlserver", "name": "ms"}
+    monkeypatch.setattr(query_tools, "_safe_connector", lambda *a, **k: (conn, None))
+    monkeypatch.setattr(store, "get_connector", lambda *a, **k: object())
+    monkeypatch.setattr(query_tools, "resolve_table_name", lambda *a, **k: ("dbo.t", None, []))
+    monkeypatch.setattr(query_tools, "_store_result", lambda **k: "r1")
+    monkeypatch.setattr(query_router, "_run_query", _run_query)
+    res = query_tools.sample_connector_object(connector_id="c1", table="dbo.t", limit=50, analyze=False)
+    assert res.success, res.error
+    assert seen == [{"query": "SELECT TOP 50 * FROM [dbo].[t]", "json_engine_text": True, "plan_sample": True}]
