@@ -7,6 +7,7 @@ This module is a thin bridge — not required for native PG/MySQL/Mongo CDC.
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 from dataclasses import dataclass, field
@@ -82,6 +83,7 @@ def kafka_value_to_row(
         return None
     from connectors.confluent_schema_registry import (
         SchemaRegistryError,
+        UndecodableKafkaValue,
         decode_kafka_value,
     )
 
@@ -91,6 +93,10 @@ def kafka_value_to_row(
         raise
     except Exception:
         parsed = val
+    if isinstance(parsed, UndecodableKafkaValue):
+        # The raw payload is kept exactly, base64-encoded and labelled as such.
+        raw = {"_kafka_value": base64.b64encode(parsed).decode("ascii"), "_kafka_value_encoding": "base64"}
+        return _kafka_row(raw, meta=meta, poison="non-UTF-8 Kafka message")
     change = parse_debezium_envelope(parsed if isinstance(parsed, (dict, str)) else None)
     if change is not None:
         return _kafka_row(debezium_to_row(change), meta=meta)

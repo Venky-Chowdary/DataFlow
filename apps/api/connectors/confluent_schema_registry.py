@@ -264,6 +264,10 @@ def _logical_from_json_schema_prop(prop: Any) -> str:
     }.get(jtype, "TEXT")
 
 
+class UndecodableKafkaValue(bytes):
+    """A non-framed Kafka value that is not UTF-8 text (poison, never a row)."""
+
+
 def decode_kafka_value(
     raw: bytes | bytearray | memoryview | str | None,
     *,
@@ -308,7 +312,9 @@ def decode_kafka_value(
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
-        return {"_kafka_value_b64": data.hex()}
+        # Not text: no columns can come out of it. The caller quarantines it
+        # as poison with the exact bytes; a dict here became a data row (D286).
+        return UndecodableKafkaValue(data)
     try:
         return json_loads_exact(text, keep_literals=True)
     except json.JSONDecodeError:
