@@ -276,6 +276,22 @@ def reschedule(row_id: str, delay_sec: float, reason: str = "",
         row.pop("claim_token", None)
 
 
+def status_of(row_id: str) -> dict[str, Any] | None:
+    """One row's delivery state, never its body: ``status``, ``attempts``,
+    ``last_error``. ``None`` when the row is unknown."""
+    db = _database()
+    if db is not None:
+        row = db[COLLECTION].find_one(
+            {"_id": row_id}, {"status": 1, "attempts": 1, "last_error": 1})
+    else:
+        row = load_json_doc(_path(), {"rows": {}}).get("rows", {}).get(row_id)
+    if row is None:
+        return None
+    return {"status": str(row.get("status") or ""),
+            "attempts": int(row.get("attempts") or 0),
+            "last_error": str(row.get("last_error") or "")}
+
+
 def queued() -> list[dict[str, Any]]:
     """Rows persisted but never marked — crashed mid-flight or restart."""
     db = _database()

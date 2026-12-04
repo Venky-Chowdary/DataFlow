@@ -93,7 +93,7 @@ The scan covers the runtime Python under `apps/api/src`, `apps/api/services`,
 
 <!-- BEGIN GENERATED: config-flags (docs/tools/gen_config_reference.py) -->
 
-595 flags: 514 accept both prefixes, 5 are read under one exact product-prefixed name only, 76 are unprefixed.
+596 flags: 515 accept both prefixes, 5 are read under one exact product-prefixed name only, 76 are unprefixed.
 
 ### Flags that accept both prefixes
 
@@ -201,6 +201,7 @@ Set `DATAWRAP_<flag>` (preferred) or `DATAFLOW_<flag>`. The table shows the part
 | `CONTACT_EMAIL_REFILL_PER_SEC` | computed | Read at module level: Public contact-sales intake (D103) | `apps/api/src/routers/contact_router.py` |
 | `CONTACT_IP_CAPACITY` | `5.0` | Read at module level: Public contact-sales intake (D103) | `apps/api/src/routers/contact_router.py` |
 | `CONTACT_IP_REFILL_PER_SEC` | computed | Read at module level: Public contact-sales intake (D103) | `apps/api/src/routers/contact_router.py` |
+| `CONTACT_MAIL_WAIT_SEC` | `8.0` | How long, in seconds, `POST /api/v1/contact-sales` waits for the sales mail's outbox outcome before answering (D103). Sent: 200; still in flight or being retried: 202 `delivery: pending`; refused or not configured: 502/503 `mail_not_sent` with the lead saved. `0` = answer at once (pending unless it already failed). | `apps/api/src/routers/contact_router.py` |
 | `CONTRACTS_PATH` | `""` | Read by `_default_path()`: Durable file-backed contract store — survives restarts when Mongo is memory/unavailable | `apps/api/services/contract_file_store.py` |
 | `CONTROL_STORE_BACKEND` | `""` | Read by `control_store_backend()`: `file` or `mongo` for every store in this module | `apps/api/services/shared_doc_store.py` |
 | `CONTROL_STORE_CACHE_SECONDS` | `2` | Read by `_cache_seconds()`: Control-plane documents and logs that every replica must agree on | `apps/api/services/shared_doc_store.py` |

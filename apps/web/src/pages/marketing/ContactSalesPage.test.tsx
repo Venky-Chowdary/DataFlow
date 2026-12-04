@@ -74,4 +74,19 @@ describe("contactSalesOutcome", () => {
     assert.equal(contactSalesOutcome(429, { ok: false, error: "rate_limited" }), "error");
     assert.equal(contactSalesOutcome(200, null), "error");
   });
+
+  // D103 AC-2: a send failure shows an error, never "sent".
+  it("is an error when the mail to sales was refused or cannot be sent", () => {
+    for (const status of [502, 503]) {
+      const reply = { ok: false, error: "mail_not_sent", queued: false, delivery: "failed" as const };
+      assert.equal(contactSalesOutcome(status, reply), "error");
+      assert.match(contactSalesError(status, reply), /saved your request but could not send it/);
+      assert.match(contactSalesError(status, reply), /sales@datawrap\.io/);
+    }
+  });
+
+  it("is received only when the mail went out, pending while it is retried", () => {
+    assert.equal(contactSalesOutcome(200, { ok: true, queued: true, delivery: "sent" }), "received");
+    assert.equal(contactSalesOutcome(202, { ok: true, queued: true, delivery: "pending" }), "pending");
+  });
 });

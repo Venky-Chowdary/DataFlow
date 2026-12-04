@@ -24,12 +24,31 @@ public landing page) but defended:
   the same durable outbox and ``DATAWRAP_EMAIL_PROVIDER`` driver as every
   auth mail (bounded retries, failure audited as ``mail.send_failed``); the
   outbox row's idempotency key ``sales-lead:<lead_id>`` ties the two.
+- **truthful answer** (D103 AC-2: a send failure shows an error, never
+  "sent") — the route waits a short bound for the outbox row's outcome:
+
+  ===========  ======  =====================================================
+  delivery     status  body
+  ===========  ======  =====================================================
+  ``sent``     200     ``ok: true, queued: true``
+  ``pending``  202     ``ok: true, queued: true`` — a transient failure is
+                       being retried, or the bound ran out; not yet sent
+  ``failed``   502     ``ok: false, error: mail_not_sent,
+                       reason: mail_refused`` — the provider refused it
+  ``failed``   503     ``ok: false, error: mail_not_sent, reason:
+                       mail_not_configured | mail_queue_unavailable``
+  ===========  ======  =====================================================
+
+  Every answer after validation carries ``lead_id``; a failed one also says
+  ``lead_saved: true`` — the lead is kept whatever the mail did.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
+import time
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
@@ -202,15 +221,61 @@ async def contact_sales(body: ContactSalesIn, request: Request):
         "user_agent": str(request.headers.get("user-agent") or "")[:300],
     }
     stored = persist_lead(lead)
-    try:
-        from services.signup_service import send_sales_lead
-
-        send_sales_lead(stored)
-        queued = True
-    except Exception:  # noqa: BLE001 — the lead is persisted; never fail the visitor
-        LOG.error("contact lead %s: mail not queued", stored["lead_id"], exc_info=True)
-        queued = False
-
+    delivery, reason = await _send_lead_mail(stored)
+    lead_id = stored["lead_id"]
+    if delivery == "failed":
+        LOG.warning("contact lead %s: mail to sales not sent (%s)", lead_id, reason)
+        return JSONResponse(
+            {"ok": False, "error": "mail_not_sent", "reason": reason,
+             "lead_id": lead_id, "lead_saved": True, "queued": False,
+             "delivery": "failed"},
+            status_code=502 if reason == "mail_refused" else 503,
+        )
     return JSONResponse(
-        {"ok": True, "lead_id": stored["lead_id"], "queued": queued}
+        {"ok": True, "lead_id": lead_id, "queued": True, "delivery": delivery},
+        status_code=200 if delivery == "sent" else 202,
     )
+
+
+#: Outbox statuses after which the row is never sent.
+_UNSENT_FINAL = frozenset({"failed", "expired", "superseded"})
+
+
+async def _send_lead_mail(stored: dict) -> tuple[str, str]:
+    """``(delivery, reason)`` for the sales mail: ``sent``, ``pending`` or
+    ``failed`` with ``mail_refused`` / ``mail_not_configured`` /
+    ``mail_queue_unavailable``.
+
+    The mail still goes through the durable outbox lane; the request waits at
+    most ``DATAFLOW_CONTACT_MAIL_WAIT_SEC`` for that row's first outcome. A
+    queued row that already failed once is being retried (pending), never
+    reported as sent.
+    """
+    from services import mail_outbox
+    from services.email_sender import EmailNotConfigured
+    from services.signup_service import send_sales_lead
+
+    try:
+        row_id = send_sales_lead(stored)
+    except Exception:  # noqa: BLE001 — the lead is persisted; answer, never 500
+        LOG.error("contact lead %s: mail not queued", stored["lead_id"], exc_info=True)
+        return "failed", "mail_queue_unavailable"
+    deadline = time.monotonic() + max(0.0, _env_float("DATAFLOW_CONTACT_MAIL_WAIT_SEC", 8.0))
+    while True:
+        try:
+            state = await asyncio.to_thread(mail_outbox.status_of, row_id) or {}
+        except Exception:  # noqa: BLE001 — a status read is not a send failure
+            LOG.warning("contact lead %s: outbox status unreadable", stored["lead_id"], exc_info=True)
+            return "pending", ""
+        status = state.get("status")
+        if status == "sent":
+            return "sent", ""
+        if status in _UNSENT_FINAL:
+            not_configured = str(state.get("last_error") or "").startswith(
+                EmailNotConfigured.__name__)
+            return "failed", "mail_not_configured" if not_configured else "mail_refused"
+        if (status == "queued" and int(state.get("attempts") or 0) > 0) or (
+            time.monotonic() >= deadline
+        ):
+            return "pending", ""
+        await asyncio.sleep(0.05)
