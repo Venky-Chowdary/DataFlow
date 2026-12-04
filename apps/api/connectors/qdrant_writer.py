@@ -275,36 +275,67 @@ def _jwt_write_verdict(
     return None, "the Qdrant JWT key declares no access claim"
 
 
+def _put_points(session: Any, base_url: str, headers: dict[str, str], collection: str, body: dict) -> Any:
+    from urllib.parse import quote
+
+    return session.put(
+        f"{base_url}/collections/{quote(collection, safe='')}/points",
+        data=json_dumps_exact_text(body),
+        headers=headers,
+        timeout=10,
+    )
+
+
+def _reply_note(resp: Any) -> str:
+    text = str(getattr(resp, "text", "") or "").strip().replace("\n", " ")
+    return f": {text[:120]}" if text else ""
+
+
 def qdrant_write_access(
     cfg: Mapping[str, Any], collection: str, *, collection_exists: bool | None = None
 ) -> tuple[bool | None, str]:
     """Can this key write points (and create the collection)? No data changes.
 
     * a JWT (RBAC) key: its declared ``access`` claim;
-    * a static key: an empty alias-change batch (``{"actions": []}``) — a
-      write-class endpoint that changes nothing. A read-only key gets 403,
-      a wrong key 401.
+    * a static key: one point upserted into a collection that does not exist.
+      Qdrant checks access before it looks the collection up, so a key with
+      write access gets 404 (nothing written, no cluster-metadata change) and
+      a read-only key 403; a wrong key 401.
+    * a 403 is not trusted alone — a collection-scoped key or a proxy answers
+      the same. It is confirmed on the target collection with a zero-point
+      upsert (changes nothing): only a second 403 denies; 200 is writable.
 
-    Returns ``(True|False, detail)``; ``(None, detail)`` when not measurable.
+    Returns ``(True|False, detail)``; ``(None, detail)`` when not measured.
     """
+    import uuid
+
     api_key = resolve_api_key(cfg)
     claims = _qdrant_jwt_claims(api_key) if api_key else None
     if claims is not None:
         return _jwt_write_verdict(claims, collection, collection_exists)
     session, base_url, headers = qdrant_rest(cfg)
-    resp = session.post(
-        f"{base_url}/collections/aliases",
-        data=json_dumps_exact_text({"actions": []}),
-        headers=headers,
-        timeout=10,
+    absent = f"dataflow_write_check_{uuid.uuid4().hex}"
+    resp = _put_points(
+        session, base_url, headers, absent, {"points": [{"id": 1, "vector": [0.0], "payload": {}}]}
     )
-    if resp.status_code == 200:
-        return True, "API key accepted on a write endpoint (empty alias batch)"
-    if resp.status_code == 403:
-        return False, "the Qdrant API key is read-only (write endpoints return 403)"
+    if resp.status_code == 404:
+        return True, "API key passed Qdrant's write-access check"
     if resp.status_code == 401:
         return False, "Qdrant rejected the API key (HTTP 401)"
-    return None, f"Qdrant write-access check returned HTTP {resp.status_code}"
+    if resp.status_code != 403:
+        return None, f"write access not measured (the write-access check returned HTTP {resp.status_code})"
+    confirm = _put_points(session, base_url, headers, collection, {"points": []})
+    if confirm.status_code == 403:
+        return False, (
+            f"Qdrant refuses writes with this key, also on collection `{collection}` "
+            f"(HTTP 403{_reply_note(confirm)})"
+        )
+    if confirm.status_code == 200:
+        return True, f"API key can write collection `{collection}` (collection-scoped access)"
+    return None, (
+        "write access not measured (HTTP 403 on the write-access check, "
+        f"HTTP {confirm.status_code} on collection `{collection}`)"
+    )
 
 
 def _ensure_collection(

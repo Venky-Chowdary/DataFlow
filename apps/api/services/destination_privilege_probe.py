@@ -3205,8 +3205,10 @@ def _probe_create_on_write(
             engine=engine,
             method="test",
         )
+    note = ""
+    signals: dict[str, bool | None] = {}
     if engine == "qdrant":
-        denied = _qdrant_key_denied(cfg, table or "dataflow_vectors", table_exists)
+        denied, note, signals = _qdrant_key_access(cfg, table or "dataflow_vectors", table_exists)
         if denied is not None:
             return denied
     return PrivilegeProbeResult(
@@ -3215,37 +3217,50 @@ def _probe_create_on_write(
         status="ok",
         detail=(
             f"{engine} reachable; create-on-first-write "
-            f"(no SQL privilege catalog) — {msg}"
+            f"(no SQL privilege catalog) — {msg}{note}"
         )[:400],
         engine=engine,
         method="connectivity+create_on_write",
+        signals=signals,
     )
 
 
-def _qdrant_key_denied(
+def _qdrant_key_access(
     cfg: dict[str, Any], collection: str, exists: bool | None
-) -> PrivilegeProbeResult | None:
-    """A read-only Qdrant key is refused in Qdrant's terms, not SQL's (D445 AC-3)."""
+) -> tuple[PrivilegeProbeResult | None, str, dict[str, bool | None]]:
+    """A read-only Qdrant key is refused in Qdrant's terms, not SQL's (D445 AC-3).
+
+    Returns ``(denied, note, signals)``: ``denied`` when the key provably cannot
+    write; otherwise ``note`` says whether write access was verified or not
+    measured (``signals["key_write"]`` True / None) — never a silent pass.
+    """
     from connectors.qdrant_writer import qdrant_write_access
 
     try:
         ok, detail = qdrant_write_access(cfg, collection, collection_exists=exists)
     except Exception as exc:  # noqa: BLE001 — an unmeasured key keeps the reachability verdict
         logger.info("qdrant write-access check unavailable: %s", exc)
-        return None
-    if ok is not False:
-        return None
-    return PrivilegeProbeResult(
-        can_write=False,
-        can_create_table=False,
-        status="denied",
-        detail=(
-            f"Qdrant API key lacks write access — {detail}. Use a key that can "
-            "upsert points and create collections (the full API key, or a JWT "
-            "with manage access)."
-        )[:400],
-        engine="qdrant",
-        method="qdrant_api_key_access",
+        ok, detail = None, f"write access not measured ({type(exc).__name__})"
+    if ok is None:
+        return None, f"; key {detail}", {"key_write": None}
+    if ok:
+        return None, f"; {detail}", {"key_write": True}
+    return (
+        PrivilegeProbeResult(
+            can_write=False,
+            can_create_table=False,
+            status="denied",
+            detail=(
+                f"Qdrant API key lacks write access — {detail}. Use a key that can "
+                "upsert points and create collections (the full API key, or a JWT "
+                "with manage access)."
+            )[:400],
+            engine="qdrant",
+            method="qdrant_api_key_access",
+            signals={"key_write": False},
+        ),
+        "",
+        {"key_write": False},
     )
 
 

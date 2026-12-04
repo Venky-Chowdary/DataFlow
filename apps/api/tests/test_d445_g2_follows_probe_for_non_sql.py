@@ -204,10 +204,21 @@ def test_sql_write_denial_keeps_the_insert_wording():
 # ── AC-3: a read-only Qdrant key is refused in Qdrant's terms ────────────────
 
 
-def _session(status: int) -> MagicMock:
+def _reply(status: int, text: str = "") -> SimpleNamespace:
+    return SimpleNamespace(status_code=status, text=text, content=text.encode())
+
+
+def _session(*statuses: int, aliases: int = 200) -> MagicMock:
+    """A Qdrant REST session answering each PUT with the next status; an alias
+    change (manage rights, a consensus write) answers ``aliases``."""
     session = MagicMock()
-    session.post.return_value = SimpleNamespace(status_code=status, text="", content=b"")
+    session.put.side_effect = [_reply(s) for s in statuses]
+    session.post.return_value = _reply(aliases)
     return session
+
+
+def _puts(session: MagicMock) -> list[tuple[str, dict]]:
+    return [(c.args[0], json.loads(c.kwargs["data"])) for c in session.put.call_args_list]
 
 
 def _jwt(claims: dict) -> str:
@@ -221,7 +232,7 @@ def _qdrant_probe(api_key: str, session: MagicMock | None = None, *, exists: boo
     with patch(
         "src.transfer.connector_registry.run_probe", return_value=(True, "Qdrant reachable")
     ), patch(
-        "connectors.qdrant_writer._requests_session", return_value=session or _session(200)
+        "connectors.qdrant_writer._requests_session", return_value=session or _session(404)
     ):
         return probe_destination_privileges(
             "qdrant",
@@ -232,26 +243,33 @@ def _qdrant_probe(api_key: str, session: MagicMock | None = None, *, exists: boo
         )
 
 
-@pytest.mark.parametrize(
-    ("status", "phrase"),
-    [(403, "read-only"), (401, "rejected the API key")],
-)
-def test_static_read_only_or_wrong_qdrant_key_is_denied_with_qdrant_wording(status, phrase):
-    session = _session(status)
-    result = _qdrant_probe("ro-key", session)
+def _assert_no_cluster_write(session: MagicMock) -> None:
+    """Review M5: Validate never sends a consensus (alias / collection) change."""
+    session.post.assert_not_called()
+    for url, body in _puts(session):
+        assert "/points" in url and "aliases" not in url
+        if not url.split("/collections/")[1].startswith("dataflow_write_check_"):
+            assert body == {"points": []}, (url, body)  # the target is never written
+
+
+def test_read_only_static_qdrant_key_is_denied_after_a_collection_level_confirm():
+    session = _session(403, 403)
+    result = _qdrant_probe("ro-key", session, exists=True)
     assert result.status == "denied"
     assert result.can_write is False
     assert "Qdrant API key lacks write access" in result.detail
-    assert phrase in result.detail
-    # The check changes nothing: an empty alias batch on the write endpoint.
-    url = session.post.call_args.args[0]
-    assert url.endswith("/collections/aliases")
-    assert json.loads(session.post.call_args.kwargs["data"]) == {"actions": []}
+    # One upsert into a collection that does not exist (nothing can be written),
+    # then the 403 is confirmed on the target with a zero-point upsert.
+    (first, first_body), (second, second_body) = _puts(session)
+    assert "/collections/dataflow_write_check_" in first and first.endswith("/points")
+    assert len(first_body["points"]) == 1
+    assert second.endswith("/collections/d445_points/points") and second_body == {"points": []}
+    _assert_no_cluster_write(session)
     meta = {
         "connected": True,
         "can_write": False,
         "can_create_table": False,
-        "table_exists": False,
+        "table_exists": True,
         "privilege_probe": result.to_dict(),
     }
     gate = _gate(meta, "qdrant")
@@ -260,14 +278,50 @@ def test_static_read_only_or_wrong_qdrant_key_is_denied_with_qdrant_wording(stat
     assert "INSERT" not in gate.message
 
 
-def test_full_static_qdrant_key_stays_writable():
-    result = _qdrant_probe("full-key", _session(200))
-    assert result.status == "ok" and result.can_write is True and result.can_create_table is True
+def test_wrong_static_qdrant_key_is_denied_as_rejected():
+    session = _session(401)
+    result = _qdrant_probe("wrong-key", session)
+    assert result.status == "denied"
+    assert "rejected the API key" in result.detail
+    _assert_no_cluster_write(session)
 
 
-def test_unmeasurable_qdrant_key_keeps_the_reachability_verdict():
-    result = _qdrant_probe("key", _session(404))
+def test_collection_scoped_key_that_can_write_its_collection_is_not_read_only():
+    """Review M5: a key without global/manage rights (403 on the global check)
+    that can write its own collection is writable, not reported read-only."""
+    session = _session(403, 200, aliases=403)
+    result = _qdrant_probe("collection-key", session, exists=True)
+    assert result.status == "ok" and result.can_write is True, result.detail
+    assert result.signals["key_write"] is True
+    _assert_no_cluster_write(session)
+
+
+@pytest.mark.parametrize("confirm", [404, 400, 502])
+def test_an_unconfirmed_403_is_reported_not_measured_never_read_only(confirm):
+    """A WAF / proxy 403 that the collection-level check does not repeat."""
+    session = _session(403, confirm, aliases=403)
+    result = _qdrant_probe("key", session, exists=True)
     assert result.status == "ok" and result.can_write is True
+    assert result.signals["key_write"] is None
+    assert "not measured" in result.detail
+    assert "read-only" not in result.detail
+
+
+def test_full_static_qdrant_key_is_verified_without_writing():
+    session = _session(404)
+    result = _qdrant_probe("full-key", session)
+    assert result.status == "ok" and result.can_write is True and result.can_create_table is True
+    assert result.signals["key_write"] is True
+    assert len(_puts(session)) == 1
+    _assert_no_cluster_write(session)
+
+
+@pytest.mark.parametrize("status", [500, 400, 200])
+def test_unmeasurable_qdrant_key_keeps_the_reachability_verdict_and_says_so(status):
+    result = _qdrant_probe("key", _session(status))
+    assert result.status == "ok" and result.can_write is True
+    assert result.signals["key_write"] is None
+    assert "not measured" in result.detail
 
 
 @pytest.mark.parametrize(
@@ -286,7 +340,9 @@ def test_unmeasurable_qdrant_key_keeps_the_reachability_verdict():
 )
 def test_qdrant_jwt_rbac_key_is_judged_by_its_access_claim(claims, exists, writable):
     session = _session(500)
+    session.put.side_effect = None
     result = _qdrant_probe(_jwt(claims), session, exists=exists)
     assert result.can_write is writable, result.detail
     assert result.status == ("ok" if writable else "denied")
     session.post.assert_not_called()  # a JWT is read, never exercised
+    session.put.assert_not_called()
