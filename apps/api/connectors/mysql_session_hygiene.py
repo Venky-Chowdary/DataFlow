@@ -53,7 +53,9 @@ def track(conn: Any) -> None:
     """Watch every statement sent on ``conn`` (a PyMySQL connection)."""
     if getattr(conn, "_df_tracked", False):
         return
-    query = conn.query
+    query = getattr(conn, "query", None)
+    if not callable(query):
+        return  # not a PyMySQL connection: treated as touched on every borrow
 
     def watched(sql: Any, unbuffered: bool = False) -> Any:
         if not is_plain_read(sql):
@@ -96,7 +98,8 @@ def _touched(conn: Any) -> bool:
         return True
     home = getattr(conn, _HOME, None)
     try:
-        now = (conn.db, conn.charset, conn.collation, conn.autocommit_mode)
+        now = (getattr(conn, "db", None), getattr(conn, "charset", None),
+               getattr(conn, "collation", None), getattr(conn, "autocommit_mode", None))
         if home is None or now != home:
             return True
         return home[3] is not None and bool(conn.get_autocommit()) != bool(home[3])

@@ -227,6 +227,9 @@ def test_probe_and_reconcile_share_one_mysql_login(monkeypatch):
         def rollback(self):
             return None
 
+        def query(self, sql, unbuffered=False):  # noqa: ARG002 - PyMySQL's signature
+            return 0
+
         def close(self):
             return None
 
