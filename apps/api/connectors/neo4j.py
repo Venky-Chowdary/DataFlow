@@ -14,7 +14,6 @@ from typing import Any
 
 import requests
 from services.value_serializer import (
-    DF_MISSING_SENTINEL,
     SQL_NULL_SENTINEL,
     cell_to_string,
     json_default,
