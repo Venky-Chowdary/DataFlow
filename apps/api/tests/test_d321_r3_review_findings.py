@@ -124,8 +124,8 @@ def test_a_timed_out_saved_test_records_the_failure_and_never_a_late_success(
     world = tenancy_world
     cid = _saved_connector(world, "dead-later-pg")
     marks: list = []
-    real = sr.mark_tested
-    monkeypatch.setattr(sr, "mark_tested", lambda c, ok: (marks.append(ok), real(c, ok))[1])
+    real = sr.mark_tested_if_newer  # round 4: the saved test's writes compare-and-set
+    monkeypatch.setattr(sr, "mark_tested_if_newer", lambda c, ok, **kw: (marks.append(ok), real(c, ok, **kw))[1])
 
     monkeypatch.setattr(probe_mod, "probe_saved_connector", lambda *a, **k: (True, "Connected", {}))
     assert world.a.post(f"/api/v1/connectors/saved/{cid}/test").json()["success"] is True
@@ -329,15 +329,15 @@ def test_a_saved_test_writing_at_the_deadline_is_waited_for(tenancy_world, monke
     monkeypatch.setenv("DATAFLOW_SAVED_TEST_DEADLINE_SECONDS", "0.5")
     world = tenancy_world
     cid = _saved_connector(world, "race-pg")
-    real = sr.mark_tested
-    real(cid, False)
+    sr.mark_tested(cid, False)
+    real = sr.mark_tested_if_newer  # round 4: the saved test's writes compare-and-set
 
-    def slow_mark(connector_id, ok):
+    def slow_mark(connector_id, ok, **kw):
         if ok:
             time.sleep(0.6)  # the write is still running at the deadline
-        return real(connector_id, ok)
+        return real(connector_id, ok, **kw)
 
-    monkeypatch.setattr(sr, "mark_tested", slow_mark)
+    monkeypatch.setattr(sr, "mark_tested_if_newer", slow_mark)
     monkeypatch.setattr(
         probe_mod, "probe_saved_connector", lambda *a, **k: (time.sleep(0.3), (True, "Connected", {}))[1]
     )

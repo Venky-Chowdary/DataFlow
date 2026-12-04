@@ -21,7 +21,11 @@ source cannot lock its workspace, or everyone, out of connector calls (QA
 D181: "limit 6 in flight" refused every call while abandoned calls sat in the
 slots). Abandoned workers themselves end on their own: every statement sent
 during a tool call carries the call's remaining budget as its server-side
-timeout (``tool_deadline.statement_timeout_seconds``).
+timeout (``tool_deadline.statement_timeout_seconds``). The exception (D321
+r4): once abandoned calls hold half the replacement workers, a workspace's
+stuck calls count against a share that shrinks to half of what other
+calls leave free (never below a floor), so one workspace retrying a dead host can no longer
+fill the pool and lock every other workspace out.
 
 ``abandoned`` / ``abandoned_total`` are the abandoned *calls* (a tool call
 that answered at its deadline) whose worker is still running (they return to 0
@@ -84,7 +88,20 @@ logger = logging.getLogger(__name__)
 DEFAULT_WORKERS = 16
 DEFAULT_WORKSPACE_MAX = 6
 DEFAULT_READY_MAX_AGE_SECONDS = 300.0
+#: How long an answer at the deadline waits for its call's interrupt to run.
+INTERRUPT_ANSWER_SECONDS = 1.0
 _NO_WORKSPACE = "(none)"
+
+
+def _calls(n: int, noun: str = "connector call") -> str:
+    """``1 connector call``, ``2 connector calls``."""
+    return f"{n} {noun}{'' if n == 1 else 's'}"
+
+
+def _past_deadline(n: int) -> str:
+    if n == 1:
+        return "1 connector call past its deadline that is still waiting on its system"
+    return f"{n} connector calls past their deadline that are still waiting on their systems"
 
 
 class ConnectorCallTimeout(TimeoutError):
@@ -246,6 +263,11 @@ class ConnectorExecutor:
         if tenant_stuck and self.tenant_max:
             tenant_stuck = min(tenant_stuck, self.tenant_max)
         self.tenant_stuck_max = tenant_stuck
+        #: What a tenant (or a workspace without one) may always hold while
+        #: calls past their deadline hold at least half the replacement
+        #: workers, when every share shrinks to half of what the other calls
+        #: leave free (r4).
+        self.pressure_floor = max(2, self.max_workers // 5)
         self._was_ok = True
         self._pool = concurrent.futures.ThreadPoolExecutor(
             max_workers=self.max_workers, thread_name_prefix=name
@@ -295,14 +317,17 @@ class ConnectorExecutor:
         label: Callable[[], str] | None = None,
         interrupt: Callable[[], None] | None = None,
         tenant: str = "",
-        settle: Callable[[], float] | None = None,
+        settle: Callable[[bool], float] | None = None,
     ) -> Any:
         """:meth:`run` for a coroutine: no thread waits for the worker (D321).
 
-        ``settle`` is asked once at the deadline: a positive answer is how
-        much longer to wait for a worker that is writing its outcome (the
-        caller's answer and the stored state must agree, D321 round 3); 0
-        abandons the call now.
+        ``settle(final)`` is asked at the deadline (``final`` False): a
+        positive answer is how much longer to wait for a worker that is
+        writing its outcome (the caller's answer and the stored state must
+        agree, D321 round 3); 0 abandons the call now. When that grace runs
+        out it is asked again with ``final`` True, and decides atomically
+        with the worker: a write still running is abandoned (the worker
+        withdraws it), one that just ended gets a moment for its result.
 
         A call that finds no free worker is refused at once
         (:class:`ConnectorPoolSaturated`) instead of queuing behind calls that
@@ -319,23 +344,45 @@ class ConnectorExecutor:
         # An abandoned call's late outcome is nobody's: never "never retrieved".
         waiter.add_done_callback(lambda f: f.cancelled() or f.exception())
         try:
-            return await asyncio.wait_for(asyncio.shield(waiter), timeout=seconds)
-        except asyncio.TimeoutError:
-            grace = settle() if settle is not None else 0.0
+            try:
+                return await asyncio.wait_for(asyncio.shield(waiter), timeout=seconds)
+            except asyncio.TimeoutError:
+                pass
+            grace = settle(False) if settle is not None else 0.0
             if grace > 0:
                 try:
                     return await asyncio.wait_for(asyncio.shield(waiter), timeout=grace)
                 except asyncio.TimeoutError:
-                    logger.warning(
-                        "connector call %s was still writing its outcome %.0fs past its deadline",
-                        tool, grace,
-                    )
-            self._give_up(call, future, tool, seconds)
-            raise self._timed_out(call, tool, seconds, describe_timeout) from None
+                    pass
+                # Atomic with the worker's end of commit: either the write
+                # ended first (its result is on the way) or it is abandoned.
+                grace = settle(True)
+                if grace > 0:
+                    try:
+                        return await asyncio.wait_for(asyncio.shield(waiter), timeout=grace)
+                    except asyncio.TimeoutError:
+                        pass
+                logger.warning(
+                    "connector call %s was still writing its outcome past its deadline and grace",
+                    tool,
+                )
         except asyncio.CancelledError:
-            # The caller went away (client disconnect): nobody waits for it.
-            self._give_up(call, future, tool, seconds, quiet=True)
+            # The caller went away (client disconnect), also during the
+            # commit grace: nobody waits for it.
+            if self._give_up(call, future, tool, seconds, quiet=True, interrupt=False):
+                self._interrupt_soon(call)
             raise
+        if self._give_up(call, future, tool, seconds, interrupt=False):
+            # A driver's cancel() can block for seconds: never on the loop.
+            done = asyncio.wrap_future(self._interrupt_soon(call))
+            try:
+                await asyncio.wait_for(asyncio.shield(done), timeout=INTERRUPT_ANSWER_SECONDS)
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "connector call %s: interrupting its connections took over %.0fs",
+                    tool, INTERRUPT_ANSWER_SECONDS,
+                )
+        raise self._timed_out(call, tool, seconds, describe_timeout) from None
 
     def _admit(
         self,
@@ -381,15 +428,26 @@ class ConnectorExecutor:
         gives its workspace slot back at the deadline; its worker is still
         counted by the pool. With stuck shares (the connector lane, D321
         rounds 2 and 3) a call past its deadline keeps counting against its
-        workspace's and tenant's share until it really ends, so:
+        workspace's and tenant's share until it ends, so:
 
         * a workspace holds at most ``workspace_max`` threads and a tenant at
           most ``tenant_max`` (< ``max_workers``), live or stuck;
         * a workspace or tenant holding its stuck share starts nothing new;
         * when the stuck calls plus the live calls of tenants that hold stuck
           calls reach ``max_workers`` (every replacement worker is spoken
-          for), those tenants are refused first, and tenants without stuck
-          calls keep the base workers.
+          for), those tenants are refused first, except below the floor.
+
+        Both pools (D321 r4): once calls past their deadline hold half the
+        replacement workers (``max_workers / 2`` stuck), every tenant, or the
+        workspace when the call has no tenant, clean ones included, may hold
+        at most half the workers the other calls leave free (``2 x
+        max_workers`` minus everyone else's calls), stuck calls included, and
+        never less than ``pressure_floor``.
+        Each new burst so takes at most half of what is left, a healthy
+        tenant keeps a share, and a tenant with a stuck call or two is never
+        refused for the stuck calls of others. The floor holds while free
+        workers remain: enough tenants with dead systems, each holding its
+        floor, still fill the pool, and then every call is refused.
         """
         own = [c for c in self._calls if not c.child]
         counts_stuck = bool(self.workspace_stuck_max or self.tenant_stuck_max)
@@ -403,6 +461,12 @@ class ConnectorExecutor:
         stuck_t = sum(1 for c in own if tenant and c.tenant == tenant and is_stuck(c))
         held_ws = live_ws + (stuck_ws if counts_stuck else 0)
         held_t = live_t + (stuck_t if counts_stuck else 0)
+        # The share that shrinks under pressure is the tenant's, else the
+        # workspace's; it counts stuck calls in both pools.
+        scope_p = "tenant" if tenant else "workspace"
+        stuck_p = stuck_t if tenant else stuck_ws
+        held_p = (live_t if tenant else live_ws) + stuck_p
+        stuck_all = len(self._stuck_locked())
 
         def refuse(
             scope: str, held: int, past: int, stuck: bool, why: str, after: str = ""
@@ -415,18 +479,16 @@ class ConnectorExecutor:
 
         if self.workspace_stuck_max and stuck_ws >= self.workspace_stuck_max:
             return refuse("workspace", held_ws, stuck_ws, True,
-                          f"has {stuck_ws} connector calls past their deadline that are still "
-                          f"waiting on their systems (limit {self.workspace_stuck_max})")
+                          f"has {_past_deadline(stuck_ws)} (limit {self.workspace_stuck_max})")
         if tenant and self.tenant_stuck_max and stuck_t >= self.tenant_stuck_max:
             return refuse("tenant", held_t, stuck_t, True,
-                          f"has {stuck_t} connector calls past their deadline that are still "
-                          f"waiting on their systems (limit {self.tenant_stuck_max})")
-        if counts_stuck and (stuck_ws or stuck_t):
+                          f"has {_past_deadline(stuck_t)} (limit {self.tenant_stuck_max})")
+        if counts_stuck and (stuck_ws or stuck_t) and held_p >= self.pressure_floor:
             def owner(c: _Call) -> str:
                 return f"t:{c.tenant}" if c.tenant else f"w:{c.workspace}"
 
             stuck_owners = {owner(c) for c in own if is_stuck(c)}
-            at_risk = len(self._stuck_locked()) + sum(
+            at_risk = stuck_all + sum(
                 1 for c in own if not c.abandoned and owner(c) in stuck_owners
             )
             if at_risk >= self.max_workers:
@@ -435,16 +497,25 @@ class ConnectorExecutor:
                               stuck_t if scope == "tenant" else stuck_ws, True,
                               f"holds connector calls past their deadline and the pool's "
                               f"{self.max_workers} replacement workers are spoken for")
+        if stuck_all * 2 >= self.max_workers:
+            # Half of what every other call leaves free: each burst takes at
+            # most half, so the next tenant still finds the other half.
+            free = 2 * self.max_workers - (len(self._calls) - held_p)
+            share = max(self.pressure_floor, free // 2)
+            if held_p >= share:
+                return refuse(scope_p, held_p, stuck_p, stuck_p > 0,
+                              f"already has {_calls(held_p)} in flight (limit {share} while "
+                              f"{stuck_all} calls past their deadline hold {self.label} workers)")
         if held_ws >= self.workspace_max:
             return refuse("workspace", held_ws, stuck_ws if counts_stuck else 0,
                           counts_stuck and stuck_ws > 0,
-                          f"already has {held_ws} connector calls in flight (limit "
+                          f"already has {_calls(held_ws)} in flight (limit "
                           f"{self.workspace_max})",
                           " Wait for them to finish or check the sources they are waiting on.")
         if tenant and self.tenant_max and held_t >= self.tenant_max:
             return refuse("tenant", held_t, stuck_t if counts_stuck else 0,
                           counts_stuck and stuck_t > 0,
-                          f"already has {held_t} connector calls in flight (limit {self.tenant_max})")
+                          f"already has {_calls(held_t)} in flight (limit {self.tenant_max})")
         return None
 
     def _give_up(
@@ -455,11 +526,14 @@ class ConnectorExecutor:
         seconds: float,
         *,
         quiet: bool = False,
-    ) -> None:
+        interrupt: bool = True,
+    ) -> bool:
         """Stop waiting for ``call``: cancel it if it never started, else abandon it.
 
         Raises :class:`ConnectorPoolSaturated` for a call that never started
-        (unless ``quiet``); otherwise interrupts the call's I/O and returns.
+        (unless ``quiet``, then returns False); otherwise interrupts the
+        call's I/O (when ``interrupt``; the caller does it otherwise) and
+        returns True.
         """
         key = call.workspace
         never_started = False
@@ -474,7 +548,7 @@ class ConnectorExecutor:
                 self._abandon_locked(call)
         if never_started:
             if quiet:
-                return
+                return False
             logger.warning(
                 "connector call %s never started in %.0fs (workspace %s): %s",
                 tool,
@@ -483,7 +557,26 @@ class ConnectorExecutor:
                 message,
             )
             raise ConnectorPoolSaturated(message) from None
-        self._interrupt(call)
+        if interrupt:
+            self._interrupt(call)
+        return True
+
+    def _interrupt_soon(self, call: _Call) -> concurrent.futures.Future:
+        """Interrupt ``call`` on a thread of its own; the future ends with it.
+
+        Not a pool worker (every one may be stuck) and not the event loop: a
+        driver's ``cancel()`` that blocks must stall neither (D321 r4).
+        """
+        done: concurrent.futures.Future = concurrent.futures.Future()
+
+        def run() -> None:
+            try:
+                self._interrupt(call)
+            finally:
+                done.set_result(None)
+
+        threading.Thread(target=run, name=f"connector-interrupt-{call.tool}", daemon=True).start()
+        return done
 
     @staticmethod
     def _timed_out(

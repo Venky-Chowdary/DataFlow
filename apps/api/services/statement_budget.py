@@ -160,16 +160,14 @@ def _claim(dbapi_connection: Any) -> None:
     connection's I/O); outside one (a transfer job, a scheduler) it leaves
     every call's registry, so no call's deadline can touch it.
     """
-    from src.ai.copilot.tool_deadline import (
-        _progress,
-        register_connection,
-        unregister_connection,
-    )
+    from src.ai.copilot.tool_deadline import claim_connection
 
-    if _progress.get() is None:
-        unregister_connection(dbapi_connection)
-    else:
-        register_connection(dbapi_connection)
+    if not claim_connection(dbapi_connection):
+        # An abandoned call was interrupting it as it was drawn: its socket
+        # may be shut. The pool invalidates it and draws another (D321 r4).
+        from sqlalchemy.exc import DisconnectionError
+
+        raise DisconnectionError("connection was interrupted by an abandoned call's deadline")
 
 
 def _claim_pings(dialect: Any) -> None:

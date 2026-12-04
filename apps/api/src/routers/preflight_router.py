@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
@@ -35,6 +36,7 @@ from ..services.preflight_service import (
 from ..transfer.connector_registry import run_probe
 from services.safe_errors import safe_http_exception
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/preflight", tags=["Preflight"])
 
 
@@ -337,6 +339,7 @@ async def run_preflight(body: PreflightRequest, http_request: Request):
 
         from ..ai.copilot.tool_deadline import begin_commit, end_commit
 
+        result: Any = None
         try:
             with collect_budget_findings() as found:
                 result = _with_reference(
@@ -352,7 +355,11 @@ async def run_preflight(body: PreflightRequest, http_request: Request):
                 _record_validate_approval(body, result)
             return result
         finally:
-            end_commit()
+            if not end_commit():
+                # The grace ran out while this run was being saved: the route
+                # answered "blocked" without it. Withdraw what was stored, so
+                # no passing run or approval outlives that answer (D321 r4).
+                _withdraw_late_validate(result, seconds)
 
     async def _refused(message: str) -> Any:
         # It records the refused run in the shared store: off the event loop.
@@ -362,6 +369,24 @@ async def run_preflight(body: PreflightRequest, http_request: Request):
         "preflight", _bounded, seconds=seconds, reserve=ANSWER_RESERVE_SECONDS,
         on_timeout=_refused, what="Validate",
     )
+
+
+def _withdraw_late_validate(result: Any, seconds: float) -> None:
+    run_id = str(result.get("run_id") or "") if isinstance(result, dict) else ""
+    if not run_id:
+        return
+    from services.preflight_run_store import withdraw_preflight_run
+    from services.validate_approvals import revoke_validate_run
+
+    message = (
+        f"Validate answered at its {seconds:g}s deadline before this run was saved; "
+        "the run does not count. Run Validate again."
+    )
+    try:
+        revoke_validate_run(run_id)
+        withdraw_preflight_run(run_id, message)
+    except Exception:  # noqa: BLE001 - logged; Execute re-checks the binding
+        logger.error("Could not withdraw a Validate run saved after its deadline", exc_info=True)
 
 
 def _record_validate_approval(body: PreflightRequest, result: Any) -> None:

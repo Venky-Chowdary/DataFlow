@@ -1706,6 +1706,63 @@ def mark_tested(connector_id: str, ok: bool, *, tested_at: str | None = None) ->
     _patch_file_connector(connector_id, patch)
 
 
+def attempt_stamp() -> str:
+    """When a connector test attempt starts: its result is stamped with this."""
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
+
+
+def _not_newer_than(stored: Any, stamp: str) -> bool:
+    """Whether a stored ``last_tested_at`` is no newer than ``stamp`` (unreadable: yes)."""
+    if not isinstance(stored, str) or not stored:
+        return True
+    try:
+        return datetime.fromisoformat(stored.replace("Z", "+00:00")) <= datetime.fromisoformat(stamp)
+    except (TypeError, ValueError):
+        return True
+
+
+def mark_tested_if_newer(connector_id: str, ok: bool, *, tested_at: str) -> bool:
+    """Record a test result unless a newer attempt's result is already stored.
+
+    ``tested_at`` is when the attempt started (:func:`attempt_stamp`).
+    A probe abandoned at its deadline may finish its write after the route
+    recorded the failure it answered (stamped later): that write is a
+    compare-and-set on ``last_tested_at`` and never lands (D321 r4). False
+    when a newer result was kept.
+    """
+    patch = {"last_tested_at": tested_at, "last_test_ok": bool(ok)}
+    if _use_mongo():
+        try:
+            coll = _mongo_collection()
+            fresh = {"$or": [
+                {"last_tested_at": {"$exists": False}},
+                {"last_tested_at": {"$not": {"$type": "string"}}},
+                {"last_tested_at": {"$lte": tested_at}},
+            ]}
+            done = coll.update_one({"$and": [_connector_id_query(connector_id), fresh]}, {"$set": patch})
+            try:
+                _patch_file_connector_if_newer(connector_id, patch)
+            except Exception as mirror_exc:  # noqa: BLE001 - the mirror is best effort
+                logger.debug("File mirror mark_tested skipped: %s", mirror_exc)
+            return bool(done.matched_count)
+        except Exception as exc:  # noqa: BLE001 - any Mongo failure falls back to the file
+            logger.warning("MongoDB mark_tested failed, falling back to file: %s", exc)
+    return _patch_file_connector_if_newer(connector_id, patch)
+
+
+def _patch_file_connector_if_newer(connector_id: str, patch: dict[str, Any]) -> bool:
+    with _file_store_mutation():
+        connectors = _load_all()
+        for i, c in enumerate(connectors):
+            if c.id == connector_id:
+                if not _not_newer_than(c.last_tested_at, patch["last_tested_at"]):
+                    return False
+                connectors[i] = SavedConnector.from_dict({**c.to_dict(), **patch}, secrets_encrypted=False)
+                _save_all(connectors)
+                return True
+    return False
+
+
 def set_region_verification(
     connector_id: str, region: str, *, verified_by: str, workspace_id: str | None = None
 ) -> SavedConnector | None:

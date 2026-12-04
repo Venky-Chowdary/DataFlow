@@ -128,7 +128,10 @@ class _Pool:
         self.running = False  # ... and has got one
         self.failed = False  # the last heartbeat could not start or raised
         self.last_wait = 0.0
-        self.future: Any = None  # strong reference until it ends
+        #: The heartbeat in flight, weakly: its limiter or executor holds it
+        #: while it waits, and a strong reference here kept a closed event
+        #: loop (and its watcher) alive for good (D321 r4).
+        self.future: weakref.ref[Any] | None = None
         #: (time, slow) per sample, oldest first, pruned to the longer window.
         self.samples: collections.deque[tuple[float, bool]] = collections.deque()
         self.slow_since: float | None = None  # starvation episode start
@@ -185,17 +188,36 @@ class _Pool:
             logger.debug("API %s heartbeat did not start: %s", self.name, exc)
             return
         future.add_done_callback(_done)
-        self.future = future
+        self.future = weakref.ref(future)
 
 
 class _Watcher:
     def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
         from services.call_lanes import middleware_limiter
 
-        self.loop = loop
+        # Weak, like the task below: ``_WATCHERS`` is keyed weakly by the
+        # loop, and a value that holds its key never lets the entry go; every
+        # asyncio.run in a worker thread used to leave its loop behind (r4).
+        self._loop = weakref.ref(loop)
         self.middleware = middleware_limiter()
         self.pools = {name: _Pool(name) for name in POOLS}
-        self.task: asyncio.Task | None = None
+        self._task: weakref.ref[asyncio.Task] | None = None
+
+    @property
+    def loop(self) -> asyncio.AbstractEventLoop:
+        loop = self._loop()
+        if loop is None:  # pragma: no cover - only reachable from a dead loop's code
+            raise RuntimeError("the event loop of this API pool watcher is gone")
+        return loop
+
+    @property
+    def task(self) -> asyncio.Task | None:
+        """The sampler; the loop holds it while it runs (its sleep is scheduled)."""
+        return self._task() if self._task is not None else None
+
+    @task.setter
+    def task(self, task: asyncio.Task) -> None:
+        self._task = weakref.ref(task)
 
     def counters(self) -> dict[str, dict[str, int]]:
         numbers = {
@@ -335,8 +357,9 @@ def _watcher() -> _Watcher:
         watcher = _Watcher(loop)
         _WATCHERS[loop] = watcher
         watcher.tick()  # the first heartbeats start now
-    if watcher.task is None or watcher.task.done():
-        if watcher.task is not None:
+    task = watcher.task
+    if task is None or task.done():
+        if task is not None:
             # The sampler died (cancelled or crashed): restart it on the same
             # watcher, so its window and a starved verdict survive (D321 r3).
             logger.warning("API pool sampler stopped; restarting it")

@@ -482,6 +482,16 @@ def _clear_step() -> None:
 #: call can never shut a session another call is using.
 _owners: "weakref.WeakValueDictionary[int, _Progress]" = weakref.WeakValueDictionary()
 _owners_lock = threading.Lock()
+#: Signalled when an interrupt in progress ends (shares ``_owners_lock``).
+_owners_changed = threading.Condition(_owners_lock)
+#: Connections an abandoned call is interrupting right now, by ``id(conn)``.
+#: The driver call (a socket shutdown, or python-oracledb's ``cancel()``,
+#: which can block for seconds) runs outside the lock so other checkouts
+#: never wait on it (D321 r4); a checkout of one of these waits for that
+#: interrupt alone, and its pool then discards the connection.
+_interrupting: set[int] = set()
+#: Longest a checkout waits for an interrupt of the connection it drew.
+INTERRUPT_WAIT_SECONDS = 30.0
 
 
 def _socket_identity(conn: Any) -> tuple[int, int] | None:
@@ -515,7 +525,47 @@ def _drop_from(progress: _Progress, key: int) -> None:
             thread_conns.pop(key, None)
 
 
-def register_connection(conn: Any) -> None:
+def _take_ownership(key: int, progress: _Progress | None) -> tuple[bool, _Progress | None]:
+    """Give connection ``key`` to ``progress`` (``None``: to no call).
+
+    Waits while an abandoned call is interrupting that connection; the
+    ownership check of :func:`interrupt_connections` and this hand-over are
+    serialised by ``_owners_lock``, so the connection is either still the old
+    call's when its interrupt starts or already the new owner's (and then
+    never interrupted). Returns whether an interrupt was waited for (the
+    connection's socket may be shut) and the previous owner.
+    """
+    with _owners_changed:
+        was_interrupted = key in _interrupting
+        if was_interrupted and not _owners_changed.wait_for(
+            lambda: key not in _interrupting, timeout=INTERRUPT_WAIT_SECONDS
+        ):
+            logger.warning("checkout waited %.0fs for a connection interrupt", INTERRUPT_WAIT_SECONDS)
+        previous = _owners.pop(key, None)
+        if progress is not None:
+            _owners[key] = progress
+    return was_interrupted, previous
+
+
+def claim_connection(conn: Any) -> bool:
+    """A pool hands ``conn`` to the current thread: register it with the running call.
+
+    Outside a tool call it leaves every call's registry instead, so no call's
+    deadline can touch a transfer job's session. Returns False when an
+    abandoned call was interrupting the connection as it was drawn: its
+    socket may be shut, and the pool must discard it rather than hand it out.
+    """
+    if conn is None:
+        return True
+    if _progress.get() is not None:
+        return not register_connection(conn)
+    was_interrupted, owner = _take_ownership(id(conn), None)
+    if owner is not None:
+        _drop_from(owner, id(conn))
+    return not was_interrupted
+
+
+def register_connection(conn: Any) -> bool:
     """Remember a driver connection this thread uses for the current tool call.
 
     A call abandoned at its deadline is interrupted through these: a worker
@@ -526,16 +576,15 @@ def register_connection(conn: Any) -> None:
 
     Registration moves ownership: the connection leaves every other thread's
     and every other call's bucket, so a probe that borrowed a session and
-    handed it back cannot shut it under the thread now using it.
+    handed it back cannot shut it under the thread now using it. Returns
+    whether an interrupt of the connection was waited for first.
     """
     progress = _progress.get()
     if progress is None or conn is None:
-        return
+        return False
     key = id(conn)
     thread = threading.get_ident()
-    with _owners_lock:
-        previous = _owners.get(key)
-        _owners[key] = progress
+    was_interrupted, previous = _take_ownership(key, progress)
     if previous is not None and previous is not progress:
         _drop_from(previous, key)
     with progress.lock:
@@ -550,6 +599,7 @@ def register_connection(conn: Any) -> None:
             _interrupt_connection(_Registered(conn))
         except Exception as exc:  # noqa: BLE001 - best effort
             logger.debug("late connection interrupt skipped: %s", exc)
+    return was_interrupted
 
 
 def unregister_connection(conn: Any) -> None:
@@ -688,16 +738,24 @@ def begin_commit() -> bool:
     return True
 
 
-def end_commit() -> None:
-    """The outcome is stored (or the write failed): the route may answer now."""
+def end_commit() -> bool:
+    """The outcome is stored (or the write failed): the route may answer now.
+
+    Returns False when the route stopped waiting while the write ran (its
+    grace ran out, :func:`settle_or_abandon` with ``final``): the route
+    answered without this outcome, and the caller withdraws what it stored
+    (D321 r4). Outside a tool call it returns True.
+    """
     progress = _progress.get()
     if progress is None:
-        return
+        return True
     with progress.lock:
         if not progress.committing:
-            return
+            return not progress.abandoned
         progress.committing = False
+        waited = not progress.abandoned
     progress.commit_done.set()
+    return waited
 
 
 @contextlib.contextmanager
@@ -711,16 +769,30 @@ def committing():
             end_commit()
 
 
-def settle_or_abandon(progress: _Progress) -> float:
+#: How long the route waits for the result of a commit that ended just as
+#: its grace ran out (the worker only returns after it).
+COMMIT_RESULT_SECONDS = 2.0
+
+
+def settle_or_abandon(progress: _Progress, final: bool = False) -> float:
     """At the deadline: seconds to wait for a worker writing its outcome, else abandon.
 
     Returns :data:`COMMIT_GRACE_SECONDS` when the worker is inside
     :func:`committing` (the route then waits for its result); otherwise marks
     the call abandoned, so no commit can start afterwards, and returns 0.
+
+    ``final`` (the grace ran out): a commit still running is abandoned under
+    the same lock :func:`end_commit` takes, so exactly one side decides. The
+    worker's ``end_commit`` then says the route answered without it, and the
+    worker withdraws what it wrote; a commit that ended first gets
+    :data:`COMMIT_RESULT_SECONDS` for its result to arrive.
     """
     with progress.lock:
         if progress.committing:
-            return COMMIT_GRACE_SECONDS
+            if not final:
+                return COMMIT_GRACE_SECONDS
+        elif final and not progress.abandoned:
+            return COMMIT_RESULT_SECONDS
         progress.abandoned = True
     return 0.0
 
@@ -742,20 +814,27 @@ def interrupt_connections(progress: _Progress, thread: int | None = None) -> int
             entries = list(progress.connections.pop(thread, {}).values())
     done = 0
     for entry in entries:
+        key = id(entry.conn)
         with _owners_lock:
             # Only the current owner may shut it: a pooled session checked out
-            # again by another call since then belongs to that call. The
-            # check and the shutdown happen under one lock, so a checkin and
-            # a new checkout (which register or unregister under it) cannot
-            # slip in between and get a socket shut under them (D321 r3).
-            if _owners.get(id(entry.conn)) is not progress:
+            # again by another call since then belongs to that call (D321 r3).
+            # Ownership ends and the "interrupting" mark is set under one
+            # lock; a checkout of this connection then waits for the mark to
+            # clear (and its pool discards it), while the driver call below
+            # runs without the lock, so no other checkout waits on it (r4).
+            if _owners.get(key) is not progress:
                 continue
-            _owners.pop(id(entry.conn), None)
-            try:
-                if _interrupt_connection(entry):
-                    done += 1
-            except Exception as exc:  # noqa: BLE001 - best effort, per connection
-                logger.debug("connection interrupt skipped: %s", exc)
+            _owners.pop(key, None)
+            _interrupting.add(key)
+        try:
+            if _interrupt_connection(entry):
+                done += 1
+        except Exception as exc:  # noqa: BLE001 - best effort, per connection
+            logger.debug("connection interrupt skipped: %s", exc)
+        finally:
+            with _owners_changed:
+                _interrupting.discard(key)
+                _owners_changed.notify_all()
     return done
 
 

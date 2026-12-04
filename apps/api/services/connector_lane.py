@@ -32,8 +32,17 @@ route waits for:
   thresholds: a workspace or tenant holding that many calls past their
   deadline starts no new call until they end. When the stuck calls plus the
   live calls of tenants that hold stuck calls reach the worker count, those
-  tenants are refused first, so tenants without stuck calls keep the base
-  workers;
+  tenants are refused first, unless they hold fewer calls than the floor
+  (a fifth of the workers, at least 2: 3 by default);
+* shrinking shares (D321 round 4): once calls past their deadline hold half
+  the replacement workers (8 stuck by default), every tenant, clean ones
+  included, may hold at most half of the workers the other tenants leave free
+  (32 minus their calls), stuck calls included, and never less than the
+  floor. Each burst
+  takes at most half of what is left, so a healthy tenant keeps a share and a
+  tenant with one stuck call is not refused for the stuck calls of others.
+  The floor is not a reservation: enough tenants whose systems hang, each
+  holding its floor, still fill the lane, and then every call is refused;
 * a deadline per call: the route's own budget (Validate's preflight deadline,
   the tool deadline for introspect and probes). At the deadline the caller
   answers and the connections the call opened are interrupted; the call
@@ -201,6 +210,10 @@ async def _tenant_key(workspace: str) -> str:
     return f"workspace:{workspace}"
 
 
+def _calls(n: int) -> str:
+    return f"{n} call{'' if n == 1 else 's'}"
+
+
 def _busy(exc: ConnectorCapacityExceeded, what: str) -> ConnectorLaneBusy:
     """The public 503 for a refusal; the detailed text stays in the server log.
 
@@ -217,21 +230,31 @@ def _busy(exc: ConnectorCapacityExceeded, what: str) -> ConnectorLaneBusy:
         if exc.stuck:
             past = exc.past_deadline or exc.held
             held = (
-                f"{exc.held} calls waiting on connected systems, {past} of them past their deadline"
+                f"{_calls(exc.held)} waiting on connected systems, {past} of them past "
+                f"{'its' if past == 1 else 'their'} deadline"
                 if exc.held > past
-                else f"{past} calls past their deadline that are still waiting on connected systems"
+                else (
+                    "1 call past its deadline that is still waiting on a connected system"
+                    if past == 1
+                    else f"{past} calls past their deadline that are still waiting on connected systems"
+                )
             )
             return ConnectorLaneBusy(
                 f"{what} was not started: {subject} {held}. Nothing reached your system. "
-                "Check the systems those calls are waiting on; Datawrap frees their workers "
-                "as they end.",
+                + (
+                    "Check the system that call is waiting on; Datawrap frees its worker when it ends."
+                    if max(exc.held, past) == 1
+                    else "Check the systems those calls are waiting on; Datawrap frees their workers "
+                    "as they end."
+                ),
                 scope=exc.scope,
                 retry_after=STUCK_RETRY_AFTER_SECONDS,
             )
         return ConnectorLaneBusy(
-            f"{what} was not started: {subject} {exc.held} calls waiting on connected "
+            f"{what} was not started: {subject} {_calls(exc.held)} waiting on connected "
             f"systems, {own} share of this server. Nothing reached your system. Try again "
-            "in a few seconds, or check the systems those calls are waiting on.",
+            "in a few seconds, or check the systems "
+            f"{'that call is' if exc.held == 1 else 'those calls are'} waiting on.",
             scope=exc.scope,
             retry_after=RETRY_AFTER_SECONDS,
         )
@@ -304,9 +327,10 @@ async def run_connector_route(
             interrupt=abandoned,
             # A worker writing its outcome at the deadline is waited for, so
             # the answer never contradicts what it stored (D321 round 3).
-            settle=lambda: settle_or_abandon(progress),
+            settle=lambda final: settle_or_abandon(progress, final),
         )
     except ConnectorCallTimeout as exc:
+        progress.abandoned = True  # before the answer, whatever the interrupt's pace
         answer = on_timeout(str(exc))
         return await answer if inspect.isawaitable(answer) else answer
     except ConnectorCapacityExceeded as exc:

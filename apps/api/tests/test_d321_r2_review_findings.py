@@ -521,18 +521,18 @@ def test_an_abandoned_saved_test_never_marks_the_connector_afterwards(tenancy_wo
     assert created.status_code in (200, 201), created.text[:300]
     cid = created.json().get("id") or created.json().get("connector", {}).get("id")
     marks: list = []
-    real_mark = sr.mark_tested
+    real_mark = sr.mark_tested_if_newer  # round 4: the saved test's writes compare-and-set
 
     def slow_probe(connector_id, **kw):
         time.sleep(2.5)  # slow but alive: the interrupt finds no socket to end
         return True, "Connected", {}
 
-    def spy_mark(connector_id, ok):
+    def spy_mark(connector_id, ok, **kw):
         marks.append(ok)
-        return real_mark(connector_id, ok)
+        return real_mark(connector_id, ok, **kw)
 
     monkeypatch.setattr(probe_mod, "probe_saved_connector", slow_probe)
-    monkeypatch.setattr(sr, "mark_tested", spy_mark)
+    monkeypatch.setattr(sr, "mark_tested_if_newer", spy_mark)
     r = world.a.post(f"/api/v1/connectors/saved/{cid}/test")
     time.sleep(3.0)
     connector_lane.reset_for_tests()
