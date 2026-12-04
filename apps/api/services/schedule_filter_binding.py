@@ -13,7 +13,8 @@ match only when exactly one catalog column matches. Two catalog columns that
 differ only in case (PostgreSQL ``code`` and ``"CODE"``) are refused as
 ambiguous, by name and with both candidates; a column the catalog does not
 have is refused with the columns it has, unless the catalog is a sample of a
-document source's fields (MongoDB, JSON objects), where it is kept as sent. A
+document source's fields (MongoDB, DynamoDB …), where it is kept as sent;
+the run then warns that the field was absent. A
 source that did not answer leaves the name as sent: the run matches it as it
 reads (exact, else a unique fold). Operators and keys are
 written in their canonical form (:func:`filter_identity_spec`).
@@ -54,8 +55,8 @@ def _catalog_columns(payload: Mapping[str, Any]) -> tuple[list[str], bool] | Non
     """``(columns, sampled)`` of the source table, or None when it did not answer.
 
     ``sampled`` when the names come from a page of documents rather than a
-    catalog (MongoDB's first 100 documents, a JSON object store, any column
-    the probe stamped ``sampled``): a field missing from it may still exist.
+    catalog (MongoDB's first 100 documents): a field missing from it may
+    still exist.
     """
     from services.schedule_source_probe import _callable_source
 
@@ -81,13 +82,17 @@ def _catalog_columns(payload: Mapping[str, Any]) -> tuple[list[str], bool] | Non
 
 
 def _catalog_is_sampled(info: Mapping[str, Any], connector_id: str) -> bool:
-    from services.dest_schema_authority import CARRIER_SAMPLED, destination_schema_is_sampled
+    """True for a document source (MongoDB, DynamoDB … ``SCHEMALESS_SOURCE_TYPES``).
 
-    authority = info.get("schema_authority")
-    if isinstance(authority, Mapping) and any(
-        str(v or "").strip().lower() == CARRIER_SAMPLED for v in authority.values()
-    ):
-        return True
+    Only there is a field the catalog did not list legitimately possible. A
+    CSV / Parquet / Avro / Excel object lists every column in its header, so a
+    name it lacks is refused as on a SQL source (round 6), even though its
+    types are sampled. The probe's ``sampled`` stamp decides only when the
+    engine is unknown.
+    """
+    from services.dest_schema_authority import CARRIER_SAMPLED
+    from services.filter_column_presence import is_document_engine
+
     engine = str(info.get("db_type") or info.get("format") or "")
     if not engine:
         try:
@@ -97,7 +102,12 @@ def _catalog_is_sampled(info: Mapping[str, Any], connector_id: str) -> bool:
             engine = str(getattr(saved, "type", "") or "") if saved is not None else ""
         except Exception:  # noqa: BLE001 - an unknown engine is judged by its catalog
             engine = ""
-    return bool(engine) and destination_schema_is_sampled(engine)
+    if engine:
+        return is_document_engine(engine)
+    authority = info.get("schema_authority")
+    return isinstance(authority, Mapping) and any(
+        str(v or "").strip().lower() == CARRIER_SAMPLED for v in authority.values()
+    )
 
 
 def bind_schedule_filter(payload: Mapping[str, Any]) -> dict[str, Any] | None:

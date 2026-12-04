@@ -193,18 +193,24 @@ def test_the_audit_never_folds_a_filter_column_onto_a_mapped_twin():
 
 
 def test_the_audit_without_a_record_folds_only_a_unique_match():
+    """Round 6: with no read record the audit never folds (CODE could have been an
+    uncopied twin); it measures an exact name and reports a folded one not measured."""
     from services.filter_destination_audit import measure
 
     rows = [{"id": 7, "code": "x"}]
     folded = measure(rows, source_filter={"column": "CODE", "op": "eq", "value": "x"},
                      mappings=[{"source": "id", "target": "id"}, {"source": "code", "target": "code"}],
                      target_cols=["id", "code"], key_cols=["id"], overwrite=True)
-    assert folded["measured"] is True and folded["rows_outside_filter"] == 0
+    assert folded == {"measured": False, "reason": "filter_column_read_unknown", "unidentified_columns": ["CODE"]}
+    exact = measure(rows, source_filter={"column": "code", "op": "eq", "value": "x"},
+                    mappings=[{"source": "id", "target": "id"}, {"source": "code", "target": "code"}],
+                    target_cols=["id", "code"], key_cols=["id"], overwrite=True)
+    assert exact["measured"] is True and exact["rows_outside_filter"] == 0
     twins = measure(rows, source_filter={"column": "Code", "op": "eq", "value": "x"},
                     mappings=[{"source": "id", "target": "id"}, {"source": "code", "target": "code"},
                               {"source": "CODE", "target": "code_2"}],
                     target_cols=["id", "code", "code_2"], key_cols=["id"], overwrite=True)
-    assert twins["measured"] is False and twins["unmapped_columns"] == ["Code"]
+    assert twins["measured"] is False and twins["unidentified_columns"] == ["Code"]
 
 
 @pytest.mark.parametrize("buffered_cols,expect", [

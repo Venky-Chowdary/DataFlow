@@ -93,16 +93,14 @@ def _source_column(name: str, sources: list[str], read_as: Mapping[str, str] | N
     """The source column a filter on ``name`` judged, or "" when it cannot be named.
 
     ``read_as`` is what the run read (its ``source_filter_columns`` record, or
-    the filter's rule over the columns of the rows it buffered); without it,
-    :func:`services.row_filter.filter_read_column` over the copied source
-    columns. Never a fold onto one of two columns that differ only in case: on
-    PostgreSQL ``"CODE"`` and ``code`` are different columns.
+    the filter's rule over the columns of the rows it buffered). Without it
+    only a copied source column of exactly that name is the one (round 6): a
+    fold onto the copied ``code`` would judge a filter that read an uncopied
+    ``"CODE"`` against the wrong column and fail a correct run.
     """
     if read_as and name in read_as:
         return str(read_as.get(name) or "")
-    from services.row_filter import filter_read_column
-
-    return filter_read_column(sources, name)
+    return name if name in sources else ""
 
 
 def _resolve_filter_columns(
@@ -115,7 +113,10 @@ def _resolve_filter_columns(
     run_locale: bool = False,
     source_columns: Iterable[str] | None = None,
 ) -> tuple[dict[str, str], list[str], list[str]]:
-    """``(filter column -> destination column, not copied, every copy rewritten)``.
+    """``(filter column -> destination column, not copied, every copy rewritten, unidentified)``.
+
+    ``unidentified``: no read record names the column the filter read, and
+    only a case-fold would match a copied source column.
 
     A filter column copied verbatim to some destination column is measured
     there, even when another mapping also writes a rewritten copy of it
@@ -138,11 +139,15 @@ def _resolve_filter_columns(
     to_target: dict[str, str] = {}
     not_copied: list[str] = []
     rewritten: list[str] = []
+    unidentified: list[str] = []
     for name in dict.fromkeys(c for c in filter_columns(dict(spec or {})) if c):
         actual = _source_column(name, sources, read_as)
         mine = [(tgt, m) for src, tgt, m in copies if actual and _reads(src) == actual]
         if not mine:
-            not_copied.append(name)
+            if not (read_as and name in read_as) and any(s.lower() == name.lower() for s in sources):
+                unidentified.append(name)  # no read record, and only a case-fold would place it
+            else:
+                not_copied.append(name)
             continue
         declared = lookup_type(dict(column_types or {}), name)
         verbatim = [tgt for tgt, m in mine if not _rewrite_of(m, declared, run_locale)]
@@ -150,7 +155,7 @@ def _resolve_filter_columns(
             to_target[name] = verbatim[0]
         else:
             rewritten.append(name)
-    return to_target, sorted(not_copied), sorted(rewritten)
+    return to_target, sorted(not_copied), sorted(rewritten), sorted(unidentified)
 
 
 _LOCALE_KEYS = ("locale", "date_locale", "number_locale", "date_format", "number_format")
@@ -267,7 +272,7 @@ def measure(
 
     target_cols = list(target_cols)
     mappings = list(mappings or [])
-    to_target, unmapped, rewritten = _resolve_filter_columns(
+    to_target, unmapped, rewritten, unidentified = _resolve_filter_columns(
         source_filter, mappings, target_cols, column_types, read_as=read_as, run_locale=run_locale,
         source_columns=source_columns,
     )
@@ -277,6 +282,12 @@ def measure(
             "reason": "filter_column_not_copied",
             "unmapped_columns": unmapped,
         }
+    if unidentified:
+        return {
+            "measured": False,
+            "reason": "filter_column_read_unknown",
+            "unidentified_columns": unidentified,
+        }
     if rewritten:
         return {
             "measured": False,
@@ -285,9 +296,11 @@ def measure(
         }
     spec, _ = rename_filter_columns(source_filter, to_target)
     rows = [r for r in target_rows or [] if isinstance(r, dict)]
+    from services.filter_column_presence import source_engine as _driver
+
     try:
         kept = {id(r) for r in apply_row_filter(
-            rows, spec, engine=(source_engine or dest_engine) or None,
+            rows, spec, engine=_driver(source_engine or dest_engine) or None,
             column_types=_target_types(column_types, to_target) or None,
         )}
     except FilterLiteralError as exc:
@@ -369,6 +382,12 @@ def _not_measured_why(audit: Mapping[str, Any]) -> str:
     reason = str(audit.get("reason") or "")
     if reason == "filter_column_not_copied":
         return f"filter column(s) {', '.join(audit.get('unmapped_columns') or [])} are not copied to the destination"
+    if reason == "filter_column_read_unknown":
+        return (
+            f"this run did not record which source column filter column(s) "
+            f"{', '.join(audit.get('unidentified_columns') or [])} read, and no copied column has "
+            "exactly that name"
+        )
     if reason == "filter_column_rewritten":
         return (
             f"the mapping rewrites filter column(s) {', '.join(audit.get('rewritten_columns') or [])} "
@@ -424,7 +443,7 @@ def audit_filtered_destination(
         key_cols=key_cols, overwrite=overwrite, written=written, dest_engine=dest_engine,
         column_types=types if isinstance(types, Mapping) else None, source_engine=source_engine,
         run_locale=bool(summary.get("source_filter_run_locale")),
-        read_as=_read_as(summary, spec, records), source_columns=_source_names(summary, records),
+        read_as=(read_as := _read_as(summary, spec, records)), source_columns=_source_names(summary, records),
     )
     try:
         from services.schedule_request_fields import source_filter_digest
@@ -432,7 +451,15 @@ def audit_filtered_destination(
         audit["filter_digest"] = source_filter_digest(spec)
     except Exception:  # noqa: BLE001 - the digest is informational
         pass
-    return attach(report, audit, filter_text=filter_text(spec))
+    out = attach(report, audit, filter_text=filter_text(spec))
+    # A document source may lack a field everywhere (missing reads as NULL):
+    # the filter ran, and the run says which field it never saw (round 6).
+    from services.filter_column_presence import absent_field_warning
+
+    absent = absent_field_warning(read_as, source_engine, filter_text(spec))
+    if absent:
+        out["warnings"] = [*list(out.get("warnings") or []), absent]
+    return out
 
 
 def _source_names(summary: Mapping[str, Any], records: list[dict] | None) -> list[str] | None:

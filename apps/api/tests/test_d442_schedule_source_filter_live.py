@@ -396,3 +396,31 @@ def test_a_timestamptz_filter_writes_what_postgres_selects(world, literal):
     assert _pg(cfg, f'SELECT count(*) FROM "{dst_t}"')[0][0] == expected == 21
     audit = (doc.get("reconciliation") or {}).get("source_filter_audit") or {}
     assert audit.get("measured") is True and audit.get("rows_outside_filter") == 0, audit
+
+
+@pytest.mark.parametrize("op", ["is_null", "eq"])
+def test_a_pg_run_whose_filter_names_a_missing_column_is_refused_by_name(world, monkeypatch, op):
+    """Review round 6: ``regoin`` (a typo of ``region``) saved while the catalog was
+    unreachable compared every row against NULL; ``is_null`` copied the whole table,
+    "Row fidelity verified". The run is refused by name before anything is written."""
+    import services.upsert_key_door as door
+    from services import schedule_runner
+
+    cfg, tag, src_table, dropped = world
+    dest_table = f"d442_typo_{tag}"
+    dropped.append(("pg", dest_table))
+    monkeypatch.setattr(door, "read_source_catalog", lambda *a, **k: None)
+    spec = {"column": "regoin", "op": op, **({"value": "x"} if op == "eq" else {})}
+    src, dst = _connector("TY S", "pg"), _connector("TY D", "pg")
+    resp = _client().post("/schedules/", json={
+        "name": f"typo {dest_table}", "source_connector_id": src.id, "source_table": src_table,
+        "dest_connector_id": dst.id, "dest_table": dest_table, "interval": "daily",
+        "sync_mode": "upsert", "primary_key": "id", "enabled": True,
+        "mappings": _mappings("pg"), "source_filter": spec,
+    })
+    assert resp.status_code == 201, resp.text
+    doc = _wait(schedule_runner._run_schedule(resp.json()["id"], manual=True))
+    error = str(doc.get("error") or "")
+    assert doc.get("status") == "failed" and "Filter column 'regoin' does not exist in the source" in error, error
+    assert "Nothing was written" in error
+    assert not _pg(cfg, f"SELECT 1 FROM information_schema.tables WHERE table_name = '{dest_table}'")

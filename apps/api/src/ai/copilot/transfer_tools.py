@@ -1368,11 +1368,12 @@ def plan_transfer(
     # A filter narrows what the run must move, so every gate that reasons about
     # "the rows about to be written" has to see the filtered sample.
     if row_rules["source_filter"]:
+        from services.filter_column_presence import source_engine
         from services.row_filter import apply_row_filter
 
         sample_rows = apply_row_filter(
             sample_rows, row_rules["source_filter"],
-            engine=str(src_info.get("db_type") or src_conn.get("type") or "") or None,
+            engine=source_engine(str(src_info.get("db_type") or src_conn.get("type") or "")) or None,
         )
 
     samples = _column_samples(sample_rows, src_names)
