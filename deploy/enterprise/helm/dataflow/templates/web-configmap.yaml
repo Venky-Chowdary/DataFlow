@@ -149,14 +149,16 @@ data:
             try_files $uri =404;
         }
 
-        location = /docs {
-            return 301 /docs/;
-        }
-
         location / {
             error_page 418 = @json_wrong_method;
             if ($request_method !~ ^(GET|HEAD)$) {
                 return 418;
+            }
+            # /docs is the app's #/docs page (the built docs/ folder holds only its
+            # images, so /docs/ was a 403). Relative, query kept, and answered
+            # here so the 301 carries this location's security headers.
+            if ($uri ~ ^/docs/?$) {
+                return 301 "/$is_args$args#/docs";
             }
             add_header Content-Security-Policy $dw_csp always;
             add_header X-Frame-Options "DENY" always;
