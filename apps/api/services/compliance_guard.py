@@ -502,10 +502,15 @@ _PASSPORT_NUMBER_RE = re.compile(r"^([A-Z]{1,2})(\d{6,8})$")
 #: Share of non-empty sampled values that must be passport-shaped, as for
 #: bare-digit phones and numeric PANs.
 PASSPORT_NUMBER_SHARE = 0.8
-#: Evidence floor: fewer hits, or fewer distinct issuing-series prefixes,
-#: prove nothing about a column (a two-airline booking list has two).
+#: Evidence floor for high risk (with a travel-document name or an MRZ):
+#: fewer hits, or fewer issuing-series prefixes, prove nothing about a column
+#: (a two-airline booking list has two).
 PASSPORT_NUMBER_MIN_HITS = 5
 PASSPORT_NUMBER_MIN_PREFIXES = 3
+#: Floor for the non-blocking "possible passport" advisory only: QA's three
+#: passports from three series were missed under the floor above (D94 review).
+PASSPORT_ADVISORY_MIN_HITS = 3
+PASSPORT_ADVISORY_MIN_PREFIXES = 2
 #: Column-name stems of codes that share the passport shape and are not
 #: passports: booking references, ticket and order numbers, vehicle plates,
 #: SKUs, membership and invoice numbers. Matched per name token.
@@ -545,15 +550,18 @@ def _passport_hint_name(col: str) -> bool:
     )
 
 
-def _passport_number_column(values: list[str]) -> bool:
-    """A column of bare passport numbers by its shape alone (context is checked
-    by the caller, :func:`detect_pii_fields`).
+def _passport_number_column(values: list[str]) -> str:
+    """How strongly a column's shape alone says bare passport numbers: ``"strong"``,
+    ``"possible"`` or ``""`` (context is checked by the caller,
+    :func:`detect_pii_fields`).
 
-    Strong-format rules against look-alikes: 80% of at least five non-empty
-    values match; values are distinct (a SKU or order line repeats); at least
-    three issuing-series letter prefixes (an order or SKU code shares one, a
-    two-carrier booking list has two); the numbers are not a near-consecutive
-    run (an invoice or ticket sequence).
+    Rules against look-alikes: 80% of the non-empty values match; values are
+    distinct (a SKU or order line repeats); the numbers are not a
+    near-consecutive run (an invoice or ticket sequence). ``"strong"`` needs at
+    least five values from three issuing-series letter prefixes (an order or SKU
+    code shares one, a two-carrier booking list has two) and is the only tier a
+    name or MRZ can raise to high risk. ``"possible"`` (three values, two
+    prefixes) only ever yields the non-blocking advisory.
 
     The shape alone is never a passport: booking references (``LH482913``),
     ticket codes, plates (``MH120934``) and member codes share it. Values-only
@@ -568,14 +576,17 @@ def _passport_number_column(values: list[str]) -> bool:
     """
     non_empty = [v for v in values if v]
     matches = [m for m in (_PASSPORT_NUMBER_RE.match(v) for v in non_empty) if m]
-    if len(matches) < PASSPORT_NUMBER_MIN_HITS or len(matches) / len(non_empty) < PASSPORT_NUMBER_SHARE:
-        return False
+    if len(matches) < PASSPORT_ADVISORY_MIN_HITS or len(matches) / len(non_empty) < PASSPORT_NUMBER_SHARE:
+        return ""
     if len({m.group(0) for m in matches}) < 0.9 * len(matches):
-        return False
-    if len({m.group(1) for m in matches}) < PASSPORT_NUMBER_MIN_PREFIXES:
-        return False
+        return ""
+    prefixes = len({m.group(1) for m in matches})
     numbers = sorted(int(m.group(2)) for m in matches)
-    return numbers[-1] - numbers[0] >= 100 * len(numbers)
+    if prefixes < PASSPORT_ADVISORY_MIN_PREFIXES or numbers[-1] - numbers[0] < 100 * len(numbers):
+        return ""
+    if len(matches) >= PASSPORT_NUMBER_MIN_HITS and prefixes >= PASSPORT_NUMBER_MIN_PREFIXES:
+        return "strong"
+    return "possible"
 
 
 def pii_value_category(
@@ -764,7 +775,7 @@ def detect_pii_fields(
 
     field_evidence: dict[str, list[dict[str, str]]] = {}
     advisories: list[dict[str, Any]] = []
-    passport_candidates: list[str] = []
+    passport_candidates: list[tuple[str, str]] = []
 
     for col in columns:
         name_hits = _field_hits(col)
@@ -848,9 +859,9 @@ def detect_pii_fields(
             and not numeric
             and not _UUID_DECLARED_RE.match(declared)
             and not _passport_lookalike_name(col)
-            and _passport_number_column(sample_values)
+            and (tier := _passport_number_column(sample_values))
         ):
-            passport_candidates.append(col)
+            passport_candidates.append((col, tier))
         categories = list(dict.fromkeys(name_hits + value_hits + embedded_hits))
         if not categories:
             continue
@@ -905,7 +916,7 @@ def detect_pii_fields(
 
 
 def _flag_passport_numbers(
-    candidates: list[str],
+    candidates: list[tuple[str, str]],
     field_risk: dict[str, list[str]],
     field_evidence: dict[str, list[dict[str, str]]],
     sensitive_fields: list[str],
@@ -921,6 +932,8 @@ def _flag_passport_numbers(
     finding plus a non-blocking advisory: booking references, ticket codes,
     plates and member codes share the shape, and held transfers for it (D94
     review). Neither applies with no person context and no corroboration.
+    A ``"possible"``-tier column (three values, two prefixes) needs the person
+    context and is never raised to high risk, whatever corroborates it.
     """
     mrz_in_table = any(
         str(item.get("category")) == "passport"
@@ -929,10 +942,10 @@ def _flag_passport_numbers(
         for items in field_evidence.values()
         for item in items
     )
-    for col in candidates:
+    for col, tier in candidates:
         corroboration = (
             "column_name" if _passport_hint_name(col) else "mrz_in_table" if mrz_in_table else ""
-        )
+        ) if tier == "strong" else ""
         context = sorted(
             {
                 str(item.get("category"))

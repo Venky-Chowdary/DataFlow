@@ -12,8 +12,9 @@ Now:
   MRZ in the table in addition to the values;
 * columns named like ref / booking / order / ticket / plate / sku / member /
   invoice are never passport candidates;
-* evidence floor: at least 5 passport-shaped values from at least 3
-  issuing-series prefixes.
+* evidence floor: the advisory needs at least 3 passport-shaped values from
+  at least 2 issuing-series prefixes (QA's original 3-value table, second
+  review); high risk needs at least 5 values from at least 3 prefixes.
 
 Stated limits (docs/migration-rules.md): US 9-digit and single-series
 passports are not detected by value, lowercase values are not matched, and a
@@ -118,12 +119,45 @@ def test_an_mrz_in_the_table_makes_the_values_a_passport():
 
 
 @pytest.mark.parametrize("codes", [
-    _PASSPORTS[:4],  # 4 values: under the floor of 5
-    ["K1234567", "X9876543", "K7654321", "X1928374", "K5647382", "X8273645"],  # 2 prefixes
-], ids=["four_values", "two_prefixes"])
+    _PASSPORTS[:2],  # 2 values: under the advisory floor of 3
+    ["K1234567", "K9876543", "K5647382"],  # 3 values, 1 prefix
+], ids=["two_values", "one_prefix"])
 def test_evidence_floor(codes):
     cols = ["id", "contact", "c_d"]
     report, _score = _verdict(cols, [range(len(codes)), _PEOPLE, codes])
+    assert "c_d" not in report["field_risk"], report["field_risk"]
+
+
+@pytest.mark.parametrize("codes", [
+    _PASSPORTS[:3],  # QA's three values, three series
+    ["K1234567", "X9876543", "K7654321"],  # 3 values, 2 prefixes
+    _PASSPORTS[:4],  # 4 values: under the high-risk floor of 5
+    ["K1234567", "X9876543", "K7654321", "X1928374", "K5647382", "X8273645"],  # 2 prefixes
+], ids=["qa_three", "three_two_prefixes", "four_values", "two_prefixes"])
+@pytest.mark.parametrize("name", ["c_d", "doc_no"])
+def test_advisory_floor_is_never_high_risk(codes, name):
+    """At the advisory floor the values are a possible passport beside people's
+    identifiers, never high risk: not with a travel-document name, not with an
+    MRZ in the table."""
+    cols = ["id", "contact", name]
+    report, score = _verdict(cols, [range(len(codes)), _PEOPLE, codes])
+    assert report["field_risk"][name] == ["possible_passport"], report["field_risk"]
+    assert report["high_risk_fields"] == [] and score["requires_review"] is False
+    (advisory,) = [a for a in report["advisories"] if a.get("column") == name]
+    assert advisory["blocking"] is False
+    with_mrz = ["id", "c_m", "contact", "c_d"]
+    report, _ = _verdict(with_mrz, [range(len(codes)), _MRZ1, _PEOPLE, codes])
+    assert report["field_risk"]["c_d"] == ["possible_passport"], report["field_risk"]
+    assert "c_d" not in report["high_risk_fields"]
+
+
+def test_advisory_floor_still_needs_person_context():
+    report, _ = _verdict(["id", "product", "c_d"], [range(3), ["Widget", "Gadget", "Gizmo"], _PASSPORTS[:3]])
+    assert "c_d" not in report["field_risk"], report["field_risk"]
+
+
+def test_advisory_floor_still_refuses_a_near_consecutive_run():
+    report, _ = _verdict(["id", "contact", "c_d"], [range(3), _PEOPLE, ["A1000101", "B1000102", "A1000103"]])
     assert "c_d" not in report["field_risk"], report["field_risk"]
 
 

@@ -6,13 +6,15 @@ and SSNs was held for review, but ``c_d`` (passport numbers) was not named:
 a bare passport number was judged per value, where it is indistinguishable
 from a SKU, so only the column name or an MRZ line could flag it.
 
-A column is passport-shaped by value when 80% of at least five sampled values
-are 1-2 letters + 6-8 digits, distinct, from at least three letter series, and
-not a near-consecutive run. With people's identifiers by content in the table
-(email/phone/IP/SSN/card) that is a medium "possible passport" advisory;
-high risk also needs a travel-document column name (``doc_no``) or a passport
-MRZ in the table (review of 720560bc4: booking refs, ticket codes, plates and
-member codes were held as high-risk passports). Random IDs, SKUs and order
+A column is passport-shaped by value when 80% of its sampled values are 1-2
+letters + 6-8 digits, distinct, and not a near-consecutive run. With people's
+identifiers by content in the table (email/phone/IP/SSN/card), three such
+values from two letter series are a medium "possible passport" advisory (QA's
+table above has three: the second review found 5 values / 3 series had stopped
+flagging it). High risk needs at least five values from three series and a
+travel-document column name (``doc_no``) or a passport MRZ in the table
+(review of 720560bc4: booking refs, ticket codes, plates and member codes were
+held as high-risk passports). Random IDs, SKUs and order
 numbers stay clean, also beside an email column.
 
 Cosmetic: ``ip_address`` is no longer also tagged a postal ``address``; the
@@ -32,7 +34,7 @@ from services.compliance_guard import detect_pii_fields, score_compliance_risk
 from tests import r4_route_harness as h
 
 _COLS = ["id", "c_a", "c_b", "c_c", "c_d", "c_e", "c_f", "c_g", "c_h"]
-_ROWS = [
+_ROWS = [  # QA's original table: three passports, three series (D94 review)
     (1, "alice@example.com", "+1 415 555 0100", "192.168.1.20", "K1234567",
      "call me on +1 415 555 0100 or mail alice@example.com", "4111111111111111", "123-45-6789",
      "2001:db8::1"),
@@ -40,11 +42,7 @@ _ROWS = [
      "reach bob@example.org", "5500005555555559", "078-05-1120", "fe80::1"),
     (3, "carol@example.net", "+44 20 7946 0958", "8.8.8.8", "P1234567",
      "ip was 8.8.8.8", "340000000000009", "219-09-9999", "2001:4860:4860::8888"),
-    (4, "dave@example.io", "+1 646 555 0123", "172.16.4.9", "M4455667",
-     "dave@example.io", "4012888888881881", "321-54-9876", "2001:db8::2"),
-    (5, "erin@example.com", "+1 312 555 0144", "10.1.2.3", "Z8899001",
-     "erin@example.com", "6011111111111117", "456-12-7890", "2001:db8::3"),
-    (6, None, None, None, None, None, None, None, None),
+    (4, None, None, None, None, None, None, None, None),
 ]
 
 
@@ -124,7 +122,17 @@ def test_direct_identifier_hold_counts_ssn_passport_and_card_columns():
         "direct identifiers (email/phone/IP/SSN/card number) in 7 of 9 column(s): "
     ), out["review_reason"]
     corroborated = [c if c != "c_d" else "doc_no" for c in _COLS]
+    # Three values are advisory evidence only, whatever the name says.
     out = score_compliance_risk(corroborated, _rows(corroborated, _ROWS))
+    assert "doc_no" not in out["direct_identifier_columns"]
+    # Five values from five series under a travel-document name: a passport.
+    five = _ROWS[:3] + [
+        (5, "dave@example.io", "+1 646 555 0123", "172.16.4.9", "M4455667",
+         "dave@example.io", "4012888888881881", "321-54-9876", "2001:db8::2"),
+        (6, "erin@example.com", "+1 312 555 0144", "10.1.2.3", "Z8899001",
+         "erin@example.com", "6011111111111117", "456-12-7890", "2001:db8::3"),
+    ]
+    out = score_compliance_risk(corroborated, _rows(corroborated, five))
     assert "doc_no" in out["direct_identifier_columns"]
     assert out["review_reason"].startswith(
         "direct identifiers (email/phone/IP/SSN/passport/card number) in 8 of 9 column(s): "
