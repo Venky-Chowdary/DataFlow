@@ -28,6 +28,11 @@ _TIMED_OUT = re.compile(
 _USE_RETRY = re.compile(r"\buse retry\b|\bretry from (?:the )?start\b", re.I)
 
 
+#: Fields one validation 422 names before "…and N more".
+MAX_NAMED_FIELDS = 10
+#: pydantic's prefix on a custom validator's text ("Value error, Invalid interval").
+_RULE_PREFIX = re.compile(r"^\s*(?:Value error|Assertion failed),\s*", re.I)
+
 #: Request parts FastAPI names first in a validation error's ``loc``.
 _LOC_PARTS = frozenset({"body", "query", "path", "header", "cookie"})
 
@@ -46,12 +51,33 @@ def _field_name(loc: Any) -> str:
     return name
 
 
+def without_submitted_value(msg: str, value: Any) -> str:
+    """``msg`` with the submitted scalar ``value`` cut out (SEC-8).
+
+    pydantic's own texts do not quote the input, but a custom validator's do
+    ("Invalid interval '<value>'"). A quoted copy is always cut; a bare copy
+    when it is long enough (8+ characters) not to be a word of the rule.
+    """
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        return msg
+    text = str(value)
+    if not text.strip() or not msg:
+        return msg
+    for quoted in (f"'{text}'", f'"{text}"', repr(text)):
+        msg = msg.replace(quoted, "the submitted value")
+    if len(text) >= 8:
+        msg = msg.replace(text, "the submitted value")
+    return msg
+
+
 def field_errors_message(errors: Any) -> str:
     """One sentence naming each invalid field of a validation 422, missing ones first.
 
-    Each item is a FastAPI/pydantic error (``loc``, ``msg``, ``type``). Only the
-    field and the rule are named, never the submitted value (SEC-8). ``""``
-    when ``errors`` is not such a list.
+    Each item is a FastAPI/pydantic error (``loc``, ``msg``, ``type``): the
+    field and the rule are named, the first :data:`MAX_NAMED_FIELDS` of them,
+    then how many more. The app's validation handler has already cut the
+    submitted value from each rule's text (SEC-8). ``""`` when ``errors`` is
+    not such a list.
     """
     if not isinstance(errors, list):
         return ""
@@ -66,14 +92,18 @@ def field_errors_message(errors: Any) -> str:
             if phrase not in missing:
                 missing.append(phrase)
             continue
-        rule = str(err.get("msg") or "is not valid").strip().rstrip(".")
-        phrase = f"{field}: {rule}"
+        rule = _RULE_PREFIX.sub("", str(err.get("msg") or "")).strip().rstrip(".")
+        phrase = f"{field}: {rule or 'is not valid'}"
         if phrase not in invalid:
             invalid.append(phrase)
     phrases = missing + invalid
     if not phrases:
         return ""
-    return f"The request was not accepted: {'; '.join(phrases)}."
+    # 5,000 bad rows named every one (294K characters in one message).
+    shown = phrases[:MAX_NAMED_FIELDS]
+    more = len(phrases) - len(shown)
+    tail = f"; …and {more} more" if more else ""
+    return f"The request was not accepted: {'; '.join(shown)}{tail}."
 
 
 def refusal_message(raw: Any, status: int) -> str:

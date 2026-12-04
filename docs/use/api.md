@@ -173,7 +173,10 @@ Many routes still answer a refusal this way. Do not parse the text.
 Request validation failures (HTTP 422) use the framework's standard list of
 field errors under `detail`, and `error.message` names each field and what is
 wrong with it, missing fields first (for example "The request was not
-accepted: password is required."). The submitted values are never echoed.
+accepted: password is required."). It names the first ten fields, then how
+many more ("…and 4990 more"); `detail` keeps the full list. `detail` carries
+no `input` and no `ctx`, and where a rule's text quoted the value you sent
+(for example an invalid `interval`), that value reads "the submitted value".
 
 Status codes you will meet: 400 (bad request), 401, 403, 404, 409 (conflict,
 for example a Trust Report that changed while you were acting on it), 422,

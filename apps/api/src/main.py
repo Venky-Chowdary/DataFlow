@@ -1234,9 +1234,18 @@ async def shared_doc_conflict_handler(request: Request, exc: SharedDocConflict):
 
 @app.exception_handler(RequestValidationError)
 async def request_validation_handler(request: Request, exc: RequestValidationError):
-    """422 without the submitted values (SEC-8): no password, no 10 MB echo."""
+    """422 without the submitted values (SEC-8): no password, no 10 MB echo.
+
+    A custom validator's text can quote the value it refused ("Invalid
+    interval '<value>'"), so that value is cut from ``msg`` too.
+    """
+    from services.refusal_cause import without_submitted_value
+
     errors = [
-        {key: value for key, value in dict(err).items() if key not in ("input", "ctx", "url")}
+        {
+            **{key: value for key, value in dict(err).items() if key not in ("input", "ctx", "url")},
+            "msg": without_submitted_value(str(err.get("msg") or ""), err.get("input")),
+        }
         for err in exc.errors()
     ]
     return JSONResponse(status_code=422, content={"detail": jsonable_encoder(errors)})
