@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import logging
 
-from starlette.concurrency import run_in_threadpool
+from services.call_lanes import middleware_lane
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -138,7 +138,7 @@ class TenantMiddleware(BaseHTTPMiddleware):
             # The lookup may reach the shared control-plane database (H-5): run
             # it on the thread pool so a slow or unreachable database never
             # holds the event loop.
-            tenant = await run_in_threadpool(resolve_tenant_from_host, host) if host else None
+            tenant = await middleware_lane.run_sync(resolve_tenant_from_host, host) if host else None
         except Exception as exc:  # noqa: BLE001 - the shared tenant store is configured but unreachable
             from services.platform_capacity import capacity_response
 

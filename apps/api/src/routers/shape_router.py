@@ -210,7 +210,21 @@ async def preview_recipe(body: _PreviewBody) -> dict[str, Any]:
 
     budget = _preview_budget_seconds()
     deadline = time.monotonic() + budget
-    return await asyncio.to_thread(_preview_sync, body, deadline, budget)
+    if not body.destination:
+        # Shaping sampled rows only: CPU work under the budget, no connector I/O.
+        return await asyncio.to_thread(_preview_sync, body, deadline, budget)
+    # A live destination (the scd2 diff) is connector I/O: the preview waits on
+    # the connector lane, never on the default executor GET /jobs needs (D321).
+    from services.connector_lane import run_connector_route
+    from src.ai.copilot.tool_deadline import ANSWER_RESERVE_SECONDS
+
+    def _timed_out(message: str) -> Any:
+        raise HTTPException(status_code=504, detail=message)
+
+    return await run_connector_route(
+        "shape_preview", lambda: _preview_sync(body, deadline, budget), seconds=budget,
+        reserve=ANSWER_RESERVE_SECONDS, on_timeout=_timed_out, what="Shape preview",
+    )
 
 
 def _preview_sync(body: _PreviewBody, deadline: float, budget: float) -> dict[str, Any]:

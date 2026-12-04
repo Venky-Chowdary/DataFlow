@@ -628,7 +628,20 @@ async def introspect_endpoint_route(request: AnalyzeRequest, http_request: Reque
 
     # Snowflake / warehouse introspect is seconds of network. Running it on the
     # event loop freezes /health (nginx 504) while Destination is still open.
-    return await asyncio.to_thread(_probe)
+    # On the default executor with no deadline, a dozen of them against a
+    # silent host took every thread GET /jobs needs (D321): it runs on the
+    # connector lane under the introspect tool deadline instead.
+    from services.connector_lane import run_connector_route
+
+    from ..ai.copilot.tool_deadline import deadline_seconds
+
+    def _timed_out(message: str) -> Any:
+        raise HTTPException(status_code=504, detail=message)
+
+    return await run_connector_route(
+        "introspect_connector_schema", _probe, seconds=deadline_seconds("introspect_connector_schema"),
+        on_timeout=_timed_out, what="Introspect",
+    )
 
 
 @router.post("/map")
@@ -826,10 +839,17 @@ async def _map_oracle_session(body: MapColumnsRequest, request: Request) -> Any:
         cfg = probe_config_from_endpoint(body.destination_db_type, endpoint)
         return oracle_destination_scope(body.destination_db_type, cfg)
 
+    from services.connector_lane import run_connector_route
+
+    unconfirmed = oracle_destination_scope(body.destination_db_type, None)
     try:
-        return await asyncio.wait_for(asyncio.to_thread(_scope), MAP_KEY_PROBE_TIMEOUT_S)
-    except Exception:  # noqa: BLE001 - unresolvable or slow: the pin stays unconfirmed
-        return oracle_destination_scope(body.destination_db_type, None)
+        # A timed-out probe used to stay on the default executor, uncounted (D321).
+        return await run_connector_route(
+            "map_destination_scope", _scope, seconds=MAP_KEY_PROBE_TIMEOUT_S,
+            on_timeout=lambda _message: unconfirmed, what="Map",
+        )
+    except Exception:  # noqa: BLE001 - unresolvable, slow or lane full: the pin stays unconfirmed
+        return unconfirmed
 
 
 async def _map_key_columns(body: MapColumnsRequest, request: Request) -> tuple[list[str], str]:
@@ -845,9 +865,17 @@ async def _map_key_columns(body: MapColumnsRequest, request: Request) -> tuple[l
 
         endpoint = EndpointConfig.from_dict(dest.kind, dest.model_dump(by_alias=True))
         endpoint.extra = {**(endpoint.extra or {}), "introspect_purpose": "destination"}
+        from services.connector_lane import run_connector_route
+
+        def _slow(message: str) -> Any:
+            raise TimeoutError(message)
+
         try:
-            catalog = await asyncio.wait_for(
-                asyncio.to_thread(introspect_endpoint, endpoint), MAP_KEY_PROBE_TIMEOUT_S
+            # On the connector lane: a timed-out read used to stay on the default
+            # executor, uncounted, holding a thread GET /jobs needs (D321).
+            catalog = await run_connector_route(
+                "map_key_columns", lambda: introspect_endpoint(endpoint),
+                seconds=MAP_KEY_PROBE_TIMEOUT_S, on_timeout=_slow, what="Map",
             )
         except Exception as exc:  # an unreadable catalog falls back to the checked list
             logging.getLogger(__name__).warning(

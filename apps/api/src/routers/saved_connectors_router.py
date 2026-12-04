@@ -687,11 +687,31 @@ def revoke_boundary_duplicates(
 
 
 @router.post("/{connector_id}/test")
-def test_saved_connector(
+async def test_saved_connector(
     connector_id: str,
     request: Request,
     workspace_id: str = Header(default="", alias="X-Workspace-Id"),
 ):
+    """Probe a saved connector, on the connector lane under the probe deadline.
+
+    As a plain ``def`` route the probe held a token of the thread pool the
+    middlewares and metadata routes share for as long as a silent host kept
+    it, with no deadline (D321). At the deadline the answer is a failed test
+    that names what was waiting; a full lane is a 503 with Retry-After.
+    """
+    from services.connector_lane import run_connector_route
+    from src.ai.copilot.tool_deadline import deadline_seconds
+
+    def _timed_out(message: str) -> dict[str, Any]:
+        return {"success": False, "message": message, "last_test_ok": False, "auth_source": ""}
+
+    return await run_connector_route(
+        "test_connector", lambda: _test_saved_connector(connector_id, request, workspace_id),
+        seconds=deadline_seconds("test_connector"), on_timeout=_timed_out, what="Connector test",
+    )
+
+
+def _test_saved_connector(connector_id: str, request: Request, workspace_id: str) -> dict[str, Any]:
     workspace_id = _resolve_workspace(request, workspace_id)
     conn = get_connector(connector_id, workspace_id=workspace_id)
     if not conn or not _can_access_connector(request, conn):

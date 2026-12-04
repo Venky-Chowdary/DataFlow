@@ -856,13 +856,24 @@ async def run_off_event_loop(
     deadline; the loop only awaits a thread that the deadline bounds. That
     waiting thread comes from the connector lane, not the default executor
     every other route offloads to: waits on dead hosts used to take those
-    threads and stall ``/api/v1/jobs`` for the length of the deadline.
+    threads and stall ``/api/v1/jobs`` for the length of the deadline. A full
+    lane is answered at once: ``503`` ``CONNECTOR_LANE_BUSY`` with
+    ``Retry-After``, nothing started (D321).
     """
-    from services.call_lanes import run_in_lane
+    from services.call_lanes import LaneFull, run_in_lane_or_refuse
+    from services.connector_lane import RETRY_AFTER_SECONDS, ConnectorLaneBusy
 
-    return await run_in_lane(
-        "connector", run_with_deadline, tool, fn, on_timeout, seconds=seconds
-    )
+    try:
+        return await run_in_lane_or_refuse(
+            "connector", run_with_deadline, tool, fn, on_timeout, seconds=seconds
+        )
+    except LaneFull:
+        raise ConnectorLaneBusy(
+            f"{tool} was not started: every thread that waits on connected systems "
+            "is taken on this server. Nothing reached your system. Try again shortly.",
+            scope="server",
+            retry_after=RETRY_AFTER_SECONDS,
+        ) from None
 
 
 @dataclass

@@ -153,8 +153,8 @@ its jobs to the lease expiry and the orphan sweep, as after a crash (see
 
 | Path | Meaning |
 |---|---|
-| `GET /health` and `GET /api/v1/health` | Liveness. Cheap; does not touch MongoDB. Reports `status: misconfigured` when production settings are incomplete, while every other route stays closed. |
-| `GET /health/ready` | Readiness. Returns 503 until warm-up completes and dependency checks pass. |
+| `GET /health` and `GET /api/v1/health` | Liveness. Cheap; does not touch MongoDB and takes no thread, so it always answers 200 while the process runs. Reports `status: misconfigured` when production settings are incomplete, while every other route stays closed, and `status: degraded` with `ready: false` when the API's thread pools cannot start work within 0.5 s (`api_pool`), the connector pool or connector lane is saturated (`connector_pool`, `connector_lane`), or the process is short of threads (`platform_capacity`). |
+| `GET /health/ready` | Readiness. Returns 503 until warm-up completes and dependency checks pass, and while `/health` reports one of the saturations above, so a load balancer stops sending traffic to a pod whose `/api/v1` cannot answer. |
 | `GET /metrics` | Prometheus text for job, row and CDC counters. Requires the `workspace.manage` permission. |
 
 The metrics are counters held inside each process. A process that runs no

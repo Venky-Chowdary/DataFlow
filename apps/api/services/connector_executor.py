@@ -50,6 +50,13 @@ Three things changed:
   and one that queued without a worker until its deadline says so, naming the
   stuck calls, instead of blaming the source it never reached.
 
+An ``async`` route awaits a call with :meth:`ConnectorExecutor.run_async`:
+no thread waits for the worker, and a call that finds no free worker is
+refused at once instead of queuing (D321). ``services.connector_lane`` runs a
+second instance of this class for whole route bodies (Validate, introspect,
+saved-connector tests), so a route body never waits on a worker of its own
+pool.
+
 Settings (``DATAWRAP_*`` is read before ``DATAFLOW_*``):
 
 ``DATAFLOW_CONNECTOR_POOL_WORKERS``          workers (default 16)
@@ -165,13 +172,22 @@ class _Call:
 
 
 class ConnectorExecutor:
-    def __init__(self) -> None:
-        self.max_workers = _int_setting("DATAFLOW_CONNECTOR_POOL_WORKERS", DEFAULT_WORKERS)
-        self.workspace_max = _int_setting(
-            "DATAFLOW_CONNECTOR_WORKSPACE_MAX", DEFAULT_WORKSPACE_MAX
-        )
+    def __init__(
+        self,
+        *,
+        name: str = "connector-io",
+        label: str = "connector pool",
+        workers_setting: str = "DATAFLOW_CONNECTOR_POOL_WORKERS",
+        workspace_setting: str = "DATAFLOW_CONNECTOR_WORKSPACE_MAX",
+    ) -> None:
+        #: Thread name prefix and the pool's name in its own messages.
+        self.name = name
+        #: How messages and readiness name this pool.
+        self.label = label
+        self.max_workers = _int_setting(workers_setting, DEFAULT_WORKERS)
+        self.workspace_max = _int_setting(workspace_setting, DEFAULT_WORKSPACE_MAX)
         self._pool = concurrent.futures.ThreadPoolExecutor(
-            max_workers=self.max_workers, thread_name_prefix="connector-io"
+            max_workers=self.max_workers, thread_name_prefix=name
         )
         self._lock = threading.Lock()
         self._calls: set[_Call] = set()
@@ -198,6 +214,60 @@ class ConnectorExecutor:
         ``interrupt`` is called once if the call is abandoned, to end the
         worker's blocking I/O.
         """
+        call = self._admit(tool, workspace, label, interrupt, need_free_worker=False)
+        future = self._submit(call, tool, self._work(call, contextvars.copy_context(), fn))
+        try:
+            return future.result(timeout=seconds)
+        except concurrent.futures.TimeoutError:
+            self._give_up(call, future, tool, seconds)
+            raise self._timed_out(call, tool, seconds, describe_timeout) from None
+
+    async def run_async(
+        self,
+        tool: str,
+        fn: Callable[[], Any],
+        *,
+        workspace: str,
+        seconds: float,
+        describe_timeout: Callable[[], str],
+        label: Callable[[], str] | None = None,
+        interrupt: Callable[[], None] | None = None,
+    ) -> Any:
+        """:meth:`run` for a coroutine: no thread waits for the worker (D321).
+
+        A call that finds no free worker is refused at once
+        (:class:`ConnectorPoolSaturated`) instead of queuing behind calls that
+        wait on customer systems. At the deadline, or when the awaiting
+        request is cancelled, the call is abandoned exactly as in :meth:`run`:
+        its workspace share comes back, its connections are interrupted, and
+        its worker is counted (with a replacement) until it really ends.
+        """
+        import asyncio
+
+        call = self._admit(tool, workspace, label, interrupt, need_free_worker=True)
+        future = self._submit(call, tool, self._work(call, contextvars.copy_context(), fn))
+        waiter = asyncio.wrap_future(future)
+        # An abandoned call's late outcome is nobody's: never "never retrieved".
+        waiter.add_done_callback(lambda f: f.cancelled() or f.exception())
+        try:
+            return await asyncio.wait_for(asyncio.shield(waiter), timeout=seconds)
+        except asyncio.TimeoutError:
+            self._give_up(call, future, tool, seconds)
+            raise self._timed_out(call, tool, seconds, describe_timeout) from None
+        except asyncio.CancelledError:
+            # The caller went away (client disconnect): nobody waits for it.
+            self._give_up(call, future, tool, seconds, quiet=True)
+            raise
+
+    def _admit(
+        self,
+        tool: str,
+        workspace: str,
+        label: Callable[[], str] | None,
+        interrupt: Callable[[], None] | None,
+        *,
+        need_free_worker: bool,
+    ) -> _Call:
         key = workspace or _NO_WORKSPACE
         call = _Call(key, tool, label=label, interrupt=interrupt)
         from services.platform_capacity import ensure_thread_capacity
@@ -222,42 +292,68 @@ class ConnectorExecutor:
                     f"(limit {self.workspace_max}); {tool} was not started. "
                     "Wait for them to finish or check the sources they are waiting on."
                 )
-            self._calls.add(call)
-        ctx = contextvars.copy_context()
-
-        future = self._submit(call, tool, self._work(call, ctx, fn))
-        try:
-            return future.result(timeout=seconds)
-        except concurrent.futures.TimeoutError:
-            never_started = False
-            with self._lock:
-                if future.cancel():
-                    # Never started: nothing is stuck, give the slot back. The
-                    # pool, not the source, held this call (D281).
-                    self._calls.discard(call)
-                    never_started = True
-                    message = self._never_started_message_locked(tool, seconds)
-                elif call in self._calls:
-                    self._abandon_locked(call)
-            if never_started:
-                logger.warning(
-                    "connector call %s never started in %.0fs (workspace %s): %s",
-                    tool,
-                    seconds,
-                    key,
-                    message,
+            cap = self._pool._max_workers
+            if need_free_worker and len(self._calls) >= cap:
+                self._rejected_total += 1
+                raise ConnectorPoolSaturated(
+                    f"{tool} was not started: all {cap} {self.label} workers are busy "
+                    f"with calls that wait on their systems. Nothing reached the source. "
+                    "Try again in a few seconds."
                 )
-                raise ConnectorPoolSaturated(message) from None
-            self._interrupt(call)
-            message = describe_timeout()
+            self._calls.add(call)
+        return call
+
+    def _give_up(
+        self,
+        call: _Call,
+        future: concurrent.futures.Future,
+        tool: str,
+        seconds: float,
+        *,
+        quiet: bool = False,
+    ) -> None:
+        """Stop waiting for ``call``: cancel it if it never started, else abandon it.
+
+        Raises :class:`ConnectorPoolSaturated` for a call that never started
+        (unless ``quiet``); otherwise interrupts the call's I/O and returns.
+        """
+        key = call.workspace
+        never_started = False
+        with self._lock:
+            if future.cancel():
+                # Never started: nothing is stuck, give the slot back. The
+                # pool, not the source, held this call (D281).
+                self._calls.discard(call)
+                never_started = True
+                message = self._never_started_message_locked(tool, seconds)
+            elif call in self._calls:
+                self._abandon_locked(call)
+        if never_started:
+            if quiet:
+                return
             logger.warning(
-                "connector call %s abandoned after %.0fs (workspace %s): %s",
+                "connector call %s never started in %.0fs (workspace %s): %s",
                 tool,
                 seconds,
                 key,
                 message,
             )
-            raise ConnectorCallTimeout(message) from None
+            raise ConnectorPoolSaturated(message) from None
+        self._interrupt(call)
+
+    @staticmethod
+    def _timed_out(
+        call: _Call, tool: str, seconds: float, describe_timeout: Callable[[], str]
+    ) -> ConnectorCallTimeout:
+        message = describe_timeout()
+        logger.warning(
+            "connector call %s abandoned after %.0fs (workspace %s): %s",
+            tool,
+            seconds,
+            call.workspace,
+            message,
+        )
+        return ConnectorCallTimeout(message)
 
     def abandon(
         self,
@@ -318,7 +414,7 @@ class ConnectorExecutor:
         if len(stuck) < cap:
             return ""
         return (
-            f"{tool} was not started: all {cap} connector pool workers are held by "
+            f"{tool} was not started: all {cap} {self.label} workers are held by "
             f"{len(stuck)} abandoned calls or probes that are still waiting on their systems "
             f"({self._stuck_summary(stuck)}). Nothing reached the source. The pool "
             "frees them as they end; check those hosts, then try again."
@@ -335,7 +431,7 @@ class ConnectorExecutor:
             else ""
         )
         return (
-            f"{tool} was never started: the connector pool's {cap} workers were all "
+            f"{tool} was never started: the {self.label}'s {cap} workers were all "
             f"busy for {seconds:g}s ({len(running)} calls running{detail}). Nothing "
             "reached the source. Try again once they end."
         )
@@ -487,7 +583,7 @@ class ConnectorExecutor:
             or snap["stuck_workers"] >= snap["max_workers"]
         ):
             reason = (
-                f"connector pool saturated: {snap['in_flight']} of "
+                f"{self.label} saturated: {snap['in_flight']} of "
                 f"{snap['max_workers']} workers busy ({snap['stuck_workers']} abandoned "
                 f"and still running), {snap['queued']} queued"
             )

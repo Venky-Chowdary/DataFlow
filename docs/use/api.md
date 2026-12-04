@@ -166,6 +166,15 @@ Status codes you will meet: 400 (bad request), 401, 403, 404, 409 (conflict,
 for example a Trust Report that changed while you were acting on it), 422,
 429 (rate limited) and 503 (not ready).
 
+`503` `CONNECTOR_LANE_BUSY` is safe to retry. Calls that wait on your systems
+(Validate, introspect, connector tests, the query console's schema browse,
+replication-slot listing, a shape preview against a live destination) run on
+a bounded connector lane of their own. When your workspace already has its
+share of those calls waiting, or every lane worker on the server is busy,
+the call is refused at once instead of queuing: nothing reached your system,
+`error.scope` is `workspace` or `server`, and `Retry-After` says when to try
+again.
+
 ## Pagination
 
 There is no single pagination scheme.

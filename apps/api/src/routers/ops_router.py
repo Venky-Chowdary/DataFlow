@@ -7,6 +7,7 @@ from typing import Any
 
 from fastapi import APIRouter, Header, HTTPException, Query, Request
 from pydantic import BaseModel, Field
+from services.connector_lane import ConnectorLaneBusy
 from services.safe_errors import classified_http_exception
 
 router = APIRouter(prefix="/ops", tags=["Ops"])
@@ -320,16 +321,20 @@ async def get_cdc_captures(
     audited): only when it is on does the scheduler drop a source-table-gone
     slot by itself after the grace period. Off, it warns and alerts.
     """
-    import asyncio
-
     from services.cdc_capture_inventory import inventory_pg_captures
 
     connector, ws, unrestricted = _capture_connector(request, connector_id, workspace_id, write=False)
     try:
-        return await asyncio.to_thread(
-            inventory_pg_captures, connector.to_dict(), connector_id=connector_id,
-            workspace_id=ws, unrestricted=unrestricted,
+        # It reads the source's catalog: on the connector lane, under the probe
+        # deadline, never on the default executor metadata routes need (D321).
+        return await _on_connector_lane(
+            "cdc_captures", lambda: inventory_pg_captures(
+                connector.to_dict(), connector_id=connector_id,
+                workspace_id=ws, unrestricted=unrestricted,
+            ), "Listing replication slots",
         )
+    except (HTTPException, ConnectorLaneBusy):
+        raise
     except Exception as exc:  # noqa: BLE001 - name the source failure, never a 500
         raise classified_http_exception(exc, side="source", phase="read", status_code=502, event="ops.get_cdc_captures.failed") from exc
 
@@ -355,8 +360,6 @@ async def post_cdc_captures_cleanup(
     Only slots Datawrap created, with no reader attached, that no live CDC
     schedule uses or whose source table is gone, are dropped. Audited.
     """
-    import asyncio
-
     from services.audit_coverage import record_security_event
     from services.cdc_capture_inventory import cleanup_pg_captures
 
@@ -364,17 +367,23 @@ async def post_cdc_captures_cleanup(
         request, body.connector_id, workspace_id, write=True
     )
     try:
-        result = await asyncio.to_thread(
-            cleanup_pg_captures,
-            connector.to_dict(),
-            connector_id=body.connector_id,
-            workspace_id=ws,
-            unrestricted=unrestricted,
-            slot_names=body.slot_names,
-            publication_names=body.publication_names,
-            include_unregistered=body.include_unregistered,
-            dry_run=body.dry_run,
+        # On the connector lane under the probe deadline (D321). Past it the
+        # drops already sent may have run: the 504 says to list what is left.
+        result = await _on_connector_lane(
+            "cdc_captures_cleanup", lambda: cleanup_pg_captures(
+                connector.to_dict(),
+                connector_id=body.connector_id,
+                workspace_id=ws,
+                unrestricted=unrestricted,
+                slot_names=body.slot_names,
+                publication_names=body.publication_names,
+                include_unregistered=body.include_unregistered,
+                dry_run=body.dry_run,
+            ), "Replication slot cleanup",
+            unknown_outcome=not body.dry_run,
         )
+    except (HTTPException, ConnectorLaneBusy):
+        raise
     except Exception as exc:  # noqa: BLE001 - name the source failure, never a 500
         raise classified_http_exception(exc, side="source", phase="ddl", status_code=502, event="ops.post_cdc_captures_cleanup.failed") from exc
     if not body.dry_run:
@@ -391,6 +400,26 @@ async def post_cdc_captures_cleanup(
             },
         )
     return result
+
+
+async def _on_connector_lane(
+    tool: str, fn: Any, what: str, *, unknown_outcome: bool = False
+) -> Any:
+    """Run a source read or cleanup on the connector lane (D321); 504 past its deadline."""
+    from services.connector_lane import run_connector_route
+    from src.ai.copilot.tool_deadline import deadline_seconds
+
+    def _timed_out(message: str) -> Any:
+        if unknown_outcome:
+            message += (
+                " Some of the requested drops may already have run: list the captures "
+                "again (or repeat with dry_run) to see what is left."
+            )
+        raise HTTPException(status_code=504, detail=message)
+
+    return await run_connector_route(
+        tool, fn, seconds=deadline_seconds("test_connector"), on_timeout=_timed_out, what=what
+    )
 
 
 class SourceHaProbeBody(BaseModel):
