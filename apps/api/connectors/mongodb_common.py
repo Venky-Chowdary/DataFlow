@@ -16,13 +16,13 @@ from urllib.parse import parse_qs, urlencode
 _mongo_client_cache: dict[str, Any] = {}
 #: When each cached client was last asked for (monotonic seconds).
 _mongo_client_used: dict[str, float] = {}
-#: Leases held on a client (``id(client)``): a lease holder is mid-operation.
-_mongo_client_leases: dict[int, int] = {}
-#: Clients ever handed out without a lease (``id(client)``): a caller may still
-#: iterate one at any time, so the cache never closes it (D447 review).
-_mongo_client_plain: set[int] = set()
-#: Leased clients dropped from the cache; the last release closes them.
-_mongo_client_retired: dict[int, Any] = {}
+#: Each client's cache state lives on the client itself (``_df_cache_state``):
+#: ``leases`` held (a holder is mid-operation), ``plain`` (ever handed out
+#: without a lease: a caller may still iterate it, so the cache never closes
+#: it) and ``retired`` (dropped from the cache while leased: the last release
+#: closes it). Tables keyed by ``id(client)`` outlived their clients, and a new
+#: client that reused a dead one's id inherited its leases (D447 re-review).
+_STATE_ATTR = "_df_cache_state"
 _cache_lock = threading.Lock()
 #: Every MongoClient runs a monitor and a kill-cursors thread per server for as
 #: long as it lives. The cache kept one per connection string ever used (each
@@ -156,15 +156,12 @@ def hold_mongo_client(client: Any) -> Any:
 def release_mongo_client(client: Any) -> None:
     """End one lease; a client the cache already dropped closes on its last."""
     with _cache_lock:
-        key = id(client)
-        left = _mongo_client_leases.get(key, 0) - 1
-        if left > 0:
-            _mongo_client_leases[key] = left
+        state = _state_locked(client)
+        state["leases"] = max(0, state["leases"] - 1)
+        if state["leases"] or not state["retired"]:
             return
-        _mongo_client_leases.pop(key, None)
-        retired = _mongo_client_retired.pop(key, None)
-    if retired is not None:
-        _close_quietly(retired)
+        state["retired"] = False
+    _close_quietly(client)
 
 
 @contextmanager
@@ -177,12 +174,45 @@ def mongo_client_lease(conn_str: str) -> Iterator[Any]:
         release_mongo_client(client)
 
 
+def _state_locked(client: Any) -> dict[str, Any]:
+    """``client``'s cache state, kept on the client (see ``_STATE_ATTR``).
+
+    A client that cannot carry it counts as handed out plainly: never closed
+    by the cache.
+    """
+    try:
+        state = vars(client).get(_STATE_ATTR)
+    except TypeError:
+        state = None
+    if isinstance(state, dict):
+        return state
+    state = {"leases": 0, "plain": False, "retired": False}
+    try:
+        setattr(client, _STATE_ATTR, state)
+    except (AttributeError, TypeError):
+        state["plain"] = True
+    return state
+
+
+def client_lease_count(client: Any) -> int:
+    """Leases held on ``client`` now (for tests and diagnostics)."""
+    with _cache_lock:
+        return int(_state_locked(client)["leases"])
+
+
+def reset_client_cache_for_tests() -> None:
+    """Forget every cached client without closing it (test isolation)."""
+    with _cache_lock:
+        _mongo_client_cache.clear()
+        _mongo_client_used.clear()
+
+
 def _mark_locked(client: Any, *, lease: bool) -> None:
-    key = id(client)
+    state = _state_locked(client)
     if lease:
-        _mongo_client_leases[key] = _mongo_client_leases.get(key, 0) + 1
+        state["leases"] += 1
     else:
-        _mongo_client_plain.add(key)
+        state["plain"] = True
 
 
 def _forget_locked(conn_str: str) -> Any:
@@ -195,14 +225,11 @@ def _forget_locked(conn_str: str) -> Any:
     _mongo_client_used.pop(conn_str, None)
     if client is None:
         return None
-    key = id(client)
-    plain = key in _mongo_client_plain
-    _mongo_client_plain.discard(key)
-    if _mongo_client_leases.get(key, 0) > 0:
-        if not plain:
-            _mongo_client_retired[key] = client
+    state = _state_locked(client)
+    if state["leases"] > 0:
+        state["retired"] = not state["plain"]
         return None
-    return None if plain else client
+    return None if state["plain"] else client
 
 
 def _cache_setting(name: str, default: float) -> float:
@@ -235,7 +262,7 @@ def _evict_idle_locked(*, keep: str) -> list[Any]:
     for key in oldest:
         if excess <= 0 or now - _mongo_client_used.get(key, 0.0) < idle:
             break
-        if _mongo_client_leases.get(id(_mongo_client_cache[key]), 0) > 0:
+        if _state_locked(_mongo_client_cache[key])["leases"] > 0:
             continue  # mid-operation: never dropped
         closable = _forget_locked(key)
         if closable is not None:
@@ -260,9 +287,10 @@ def close_mongo_client(conn_str: str) -> None:
         client = _mongo_client_cache.pop(conn_str, None)
         _mongo_client_used.pop(conn_str, None)
         if client is not None:
-            _mongo_client_plain.discard(id(client))
-            if _mongo_client_leases.get(id(client), 0) > 0:
-                _mongo_client_retired[id(client)] = client
+            state = _state_locked(client)
+            state["plain"] = False  # closed on purpose: by its last release if leased
+            if state["leases"] > 0:
+                state["retired"] = True
                 client = None
     if client is not None:
         _close_quietly(client)
