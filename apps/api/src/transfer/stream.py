@@ -659,6 +659,9 @@ def _stream_database_transfer_impl(
             run.cfg.dest_cfg,
             resolve_dest_table(run.cfg.dest_type, run.cfg.destination, _source_name(run.cfg.source)),
         )
+    if pre_write_rows_before and not isinstance(pinned_before, int):  # D285: a failed append is put back
+        from connectors.vector_overwrite_set_aside import keep_append_snapshot as _keep
+        _keep(run.cfg.dest_type, run.cfg.dest_cfg, run.cfg.destination, resolve_dest_table(run.cfg.dest_type, run.cfg.destination, _source_name(run.cfg.source)))
     if pre_write_rows_before is not None and isinstance(getattr(run.cfg.destination, "extra", None), dict):
         # C16: a cancel is measured against this from the job record, per stream object.
         from services.multi_stream_cancel import pin_rows_before

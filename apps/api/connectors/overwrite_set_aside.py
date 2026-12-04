@@ -56,11 +56,12 @@ import logging
 from typing import Any
 
 from connectors.table_manager import TableDropError
+from connectors.vector_overwrite_set_aside import VECTOR_HANDLERS, VECTOR_SET_ASIDE_ENGINES
 
 logger = logging.getLogger(__name__)
 
 #: Engines whose overwrite clear sets the previous generation aside.
-SET_ASIDE_ENGINES = frozenset({"snowflake", "bigquery", "elasticsearch", "s3"})
+SET_ASIDE_ENGINES = frozenset({"snowflake", "bigquery", "elasticsearch", "s3"}) | VECTOR_SET_ASIDE_ENGINES
 
 _SUFFIX = "__df_bak"
 
@@ -1239,4 +1240,6 @@ _HANDLERS: dict[str, Any] = {
     "bigquery": _BigQuery(),
     "elasticsearch": _Elasticsearch(),
     "s3": _S3(),
+    # Weaviate, Qdrant and pgvector documents (D285): connectors.vector_overwrite_set_aside.
+    **VECTOR_HANDLERS,
 }

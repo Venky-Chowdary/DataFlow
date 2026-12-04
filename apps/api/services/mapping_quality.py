@@ -440,6 +440,9 @@ def _is_dialect_sanctioned_carrier(
 _DECLARED_COLUMN_ENGINES = frozenset({
     "postgresql", "mysql", "mariadb", "sqlserver", "oracle", "sqlite",
     "snowflake", "bigquery", "redshift", "duckdb",
+    # A Weaviate class declares its property dataTypes (GET /v1/schema): an
+    # integer onto the class's text property is stored as its exact text (D285).
+    "weaviate",
 })
 
 

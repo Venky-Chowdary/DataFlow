@@ -773,6 +773,10 @@ def _clear_destination_table(
     from connectors.table_manager import overwrite_clear_kind
 
     clear_kind = overwrite_clear_kind(db_type)
+    if db_type == "pgvector" and str(cfg.get("type") or "").lower() == "pgvector":
+        # D285: the document-layout writer commits per call, so an in-place
+        # empty cannot share its transaction: keep the rows aside (set-aside below).
+        clear_kind = "set_aside"
     if clear_kind == "rename_collection":
         from connectors.table_manager import retire_mongodb_overwrite
 

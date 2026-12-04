@@ -186,6 +186,10 @@ KIND_MIRROR = "mirror"
 KIND_VECTOR = "vector"
 KIND_SCD2 = "scd2"
 KIND_JOB = "job_rollup"
+# D285: an overwrite set the index's previous identities aside and emptied it
+# before its first write (a failed run puts them back), so the identities read
+# back afterwards are this run's alone: dest-before is 0 for the identity close.
+VECTOR_EMPTIED_KEY = "vector_overwrite_emptied"
 # Preflight refused the load after the source was counted and before any
 # destination write. Dest COUNT(*) was not taken. That is a measured read
 # with a refused write — not KIND_UNMEASURED, and not a balance failure.
@@ -1607,6 +1611,8 @@ def _account_vector(
     is not source identity. Writer chunk-upsert ack never closes.
     """
     payload = dict(vector or {})
+    if payload.get(VECTOR_EMPTIED_KEY) is True:
+        dest_count_before = 0
     identity = dest_count
     physical = _as_optional_int(payload.get("vector_rows"))
     base = dict(
@@ -2600,6 +2606,8 @@ def account_job(job: Mapping[str, Any]) -> ConservationLedger:
         vector = extract_vector_payload(recon)
     elif "value_proven_rows" in (recon_vector := extract_vector_payload(recon)):
         vector = {**vector, "value_proven_rows": recon_vector["value_proven_rows"]}
+    if vector and dest.get(VECTOR_EMPTIED_KEY) is True:
+        vector = {**vector, VECTOR_EMPTIED_KEY: True}
     keyset = dict(extract_keyset_payload(dest))
     for field, value in extract_keyset_payload(recon).items():
         if value is not None or field not in keyset:

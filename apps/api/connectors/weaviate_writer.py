@@ -585,6 +585,46 @@ def _weaviate_live_property_types(schema_doc: dict[str, Any] | None) -> dict[str
     return out
 
 
+def weaviate_destination_schema(cfg: dict[str, Any], class_name: str) -> dict[str, str]:
+    """Carriers of an existing class as the plan's destination schema (D285 side note).
+
+    The destination probe answered ``table_exists`` with no column types, so
+    every append into a class Datawrap had created was refused at plan as
+    "schema could not be read" and "fidelity collapse" on columns the class
+    stores exactly (a decimal in its ``text`` carrier). The writer reads the
+    same document before it binds. A reserved name (``id``) is the object
+    identity, carried by ``source_id``; engine bookkeeping (``_df_*``) is not
+    a mapped column. Raises when the class cannot be read.
+    """
+    base = _base_url(
+        str(cfg.get("host") or ""),
+        int(cfg.get("port") or 8080),
+        bool(cfg.get("ssl")),
+        str(cfg.get("connection_string") or ""),
+    )
+    session = _requests_session()
+    try:
+        resp = session.get(
+            f"{base}/v1/schema/{_class_name(class_name)}",
+            headers=_headers(resolve_api_key(dict(cfg))),
+            timeout=10,
+        )
+        if resp.status_code != 200:
+            raise RuntimeError(f"Weaviate class schema read returned {resp.status_code}")
+        doc = resp.json() if resp.content else {}
+    finally:
+        session.close()
+    out: dict[str, str] = {}
+    for prop in (doc.get("properties") if isinstance(doc, dict) else None) or []:
+        name = str(prop.get("name") or "").strip() if isinstance(prop, dict) else ""
+        if name and not name.startswith("_df_"):
+            out[name] = _weaviate_property_to_carrier(prop.get("dataType"))
+    if "source_id" in out:
+        for reserved in ("id",):
+            out.setdefault(reserved, out["source_id"])
+    return out
+
+
 _WEAVIATE_OBJECT_PAGE = 100
 # Offset list is capped by QUERY_MAXIMUM_RESULTS (~10_000). Cursor ``after``
 # is the identity-COPY / census path and is not bound by that window.

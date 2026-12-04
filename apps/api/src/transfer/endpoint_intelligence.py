@@ -219,6 +219,14 @@ def _attach_create_on_write_dest(
         except Exception:
             exists = False
     out["table_exists"] = bool(exists)
+    if exists and name and fmt == "weaviate":
+        try:
+            from connectors.weaviate_writer import weaviate_destination_schema
+
+            out["schema"] = weaviate_destination_schema(cfg, name)
+            out["columns"] = list(out["schema"])
+        except Exception as exc:  # noqa: BLE001 - unread stays unread (the plan says so)
+            logger.debug("Weaviate class schema not read for %s: %s", name, exc)
     if not exists and name:
         out["auto_create"] = list(out.get("auto_create") or []) + [
             f"Create `{name}` on first write"

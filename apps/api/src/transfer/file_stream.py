@@ -1884,6 +1884,10 @@ def stream_file_to_database(
         rows_before = int(pinned_before)
     elif not resumed:
         rows_before = precount_table(dest_type, dest_cfg, dest_table)
+        if rows_before:  # D285: a failed append into an occupied class is put back
+            from connectors.vector_overwrite_set_aside import keep_append_snapshot
+
+            keep_append_snapshot(dest_type, dest_cfg, destination, dest_table)
     else:
         rows_before = None
     if rows_before is not None:
