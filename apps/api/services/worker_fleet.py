@@ -33,6 +33,14 @@ _fleet_running_lock = threading.Lock()
 # later larger TRANSFER_WORKERS is not stuck on the first cap that ran.
 _fleet_pool: ThreadPoolExecutor | None = None
 _fleet_pool_cap: int = 0
+#: The API claim loop's last turn (monotonic), whether it is running a job on
+#: its own thread, and its last error: ``/health`` reports a loop that died
+#: or stopped polling (D447: a thread that could not start ended it silently).
+_claim_loop_state: dict[str, Any] = {"beat": 0.0, "busy": False, "error": "", "errors": 0}
+
+
+class _NotStarted(RuntimeError):
+    """A claimed job whose run could not start (no thread): it goes back on the queue."""
 
 
 def fleet_executor(inflight_cap: int) -> ThreadPoolExecutor:
@@ -430,17 +438,36 @@ def _run_with_lease_heartbeat(
 ) -> None:
     """Run ``handler`` while this process still owns the lease."""
     from services.lease_heartbeat import start_lease_heartbeat
+    from services.platform_capacity import note_spawn_failure
 
-    stop = start_lease_heartbeat(
-        store,
-        job_id,
-        ttl_seconds=ttl_seconds,
-        on_lost=lambda: _mark_fleet_lease_lost(job_id),
-    )
+    try:
+        stop = start_lease_heartbeat(
+            store,
+            job_id,
+            ttl_seconds=ttl_seconds,
+            on_lost=lambda: _mark_fleet_lease_lost(job_id),
+        )
+    except RuntimeError as exc:
+        if not note_spawn_failure(exc):
+            raise
+        raise _NotStarted(str(exc)) from exc  # the handler never ran
     try:
         handler(job_id)
     finally:
         stop()
+
+
+def _unless_refused(
+    refused: threading.Event,
+    store: WorkerLeaseStore,
+    job_id: str,
+    handler: Callable[[str], None],
+    ttl_seconds: int | None = None,
+) -> None:
+    """Run the claimed job unless its submit was refused (it was requeued then)."""
+    if refused.is_set():
+        return
+    _run_with_lease_heartbeat(store, job_id, handler, ttl_seconds)
 
 
 def _finish_queue_row(job_id: str, *, status: str) -> None:
@@ -565,6 +592,13 @@ def run_fleet_loop(
             if jid in handed_over and not _transfer_job_finished(jid):
                 _requeue_claimed_row(jid, store.worker_id)
                 emit_event(_logger, "job.drain.handover", outcome="succeeded", job_id=jid)
+            elif isinstance(failed, _NotStarted):
+                # Never ran: back on the queue for this or another worker (D447).
+                _requeue_claimed_row(jid, store.worker_id)
+                emit_event(
+                    _logger, "job.claim.deferred", outcome="failed", job_id=jid,
+                    reason_code="platform_capacity",
+                )
             elif failed is not None:
                 emit_event(
                     _logger, "job.handler.run", outcome="errored",
@@ -597,7 +631,12 @@ def run_fleet_loop(
             return
         _hand_over_running()
 
-    threading.Thread(target=_drain_watch, name="df-fleet-drain", daemon=True).start()
+    try:
+        threading.Thread(target=_drain_watch, name="df-fleet-drain", daemon=True).start()
+    except RuntimeError:
+        # No thread for the drain watch (D447): claiming goes on; a drain then
+        # waits out its grace period without the early hand-over.
+        _logger.warning("fleet drain watch could not start", exc_info=True)
     try:
         inflight_cap = int(
             max_inflight
@@ -629,37 +668,90 @@ def run_fleet_loop(
             else:
                 _settle(jid)
 
-    while not stop.is_set():
+    def _claim_once() -> bool:
+        """One turn: reclaim, reap, claim one job and start it. ``True``: one started."""
         reclaim_stale_claims()
         _reap()
         if len(inflight) >= inflight_cap:
             stop.wait(min(poll_seconds, 0.5))
-            continue
+            return False
         job_id = claim_next_job(store, ttl_seconds=lease_ttl)
         if not job_id:
             stop.wait(poll_seconds)
-            continue
+            return False
         owned.add(job_id)
         _begin(job_id)
         if inflight_cap == 1:
+            _claim_loop_state["busy"] = True
             try:
                 _run_with_lease_heartbeat(store, job_id, handler, lease_ttl)
             except Exception as exc:
                 _settle(job_id, failed=exc)
             else:
                 _settle(job_id)
+            finally:
+                _claim_loop_state["busy"] = False
             time.sleep(0.05)
-            continue
+            return True
         # Concurrent path. The lease was already acquired in claim_next_job;
         # transfer_scheduler.submit would try to acquire again and skip.
         # Heartbeat here — submit's heartbeat does not run on this path.
         if pool is None:
             raise RuntimeError("Fleet pool was not opened for a concurrent claim loop")
-        inflight[job_id] = submit_in_context(
-            pool,
-            _run_with_lease_heartbeat, store, job_id, handler, lease_ttl
-        )
+        refused = threading.Event()
+        try:
+            inflight[job_id] = submit_in_context(
+                pool, _unless_refused, refused, store, job_id, handler, lease_ttl
+            )
+        except RuntimeError as exc:
+            # No worker thread could start (D447). The pool may still have
+            # queued the work item: ``refused`` keeps it from running later,
+            # behind a requeued row another worker may already have claimed.
+            refused.set()
+            _give_back(job_id, exc)
+            raise
         time.sleep(0.05)
+        return True
+
+    backoff = 0.0
+
+    def _give_back(jid: str, exc: BaseException) -> None:
+        """A claimed job the pool could not take: requeue it, free its lease."""
+        try:
+            _requeue_claimed_row(jid, store.worker_id)
+        except Exception:  # noqa: BLE001 - the lease expiry hands it on anyway
+            _logger.warning("could not requeue %s after a refused start", jid, exc_info=True)
+        finally:
+            store.release(jid)
+            owned.discard(jid)
+            with _fleet_running_lock:
+                _fleet_running.discard(jid)
+        emit_event(
+            _logger, "job.claim.deferred", outcome="failed", job_id=jid,
+            reason_code="platform_capacity", error=exc,
+        )
+
+    while not stop.is_set():
+        _claim_loop_state["beat"] = time.monotonic()
+        if backoff:
+            stop.wait(backoff)
+            if stop.is_set():
+                break
+        try:
+            _claim_once()
+        except Exception as exc:  # noqa: BLE001 - the loop outlives one bad turn
+            # D447: a thread that could not start (or a store that failed) used
+            # to end this thread for good, silently: no job was claimed again.
+            from services.platform_capacity import note_spawn_failure
+
+            note_spawn_failure(exc)
+            _claim_loop_state["errors"] = int(_claim_loop_state["errors"]) + 1
+            _claim_loop_state["error"] = type(exc).__name__
+            _logger.warning("claim loop turn failed; backing off", exc_info=True)
+            backoff = min(30.0, max(1.0, backoff * 2 or poll_seconds))
+        else:
+            backoff = 0.0
+            _claim_loop_state["error"] = ""
 
     # Draining: nothing new is claimed. Wait for what is running, bounded.
     deadline = time.monotonic() + grace
@@ -732,6 +824,32 @@ def start_api_claim_loop(*, poll_seconds: float | None = None) -> bool:
     )
     _api_claim_thread.start()
     return True
+
+
+def claim_loop_health(*, stall_seconds: float = 120.0) -> dict[str, Any]:
+    """Whether this API process's claim loop is alive and polling (D447).
+
+    ``ok`` is True when no claim loop was started here. A loop thread that
+    died, or that has not turned for ``stall_seconds`` while not running a job
+    on its own thread, is reported by name.
+    """
+    thread = _api_claim_thread
+    if thread is None:
+        return {"ok": True, "running": False, "reason": ""}
+    age = time.monotonic() - float(_claim_loop_state.get("beat") or 0.0)
+    if not thread.is_alive():
+        reason = "Datawrap's job claim loop has stopped; queued jobs are not being started"
+    elif _claim_loop_state.get("beat") and not _claim_loop_state.get("busy") and age > stall_seconds:
+        reason = f"Datawrap's job claim loop has not polled for {age:.0f}s"
+    else:
+        reason = ""
+    return {
+        "ok": not reason,
+        "running": thread.is_alive(),
+        "reason": reason,
+        "last_turn_seconds_ago": round(age, 1) if _claim_loop_state.get("beat") else None,
+        "turn_errors": int(_claim_loop_state.get("errors") or 0),
+    }
 
 
 def stop_api_claim_loop(timeout: float | None = None) -> None:

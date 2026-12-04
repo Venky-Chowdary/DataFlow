@@ -966,7 +966,8 @@ async def health_check():
     pool = connector_executor.readiness()
     # D447: threads, memory and open files of this process. "healthy" stood for
     # eight hours while no thread could start; the exhausted resource is named.
-    capacity = platform_capacity.health()
+    # The public body carries the resource, a fixed sentence and the age only.
+    capacity = _capacity_with_claim_loop()
     status = "misconfigured" if errors else "healthy" if capacity["ok"] else "degraded"
     return {
         "status": status,
@@ -987,6 +988,19 @@ async def health_check():
             "proxy_write_reconnect": True,
         },
     }
+
+
+def _capacity_with_claim_loop() -> dict:
+    """Process capacity plus the API claim loop (D447: it died silently)."""
+    from services.worker_fleet import claim_loop_health
+
+    capacity = platform_capacity.health()
+    loop = claim_loop_health()
+    capacity["claim_loop"] = loop
+    if not loop["ok"]:
+        capacity["ok"] = False
+        capacity["reason"] = "; ".join(r for r in (capacity["reason"], loop["reason"]) if r)
+    return capacity
 
 
 @app.get("/api/v1/health")
@@ -1013,7 +1027,7 @@ async def health_ready():
     if not pool["ok"] and payload.get("status") == "healthy":
         payload["status"] = "degraded"
         payload["detail"] = pool["reason"]
-    capacity = payload["platform_capacity"] = platform_capacity.health()
+    capacity = payload["platform_capacity"] = _capacity_with_claim_loop()
     if not capacity["ok"] and payload.get("status") == "healthy":
         payload["status"] = "degraded"
         payload["detail"] = capacity["reason"]

@@ -246,7 +246,11 @@ class OrderedChunkRunner(ChunkDispatcher):
     - ``max_prefetch`` controls how many input items the reader thread buffers
       ahead of the workers, bounding memory usage.
     - If ``process`` raises, iteration stops and the exception is re-raised from
-      the consumer thread. Any running workers are cancelled/shutdown.
+      the consumer thread. Queued chunks are aborted, chunks already writing
+      finish, and the in-order prefix that committed before the first gap is
+      yielded first. The reader thread is stopped and joined (it used to stay
+      parked on the full prefetch queue, holding its source open, while the
+      consumer spun forever on the gap the failed chunk left; D447 review).
     """
 
     def __init__(
@@ -279,16 +283,37 @@ class OrderedChunkRunner(ChunkDispatcher):
         # halfway through a file, or a shaping recipe refusing one, would silently
         # truncate the load and still report the rows it managed to write.
         reader_error: list[BaseException] = []
+        stop_reader = threading.Event()
+
+        def _offer(msg: tuple[int, T] | None) -> bool:
+            """Put ``msg`` unless the run stopped first (never parks forever)."""
+            while not stop_reader.is_set():
+                try:
+                    self._prefetch.put(msg, timeout=0.1)
+                    return True
+                except queue.Full:
+                    continue
+            return False
 
         def _reader() -> None:
+            iterator = iter(iterable)
             try:
-                for idx, item in iterable:
-                    self._prefetch.put((idx, item))
+                for idx, item in iterator:
+                    if not _offer((idx, item)):
+                        break
             except BaseException as exc:  # noqa: BLE001 - re-raised on the consumer
                 reader_error.append(exc)
             finally:
+                if stop_reader.is_set():
+                    # The run ended early: release the source (file, cursor) now.
+                    close = getattr(iterator, "close", None)
+                    if callable(close):
+                        try:
+                            close()
+                        except Exception:  # noqa: BLE001 - the run's own error wins
+                            pass
                 # Sentinel tells the dispatcher the input stream is done.
-                self._prefetch.put(None)
+                _offer(None)
 
         # The iterable itself does work (shaping, parsing) that reads the same
         # per-run contracts, so the reader inherits the caller's context too.
@@ -354,25 +379,31 @@ class OrderedChunkRunner(ChunkDispatcher):
             # it is raised here rather than reported as a completed stream.
             if reader_error:
                 raise reader_error[0]
+        except GeneratorExit:
+            # The consumer stopped iterating: nothing more is written or yielded.
+            self.abort()
+            raise
+        except BaseException:
+            # Queued chunks do not write; chunks already writing finish, and the
+            # in-order prefix they committed (up to the first gap) is yielded so
+            # the caller's accounting matches the destination. Then re-raise.
+            self.abort()
+            for ready_idx, result in self.drain_committed_prefix():
+                yield ready_idx, result
+            raise
         finally:
-            # Drain any stragglers and clean up.
-            while self._pending or self._buffer:
-                done, _ = concurrent.futures.wait(
-                    self._pending.keys(),
-                    timeout=0.2,
-                    return_when=concurrent.futures.FIRST_COMPLETED,
-                )
-                for future in done:
-                    idx = self._pending.pop(future)
-                    self._buffer[idx] = future.result()
-                while self._next_yield is not None and self._next_yield in self._buffer:
-                    yield self._next_yield, self._buffer.pop(self._next_yield)
-                    self._next_yield += 1
+            stop_reader.set()
             if self._executor:
                 for future in self._pending:
                     future.cancel()
                 self._executor.shutdown(wait=True, cancel_futures=True)
                 self._executor = None
+            # Unpark a reader blocked on the full queue, then wait for it.
+            while True:
+                try:
+                    self._prefetch.get_nowait()
+                except queue.Empty:
+                    break
             reader_thread.join(timeout=5)
 
 
