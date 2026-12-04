@@ -108,3 +108,42 @@ def test_a_different_rename_is_not_the_generated_identifier():
         "target_type": "TEXT", "confidence": 0.95, "transform": "none",
     })
     assert classification["axes"]["semantic"] < 1.0
+
+
+def test_an_identical_or_case_only_name_is_not_a_generated_identifier():
+    """Review LOW-3: ``email`` -> ``email`` says nothing about who made the table."""
+    for source, target in (("email", "email"), ("amount", "amount"), ("Amount", "amount"),
+                           ("Order_ID", "ORDER_ID")):
+        assert not own_generated_identifier(source, target), (source, target)
+    classification = classify_mapping_confidence({
+        "source": "amount", "target": "amount", "source_type": "TEXT",
+        "target_type": "INTEGER", "confidence": 0.95, "transform": "none",
+    })
+    assert classification["axes"]["semantic"] == 0.85, classification["axes"]
+
+
+def test_sampled_values_outrank_a_matching_name():
+    """Half the samples are emails: the name does not lift the semantic axis."""
+    mixed = {"semantic_pattern_score": 0.5}
+    for source, target in (("email", "email"), ("Email Address", "Email_Address")):
+        classification = classify_mapping_confidence(
+            {"source": source, "target": target, "source_type": "TEXT",
+             "target_type": "TEXT", "confidence": 0.95, "transform": "none"},
+            source_profile=mixed,
+        )
+        assert classification["axes"]["semantic"] == 0.5, (source, classification["axes"])
+
+
+def test_mixed_email_samples_through_the_pipeline_do_not_score_the_name_at_one():
+    samples = ["a@example.com", "b@example.com", "not an email", "also not"]
+    for source in ("email", "Email Address"):
+        target = create_new_target_name(source)
+        out = run_mapping_pipeline(
+            [source], [target],
+            source_schemas=[{"name": source, "inferred_type": "TEXT", "samples": samples}],
+            target_schemas=[{"name": target, "inferred_type": "TEXT"}],
+            destination_db_type="postgresql", destination_table_exists=True,
+            use_llm=False, source_db_type="postgresql",
+        )
+        row = out["mappings"][0]
+        assert row["confidence_axes"]["semantic"] < 1.0, (source, row["confidence_axes"])

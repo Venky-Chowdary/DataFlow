@@ -497,14 +497,19 @@ def own_generated_identifier(source: str, target: str) -> bool:
     The same normalizer (``create_new_target_name``): accents transliterated,
     spaces and dashes become underscores, and the name is cut at the engine
     limit. A later run onto that column is the *name* identity, not a fuzzy
-    rename (D55). It says nothing about the types: the pair's type path, its
-    carrier and every create-new cap still decide the overall confidence.
+    rename (D55). Only when the normalizer changed the name: an identical or
+    case-only pair says nothing about who created the table and keeps its
+    ordinary scoring. It says nothing about the types either: the pair's type
+    path, its carrier and every create-new cap still decide the overall score.
     """
     from services.semantic_mapper import create_new_target_name
 
-    generated = create_new_target_name(source)
+    src = (source or "").strip()
     tgt = (target or "").strip()
-    return bool(generated) and bool(tgt) and generated.casefold() == tgt.casefold()
+    generated = create_new_target_name(src)
+    if not generated or not tgt or generated == src or tgt.casefold() == src.casefold():
+        return False
+    return generated.casefold() == tgt.casefold()
 
 
 def classify_mapping_confidence(
@@ -644,10 +649,10 @@ def classify_mapping_confidence(
     # D55: only the name axis knows the destination column is the identifier
     # create-new generated for this source. Mapping, transform and the overall
     # score stay with the type path (a lossy pair onto its own name is still
-    # held for review; a create-new projection keeps its cap).
-    semantic_axis = 1.0 if own_generated else min(
-        1.0, max(0.15, pattern if pattern > 0 else (0.85 if name_exact else 0.45))
-    )
+    # held for review; a create-new projection keeps its cap). Sampled values
+    # outrank any name: with pattern evidence the axis is that evidence.
+    name_axis = 1.0 if own_generated else (0.85 if name_exact else 0.45)
+    semantic_axis = min(1.0, max(0.15, pattern if pattern > 0 else name_axis))
     dq_axis = 0.5 if not samples else max(0.2, min(1.0, 1.0 - null_rate) * min(1.0, len(samples) / 8.0))
 
     return {
