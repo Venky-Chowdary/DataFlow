@@ -1728,7 +1728,36 @@ def resolve_dropped_descendants(
         if below:
             dropped[column] = below
     refuse_flatten_collisions(steps, drop_origins, dropped, document_fields)
+    _refuse_reads_of_dropped_children(steps, dropped)
     return dropped
+
+
+def _refuse_reads_of_dropped_children(
+    steps: Sequence[ShapeStep], dropped: Mapping[str, Sequence[str]]
+) -> None:
+    """A later step naming a child its parent's drop removed is refused at
+    Execute exactly as Validate refuses it (the column set at that point no
+    longer has it) — never a silently empty ``keep_columns``."""
+    for index, step in enumerate(steps):
+        if not (step.enabled and step.op == "drop_column" and dropped.get(step.column)):
+            continue
+        gone = set(dropped[step.column])
+        for later_index, later in enumerate(steps[index + 1 :], start=index + 2):
+            if not later.enabled:
+                continue
+            if later.op in ("concat_columns", "keep_columns", "hash_identity"):
+                named = [str(n) for n in later.options.get("columns") or ()]
+            else:
+                named = [later.column] if later.op != "drop_column" and later.column else []
+            hit = next((n for n in named if n in gone), None)
+            if hit is not None:
+                raise ShapeError(
+                    f"step {later_index}: column '{hit}' is not available at this "
+                    f"point in the recipe — drop_column {step.column} (step "
+                    f"{index + 1}) dropped it with the sub-document it was "
+                    "flattened out of"
+                )
+            gone -= set(later.writes)
 
 
 def refuse_flatten_collisions(

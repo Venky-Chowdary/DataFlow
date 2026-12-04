@@ -220,6 +220,53 @@ def test_a_child_that_is_also_a_literal_field_is_refused_not_dropped():
         )
 
 
+@pytest.mark.parametrize(
+    "later",
+    [
+        {"op": "keep_columns", "options": {"columns": ["_id", "payload_k"]}},
+        {"op": "concat_columns", "options": {"columns": ["_id", "payload_k"], "to": "both"}},
+        {"op": "rename_column", "column": "payload_k", "options": {"to": "k"}},
+    ],
+    ids=["keep_columns", "concat_columns", "rename_column"],
+)
+def test_a_step_naming_a_dropped_child_is_refused_at_execute_as_at_validate(later):
+    """Review round 3 LOW: Validate refuses ``keep_columns [payload_k]`` after
+    ``drop_column payload`` (the column is gone at that point). At Execute the
+    sub-document can first appear on a later page — the step was then silently
+    emptied instead of refused."""
+    from services.shape_models import ShapeError, ShapeRecipe
+
+    recipe = {"steps": [{"op": "drop_column", "column": "payload"}, later]}
+    headers, _ = _reader_rows(_docs())
+    with pytest.raises(ShapeError, match="'payload_k' is not available at this point"):
+        ShapeRecipe.parse(recipe, source_columns=headers, column_lineage=_record(_docs())["lineage"])
+    first = [d for d in _docs() if "payload" not in d]
+    request = _request()
+    request.shape_recipe = recipe
+    runner = _open_shape_runner(request, headers, None, _record(first))
+    page = _read([d for d in _docs() if "payload" in d])
+    with pytest.raises(ShapeError, match="'payload_k' is not available at this point"):
+        runner.observe_flatten_record(page.meta["flatten_record"])
+
+
+def test_a_dropped_child_remade_by_a_later_step_may_be_kept():
+    from services.shape_models import ShapeRecipe
+
+    recipe = ShapeRecipe.parse(
+        {
+            "steps": [
+                {"op": "drop_column", "column": "payload"},
+                {"op": "constant_column", "options": {"to": "payload_k", "value": "x"}},
+                {"op": "keep_columns", "options": {"columns": ["_id", "payload_k"]}},
+            ]
+        }
+    )
+    from services.shape_engine import ShapeEngine
+
+    engine = ShapeEngine(recipe)
+    engine.observe_flatten_record(_record(_docs()))  # no refusal: step 2 made it again
+
+
 _RENAME = {"steps": [{"op": "rename_column", "column": "note", "options": {"to": "memo"}}]}
 
 
