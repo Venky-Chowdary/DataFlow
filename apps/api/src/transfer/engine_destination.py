@@ -728,13 +728,21 @@ def _forget_cleared_batches(destination: EndpointConfig, job_id: str) -> None:
 
 
 def _job_status_reader(mongo: Any) -> Any:
-    """``job_id -> status`` from the job store: who owns an S3 overwrite backup (D441)."""
+    """``job_id -> status`` from the job store: who owns an S3 overwrite backup (D441).
+
+    A job the store has no record of reads ``missing`` (not the same as unread).
+    """
+    from connectors.overwrite_set_aside_s3 import OWNER_MISSING
 
     def read(owner: str) -> str:
-        store = mongo if mongo is not None else _engine.get_mongodb_service()
-        return str((store.get_job(owner) or {}).get("status") or "")
+        job = _job_claims(mongo).get_job(owner)
+        return str(job.get("status") or "") if job else OWNER_MISSING
 
     return read
+
+
+def _job_claims(mongo: Any) -> Any:
+    return mongo if mongo is not None else _engine.get_mongodb_service()
 
 
 def _clear_destination_table(
@@ -818,7 +826,7 @@ def _clear_destination_table(
 
             # A declared key duplicated by this load rolls it back before COMMIT (D402 M4).
             if guard := pg_overwrite_dedupe_guard(destination, table_name, schema, mappings):
-                register_precommit_check(job_id, guard)
+                register_precommit_check(job_id, guard, table=table_name, schema=str(schema or ""))
             return True
         # MySQL TRUNCATE auto-commits. A later refusal used to leave the
         # live table empty. Copy the prior rows aside, empty the live table
@@ -882,7 +890,7 @@ def _clear_destination_table(
             backup = retire_set_aside(
                 aside, cfg, table_name, schema,
                 governance_loss_approved=bool((destination.extra or {}).get(APPROVAL_KEY)),
-                job_id=job_id, job_status=_job_status_reader(mongo),
+                job_id=job_id, job_status=_job_status_reader(mongo), job_claims=_job_claims(mongo),
             )
         except TableDropError as exc:
             logger.error("full_refresh set-aside failed for %s: %s", table_name, exc)

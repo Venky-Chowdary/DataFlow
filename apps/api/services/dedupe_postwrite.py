@@ -391,6 +391,12 @@ def pg_overwrite_dedupe_guard(destination: Any, table_name: str, schema: str, ma
     whole overwrite back: the previous table stays, and the job fails with the
     reason (``PRECOMMIT_KEY`` on ``destination.extra``). ``None`` when no key
     is declared.
+
+    The row writer runs it at :class:`PgOverwriteTransaction` finish; a COPY
+    overwrite runs it on its staged swap
+    (:func:`connectors.write_resilience.refuse_staged_overwrite_duplicates`).
+    A check that cannot run refuses too, in every validation mode: committing
+    an unproven key could replace the prior table with duplicates.
     """
     from services.duplicate_policy import declared_dedupe_columns
 
@@ -426,16 +432,20 @@ def pg_overwrite_dedupe_guard(destination: Any, table_name: str, schema: str, ma
                 )
                 cur.execute(stmt)
                 found = cur.fetchall()
-            except Exception:
-                cur.execute("ROLLBACK TO SAVEPOINT df_dedupe_guard")  # the load stays committable
-                raise
-            cur.execute("RELEASE SAVEPOINT df_dedupe_guard")
-        if not found:
+            except Exception as exc:  # noqa: BLE001 - unproven: refused below, never committed
+                cur.execute("ROLLBACK TO SAVEPOINT df_dedupe_guard")
+                found, failed = [], type(exc).__name__
+            else:
+                failed = ""
+                cur.execute("RELEASE SAVEPOINT df_dedupe_guard")
+        if not (found or failed):
             return ""
         shown = ", ".join(str(row[0] if len(row) == 1 else tuple(row)) for row in found)
+        what = (f"key(s) {shown} would be held more than once" if found
+                else f"the pre-commit check could not run ({failed})")
         reason = (
-            f"dedupe on {', '.join(keys)} was requested but key(s) {shown} would be held more "
-            "than once; the overwrite was rolled back before commit and the previous table was kept"
+            f"dedupe on {', '.join(keys)} was requested but {what}; the overwrite was rolled "
+            "back before commit and the previous table was kept"
         )
         destination.extra = {**extra, PRECOMMIT_KEY: reason}
         return reason

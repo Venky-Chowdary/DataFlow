@@ -12,6 +12,12 @@ This reads every matched object in that documented order
 time, then name, then checksum) and concatenates the rows, so the collapse
 that follows keeps the copy from the latest object. A re-run over the same
 objects keeps the same copy.
+
+The objects are listed again after the read. An object written, replaced or
+added meanwhile (size, ETag or modified time changed) means the order read is
+not the order that holds now, so the read starts over, at most
+``_ATTEMPTS`` times, and then refuses. The non-streaming row limit applies to
+the rows of all objects together.
 """
 
 from __future__ import annotations
@@ -20,6 +26,7 @@ from dataclasses import replace
 from typing import Any
 
 _STORES = frozenset({"s3", "gcs", "adls"})
+_ATTEMPTS = 3
 
 
 def _store_and_cfg(endpoint: Any) -> tuple[str, dict[str, Any]]:
@@ -56,13 +63,45 @@ def read_keep_last_objects(request: Any, stamp_total: dict[str, Any] | None = No
     listed = list_remote_files(store, cfg, bucket, key)
     if len(listed) < 2:
         return None
-    from src.transfer.adapters import read_source_database
+    for _attempt in range(_ATTEMPTS):
+        order = ordered_files(listed, keep_last=True)
+        whole = _read_in_order(source, order)
+        again = list_remote_files(store, cfg, bucket, key)
+        if _identities(again) == _identities(listed):
+            break
+        listed = again  # changed while read: read the set that holds now
+    else:
+        raise ValueError(
+            f"The objects matching {key!r} kept changing while they were read for keep_last "
+            f"({_ATTEMPTS} attempts), so which copy of a key is last could not be fixed. "
+            "Run again once the writer has finished."
+        )
+    if stamp_total is not None:
+        stamp_total["total_rows"] = len(whole[0])
+        stamp_total["sample_rows"] = len(whole[0])
+        stamp_total["keep_last_objects"] = [item.name for item in order]
+    return whole
+
+
+def _identities(files: list[Any]) -> set[tuple]:
+    return {item.identity() for item in files}
+
+
+def _read_in_order(source: Any, order: list[Any]) -> tuple[list[dict], list[str], dict[str, str]]:
+    from src.transfer.adapters import _NON_STREAMING_ROW_LIMIT, read_source_database
 
     records: list[dict] = []
     columns: list[str] = []
     schema: dict[str, str] = {}
-    for item in ordered_files(listed, keep_last=True):
-        rows, cols, types = read_source_database(replace(source, table=item.name, collection=""))
+    for item in order:
+        room = _NON_STREAMING_ROW_LIMIT - len(records)
+        if room <= 0:
+            raise ValueError(
+                f"The objects matching {source.table or source.collection!r} hold more than "
+                f"{_NON_STREAMING_ROW_LIMIT:,} rows together; keep_last reads them whole and is capped "
+                "there. Narrow the pattern, or load without keep_last."
+            )
+        rows, cols, types = read_source_database(replace(source, table=item.name, collection=""), limit=room)
         records.extend(rows)
         for col in cols:
             if col not in columns:
@@ -70,8 +109,4 @@ def read_keep_last_objects(request: Any, stamp_total: dict[str, Any] | None = No
         for col, typ in (types or {}).items():
             # Objects that disagree on a column's type are read as text.
             schema[col] = typ if schema.get(col, typ) == typ else "string"
-    if stamp_total is not None:
-        stamp_total["total_rows"] = len(records)
-        stamp_total["sample_rows"] = len(records)
-        stamp_total["keep_last_objects"] = [item.name for item in ordered_files(listed, keep_last=True)]
     return records, columns, schema

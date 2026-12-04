@@ -102,6 +102,8 @@ def apply_execute_dedupe(
     from services.dedupe_key_columns import normalize_key, parse_key, resolve_key_columns
 
     key = normalize_key(dedupe_key)
+    if str(dedupe_key or "").strip() and not key:
+        raise ValueError(f"dedupe_key {dedupe_key!r} names no column. Name the key column(s), or leave it out.")
     equality = str(dedupe_key_equality or "").strip().lower()
     in_file = str(in_file_dedupe or "").strip().lower().replace("-", "_")
     if equality not in _EQUALITIES:
@@ -136,9 +138,14 @@ def apply_execute_dedupe(
     columns = _source_columns(request, kind, fmt)
     note = resolve_key_columns(parse_key(key), columns)[1] if columns else ""
     found = {"dedupe_key": key, **({"dedupe_key_note": note} if note else {})}
-    if in_file:
-        return {**found, **asked}
     mode = _route_sync_mode(request)  # the effective mode: a stream contract's wins
+    if in_file:
+        from services.duplicate_policy import schedule_dedupe_key_refusal
+
+        # A schedule refuses this pairing at save; /execute refuses it the same way.
+        if refusal := schedule_dedupe_key_refusal({"in_file_dedupe": in_file, "dedupe_key": key, "sync_mode": mode}):
+            raise ValueError(refusal)
+        return {**found, **asked}
     reason = dedupe_key_unhonoured_reason(
         source_kind=kind, source_format=fmt, sync_mode=mode, dedupe_key=key, mode_was_explicit=True,
     )

@@ -331,6 +331,7 @@ class PgOverwriteTransaction:
                 "PostgreSQL overwrite transaction finish failed: %s", exc, exc_info=exc
             )
         finally:
+            discard_precommit_checks(self.job_id)  # run or not, a finished load's checks leave
             self.active = False
             self.truncated = False
             self.truncated_tables.clear()
@@ -340,30 +341,62 @@ class PgOverwriteTransaction:
 
 _OVERWRITE_TXNS: dict[int, PgOverwriteTransaction] = {}
 _OVERWRITE_LOCK = threading.Lock()
-#: job id -> check run inside the overwrite transaction before COMMIT (D402 review, M4).
-_PRECOMMIT_CHECKS: dict[str, Any] = {}
+#: job id -> {(schema, table): check} run inside the overwrite transaction
+#: before COMMIT (D402 review, M4). Entries leave on finish and at job end.
+_PRECOMMIT_CHECKS: dict[str, dict[tuple[str, str], Any]] = {}
 
 
-def register_precommit_check(job_id: str, check: Any) -> None:
+def register_precommit_check(job_id: str, check: Any, *, table: str = "", schema: str = "") -> None:
     """``check(conn) -> reason``: a non-empty reason rolls the overwrite back."""
     if job_id:
         with _OVERWRITE_LOCK:
-            _PRECOMMIT_CHECKS[str(job_id)] = check
+            _PRECOMMIT_CHECKS.setdefault(str(job_id), {})[(str(schema or ""), str(table or ""))] = check
 
 
-def _precommit_refusal(job_id: str, conn: Any) -> str:
+def discard_precommit_checks(job_id: str) -> None:
+    """Forget a job's checks (its run ended, on whichever write path)."""
     with _OVERWRITE_LOCK:
-        check = _PRECOMMIT_CHECKS.pop(str(job_id or ""), None)
-    if check is None:
-        return ""
+        _PRECOMMIT_CHECKS.pop(str(job_id or ""), None)
+
+
+def _run_check(check: Any, conn: Any) -> str:
     try:
         reason = str(check(conn) or "")
-    except Exception as exc:  # noqa: BLE001 - an unrun check is not a refusal; Gate-8 still grades it
-        logger.warning("pre-commit dedupe check skipped: %s", type(exc).__name__)
-        return ""
+    except Exception as exc:  # noqa: BLE001 - an unproven key must not commit over the prior table
+        reason = (f"the pre-commit dedupe check could not run ({type(exc).__name__}); the overwrite "
+                  "was rolled back before commit and the previous table was kept")
     if reason:
         logger.error("PostgreSQL overwrite rolled back before commit: %s", reason)
     return reason
+
+
+def _precommit_refusal(job_id: str, conn: Any) -> str:
+    """Run every check this job registered; the first refusal, or ""."""
+    with _OVERWRITE_LOCK:
+        checks = list(_PRECOMMIT_CHECKS.get(str(job_id or ""), {}).values())
+    for check in checks:
+        if reason := _run_check(check, conn):
+            return reason
+    return ""
+
+
+class PrecommitDedupeRefused(ValueError):
+    """A staged overwrite would publish a declared key more than once (never a fast-path fallback)."""
+
+
+def refuse_staged_overwrite_duplicates(cur: Any, schema: str, table: str) -> None:
+    """On a COPY overwrite's swap, before COMMIT: raise when a check for this table refuses.
+
+    ``cur`` is the swap's cursor (its connection runs the check). One writer
+    holds a destination table at a time, so the checks registered for
+    ``schema.table`` are this load's.
+    """
+    with _OVERWRITE_LOCK:
+        checks = [c for per_job in _PRECOMMIT_CHECKS.values() for (sch, tbl), c in per_job.items()
+                  if tbl == table and sch in {"", schema}]
+    for check in checks:
+        if reason := _run_check(check, getattr(cur, "connection", cur)):
+            raise PrecommitDedupeRefused(reason)
 
 
 def bind_overwrite_transaction(conn: Any, txn: PgOverwriteTransaction) -> None:

@@ -410,6 +410,10 @@ def pg_swap_staged_dest(
     verify_constraint_set(
         before, pg_constraint_fingerprint(cur, schema, dest_table, quote), table=live_ref
     )
+    from connectors.write_resilience import refuse_staged_overwrite_duplicates
+
+    # Still inside the caller's txn: a declared key held twice never commits (D402).
+    refuse_staged_overwrite_duplicates(cur, schema, dest_table)
 
 
 def sqlserver_swap_staged_dest(

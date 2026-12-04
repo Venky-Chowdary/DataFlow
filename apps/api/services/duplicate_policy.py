@@ -977,14 +977,14 @@ def collapse_keep_last(
         if not isinstance(row, dict):
             kept.append(row)
             continue
-        raw = tuple(row.get(col) for col in keys)
-        if any(value is None or is_reader_null_cell(value) for value in raw):
-            kept.append(row)
-            continue
+        # A key_fn reads the key its own way (another case, a destination equality).
         identity = key_fn(row) if key_fn is not None else tuple(
-            canonical_key_value(v) if col in numeric else v for col, v in zip(keys, raw))
+            canonical_key_value(row.get(col)) if col in numeric else row.get(col) for col in keys)
         if not isinstance(identity, tuple):
             identity = (identity,)
+        if any(value is None or is_reader_null_cell(value) for value in identity):
+            kept.append(row)
+            continue
         previous = index.get(identity)
         if previous is None:
             index[identity] = len(kept)
