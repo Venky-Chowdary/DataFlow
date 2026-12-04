@@ -11,6 +11,7 @@ import {
   ACTIVE_POLL_MS,
   IDLE_POLL_MS,
   ACCEPT_DESTINATION_BASELINE_LABEL,
+  continuityRebaselineDestination,
   destinationRecoveryOffered,
   historyRefreshKey,
   isDestinationContinuityFailure,
@@ -83,6 +84,45 @@ describe("destination continuity on a failed job", () => {
       error_details: { reason: "destination_continuity_mismatch" },
     }), true);
     assert.equal(isDestinationContinuityFailure({ error_code: "CHECK" }), false);
+  });
+});
+
+describe("the table a job's baseline accept names (D204)", () => {
+  it("is the destination the failed run wrote, schema included", () => {
+    assert.deepEqual(
+      continuityRebaselineDestination({
+        dest_connector_id: "conn-a",
+        destination_type: "postgresql",
+        destination_collection: "late_out",
+        transfer_request: {
+          destination: {
+            kind: "database", format: "postgresql", connector_id: "conn-a",
+            schema: "analytics", table: "late_out", database: "warehouse", password: "***",
+          },
+        },
+      }),
+      {
+        kind: "database", format: "postgresql", connector_id: "conn-a",
+        table: "late_out", schema: "analytics", database: "warehouse",
+      },
+    );
+  });
+
+  it("falls back to the job's own fields and never sends credentials", () => {
+    const out = continuityRebaselineDestination({
+      dest_connector_id: "conn-a", destination_type: "postgresql", destination_collection: "late_out",
+    });
+    assert.deepEqual(out, { kind: "database", format: "postgresql", connector_id: "conn-a", table: "late_out" });
+  });
+
+  it("is not offered without a saved connector and a table, or for a file", () => {
+    assert.equal(continuityRebaselineDestination({ destination_collection: "late_out" }), null);
+    assert.equal(continuityRebaselineDestination({ dest_connector_id: "conn-a" }), null);
+    assert.equal(continuityRebaselineDestination({
+      dest_connector_id: "conn-a",
+      transfer_request: { destination: { kind: "file", connector_id: "conn-a", table: "x" } },
+    }), null);
+    assert.equal(continuityRebaselineDestination(null), null);
   });
 });
 

@@ -36,7 +36,11 @@ import { PageFrame } from "../components/ui/PageFrame";
 import { PageShell } from "../components/ui/PageShell";
 import { useToast } from "../components/Toast";
 import { ContinuityRecoveryForm } from "../components/transfer/ContinuityRecoveryForm";
-import { ACCEPT_DESTINATION_BASELINE_LABEL, isDestinationContinuityFailure } from "../lib/scheduleRunStatus";
+import {
+  ACCEPT_DESTINATION_BASELINE_LABEL,
+  continuityRebaselineDestination,
+  isDestinationContinuityFailure,
+} from "../lib/scheduleRunStatus";
 import { useConfirm } from "../components/ui/ConfirmDialog";
 import { useActiveData } from "../lib/DataContext";
 import { confirmCopilotAction, fetchJob, fetchJobMappingProof, rebaselineContinuity, renameJob, retryJob, resumeJob, stageJobSync, RetryRefusedError, SyncAlreadyRunningError } from "../lib/api";
@@ -255,6 +259,8 @@ type JobEvidenceDrawer =
 
 interface JobDetailRecord extends JobProgress {
   transfer_request?: {
+    /** The destination endpoint the run wrote (secrets masked by the API). */
+    destination?: Record<string, unknown> | null;
     mappings?: {
       source?: string;
       target?: string;
@@ -389,6 +395,8 @@ export function JobsPage({ jobs: recentJobs, history: recentHistory, onRefresh, 
   const mobileBackRef = useRef<HTMLButtonElement>(null);
   const mobileDetailOpenRef = useRef(false);
   const [liveJob, setLiveJob] = useState<JobDetailRecord | null>(null);
+  // D204: the table the failed run's continuity check refused (schema included).
+  const rebaselineTarget = useMemo(() => continuityRebaselineDestination(liveJob), [liveJob]);
   const [detailNonce, setDetailNonce] = useState(0);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailRead, setDetailRead] = useState<{ id: string | null; state: JobDetailRead }>({ id: null, state: "pending" });
@@ -2188,21 +2196,14 @@ export function JobsPage({ jobs: recentJobs, history: recentHistory, onRefresh, 
                             )}
                           </div>
                         )}
-                        {detailTab === "detail" && selected.status === "failed" && isDestinationContinuityFailure(liveJob) && liveJob?.dest_connector_id && (
+                        {detailTab === "detail" && selected.status === "failed" && isDestinationContinuityFailure(liveJob) && rebaselineTarget && (
                           <ContinuityRecoveryForm
-                            missing={liveJob.error_details?.mismatch === "destination_missing"}
+                            missing={liveJob?.error_details?.mismatch === "destination_missing"}
                             acceptLabel={ACCEPT_DESTINATION_BASELINE_LABEL}
                             onAccept={async (reason) => {
-                              if (!liveJob?.dest_connector_id) return;
-                              const out = await rebaselineContinuity({
-                                kind: "database",
-                                format: liveJob.destination_type || "postgresql",
-                                connector_id: liveJob.dest_connector_id,
-                                table: liveJob.destination_collection || "",
-                              }, reason);
-                              const released = Array.isArray((out as { released_schedules?: string[] }).released_schedules)
-                                ? (out as { released_schedules: string[] }).released_schedules.length
-                                : 0;
+                              // The server requires and audits the reason too.
+                              const out = await rebaselineContinuity(rebaselineTarget, reason);
+                              const released = Array.isArray(out.released_schedules) ? out.released_schedules.length : 0;
                               toast({
                                 title: "Destination accepted as the baseline",
                                 message: released

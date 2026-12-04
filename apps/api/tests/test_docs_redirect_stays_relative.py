@@ -16,6 +16,9 @@ def _configs() -> list[Path]:
     return [
         ROOT / "deploy" / "nginx.conf",
         ROOT / "deploy" / "nginx.conf.template",
+        # The shell served apart from the API, and the Helm web config map.
+        ROOT / "deploy" / "nginx.static.conf",
+        ROOT / "deploy" / "enterprise" / "helm" / "dataflow" / "templates" / "web-configmap.yaml",
     ]
 
 

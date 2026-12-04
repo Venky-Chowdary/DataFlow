@@ -8,10 +8,12 @@ import { ScheduleRunHistory } from "./schedules/ScheduleRunHistory";
 import { ApprovalInbox } from "./schedules/ApprovalInbox";
 import {
   ACCEPT_DESTINATION_BASELINE_LABEL,
+  continuityRebaselineDestination,
   destinationRecoveryOffered,
   historyRefreshKey,
   isDestinationContinuityFailure,
   nextRunView,
+  type ContinuityJobRef,
   type DestinationRecoveryAction,
 } from "../lib/scheduleRunStatus";
 import { ContinuityRecoveryForm } from "./transfer/ContinuityRecoveryForm";
@@ -228,6 +230,16 @@ export function PipelineDetailDrawer({
   const coerced = Number(lastJob?.coerced_null_rows ?? 0);
   const lastTrust = lastJob ? computeJobTrustScore(lastJob) : null;
   const lastDest = destHeadline(lastJob);
+  // D204: one "accept as baseline" control. The held panel already offers it
+  // when the schedule is stalled on the finding; a caller who may not manage
+  // the schedule is not offered it.
+  const scheduleRecovers = destinationRecoveryOffered(sched) && Boolean(onRecoverDestination);
+  const lastJobBaseline = isDestinationContinuityFailure(lastJob)
+    ? continuityRebaselineDestination(lastJob as ContinuityJobRef | null)
+    : null;
+  const showBaselineAccept = !manageRefusal
+    && !(nextRun.stalled && scheduleRecovers)
+    && (scheduleRecovers || Boolean(lastJobBaseline));
   const needsAttention =
     Boolean(sched.last_status && /fail|error/i.test(String(sched.last_status)))
     || rejected > 0
@@ -540,17 +552,18 @@ export function PipelineDetailDrawer({
         />
       )}
 
-      {(destinationRecoveryOffered(sched) || isDestinationContinuityFailure(lastJob)) && (
+      {showBaselineAccept && (
         <ContinuityRecoveryForm
           missing={false}
           acceptLabel={ACCEPT_DESTINATION_BASELINE_LABEL}
           onAccept={async (reason) => {
-            await rebaselineContinuity({
-              kind: "database",
-              format: "",
-              connector_id: sched.dest_connector_id,
-              table: sched.dest_table,
-            }, reason);
+            // The schedule's own recovery (audited, re-arms it) when it is
+            // parked on the finding; else the table the failed run named.
+            if (scheduleRecovers && onRecoverDestination) {
+              await onRecoverDestination("rebaseline", reason);
+            } else if (lastJobBaseline) {
+              await rebaselineContinuity(lastJobBaseline, reason);
+            }
           }}
         />
       )}
