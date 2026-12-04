@@ -417,7 +417,11 @@ describe("Transfer Studio chrome contracts", () => {
     assert.match(router, /status_code=202/);
     assert.match(router, /await asyncio\.to_thread/);
     assert.match(job, /run_plan_preflight/);
-    assert.match(job, /threading\.Thread/);
+    // The run works on the job's own worker pool (D447: a bounded pool, not a
+    // thread per POST), never on the event loop or the request thread.
+    assert.match(job, /ThreadPoolExecutor\(max_workers=WORKERS \+ RESERVE/);
+    assert.match(job, /_pool\(\)\.submit\(ctx\.run, gate\.wrap\(_worker\)/);
+    assert.match(job, /outcome = \("complete", work\(\), ""\)/);
     assert.match(job, /accepted = job_public_view\(job\)/);
     // Health fails fast; transfer /api/ stays at 300s for the 1M scan.
     assert.match(nginx, /location \/health-api \{[\s\S]*proxy_read_timeout 8s/);

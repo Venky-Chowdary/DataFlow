@@ -36,13 +36,26 @@ _BY_RUN: dict[str, dict[str, Any]] = {}
 #: * its workspace runs fewer than ``WORKSPACE_MAX``: one tenant's hung plans
 #:   never hold every worker, so other tenants' Validate still answers
 #:   (D447 re-review);
-#: * fewer than ``WORKERS`` run in all.
+#: * fewer than ``WORKERS`` run in all; or its workspace runs none and fewer
+#:   than ``WORKERS + RESERVE`` run in all. The reserve is only for a
+#:   workspace with nothing running, so tenants whose sources hang cannot
+#:   hold every worker between them (D447 round 3: two tenants with two hung
+#:   plans each froze Validate for everyone).
 #:
 #: A waiting run replaced by a newer one of its plan never starts; past
-#: ``QUEUE_MAX`` waiting runs a new one is refused with the reason.
+#: ``QUEUE_MAX`` waiting runs a new one is refused with the reason; a run that
+#: waited ``queue_wait_seconds()`` without a worker ends ``failed`` with
+#: ``reason: "queued_timeout"`` instead of reading "queued" for ever.
+#:
+#: What remains: Validate waits for everyone only while ``WORKERS`` runs (two
+#: or more workspaces at their ``WORKSPACE_MAX``) *and* ``RESERVE`` further
+#: workspaces each hang at once, i.e. six tenants' sources hanging together;
+#: then waiting runs end at the queue deadline with that reason.
 WORKERS = 4
+RESERVE = 4
 WORKSPACE_MAX = 2
 QUEUE_MAX = 64
+QUEUE_WAIT_DEFAULT = 300.0
 _POOL: Any = None
 _PENDING: list[tuple[dict[str, Any], contextvars.Context, Any]] = []
 _RUNNING: dict[tuple[str, str], dict[str, Any]] = {}
@@ -68,8 +81,36 @@ def _pool() -> Any:
     if _POOL is None:
         from concurrent.futures import ThreadPoolExecutor
 
-        _POOL = ThreadPoolExecutor(max_workers=WORKERS, thread_name_prefix="plan-preflight")
+        _POOL = ThreadPoolExecutor(max_workers=WORKERS + RESERVE, thread_name_prefix="plan-preflight")
     return _POOL
+
+
+def queue_wait_seconds() -> float:
+    """How long a Validate run may wait for a worker before it ends, unstarted."""
+    from services.brand_env import getenv_brand
+
+    try:
+        value = float(getenv_brand("VALIDATE_QUEUE_WAIT_SECONDS", "") or QUEUE_WAIT_DEFAULT)
+    except ValueError:
+        return QUEUE_WAIT_DEFAULT
+    return value if value > 0 else QUEUE_WAIT_DEFAULT
+
+
+def _expire_waiting_locked() -> None:
+    """End every run that waited past its deadline, with the reason (never "queued" for ever)."""
+    limit = queue_wait_seconds()
+    now = time.monotonic()
+    for entry in list(_PENDING):
+        job = entry[0]
+        waited = now - float(job.get("queued_at") or now)
+        if waited < limit:
+            continue
+        _PENDING.remove(entry)
+        _end_locked(job, "failed", error=(
+            f"Datawrap could not start this Validate run within {limit:.0f}s: earlier Validate "
+            "runs on this server are still waiting on slow sources. Try again in a few minutes."
+        ))
+        job["reason"] = "queued_timeout"
 
 
 def _owning_workspace(plan: Any) -> str:
@@ -108,8 +149,10 @@ def start_plan_preflight_job(
         "phase": "queued",
         "error": "",
         "result": None,
+        "queued_at": time.monotonic(),
     }
     with _LOCK:
+        _expire_waiting_locked()
         previous = _LATEST.get(key)
         _LATEST[key] = job
         _BY_RUN[run_id] = job
@@ -152,15 +195,18 @@ def _supersede_locked(old: dict[str, Any], new: dict[str, Any]) -> None:
 
 
 def _next_startable_locked() -> list[tuple[dict[str, Any], contextvars.Context, Any]]:
+    _expire_waiting_locked()
     starts = []
     for entry in list(_PENDING):
-        if len(_RUNNING) >= WORKERS:
+        if len(_RUNNING) >= WORKERS + RESERVE:
             break
         job = entry[0]
         key = (job["workspace_id"], job["plan_id"])
         in_workspace = sum(1 for (ws, _pid) in _RUNNING if ws == key[0])
         if key in _RUNNING or in_workspace >= WORKSPACE_MAX:
             continue  # waits: its plan's previous run, or its workspace's share
+        if len(_RUNNING) >= WORKERS and in_workspace:
+            continue  # the reserve is for a workspace with nothing running
         _PENDING.remove(entry)
         _RUNNING[key] = job
         job["phase"] = "running"
@@ -260,6 +306,7 @@ def get_plan_preflight_job(plan_id: str, run_id: str = "") -> dict[str, Any] | N
 
     key = (_owning_workspace(get_plan(plan_id)), plan_id)
     with _LOCK:
+        _expire_waiting_locked()  # Studio polls: a run past its wait deadline ends here
         job = _BY_RUN.get(run_id) if run_id else _LATEST.get(key)
         if job is None or job["plan_id"] != plan_id:
             return None
@@ -282,6 +329,8 @@ def job_public_view(job: dict[str, Any]) -> dict[str, Any]:
     }
     if job.get("superseded_by"):
         view["superseded_by"] = job["superseded_by"]
+    if job.get("reason"):
+        view["reason"] = job["reason"]
     result = job.get("result")
     if job.get("status") == "complete" and isinstance(result, dict):
         merged = {**result, **view}
@@ -304,25 +353,31 @@ def report_plan_preflight_progress(
     """Heartbeat for Studio polling — never invents a verdict.
 
     Raises :class:`ValidateSuperseded` in a run a newer one replaced, so the
-    replaced run stops here and gives its worker back.
+    replaced run stops here and gives its worker back. Only on that run's own
+    worker (``_CURRENT``): a synchronous Validate (POST without ``async_run``)
+    or a helper thread lands on the plan's live run and is never stopped by
+    another run's replacement (D447 round 3: that was a generic 500).
     """
     with _LOCK:
-        # The worker thread carries its run; a helper thread without it lands
-        # on the running run of this plan in the starter's tenant scope.
         job = _CURRENT.get()
-        if job is None or job.get("plan_id") != plan_id:
+        if job is not None and job.get("plan_id") == plan_id:
+            if job.get("superseded_by"):
+                raise ValidateSuperseded(job["run_id"])
+        else:
+            # A thread without its run: the plan's running, not replaced, run
+            # in the starter's tenant scope, if any.
             job = next(
                 (
                     j
                     for (_ws, pid), j in _RUNNING.items()
-                    if pid == plan_id and bound_allows(j.get("workspace_id"))
+                    if pid == plan_id
+                    and not j.get("superseded_by")
+                    and bound_allows(j.get("workspace_id"))
                 ),
                 None,
             )
-        if job is None:
-            return
-        if job.get("superseded_by"):
-            raise ValidateSuperseded(job["run_id"])
+            if job is None:
+                return
         if rows_scanned is not None:
             job["rows_scanned"] = int(rows_scanned)
         if rows_estimate is not None:
