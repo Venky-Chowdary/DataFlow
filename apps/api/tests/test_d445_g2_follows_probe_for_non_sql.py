@@ -6,8 +6,10 @@ destination table)" while the same gate's privilege probe said ok /
 can_write=true ("qdrant reachable; create-on-first-write (no SQL privilege
 catalog)"). The cause was the CLM-11 embedding-provider refusal: it flipped
 ``can_write`` without telling the gate why, so the gate fell through to its
-SQL INSERT wording. Now the refusal names itself, the gate follows the probe's
-verdict, and a read-only Qdrant key is refused in Qdrant's own terms.
+SQL INSERT wording. Now every refusal names itself and the gate lists them
+all; the gate still fails closed — a writable probe never overrides
+can_write=False — and a read-only Qdrant key is refused in Qdrant's own terms
+after a write check that changes nothing.
 """
 
 from __future__ import annotations
