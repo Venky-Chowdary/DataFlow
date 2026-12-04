@@ -1274,25 +1274,33 @@ def _flat_schema_map(raw: Any) -> dict[str, str]:
 
 
 def _probe_source_schema_timed(endpoint, seconds: float = 12.0) -> dict[str, Any]:
-    """Live introspect with a hard ceiling so Accept cannot spin on a warehouse."""
-    from concurrent.futures import ThreadPoolExecutor
-    from concurrent.futures import TimeoutError as FuturesTimeout
+    """Live introspect with a hard ceiling so Accept cannot spin on a warehouse.
 
-    from services.schedule_runner import probe_schedule_source_schema
-
+    The ceiling holds: ``with ThreadPoolExecutor`` waited for the probe on exit,
+    so a silent warehouse held the request well past 12 s, and every such
+    probe kept a thread (D447 review). A probe abandoned at the deadline is
+    bounded per workspace.
+    """
     import contextvars
 
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        # The request's workspace binding goes with the probe (follow-up review 5, H1).
-        future = pool.submit(contextvars.copy_context().run, probe_schedule_source_schema, endpoint)
-        try:
-            return future.result(timeout=seconds) or {}
-        except FuturesTimeout as exc:
-            raise TimeoutError(
-                "The source did not answer in time. Accept records the shape "
-                "this finding already compared — a sleeping warehouse cannot "
-                "block that."
-            ) from exc
+    from services.platform_capacity import bounded_scope, raise_unless_finished, run_bounded
+    from services.schedule_runner import probe_schedule_source_schema
+
+    # The request's workspace binding goes with the probe (follow-up review 5, H1).
+    ctx = contextvars.copy_context()
+    result = run_bounded(
+        "schedule-accept-probe", lambda: ctx.run(probe_schedule_source_schema, endpoint),
+        seconds=seconds, limit=2, scope=bounded_scope(),
+    )
+    return raise_unless_finished(
+        result,
+        what="this source schema check",
+        slow=(
+            "The source did not answer in time. Accept records the shape "
+            "this finding already compared — a sleeping warehouse cannot "
+            "block that."
+        ),
+    ) or {}
 
 
 @router.post("/{schedule_id}/accept-source-schema")

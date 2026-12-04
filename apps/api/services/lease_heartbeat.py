@@ -35,8 +35,13 @@ def start_lease_heartbeat(
     interval_seconds: float | None = None,
     on_lost: Callable[[], None] | None = None,
     fence: int | None = None,
+    shared: bool = False,
 ) -> Callable[[], None]:
     """Extend ``job_id``'s lease until the returned stop function runs.
+
+    ``shared=True`` beats it on the process's one shared heartbeat thread
+    instead of a thread of its own: the scheduler leases a job at submit, and
+    a thread per *queued* job grew without bound behind busy workers (D447).
 
     ``on_lost`` runs once when a heartbeat is refused (the lease expired or
     another worker took the fence). The writer must treat that as cancel.
@@ -53,6 +58,8 @@ def start_lease_heartbeat(
     own_fence = fence if fence is not None else active_fence(job_id)
     ttl = int(ttl_seconds if ttl_seconds is not None else lease_ttl_seconds())
     interval = float(interval_seconds if interval_seconds is not None else max(5, ttl // 2))
+    if shared:
+        return _SHARED.register(_Lease(store, job_id, ttl, interval, own_fence, on_lost))
     stop_event = threading.Event()
 
     def _beat() -> None:
@@ -98,3 +105,107 @@ def start_lease_heartbeat(
         thread.join(timeout=max(1.0, interval))
 
     return _stop
+
+
+class _Lease:
+    """One lease on the shared beater; ``lock`` is held while it is beaten."""
+
+    def __init__(self, store, job_id, ttl, interval, fence, on_lost) -> None:  # type: ignore[no-untyped-def]
+        self.store = store
+        self.job_id = job_id
+        self.ttl = ttl
+        self.interval = interval
+        self.fence = fence
+        self.on_lost = on_lost
+        self.due = 0.0  # beat at once (see _beat: never wait first)
+        self.stopped = False
+        self.lock = threading.Lock()
+
+
+class _SharedBeater:
+    """One thread that extends every registered lease when it falls due.
+
+    Same algorithm as the per-lease thread: extend at once, then every
+    ``interval``; a refused beat is either a newer fence of this process
+    (stop quietly) or a lost lease (``on_lost``). ``stop`` waits for a beat in
+    progress, so no beat lands after the caller released the lease.
+    """
+
+    def __init__(self) -> None:
+        self._leases: dict[int, _Lease] = {}
+        self._cond = threading.Condition()
+        self._thread: threading.Thread | None = None
+
+    def register(self, lease: _Lease) -> Callable[[], None]:
+        import time
+
+        with self._cond:
+            if self._thread is None or not self._thread.is_alive():
+                thread = threading.Thread(target=self._run, name="df-lease-beater", daemon=True)
+                thread.start()  # RuntimeError: no thread; the caller refuses the job
+                self._thread = thread
+            lease.due = time.monotonic()
+            self._leases[id(lease)] = lease
+            self._cond.notify_all()
+
+        def _stop() -> None:
+            with lease.lock:
+                lease.stopped = True
+            with self._cond:
+                self._leases.pop(id(lease), None)
+
+        return _stop
+
+    def _run(self) -> None:
+        import time
+
+        while True:
+            with self._cond:
+                now = time.monotonic()
+                due = [lease for lease in self._leases.values() if lease.due <= now]
+                if not due:
+                    nxt = min((lease.due for lease in self._leases.values()), default=now + 30.0)
+                    self._cond.wait(max(0.05, nxt - now))
+                    continue
+            for lease in due:
+                self._beat(lease)
+
+    def _beat(self, lease: _Lease) -> None:
+        import time
+
+        from services.worker_leases import active_fence
+
+        with lease.lock:
+            if lease.stopped:
+                return
+            try:
+                ok = lease.store.heartbeat(lease.job_id, ttl_seconds=lease.ttl, fence=lease.fence)
+            except Exception:  # noqa: BLE001 - one store error is retried next interval
+                _logger.warning("Lease heartbeat errored for job %s", lease.job_id, exc_info=True)
+                ok = True
+            if ok:
+                lease.due = time.monotonic() + lease.interval
+                return
+            lease.stopped = True
+        with self._cond:
+            self._leases.pop(id(lease), None)
+        current = active_fence(lease.job_id)
+        if lease.fence is not None and current is not None and current > lease.fence:
+            emit_event(
+                _logger, "job.lease.heartbeat", outcome="skipped",
+                job_id=lease.job_id, reason_code="superseded_in_process",
+            )
+            return
+        _logger.warning("Lease heartbeat failed for job %s", lease.job_id)
+        emit_event(_logger, "job.lease.heartbeat", outcome="failed", job_id=lease.job_id)
+        emit_event(_logger, "job.lease.lost", outcome="failed", job_id=lease.job_id)
+        if lease.on_lost is not None:
+            try:
+                lease.on_lost()
+            except Exception as exc:  # noqa: BLE001 - lease loss must still stop the beat
+                emit_event(
+                    _logger, "job.lease.lost", outcome="failed", job_id=lease.job_id, error=exc,
+                )
+
+
+_SHARED = _SharedBeater()

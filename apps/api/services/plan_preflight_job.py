@@ -26,6 +26,24 @@ _LOCK = threading.Lock()
 # owner's run (audit H-1).
 _LATEST: dict[tuple[str, str], dict[str, Any]] = {}
 _BY_RUN: dict[str, dict[str, Any]] = {}
+#: Validate runs work on a small shared pool: a thread per POST grew without
+#: bound when Studio re-posted while a slow source was being walked (D447
+#: review). A run replaced by a newer one of the same plan before it started
+#: never starts; past ``QUEUE_MAX`` waiting runs a new one is refused.
+WORKERS = 4
+QUEUE_MAX = 64
+_POOL: Any = None
+_WAITING = 0
+SUPERSEDED = "Replaced by a newer Validate run of this plan."
+
+
+def _pool() -> Any:
+    global _POOL
+    if _POOL is None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        _POOL = ThreadPoolExecutor(max_workers=WORKERS, thread_name_prefix="plan-preflight")
+    return _POOL
 
 
 def _owning_workspace(plan: Any) -> str:
@@ -73,6 +91,15 @@ def start_plan_preflight_job(
     accepted = job_public_view(job)
 
     def _run() -> None:
+        global _WAITING
+        with _LOCK:
+            if job.get("refused"):
+                return  # its submit failed; the pool may still have queued it
+            _WAITING -= 1
+            if _LATEST.get(key) is not job:
+                _replaced(job)  # never started: a newer run of this plan is queued
+                return
+            job["phase"] = "running"
         try:
             result = run_plan_preflight(
                 plan_id,
@@ -81,6 +108,7 @@ def start_plan_preflight_job(
             )
             with _LOCK:
                 if _LATEST.get(key) is not job:
+                    _replaced(job)  # its poller sees an end, not "running" forever
                     return
                 job["status"] = "complete"
                 job["result"] = result
@@ -88,18 +116,51 @@ def start_plan_preflight_job(
         except Exception as exc:
             with _LOCK:
                 if _LATEST.get(key) is not job:
+                    _replaced(job)
                     return
                 job["status"] = "failed"
                 job["error"] = public_job_error(exc)
                 job["finished_at"] = time.time()
 
-    threading.Thread(
-        target=contextvars.copy_context().run,
-        args=(_run,),
-        name=f"plan-preflight-{plan_id[:8]}",
-        daemon=True,
-    ).start()
+    _submit(job, contextvars.copy_context(), _run)
     return accepted
+
+
+def _replaced(job: dict[str, Any]) -> None:
+    job["status"] = "failed"
+    job["error"] = SUPERSEDED
+    job["finished_at"] = time.time()
+
+
+def _submit(job: dict[str, Any], ctx: contextvars.Context, run: Any) -> None:
+    """Queue ``run`` on the shared pool, or fail the job now with the reason."""
+    global _WAITING
+    from services.platform_capacity import capacity_message, note_spawn_failure
+
+    with _LOCK:
+        busy = _WAITING >= QUEUE_MAX
+        if not busy:
+            _WAITING += 1
+    reason = ""
+    if busy:
+        reason = (
+            f"Datawrap is already validating {QUEUE_MAX} plans on this server, so this Validate "
+            "run was not started. Try again in a minute."
+        )
+    else:
+        try:
+            _pool().submit(ctx.run, run)
+        except RuntimeError as exc:
+            note_spawn_failure(exc)
+            with _LOCK:
+                job["refused"] = True
+                _WAITING -= 1
+            reason = capacity_message("this Validate run")
+    if reason:
+        with _LOCK:
+            job["status"] = "failed"
+            job["error"] = reason
+            job["finished_at"] = time.time()
 
 
 def public_job_error(exc: BaseException) -> str:

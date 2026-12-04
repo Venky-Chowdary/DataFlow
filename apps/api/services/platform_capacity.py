@@ -12,15 +12,21 @@ This module is the one place that
 
 * recognises a platform resource failure (:func:`resource_failure`) so the
   error taxonomy reports it as Datawrap's, never as the user's database;
-* remembers the last time one happened (:func:`note_failure`), so
-  ``/api/v1/health`` reports ``degraded`` and names the exhausted resource
-  until it recovers (:func:`health`);
+* remembers the last time a thread could not be started (:func:`note_failure`,
+  called only where a thread or pool worker is started, never from a text a
+  job or finding carries), so ``/api/v1/health`` reports ``degraded`` and
+  names the exhausted resource until it recovers (:func:`health`). The public
+  body carries the resource, a fixed sentence and the age; the exception text
+  (a tenant's table or host can be in it) goes to the server log under a
+  reference id only;
 * refuses new work with a message that names Datawrap when the live thread
   count reaches the budget (:func:`ensure_thread_capacity`), instead of a
   driver failing half-way through a run;
 * bounds helper threads that a caller stops waiting for
   (:func:`run_bounded`): a probe abandoned at its deadline keeps running
   until its own socket gives up, and those used to pile up without limit.
+  Only abandoned helpers count, per workspace and under a global ceiling; a
+  caller that finds no slot waits for one until its own deadline.
 
 Settings (``DATAWRAP_*`` is read before ``DATAFLOW_*``):
 
@@ -31,14 +37,18 @@ Settings (``DATAWRAP_*`` is read before ``DATAFLOW_*``):
 ``DATAFLOW_RESOURCE_FAILURE_WINDOW_SECONDS``
                                     how long a seen failure keeps health
                                     degraded (default 120)
+``DATAFLOW_ABANDONED_HELPER_MAX``   abandoned helper threads of every kind and
+                                    workspace together (default 32)
 """
 
 from __future__ import annotations
 
 import errno
 import logging
+import _thread
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -54,10 +64,15 @@ OPEN_FILES = "open files"
 _THREAD_TEXT = ("can't start new thread", "cannot start new thread")
 _FD_ERRNOS = {errno.EMFILE, errno.ENFILE}
 
+#: Resources whose failure says this *process* cannot take work. One job's
+#: ``MemoryError`` (an oversized document) is that job's failure, not the pod's.
+_PROCESS_WIDE = (THREADS, OPEN_FILES)
+
 _LOCK = threading.Lock()
-_LAST_FAILURE: dict[str, tuple[float, str]] = {}
-_SPAWN_CHECK: dict[str, Any] = {"at": 0.0, "ok": True, "error": ""}
-_BOUNDED: dict[str, int] = {}
+_SLOTS = threading.Condition(_LOCK)
+_LAST_FAILURE: dict[str, tuple[float, str]] = {}  # resource -> (when, log reference)
+_SPAWN_CHECK: dict[str, Any] = {"at": 0.0, "ok": True}
+_ABANDONED: dict[tuple[str, str], int] = {}  # (helper, workspace) -> still running
 _BOUNDED_REFUSED: dict[str, int] = {}
 
 
@@ -119,34 +134,93 @@ def resource_failure(exc: Any) -> str:
     return ""
 
 
-def note_failure(resource: str, exc: Any = None) -> None:
-    """Record a platform resource failure; health is degraded for the window."""
+def note_failure(resource: str, exc: Any = None) -> str:
+    """Record a platform resource failure; health is degraded for the window.
+
+    The exception text is logged here with a reference and never published:
+    ``/health`` is public and the text can name a tenant's table or host.
+    """
     if not resource:
-        return
+        return ""
+    reference = uuid.uuid4().hex[:12]
     with _LOCK:
-        _LAST_FAILURE[resource] = (time.monotonic(), str(exc or "")[:200])
-    logger.error("Datawrap platform resource exhausted (%s): %s", resource, exc)
+        _LAST_FAILURE[resource] = (time.monotonic(), reference)
+    logger.error(
+        "Datawrap platform resource exhausted (%s), reference %s: %s", resource, reference, exc
+    )
+    return reference
 
 
-def note_if_resource_failure(exc: Any) -> str:
-    """:func:`note_failure` when ``exc`` is a platform resource failure; its resource."""
+def note_spawn_failure(exc: BaseException) -> str:
+    """At a thread start / pool submit only: note a process-wide failure; its resource.
+
+    Never call this for an error a job, finding or message carries: reading
+    an old "can't start new thread" is not a failure now, and one job's
+    ``MemoryError`` does not make the process unable to take work.
+    """
     resource = resource_failure(exc)
-    if resource:
+    if resource in _PROCESS_WIDE:
         note_failure(resource, exc)
     return resource
 
 
-def _cgroup_pids() -> tuple[int, int]:
-    """(current, max) task count of this container's cgroup; (0, 0) when unknown."""
-    for base in (Path("/sys/fs/cgroup"), Path("/sys/fs/cgroup/pids")):
+def _cgroup_levels(path: str, root: Path) -> list[Path]:
+    """``root/path`` and each parent up to ``root`` that exists, innermost first."""
+    levels: list[Path] = []
+    current = root / path.strip("/") if path.strip("/") else root
+    while True:
+        if current.is_dir():
+            levels.append(current)
+        if current == root or root not in current.parents:
+            break
+        current = current.parent
+    return levels or [root]
+
+
+def _pids_dirs(proc_cgroup: Path, sys_root: Path) -> list[Path]:
+    """This process's pids cgroup and its parents (cgroup v2 unified or v1 pids)."""
+    try:
+        lines = proc_cgroup.read_text().splitlines()
+    except OSError:
+        lines = []
+    dirs: list[Path] = []
+    for line in lines:
+        parts = line.split(":", 2)
+        if len(parts) != 3:
+            continue
+        hierarchy, controllers, path = parts
+        if hierarchy == "0" and controllers == "":
+            dirs += _cgroup_levels(path, sys_root)
+        elif "pids" in controllers.split(","):
+            for mount in (sys_root / controllers, sys_root / "pids"):
+                if mount.is_dir():
+                    dirs += _cgroup_levels(path, mount)
+                    break
+    return dirs or [sys_root, sys_root / "pids"]
+
+
+def _cgroup_pids(
+    proc_cgroup: Path = Path("/proc/self/cgroup"), sys_root: Path = Path("/sys/fs/cgroup")
+) -> tuple[int, int]:
+    """(current, max) tasks of the tightest pids limit over this process's cgroup
+    and its parents; (0, 0) when none is set.
+
+    The process's own cgroup comes from ``/proc/self/cgroup`` (v1 ``pids``
+    controller path or the v2 unified path); a parent's lower limit binds too.
+    """
+    best: tuple[int, int] = (0, 0)
+    for base in _pids_dirs(proc_cgroup, sys_root):
         try:
             raw_max = (base / "pids.max").read_text().strip()
             current = int((base / "pids.current").read_text().strip())
         except (OSError, ValueError):
             continue
-        if raw_max.isdigit():
-            return current, int(raw_max)
-    return 0, 0
+        if not raw_max.isdigit():
+            continue
+        limit = int(raw_max)
+        if not best[1] or limit - current < best[1] - best[0]:
+            best = (current, limit)
+    return best
 
 
 def thread_budget() -> int:
@@ -163,23 +237,32 @@ def _headroom_limit(budget: int) -> int:
     return max(1, int(budget * min(pct, 100.0) / 100.0))
 
 
-def _spawn_check(max_age: float = 5.0) -> tuple[bool, str]:
-    """Can this process start a thread right now? (cached for ``max_age`` s)."""
+def _start_probe() -> None:
+    """Start a thread that does nothing; raises when none can start."""
+    _thread.start_new_thread(lambda: None, ())
+
+
+def _spawn_check(max_age: float = 5.0) -> bool:
+    """Can this process start a thread? (cached for ``max_age`` s).
+
+    Never waits on a thread: the health routes run on the event loop, and
+    the answer is whether the start itself succeeded (the probe thread ends
+    on its own).
+    """
     now = time.monotonic()
     with _LOCK:
         if now - float(_SPAWN_CHECK["at"]) < max_age:
-            return bool(_SPAWN_CHECK["ok"]), str(_SPAWN_CHECK["error"])
-    ok, error = True, ""
+            return bool(_SPAWN_CHECK["ok"])
+        _SPAWN_CHECK["at"] = now  # one prober per window
     try:
-        probe = threading.Thread(target=lambda: None, name="df-capacity-probe", daemon=True)
-        probe.start()
-        probe.join(1.0)
+        _start_probe()
+        ok = True
     except RuntimeError as exc:
-        ok, error = False, str(exc)
-        note_failure(THREADS, exc)
+        ok = False
+        note_spawn_failure(exc)
     with _LOCK:
-        _SPAWN_CHECK.update(at=now, ok=ok, error=error)
-    return ok, error
+        _SPAWN_CHECK["ok"] = ok
+    return ok
 
 
 def health(*, spawn_check: bool = True) -> dict[str, Any]:
@@ -191,19 +274,18 @@ def health(*, spawn_check: bool = True) -> dict[str, Any]:
     now = time.monotonic()
     with _LOCK:
         recent = {
-            res: (round(now - at, 1), text)
-            for res, (at, text) in _LAST_FAILURE.items()
-            if now - at <= window
+            res: now - at for res, (at, _ref) in _LAST_FAILURE.items() if now - at <= window
         }
-        bounded = {name: n for name, n in _BOUNDED.items() if n}
+        bounded: dict[str, int] = {}
+        for (name, _scope), n in _ABANDONED.items():
+            if n:
+                bounded[name] = bounded.get(name, 0) + n
         refused = dict(_BOUNDED_REFUSED)
     reasons: list[str] = []
     exhausted: list[str] = []
-    if spawn_check:
-        can_spawn, spawn_error = _spawn_check()
-        if not can_spawn:
-            exhausted.append(THREADS)
-            reasons.append(f"Datawrap cannot start a new worker thread ({spawn_error})")
+    if spawn_check and not _spawn_check():
+        exhausted.append(THREADS)
+        reasons.append("Datawrap cannot start a new worker thread")
     if budget and live >= _headroom_limit(budget) and THREADS not in exhausted:
         exhausted.append(THREADS)
         reasons.append(f"Datawrap worker threads near the limit: {live} live of {budget}")
@@ -212,10 +294,12 @@ def health(*, spawn_check: bool = True) -> dict[str, Any]:
         reasons.append(
             f"Datawrap container tasks near the limit: {pids_current} of {pids_max}"
         )
-    for res, (ago, text) in sorted(recent.items()):
+    # Resource, a fixed sentence and the age only: this body is public (the
+    # text is in the server log under the reference note_failure logged).
+    for res, ago in sorted(recent.items()):
         if res not in exhausted:
             exhausted.append(res)
-            reasons.append(f"Datawrap ran out of {res} {ago:.0f}s ago ({text})")
+            reasons.append(f"Datawrap ran out of {res} {ago:.0f}s ago")
     return {
         "ok": not exhausted,
         "exhausted": exhausted,
@@ -243,20 +327,49 @@ def raise_if_resource_failure(exc: BaseException, what: str) -> None:
     For callers that otherwise swallow errors into an answer ("no session",
     "no tenant settings"): running out of threads is not that answer (D448).
     """
-    resource = note_if_resource_failure(exc)
+    resource = resource_failure(exc)
     if resource:
         raise PlatformCapacityExhausted(
             capacity_message(what, resource, str(exc)), resource=resource
         ) from exc
 
 
-def capacity_response(exc: BaseException, what: str = "this request") -> Any:
-    """A 503 naming Datawrap's capacity for ``exc``, or ``None`` when it is not one."""
-    resource = note_if_resource_failure(exc)
+def capacity_response(
+    exc: BaseException, what: str = "this request", *, reached_route: bool = False
+) -> Any:
+    """A 503 naming Datawrap's capacity for ``exc``, or ``None`` when it is not one.
+
+    ``reached_route``: the request was routed to its handler, which may have
+    done its work before the failure. Then the answer is not "nothing reached
+    your systems, try again": the outcome is unknown, it is not retriable as
+    is, and the reference ties it to the server log.
+    """
+    resource = resource_failure(exc)
     if not resource:
         return None
     from starlette.responses import JSONResponse
 
+    if reached_route:
+        reference = uuid.uuid4().hex[:12]
+        logger.error(
+            "Datawrap ran out of %s while handling a request, reference %s",
+            resource, reference, exc_info=exc,
+        )
+        return JSONResponse(
+            {
+                "detail": (
+                    f"Datawrap ran out of {resource} on this server while handling {what}. "
+                    "This is a Datawrap platform problem. The request may already have taken "
+                    "effect: check its result before you repeat it. If it keeps happening, "
+                    f"contact support with the reference {reference}."
+                ),
+                "reason": "platform_capacity",
+                "outcome": "unknown",
+                "retriable": False,
+                "reference": reference,
+            },
+            status_code=503,
+        )
     return JSONResponse(
         {
             "detail": capacity_message(what, resource),
@@ -275,10 +388,33 @@ def ensure_thread_capacity(what: str) -> None:
         return
     live = threading.active_count()
     if live >= _headroom_limit(budget):
-        note_failure(THREADS, f"{live} live threads of {budget}")
         raise PlatformCapacityExhausted(
             capacity_message(what, THREADS, f"{live} live threads of {budget}")
         )
+
+
+class Bounded(tuple):
+    """``(finished, value)`` plus why an unfinished helper has no answer.
+
+    ``why`` is ``""`` (finished), ``"timeout"`` (the work did not answer in
+    time), ``"busy"`` (earlier abandoned helpers hold every slot) or
+    ``"no_thread"`` (no thread could start).
+    """
+
+    def __new__(cls, finished: bool, value: Any = None, why: str = "") -> Bounded:
+        made = super().__new__(cls, (finished, value))
+        made.why = why
+        return made
+
+    why: str
+
+
+def abandoned_helper_max() -> int:
+    return max(1, int(_number("DATAFLOW_ABANDONED_HELPER_MAX", 32.0) or 32))
+
+
+def _total_abandoned() -> int:
+    return sum(_ABANDONED.values())
 
 
 def run_bounded(
@@ -287,46 +423,99 @@ def run_bounded(
     *,
     seconds: float,
     limit: int,
-) -> tuple[bool, Any]:
+    scope: str = "",
+) -> Bounded:
     """Run ``fn`` on a helper thread for at most ``seconds``; ``(finished, value)``.
 
     A helper the caller stopped waiting for keeps running until ``fn`` returns
-    (its socket times out); at most ``limit`` helpers of one ``name`` live at
-    once. At the limit nothing is started and ``(False, None)`` comes back at
-    once: the caller already treats an unfinished helper as "unknown". A thread
-    that cannot be started is the same unknown, and is noted for ``/health``.
+    (its socket times out). Only those *abandoned* helpers count: at most
+    ``limit`` of one ``name`` per workspace ``scope``, and
+    :func:`abandoned_helper_max` of every kind together. A helper its caller
+    is still waiting on never counts, so concurrent callers each get their
+    answer. When the abandoned ones hold every slot the caller waits for one
+    until its own deadline, then gets ``Bounded(False, None, "busy")``.
+    An exception ``fn`` raises in time is raised to the caller.
     """
-    with _LOCK:
-        if _BOUNDED.get(name, 0) >= max(1, int(limit)):
-            _BOUNDED_REFUSED[name] = _BOUNDED_REFUSED.get(name, 0) + 1
-            return False, None
-        _BOUNDED[name] = _BOUNDED.get(name, 0) + 1
+    deadline = time.monotonic() + max(0.0, float(seconds))
+    key = (name, scope or "")
+    cap = max(1, int(limit))
+    with _SLOTS:
+        while _ABANDONED.get(key, 0) >= cap or _total_abandoned() >= abandoned_helper_max():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                _BOUNDED_REFUSED[name] = _BOUNDED_REFUSED.get(name, 0) + 1
+                held, total = _ABANDONED.get(key, 0), _total_abandoned()
+                logger.warning(
+                    "%s not run: %d earlier %s check(s) of this workspace and %d of all "
+                    "workspaces are still waiting on slow systems (limits %d and %d)",
+                    name, held, name, total, cap, abandoned_helper_max(),
+                )
+                return Bounded(False, None, "busy")
+            _SLOTS.wait(left)
     box: dict[str, Any] = {}
+    state = {"done": False, "abandoned": False}
 
     def _run() -> None:
         try:
             box["value"] = fn()
+        except BaseException as exc:  # noqa: BLE001 - re-raised on the waiting caller
+            box["error"] = exc
         finally:
-            with _LOCK:
-                _BOUNDED[name] = max(0, _BOUNDED.get(name, 1) - 1)
+            with _SLOTS:
+                state["done"] = True
+                if state["abandoned"]:
+                    _ABANDONED[key] = max(0, _ABANDONED.get(key, 1) - 1)
+                    _SLOTS.notify_all()
 
     worker = threading.Thread(target=_run, name=f"df-{name}", daemon=True)
     try:
         worker.start()
     except RuntimeError as exc:
-        with _LOCK:
-            _BOUNDED[name] = max(0, _BOUNDED.get(name, 1) - 1)
-        note_if_resource_failure(exc)
-        return False, None
-    worker.join(seconds)
-    if worker.is_alive():
-        return False, None
-    return True, box.get("value")
+        note_spawn_failure(exc)
+        return Bounded(False, None, "no_thread")
+    worker.join(max(0.0, deadline - time.monotonic()))
+    with _SLOTS:
+        if state["done"]:
+            if "error" in box:
+                raise box["error"]
+            return Bounded(True, box.get("value"))
+        state["abandoned"] = True
+        _ABANDONED[key] = _ABANDONED.get(key, 0) + 1
+    return Bounded(False, None, "timeout")
+
+
+def raise_unless_finished(result: Bounded, *, what: str, slow: str) -> Any:
+    """``result``'s value, or the true reason it has none as an exception.
+
+    ``slow`` is the caller's own words for a helper that did not answer in
+    time (``TimeoutError``); ``busy`` and ``no_thread`` say what happened.
+    """
+    if result[0]:
+        return result[1]
+    if result.why == "no_thread":
+        raise PlatformCapacityExhausted(capacity_message(what))
+    if result.why == "busy":
+        raise TimeoutError(
+            f"Datawrap is still waiting on earlier checks of slow systems in this workspace, "
+            f"so {what} was not started. Try again in a minute."
+        )
+    raise TimeoutError(slow)
+
+
+def bounded_scope() -> str:
+    """The workspace a bounded helper is counted against (``""`` outside one)."""
+    try:
+        from services.egress_guard import current_egress_workspace
+        from services.workspace_filter import current_workspace_stamp
+
+        return str(current_workspace_stamp(for_write=False) or current_egress_workspace() or "")
+    except Exception:  # noqa: BLE001 - no binding is the shared scope
+        return ""
 
 
 def reset_for_tests() -> None:
     with _LOCK:
         _LAST_FAILURE.clear()
-        _BOUNDED.clear()
+        _ABANDONED.clear()
         _BOUNDED_REFUSED.clear()
-        _SPAWN_CHECK.update(at=0.0, ok=True, error="")
+        _SPAWN_CHECK.update(at=0.0, ok=True)

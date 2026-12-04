@@ -602,9 +602,12 @@ class AuthMiddleware(BaseHTTPMiddleware):
         except Exception as exc:
             from services.platform_capacity import capacity_response
 
-            # D448: Datawrap out of threads / memory is a retriable 503 that
-            # names Datawrap, never a 401 or a bare 500 for a valid session.
-            capacity = capacity_response(exc)
+            # D448: Datawrap out of threads / memory is a 503 that names
+            # Datawrap, never a 401 or a bare 500 for a valid session. Before
+            # routing nothing ran (retriable); once the router matched a route
+            # (``endpoint`` in the scope) its handler may have done its work,
+            # so the outcome is unknown and it is not called retriable.
+            capacity = capacity_response(exc, reached_route="endpoint" in request.scope)
             if capacity is None:
                 raise
             return capacity

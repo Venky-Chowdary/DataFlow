@@ -205,22 +205,17 @@ def test_refusal_texts_never_carry_the_data_directory(isolated_plan_store, monke
     assert "transfer_plans.json" in str(busy.value)
 
 
-class _InlineThread:
+class _InlinePool:
     """Runs the async Validate worker inline, so its outcome is ready on return."""
 
-    def __init__(self, *, target, args=(), **_kwargs):
-        self._target, self._args = target, args
-
-    def start(self):
-        self._target(*self._args)
+    def submit(self, fn, *args, **kwargs):
+        fn(*args, **kwargs)
 
 
 @pytest.mark.parametrize("failure", ["unreadable", "busy", "other"])
 def test_async_validate_job_error_does_not_leak_the_data_directory(
     isolated_plan_store, monkeypatch, failure
 ):
-    from types import SimpleNamespace
-
     import services.plan_preflight_job as jobs
 
     a, _b = _two_plans()
@@ -238,7 +233,7 @@ def test_async_validate_job_error_does_not_leak_the_data_directory(
             raise store.PlanStoreBusy(isolated_plan_store)
         raise FileNotFoundError(2, "No such file or directory", str(upload_dir / "f_1_people.csv"))
 
-    monkeypatch.setattr(jobs, "threading", SimpleNamespace(Thread=_InlineThread))
+    monkeypatch.setattr(jobs, "_pool", _InlinePool)
     monkeypatch.setattr("services.transfer_plan_service.run_plan_preflight", failing_preflight)
     jobs.reset_plan_preflight_jobs()
     try:

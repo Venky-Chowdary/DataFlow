@@ -156,7 +156,9 @@ def submit(job_id: str, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> co
 
     # The heartbeat starts at submit, not when a pool thread is free. A job
     # queued behind TRANSFER_WORKERS running transfers otherwise loses its
-    # lease while it waits and looks ownerless to another replica.
+    # lease while it waits and looks ownerless to another replica. It beats on
+    # the one shared heartbeat thread: a thread per queued job grew without
+    # bound while the queue did (D447 review).
     try:
         stop_heartbeat = start_lease_heartbeat(
             _lease_store,
@@ -164,6 +166,7 @@ def submit(job_id: str, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> co
             ttl_seconds=ttl_seconds,
             on_lost=_mark_lease_lost,
             fence=fence,
+            shared=True,
         )
     except RuntimeError as exc:
         _lease_store.release(job_id, fence=fence)
@@ -250,10 +253,10 @@ def _raise_no_thread(exc: RuntimeError, job_id: str) -> None:
     from services.platform_capacity import (
         PlatformCapacityExhausted,
         capacity_message,
-        note_if_resource_failure,
+        note_spawn_failure,
     )
 
-    resource = note_if_resource_failure(exc)
+    resource = note_spawn_failure(exc)
     if resource:
         raise PlatformCapacityExhausted(
             capacity_message(f"transfer job {job_id}", resource, str(exc)), resource=resource

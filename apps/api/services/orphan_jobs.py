@@ -309,9 +309,9 @@ def _defer_for_capacity(
     thread" as if the run had broken.
     """
     from services.error_taxonomy import new_reference
-    from services.platform_capacity import note_if_resource_failure
+    from services.platform_capacity import resource_failure
 
-    resource = note_if_resource_failure(exc)
+    resource = resource_failure(exc)  # noted where the thread failed to start
     if not resource:
         return None
     waiting = (

@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import contextvars
 import logging
+import threading
 from dataclasses import dataclass
 from typing import Any, Mapping
 
@@ -120,6 +121,10 @@ def _sqlite_file_exists(cfg: dict[str, Any]) -> bool:
     return bool(path) and (path == ":memory:" or Path(path).is_file())
 
 
+#: Why the last probe on this thread had no answer (``run_bounded`` ``why``).
+_WHY = threading.local()
+
+
 def _bounded_exists(driver: str, cfg: dict[str, Any], schema: str, table: str) -> bool | None:
     from services.dest_precount import destination_table_exists
 
@@ -133,12 +138,26 @@ def _bounded_exists(driver: str, cfg: dict[str, Any], schema: str, table: str) -
 
     # The caller's workspace binding goes with the probe (follow-up review 5, H1).
     # Probes abandoned at the deadline are bounded (D447).
-    from services.platform_capacity import run_bounded
+    from services.platform_capacity import bounded_scope, run_bounded
 
     ctx = contextvars.copy_context()
-    finished, _ = run_bounded("schedule-source-probe", lambda: ctx.run(_run),
-                              seconds=PROBE_SECONDS, limit=PROBE_THREADS)
-    return box.get("exists") if finished else None
+    result = run_bounded("schedule-source-probe", lambda: ctx.run(_run), seconds=PROBE_SECONDS,
+                         limit=PROBE_THREADS, scope=bounded_scope())
+    _WHY.value = result.why
+    return box.get("exists") if result[0] else None
+
+
+def _unknown_reason(label: str) -> str:
+    """The true reason a probe has no answer (D447 review: not always "slow")."""
+    why = getattr(_WHY, "value", "")
+    if why == "busy":
+        return (
+            f"Datawrap is still waiting on earlier checks of slow sources in this workspace, "
+            f"so connector '{label}' was not asked"
+        )
+    if why == "no_thread":
+        return f"Datawrap had no free worker thread to ask connector '{label}'"
+    return f"connector '{label}' did not answer within {int(PROBE_SECONDS)}s or has no metadata access"
 
 
 def probe_schedule_source(data: Mapping[str, Any]) -> SourceProbe:
@@ -199,9 +218,8 @@ def probe_schedule_source(data: Mapping[str, Any]) -> SourceProbe:
         table=shown,
         connector=label,
         detail=(
-            f"Could not verify that source table '{shown}' exists: connector "
-            f"'{label}' did not answer within {int(PROBE_SECONDS)}s or has no "
-            "metadata access. Saved anyway; the first run checks it."
+            f"Could not verify that source table '{shown}' exists: "
+            f"{_unknown_reason(label)}. Saved anyway; the first run checks it."
         ),
     )
 

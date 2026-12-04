@@ -1228,9 +1228,11 @@ def classify(
     full_raw = str(exc) if not isinstance(exc, str) else exc
     matched_by = "typed"
     code, typed_obj = _typed(exc)
-    from services.platform_capacity import note_if_resource_failure
+    from services.platform_capacity import resource_failure
 
-    resource = note_if_resource_failure(exc)
+    # Classifying reads text (a stored finding, a job's error) and must not
+    # record a failure now: only thread starts note one for /health (D447).
+    resource = resource_failure(exc)
     if resource:
         # Checked before any driver code or text rule (D447): a thread, memory
         # or file-descriptor failure is Datawrap's, whatever raised it.

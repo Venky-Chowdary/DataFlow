@@ -29,7 +29,8 @@ from services.api_errors import ApiError
 
 UPSERT_KEY_CODE = "UPSERT_KEY_REQUIRED"
 PROBE_SECONDS = 8.0
-#: Catalog probes still running after their caller gave up (D447).
+#: Catalog probes of one workspace still running after their caller gave up
+#: (D447). A probe its caller still waits on is not counted.
 PROBE_THREADS = 4
 
 
@@ -89,12 +90,18 @@ def _catalog_key(connector_id: str, table: str, schema: str, database: str) -> l
     # The caller's workspace binding goes with the probe (follow-up review 5, H1).
     # A probe abandoned at its deadline is bounded, never one more thread per
     # call (D447: they piled up until no thread could start).
-    from services.platform_capacity import run_bounded
+    import logging
+
+    from services.platform_capacity import bounded_scope, run_bounded
 
     ctx = contextvars.copy_context()
-    finished, _ = run_bounded("upsert-key-door", lambda: ctx.run(_run),
-                              seconds=PROBE_SECONDS, limit=PROBE_THREADS)
-    return box.get("keys") if finished else None
+    result = run_bounded("upsert-key-door", lambda: ctx.run(_run), seconds=PROBE_SECONDS,
+                         limit=PROBE_THREADS, scope=bounded_scope())
+    if not result[0]:
+        logging.getLogger(__name__).info(
+            "upsert key door: source catalog not read (%s); the run decides", result.why
+        )
+    return box.get("keys") if result[0] else None
 
 
 def assert_upsert_key_resolvable(

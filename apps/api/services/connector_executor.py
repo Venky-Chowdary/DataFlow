@@ -365,13 +365,13 @@ class ConnectorExecutor:
             from services.platform_capacity import (
                 PlatformCapacityExhausted,
                 capacity_message,
-                note_if_resource_failure,
+                note_spawn_failure,
             )
 
             with self._lock:
                 call.dropped = True
                 self._calls.discard(call)
-            resource = note_if_resource_failure(exc)
+            resource = note_spawn_failure(exc)
             if not resource:
                 raise
             raise PlatformCapacityExhausted(
