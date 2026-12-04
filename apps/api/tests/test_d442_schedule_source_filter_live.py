@@ -1,0 +1,195 @@
+"""DW-D442 live — a REST schedule with a row filter, run to completion on real engines.
+
+QA's routes: PostgreSQL -> SQL Server upsert, SQL Server -> PostgreSQL and
+PostgreSQL -> MySQL / SQL Server incremental_upsert, each created through
+POST /schedules with ``source_filter`` ``id ne 7`` on a 30-row seed; every run
+wrote id 7. Here: PostgreSQL -> PostgreSQL (upsert and incremental_upsert) and
+PostgreSQL -> MariaDB/MySQL (incremental_upsert), through the REST router, the
+file-backed schedule and connector stores and the real runner. SQL Server is
+not on this workstation (CI ``cdc-sqlserver``); the filter is applied on the
+read, before any writer, so the writer engine does not change what is read.
+"""
+
+from __future__ import annotations
+
+import os
+import uuid
+
+import pytest
+
+os.environ.setdefault("DATAFLOW_JOB_STORE", "memory")
+os.environ.setdefault("DATAFLOW_DISABLE_OBJECT_STORE", "1")
+
+from tests.conftest import pg_test_cfg  # noqa: E402
+from tests.helpers.live_env import mysql_creds, mysql_up, pg_up  # noqa: E402
+from tests.test_d422_schedule_save_enforces_plan_blockers import _client  # noqa: E402
+from tests.test_mx324_parked_schedule_releases_claim import _isolate, _wait  # noqa: E402
+
+pytestmark = pytest.mark.timeout(900)
+
+ID_NE_7 = {"column": "id", "op": "ne", "value": 7}
+ID_NE_8 = {"column": "id", "op": "ne", "value": 8}
+
+
+def _pg_ready() -> dict:
+    cfg = pg_test_cfg()
+    import psycopg2
+
+    try:
+        psycopg2.connect(host=cfg["host"], port=cfg["port"], dbname=cfg["database"],
+                         user=cfg["username"], password=cfg["password"], connect_timeout=3).close()
+    except Exception as exc:  # noqa: BLE001
+        if pg_up():
+            raise
+        pytest.skip(f"live PostgreSQL not available: {exc}")
+    return cfg
+
+
+def _pg(cfg: dict, sql: str, params=None) -> list[tuple]:
+    import psycopg2
+
+    conn = psycopg2.connect(host=cfg["host"], port=cfg["port"], dbname=cfg["database"],
+                            user=cfg["username"], password=cfg["password"])
+    conn.autocommit = True
+    try:
+        with conn.cursor() as cur:
+            if params is not None:
+                cur.executemany(sql, params)
+            else:
+                cur.execute(sql)
+            return [tuple(r) for r in cur.fetchall()] if cur.description else []
+    finally:
+        conn.close()
+
+
+def _my(sql: str) -> list[tuple]:
+    import pymysql
+
+    c = mysql_creds()
+    conn = pymysql.connect(host=c["host"], port=c["port"], user=c["username"],
+                           password=c["password"], database=c["database"], autocommit=True)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(sql)
+            return [tuple(r) for r in cur.fetchall()] if cur.description else []
+    finally:
+        conn.close()
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch):
+    cfg = _pg_ready()
+    _isolate(tmp_path, monkeypatch)
+    from services.million_row_proof import ensure_memory_job_store_if_mongo_down
+
+    ensure_memory_job_store_if_mongo_down()
+    tag = uuid.uuid4().hex[:8]
+    src_table = f"d442_src_{tag}"
+    _pg(cfg, f'CREATE TABLE "{src_table}" (id INTEGER PRIMARY KEY, name TEXT NOT NULL, '
+             "updated_at TIMESTAMP NOT NULL)")
+    _pg(cfg, f'INSERT INTO "{src_table}" VALUES (%s, %s, %s)',
+        [(i, f"n{i}", f"2026-12-01 00:00:{i:02d}") for i in range(1, 31)])
+    dropped: list[tuple[str, str]] = [("pg", src_table)]
+    yield cfg, tag, src_table, dropped
+    for engine, table in dropped:
+        try:
+            if engine == "pg":
+                _pg(cfg, f'DROP TABLE IF EXISTS "{table}"')
+            else:
+                _my(f"DROP TABLE IF EXISTS `{table}`")
+        except Exception:  # noqa: BLE001 - best-effort cleanup of test-owned tables
+            pass
+
+
+def _connector(name: str, kind: str):
+    from services.connector_store import create_connector
+
+    if kind == "pg":
+        cfg = pg_test_cfg()
+        conf = {"type": "postgresql", "host": cfg["host"], "port": cfg["port"],
+                "database": cfg["database"], "username": cfg["username"],
+                "password": cfg["password"], "schema": "public"}
+    else:
+        c = mysql_creds()
+        # The workstation MariaDB is plaintext; TLS is not what this test is about.
+        conf = {"type": "mysql", "host": c["host"], "port": c["port"], "database": c["database"],
+                "username": c["username"], "password": c["password"], "ssl": False}
+    return create_connector({"name": name, "role": "source", "workspace_id": "", **conf})
+
+
+def _mappings(dest: str) -> list[dict]:
+    types = {"id": "INTEGER", "name": "TEXT", "updated_at": "TIMESTAMP"}
+    if dest == "my":
+        types = {"id": "INT", "name": "TEXT", "updated_at": "DATETIME"}
+    return [{"source": c, "target": c, "confidence": 1.0, "target_type": t,
+             "assignment_strategy": "identity_passthrough"} for c, t in types.items()]
+
+
+def _create(client, src, dst, src_table, dest_table, sync_mode, dest_kind) -> str:
+    body = {
+        "name": f"d442 {dest_table}", "source_connector_id": src.id, "source_table": src_table,
+        "dest_connector_id": dst.id, "dest_table": dest_table, "interval": "daily",
+        "sync_mode": sync_mode, "primary_key": "id", "enabled": True,
+        "mappings": _mappings(dest_kind), "source_filter": ID_NE_7,
+        **({"cursor_column": "updated_at", "cursor_semantics": "modification_timestamp"}
+           if sync_mode.startswith("incremental") else {}),
+    }
+    resp = client.post("/schedules/", json=body)
+    assert resp.status_code == 201, resp.text
+    sid = resp.json()["id"]
+    got = client.get(f"/schedules/{sid}").json()
+    assert got["source_filter"] == ID_NE_7, "AC-1: GET returns the saved filter"
+    return sid
+
+
+def _run(sid: str) -> dict:
+    from services import schedule_runner
+
+    doc = _wait(schedule_runner._run_schedule(sid, manual=True))
+    assert doc.get("status") == "completed", doc.get("error")
+    return doc
+
+
+def _assert_filtered_run(doc: dict, spec: dict) -> None:
+    assert doc["transfer_request"]["source_filter"] == spec
+    assert doc["row_accounting"]["rows_source_filtered"] == 1, doc["row_accounting"]
+
+
+@pytest.mark.parametrize("sync_mode", ["upsert", "incremental_upsert"])
+def test_pg_to_pg_schedule_applies_the_filter_on_every_run(world, sync_mode):
+    cfg, tag, src_table, dropped = world
+    dest_table = f"d442_dst_{sync_mode[:4]}_{tag}"
+    dropped.append(("pg", dest_table))
+    client = _client()
+    src, dst = _connector("D442 PG S", "pg"), _connector("D442 PG D", "pg")
+    sid = _create(client, src, dst, src_table, dest_table, sync_mode, "pg")
+
+    _assert_filtered_run(_run(sid), ID_NE_7)
+    ids = {r[0] for r in _pg(cfg, f'SELECT id FROM "{dest_table}"')}
+    assert 7 not in ids and len(ids) == 29, "AC-2: the filtered-out row never lands"
+
+    patched = client.patch(f"/schedules/{sid}", json={"source_filter": ID_NE_8})
+    assert patched.status_code == 200 and patched.json()["source_filter"] == ID_NE_8
+    # A new row past the watermark, and id 8 touched, so both modes read rows again.
+    _pg(cfg, f'INSERT INTO "{src_table}" VALUES (31, \'n31\', \'2026-12-02 00:00:00\')')
+    _pg(cfg, f'UPDATE "{src_table}" SET name = \'n8b\', updated_at = \'2026-12-02 00:00:01\' '
+             "WHERE id = 8")
+    doc = _run(sid)
+    assert doc["transfer_request"]["source_filter"] == ID_NE_8
+    rows = dict(_pg(cfg, f'SELECT id, name FROM "{dest_table}"'))
+    assert 31 in rows and rows.get(8) == "n8", "the edited filter keeps the new id 8 out"
+
+
+def test_pg_to_mariadb_incremental_upsert_schedule_applies_the_filter(world):
+    if not mysql_up():
+        pytest.skip("live MySQL/MariaDB not available")
+    cfg, tag, src_table, dropped = world
+    dest_table = f"d442_my_{tag}"
+    dropped.append(("my", dest_table))
+    client = _client()
+    src, dst = _connector("D442 PG S", "pg"), _connector("D442 MY D", "my")
+    sid = _create(client, src, dst, src_table, dest_table, "incremental_upsert", "my")
+
+    _assert_filtered_run(_run(sid), ID_NE_7)
+    ids = {int(r[0]) for r in _my(f"SELECT id FROM `{dest_table}`")}
+    assert 7 not in ids and len(ids) == 29

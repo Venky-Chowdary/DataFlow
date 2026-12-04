@@ -650,6 +650,8 @@ _BODIES: dict[str, Any] = {
     "POST /api/v1/jobs/{job_id}/parity-report/signoff": {"role": "data_owner", "note": "probe"},
     "POST /api/v1/transfer/{job_id}/cdc/snapshots": {"table": "t", "primary_key": "id"},
     "POST /api/v1/transfer/{job_id}/rollback/execute": {"confirm": True, "reason": "tenancy probe"},
+    # DW-D442: a schedule body names only schedule fields (unknown keys are a 422).
+    "PATCH /api/v1/schedules/{schedule_id}": {"name": "renamed-by-b", "enabled": False},
     "PUT /api/v1/schedules/{schedule_id}": {
         "name": "renamed-by-b", "source_connector_id": "x", "source_table": "t",
         "dest_connector_id": "x", "dest_table": "t", "interval": "daily",

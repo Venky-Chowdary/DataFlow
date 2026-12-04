@@ -3219,6 +3219,27 @@ def _source_key_values(
     return values
 
 
+def _filtered_source_reread(
+    dest_summary: dict[str, Any] | None, src_type: str, columns: list[str], read: Any,
+) -> list[dict]:
+    """The ladder's source re-read, narrowed to the rows the run's filter kept.
+
+    DW-D442 AC-4: a filtered run wrote the filtered source. L2 compared the
+    whole table's column profile with it and failed every correct filtered
+    load; the proof compares the destination with the filtered source, so a
+    leaked row still fails (L1 count, L2 profile, L3 digest).
+    """
+    run_filter = (dest_summary or {}).get("source_filter")
+    if not isinstance(run_filter, dict) or not run_filter:
+        return read(columns)
+    from services.row_filter import apply_row_filter, filter_columns
+
+    extra = [c for c in filter_columns(run_filter) if c not in columns]
+    rows = read([*columns, *extra])
+    kept = apply_row_filter([r for r in rows if isinstance(r, dict)], run_filter, engine=src_type)
+    return [{k: v for k, v in r.items() if k not in extra} for r in kept]
+
+
 def _measured_count(measured: Any, fallback: int) -> int:
     """The measured count when one exists (including 0), else ``fallback``."""
     if isinstance(measured, bool):
@@ -4098,12 +4119,16 @@ def _maybe_attach_verification_ladder(
             src_cfg = resolve_connector_config(source_endpoint)
             try:
                 source_reread = True
-                source_rows = _read_verify_rows(
+                read_cols = _mapped_sources(mappings, target_cols) if rewrites else target_cols
+                source_rows = _filtered_source_reread(
+                    dest_summary,
                     src_type,
-                    src_cfg,
-                    table=str(source_endpoint.table or src_cfg.get("table") or ""),
-                    columns=(
-                        _mapped_sources(mappings, target_cols) if rewrites else target_cols
+                    read_cols,
+                    lambda cols: _read_verify_rows(
+                        src_type,
+                        src_cfg,
+                        table=str(source_endpoint.table or src_cfg.get("table") or ""),
+                        columns=cols,
                     ),
                 )
             except PopulationTooLarge as exc:

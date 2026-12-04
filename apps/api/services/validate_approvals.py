@@ -16,6 +16,12 @@ and the workspace. Execute of a validated plan must then carry one of that
 plan's approvals, for the same destination; a schedule keeps a stamp only
 when it is a recorded approval of exactly the rows being saved.
 
+DW-D442: the binding also names the row filter Validate read the source with
+(``row_filter``, a digest; "" for none). A schedule keeps a stamp only under
+that filter, and a schedule body that sends a stamp Validate approved under a
+different filter is refused (:func:`schedule_stamp_filter_refusal`). An
+approval recorded before filters were bound vouches for an unfiltered read only.
+
 Stored in the shared control-plane collection when there is one (every
 replica sees the same approvals), else in ``<data_dir>/validate_approvals.json``.
 Bounded: the newest ``_MAX_ROWS`` approvals, none older than ``_TTL_DAYS``.
@@ -65,8 +71,22 @@ def _get(obj: Any, name: str) -> Any:
     return getattr(obj, name, None)
 
 
-def binding_of(destination: Any, stream_contracts: Any = None, *, table: str = "", connector_id: str = "") -> dict:
-    """The destination a Validate checked: connector, table and selected streams."""
+def validated_filter(source_config: Any) -> dict:
+    """The row filter a direct Validate read its source with ({} for none)."""
+    cfg = source_config if isinstance(source_config, dict) else {}
+    extra = cfg.get("extra") if isinstance(cfg.get("extra"), dict) else {}
+    for raw in (cfg.get("source_filter"), extra.get("source_filter")):
+        if isinstance(raw, dict) and raw:
+            return dict(raw)
+    return {}
+
+
+def binding_of(destination: Any, stream_contracts: Any = None, *, table: str = "", connector_id: str = "",
+               source_filter: Any = ...) -> dict:
+    """The destination a Validate checked: connector, table and selected streams.
+
+    With ``source_filter`` (``{}`` for none) it also names the row filter.
+    """
     dest_table = table or _get(destination, "table") or _get(destination, "collection") or ""
     connector = connector_id or _get(destination, "connector_id") or ""
     streams = sorted({
@@ -74,7 +94,12 @@ def binding_of(destination: Any, stream_contracts: Any = None, *, table: str = "
         for c in (stream_contracts or [])
         if isinstance(c, dict) and c.get("name") and c.get("selected", True) is not False
     })
-    return {"connector_id": _norm(connector), "table": _norm(dest_table), "streams": streams}
+    out: dict[str, Any] = {"connector_id": _norm(connector), "table": _norm(dest_table), "streams": streams}
+    if source_filter is not ...:
+        from services.schedule_request_fields import source_filter_digest
+
+        out["row_filter"] = source_filter_digest(source_filter)
+    return out
 
 
 def _hashes(pf: dict[str, Any]) -> tuple[list[str], str]:
@@ -154,6 +179,9 @@ def approvals(*, workspace_id: str, plan_id: str = "", decision_hash: str = "") 
 
 def _binding_matches(recorded: dict[str, Any], current: dict[str, Any]) -> bool:
     rec = recorded or {}
+    # A binding recorded before filters were bound vouches for an unfiltered read.
+    if "row_filter" in current and str(rec.get("row_filter") or "") != current["row_filter"]:
+        return False
     if rec.get("table") and current.get("table") and rec["table"] != current["table"]:
         return False
     if rec.get("table") and not current.get("table"):
@@ -259,10 +287,46 @@ def schedule_stamp_verified(merged: dict[str, Any], *, dest_db: str) -> bool:
         dest_db=dest_db,
     )
     current = binding_of({}, contracts, table=str(merged.get("dest_table") or ""),
-                         connector_id=str(merged.get("dest_connector_id") or ""))
+                         connector_id=str(merged.get("dest_connector_id") or ""),
+                         source_filter=merged.get("source_filter") or {})
     return any(
         r.get("ddl_identity_hash") == identity and _binding_matches(r.get("binding") or {}, current)
         for r in rows
+    )
+
+
+def schedule_stamp_filter_refusal(merged: dict[str, Any]) -> str:
+    """Why this schedule's stamp is refused for its row filter, or ``""`` (DW-D442).
+
+    The stamp a body sends was recorded by a Validate that bound a row filter,
+    for this destination, and that filter is not the schedule's: saving it
+    would run a plan nobody approved (a filtered plan saved without its
+    filter copies the rows it excluded). An approval that predates filter
+    binding cannot be judged this way and is left to the ordinary stamp check.
+    """
+    decision = _norm(merged.get("approved_decision_artifact_hash"))
+    if len(decision) != 64:
+        return ""
+    try:
+        rows = approvals(workspace_id=str(merged.get("workspace_id") or ""), decision_hash=decision)
+    except Exception:  # noqa: BLE001 - an unreadable ledger is judged by the ordinary stamp check
+        logger.warning("Validate approvals unreadable while checking a schedule filter", exc_info=True)
+        return ""
+    contracts = list(merged.get("stream_contracts") or [])
+    current = binding_of({}, contracts, table=str(merged.get("dest_table") or ""),
+                         connector_id=str(merged.get("dest_connector_id") or ""),
+                         source_filter=merged.get("source_filter") or {})
+    bound = [dict(r.get("binding") or {}) for r in rows if "row_filter" in (r.get("binding") or {})]
+    if not bound or any(_binding_matches(b, current) for b in bound):
+        return ""
+    route = {k: v for k, v in current.items() if k != "row_filter"}
+    if not any(_binding_matches(b, route) for b in bound):
+        return ""
+    return (
+        "The Validate approval sent with this pipeline was given for a different row filter "
+        "(source_filter) than the one being saved, so its runs would not do what Validate "
+        "approved. Nothing was saved. Send the source_filter Validate checked, or run "
+        "Validate with this filter and save again."
     )
 
 
@@ -271,5 +335,7 @@ __all__ = [
     "assert_execute_approved",
     "binding_of",
     "record_validate",
+    "schedule_stamp_filter_refusal",
     "schedule_stamp_verified",
+    "validated_filter",
 ]

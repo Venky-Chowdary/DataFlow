@@ -356,14 +356,16 @@ def _record_validate_approval(body: PreflightRequest, result: Any) -> None:
     """SEC-APPROVAL-1: record what this Validate approved (destination included)."""
     if not isinstance(result, dict):
         return
-    from services.validate_approvals import binding_of, record_validate
+    from services.validate_approvals import binding_of, record_validate, validated_filter
     from services.workspace_filter import current_workspace_stamp
 
     record_validate(
         result,
         workspace_id=current_workspace_stamp(for_write=False) or "",
         binding=binding_of({}, body.stream_contracts, table=str(body.dest_table or ""),
-                           connector_id=str(body.connector_id or "")),
+                           connector_id=str(body.connector_id or ""),
+                           # DW-D442: the row filter this Validate read the source with.
+                           source_filter=validated_filter(body.source_config)),
     )
 
 

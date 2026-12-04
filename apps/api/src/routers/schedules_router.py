@@ -8,7 +8,7 @@ import functools
 from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, Header, HTTPException, Request, Response
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from services.acknowledgment_contract import MIN_ACTOR_LEN
 from services.transfer_policy_values import PolicyFieldsModel
@@ -125,7 +125,25 @@ def _schedule_sync_mode(value: Any, *, blank: Any) -> Any:
 IntervalPreset = Literal["hourly", "daily", "weekly"]
 
 
-class ScheduleCreate(PolicyFieldsModel):
+class _ScheduleBody(PolicyFieldsModel):
+    """A schedule body names only fields the schedule keeps and its runs apply.
+
+    DW-D442: an undeclared ``source_filter`` was accepted with 200 and ignored,
+    so every run copied the rows the plan filtered out. Any key the model does
+    not declare is now a 422 naming it.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _refuse_unknown_fields(cls, data: Any) -> Any:
+        from services.schedule_request_fields import refuse_unknown_fields
+
+        return refuse_unknown_fields(data, cls.model_fields)
+
+
+class ScheduleCreate(_ScheduleBody):
     name: str = Field(..., min_length=1, max_length=120)
     source_connector_id: str
     source_table: str
@@ -140,6 +158,8 @@ class ScheduleCreate(PolicyFieldsModel):
     acknowledgment_actor: str = Field(default="", max_length=320)
     acknowledgment_reason: str = Field(default="", max_length=2000)
     interval: str = "daily"
+    #: Runner token sent beside ``interval`` (the Schedules form sends both); it wins.
+    interval_preset: Optional[str] = None
     cron: str = ""
     timezone: str = "UTC"
     sync_mode: str = DEFAULT_SCHEDULE_SYNC_MODE
@@ -160,6 +180,8 @@ class ScheduleCreate(PolicyFieldsModel):
     allow_append_only: bool = False
     cdc_row_filter: str = ""
     multi_subnet_failover: bool = False
+    #: The row filter every run applies, exactly as /transfer/run takes it (DW-D442).
+    source_filter: dict[str, Any] = Field(default_factory=dict)
     mappings: list[dict[str, Any]] = Field(default_factory=list)
     stream_contracts: list[dict[str, Any]] = Field(default_factory=list)
     cursor_column: str = ""
@@ -226,7 +248,7 @@ class ScheduleCreate(PolicyFieldsModel):
         )
 
 
-class ScheduleUpdate(PolicyFieldsModel):
+class ScheduleUpdate(_ScheduleBody):
     name: Optional[str] = None
     source_connector_id: Optional[str] = None
     source_table: Optional[str] = None
@@ -260,6 +282,8 @@ class ScheduleUpdate(PolicyFieldsModel):
     allow_append_only: Optional[bool] = None
     cdc_row_filter: Optional[str] = None
     multi_subnet_failover: Optional[bool] = None
+    #: ``{}`` clears the filter; the next run applies what is saved (DW-D442).
+    source_filter: Optional[dict[str, Any]] = None
     mappings: Optional[list[dict[str, Any]]] = None
     stream_contracts: Optional[list[dict[str, Any]]] = None
     cursor_column: Optional[str] = None
@@ -334,6 +358,12 @@ class ScheduleResponse(BaseModel):
     allow_append_only: bool = False
     cdc_row_filter: str = ""
     multi_subnet_failover: bool = False
+    #: The row filter every run applies (DW-D442).
+    source_filter: dict[str, Any] = Field(default_factory=dict)
+    #: False: saved before filters were kept — a filter its create body sent was
+    #: discarded; ``source_filter_note`` says what to do.
+    source_filter_recorded: bool = True
+    source_filter_note: str = ""
     cursor_column: str = ""
     cursor_semantics: str = ""
     primary_key: str = ""
@@ -449,6 +479,11 @@ class ScheduleResponse(BaseModel):
         data["mappings"] = mappings
         data["mapping_count"] = len(mappings)
         data["mapping_contract"] = "present" if mappings else "missing"
+        from services.schedule_request_fields import SOURCE_FILTER_NOT_RECORDED_NOTE
+
+        data["source_filter_note"] = (
+            "" if getattr(s, "source_filter_recorded", True) else SOURCE_FILTER_NOT_RECORDED_NOTE
+        )
         # Paused / parked schedules do not fire — surface no next run (M24/D96).
         from services.schedule_store import visible_next_run_at
 
@@ -511,6 +546,9 @@ class ScheduleSummaryResponse(BaseModel):
     allow_append_only: bool = False
     cdc_row_filter: str = ""
     multi_subnet_failover: bool = False
+    source_filter: dict[str, Any] = Field(default_factory=dict)
+    source_filter_recorded: bool = True
+    source_filter_note: str = ""
     cursor_column: str = ""
     cursor_semantics: str = ""
     primary_key: str = ""
@@ -950,6 +988,29 @@ def _claim_warnings(sched: Any) -> list[str]:
     )
 
 
+def _apply_interval_preset(payload: dict[str, Any]) -> None:
+    """``interval_preset`` is the runner token; it wins over ``interval``, as on PATCH."""
+    preset = str(payload.pop("interval_preset", "") or "").strip()
+    if not preset:
+        return
+    from services.schedule_store import resolve_machine_interval
+
+    try:
+        payload["interval"] = resolve_machine_interval({"interval_preset": preset}, "daily")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+def _refuse_stamp_for_other_filter(merged: dict[str, Any]) -> None:
+    """422 when the sent Validate stamp approved a different row filter (DW-D442)."""
+    from services.schedule_request_fields import SOURCE_FILTER_REFUSED_CODE
+    from services.validate_approvals import schedule_stamp_filter_refusal
+
+    refusal = schedule_stamp_filter_refusal(merged)
+    if refusal:
+        raise ApiError(422, SOURCE_FILTER_REFUSED_CODE, refusal, extra={"field": "source_filter"})
+
+
 @router.post("/", response_model=ScheduleResponse, status_code=201)
 async def create_pipeline_schedule(
     body: ScheduleCreate,
@@ -958,6 +1019,7 @@ async def create_pipeline_schedule(
 ):
     ws = resolve_write_workspace(request, workspace_id)
     payload = body.model_dump(exclude_none=True)
+    _apply_interval_preset(payload)
     plan_mappings = bool(payload.pop("plan_mappings", False))
     if plan_mappings and "in_file_dedupe" not in body.model_fields_set:
         payload["in_file_dedupe"] = ""  # follow the plan's dedupe answer (D402)
@@ -973,6 +1035,7 @@ async def create_pipeline_schedule(
     warnings: list[str] = []
     from services.schedule_decision_stamp import drop_unrecorded_stamp
 
+    await asyncio.to_thread(_refuse_stamp_for_other_filter, payload)
     # SEC-APPROVAL-1 P3: a stamp is kept only when a real Validate approved these rows.
     dropped = await asyncio.to_thread(drop_unrecorded_stamp, payload)
     if dropped:
@@ -1055,6 +1118,8 @@ async def patch_pipeline_schedule(
     warnings: list[str] = []
     from services.schedule_decision_stamp import drop_unrecorded_stamp
 
+    if "approved_decision_artifact_hash" in data:
+        await asyncio.to_thread(_refuse_stamp_for_other_filter, {**existing.to_dict(), **data})
     # SEC-APPROVAL-1 P3: a stamp is kept only when a real Validate approved these rows.
     dropped = await asyncio.to_thread(drop_unrecorded_stamp, data, existing.to_dict())
     if dropped:

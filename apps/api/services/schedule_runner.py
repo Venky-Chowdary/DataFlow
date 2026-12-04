@@ -680,6 +680,9 @@ def build_schedule_request(
             else "desc"
         ),
         limit=max(0, int(getattr(sched, "row_limit", 0) or 0)),
+        # DW-D442: the row filter the plan showed, on every run (manual, cadence,
+        # retry). It was never set here, so runs recorded source_filter {}.
+        source_filter=dict(getattr(sched, "source_filter", None) or {}),
         stream_contracts=stream_contracts,
         duplicate_policy=policy,
         date_locale=str(getattr(sched, "date_locale", "") or ""),
@@ -1263,6 +1266,10 @@ def _observe_parallel_run(sched: Any, job_doc: dict | None = None) -> None:
         return
     campaign = dict(getattr(sched, "fidelity_campaign", None) or {})
     try:
+        if getattr(sched, "source_filter", None):
+            # The destination holds the filtered rows, not the source population:
+            # the unfiltered profile compare would diverge on every run (DW-D442).
+            raise ValueError("a filtered schedule's destination is not the source population")
         request = build_schedule_request(sched, src, dst)
         _report, campaign = run_and_record_campaign(
             campaign,

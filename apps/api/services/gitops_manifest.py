@@ -99,9 +99,12 @@ _SCHEDULE_DECLARATIVE_KEYS = frozenset(
         "allow_append_only",
         "cdc_row_filter",
         "multi_subnet_failover",
+        # DW-D442: every run applies it; an export without it re-applies an unfiltered pipeline.
+        "source_filter",
         "mappings",
         "stream_contracts",
         "cursor_column",
+        "cursor_semantics",
         "primary_key",
         "source_read_mode",
         "procedure_call",
@@ -116,12 +119,26 @@ _SCHEDULE_DECLARATIVE_KEYS = frozenset(
         "number_locale",
         "shape_recipe",
         "approved_shape_recipe_hash",
+        "transform_recipe_id",
+        "transform_recipe_version",
+        "transform_recipe_version_mode",
+        "transform_recipe_params",
+        "approved_set_hash",
         "approved_decision_artifact_hash",
         "approved_ddl_identity_hash",
         "max_retries",
         "retry_backoff_seconds",
         "notify_on_failure",
         "notify_on_success",
+        "wait_for_verification",
+        "verification_snapshot",
+        "verification_snapshot_max_minutes",
+        "verification_queue_wait_minutes",
+        "file_wait_seconds",
+        "duplicate_policy",
+        "in_file_dedupe",
+        "dedupe_key",
+        "dedupe_key_equality",
     }
 )
 
@@ -134,6 +151,9 @@ _CONTRACT_RUNTIME_KEYS = frozenset(
 
 def schedule_spec(sched: Any) -> dict[str, Any]:
     data = sched.to_dict() if hasattr(sched, "to_dict") else dict(sched)
+    if data.get("source_filter_recorded") is False:
+        # Saved before filters were kept: its filter is unknown, not "none" (DW-D442).
+        data.pop("source_filter", None)
     return {
         k: data[k]
         for k in _SCHEDULE_DECLARATIVE_KEYS

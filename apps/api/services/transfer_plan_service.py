@@ -653,8 +653,9 @@ def run_plan_preflight(
         from services.validate_approvals import binding_of, record_validate
 
         # SEC-APPROVAL-1: what this Validate approved, for Execute and schedule saves.
+        # A plan carries no row filter: this Validate approved an unfiltered read (DW-D442).
         record_validate(pf, workspace_id=plan.workspace_id, plan_id=plan_id,
-                        binding=binding_of(dest, stream_contracts))
+                        binding=binding_of(dest, stream_contracts, source_filter={}))
         drift = pf.get("schema_drift") or {}
         append_audit_event(
             action="transfer_plan.preflight",

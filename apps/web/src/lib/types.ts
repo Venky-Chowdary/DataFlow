@@ -1752,6 +1752,11 @@ export interface PipelineSchedule {
   allow_append_only?: boolean;
   cdc_row_filter?: string;
   multi_subnet_failover?: boolean;
+  /** The row filter every run applies (DW-D442); {} is none. */
+  source_filter?: Record<string, unknown>;
+  /** False: saved before filters were kept — a filter sent at create time was discarded. */
+  source_filter_recorded?: boolean;
+  source_filter_note?: string;
   cursor_column: string;
   cursor_semantics?: string;
   primary_key: string;
