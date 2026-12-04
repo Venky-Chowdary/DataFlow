@@ -92,6 +92,8 @@ def add_outcome(extra: dict[str, Any], outcome: Any) -> None:
         "backup": ", ".join(str(o.get("backup") or "") for o in items),
         "message": " ".join(str(o.get("message") or "") for o in items),
         "outcomes": items,
+        # One table's commit marker unwritten makes the whole run not plain success.
+        **({"uncommitted": True} if any(o.get("uncommitted") for o in items) else {}),
     }
 
 

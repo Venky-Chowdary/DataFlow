@@ -35,12 +35,35 @@ otherwise it is refused, as before.
 
 A committed run writes ``committed`` before the job reports success; when that
 write fails the job is not reported as plain success (``uncommitted``).
+
+The lease is only as good as the store's conditional writes. Support is
+decided by a live probe, once per endpoint, bucket and client (a second
+``If-None-Match: *`` put and a stale ``If-Match`` put must both answer 412),
+not by vendor name, so every S3-compatible store we connect to (AWS S3,
+MinIO, Wasabi, R2, B2, Spaces, GCS interop) is covered by one rule. AWS S3
+documents both conditions; the test store (moto) enforces them. Where the
+probe passes the marker is the lease. Where it fails, or a put
+answers 501, the marker is written plainly and read back, and runs take
+turns through a job-store claim keyed on the endpoint, bucket and export
+(``claim_job_idempotency``: an atomic insert in MongoDB), which blocks while
+the holding job is unfinished. Without a job store such a store is
+unprotected against two runs listing the prefix at the same instant; that
+is logged on every run. Every run also reads the marker before taking an
+empty prefix, so a run that started second still finds the first one's.
+
+An owner the job store has no record of (purged, or another installation)
+cannot say which copy holds the data to keep, and a marker's age cannot
+either: a run that committed but failed to write ``committed`` looks the
+same as one that failed. That leftover is refused with the operator's
+release step (which prefix to delete, or which objects to copy back).
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import threading
 import uuid
 from typing import Any, Callable
 
@@ -56,6 +79,11 @@ _UNSUPPORTED = {"NotImplemented", "501"}
 _LIVE_IS_TRUTH = {"committed", "restored"}
 _COMPLETED = {"completed", "completed_with_quarantine", "completed_with_warnings"}
 _ENDED_UNCOMMITTED = {"failed", "cancelled"}
+#: What a job-status reader answers for a job the store has no record of.
+OWNER_MISSING = "missing"
+_CLAIM_TTL_SECONDS = 24 * 3600
+_PROBED: dict[tuple[str, str, str], bool] = {}
+_PROBE_LOCK = threading.Lock()
 
 JobStatus = Callable[[str], str]
 
@@ -149,6 +177,62 @@ class S3SetAside:
     def _backup_prefix(base: str) -> str:
         return f"{base}.{SUFFIX}/"
 
+    # ------------------------------------------------------ conditional writes
+
+    @staticmethod
+    def _where(cfg: dict[str, Any]) -> str:
+        return str(cfg.get("connection_string") or cfg.get("endpoint_url") or cfg.get("region") or "aws")
+
+    def _conditional(self, client: Any, cfg: dict[str, Any], bucket: str, base: str) -> bool:
+        """Whether this store enforces If-None-Match / If-Match on put (probed once, cached)."""
+        cache = (self._where(cfg), bucket, type(client).__qualname__)
+        with _PROBE_LOCK:
+            if cache in _PROBED:
+                return _PROBED[cache]
+        probe = f"{base}.{SUFFIX}.probe-{uuid.uuid4().hex[:12]}"
+        enforced = False
+        try:
+            client.put_object(Bucket=bucket, Key=probe, Body=b"1", IfNoneMatch="*")
+            enforced = all(self._refused(client, bucket, probe, cond)
+                           for cond in ({"IfNoneMatch": "*"}, {"IfMatch": '"00000000000000000000000000000000"'}))
+        except Exception as exc:  # noqa: BLE001 - a store that cannot be probed is treated as unenforced
+            logger.warning("S3 conditional-write probe failed on %s: %s", bucket, _code(exc) or type(exc).__name__)
+        finally:
+            try:
+                client.delete_object(Bucket=bucket, Key=probe)
+            except Exception as exc:  # noqa: BLE001 - a leftover probe object holds no data
+                logger.warning("S3 probe object %s not deleted: %s", probe, type(exc).__name__)
+        with _PROBE_LOCK:
+            _PROBED[cache] = enforced
+        if not enforced:
+            logger.warning("S3 store at %s does not enforce conditional writes; overwrite leases "
+                           "fall back to the job store", bucket)
+        return enforced
+
+    @staticmethod
+    def _refused(client: Any, bucket: str, key: str, cond: dict[str, str]) -> bool:
+        try:
+            client.put_object(Bucket=bucket, Key=key, Body=b"2", **cond)
+        except Exception as exc:  # noqa: BLE001 - only a precondition refusal proves enforcement
+            return _code(exc) in _LOST
+        return False
+
+    def _claim(self, job_claims: Any, cfg: dict[str, Any], bucket: str, base: str, job_id: str) -> None:
+        """Where the store cannot hold the lease: one run per export, through the job store."""
+        claim = getattr(job_claims, "claim_job_idempotency", None)
+        if claim is None or not job_id:
+            logger.warning("S3 overwrite of %s runs without a lease: the store does not enforce "
+                           "conditional writes and no job store is at hand", base)
+            return
+        key = "s3-set-aside:" + hashlib.sha256(f"{self._where(cfg)}|{bucket}|{base}".encode()).hexdigest()[:40]
+        acquired, holder, status = claim(key=key, job_id=job_id, ttl_seconds=_CLAIM_TTL_SECONDS)
+        if acquired or holder == job_id:
+            return
+        raise _refuse(base, (
+            f"another overwrite of {base} (job {holder or 'unknown'}, {status or 'running'}) is running, "
+            "and this store does not enforce conditional writes, so overwrites of one export take "
+            "turns. Run again once that job has finished."))
+
     # -------------------------------------------------------------- marker
 
     def _read_marker(self, client: Any, bucket: str, prefix: str) -> tuple[dict[str, Any] | None, str]:
@@ -171,17 +255,19 @@ class S3SetAside:
         return (doc if valid else {}), etag
 
     def _write_marker(
-        self, client: Any, bucket: str, base: str, prefix: str, doc: dict[str, Any], *, etag: str = ""
+        self, client: Any, bucket: str, base: str, prefix: str, doc: dict[str, Any], *, etag: str = "",
+        conditional: bool = True,
     ) -> str:
         """Create (no ``etag``) or replace (``etag``) the marker atomically; the new ETag.
 
-        A lost race refuses. A store without conditional writes falls back to
-        a plain put that is read back and must carry this run's token.
+        A lost race refuses. On a store without conditional writes the put is
+        plain, then read back: it must carry this run's token.
         """
         body = json.dumps(doc, sort_keys=True).encode("utf-8")
         cond = {"IfMatch": etag} if etag else {"IfNoneMatch": "*"}
         try:
-            return str(client.put_object(Bucket=bucket, Key=prefix + MARKER, Body=body, **cond).get("ETag") or "")
+            if conditional:
+                return str(client.put_object(Bucket=bucket, Key=prefix + MARKER, Body=body, **cond).get("ETag") or "")
         except Exception as exc:  # noqa: BLE001 - classified below, never swallowed
             code = _code(exc)
             if code in _LOST:
@@ -192,7 +278,7 @@ class S3SetAside:
                 )) from exc
             if code not in _UNSUPPORTED:
                 raise
-        logger.warning("S3 store has no conditional writes; marker for %s written unconditionally", base)
+            logger.warning("S3 store has no conditional writes; marker for %s written unconditionally", base)
         put = client.put_object(Bucket=bucket, Key=prefix + MARKER, Body=body)
         held, _ = self._read_marker(client, bucket, prefix)
         if (held or {}).get("token") != doc.get("token"):
@@ -259,21 +345,32 @@ class S3SetAside:
             return verdict if not has_live else "drop"
         if status in _ENDED_UNCOMMITTED:
             return verdict
-        who = f"job {owner}" if owner else "a run with no recorded job"
-        why = f"is still {status}" if status else "is not known to the job store"
+        if owner and status and status != OWNER_MISSING:
+            raise _refuse(base, (
+                f"backup {prefix} next to {base} belongs to job {owner}, which is still {status}. "
+                "Wait for that job to finish (or cancel it), then run again."))
+        who = f"job {owner}, which the job store has no record of" if owner else "a run with no recorded job"
+        if status != OWNER_MISSING and owner:
+            raise _refuse(base, (
+                f"backup {prefix} next to {base} belongs to job {owner}, whose state could not be read "
+                "from the job store. Run again once the job store answers."))
+        objects = ", ".join(str(o) for o in doc.get("objects") or []) or base
         raise _refuse(base, (
-            f"backup {prefix} next to {base} belongs to {who}, which {why}. "
-            f"Wait for that job to finish (or cancel it), then run again."))
+            f"backup {prefix} next to {base} belongs to {who}, so which copy holds the data to keep "
+            f"cannot be told. To keep the live export, delete the {prefix} prefix. To keep the backup, "
+            f"copy {prefix}<key> back over each of {objects}, then delete the {prefix} prefix. Then run again."))
 
     def _settle_leftover(self, client: Any, bucket: str, base: str, prefix: str, live: list[str],
-                         stale: list[str], job_id: str, job_status: JobStatus | None) -> tuple[bool, str]:
+                         stale: list[str], job_id: str, job_status: JobStatus | None,
+                         conditional: bool = True) -> tuple[bool, str]:
         """Take over the leftover: ``(adopted, marker etag)``. Dropped, the marker stays held."""
         doc, etag = self._read_marker(client, bucket, prefix)
         if doc is None:  # data with no marker: an earlier release's backup, or not ours
             names = [k[len(prefix):] for k in stale]
             if live and self._mirrors_live(client, bucket, prefix, names, live):
                 # Every object equals a live one (a run cut off before it wrote): lossless to drop.
-                etag = self._write_marker(client, bucket, base, prefix, self._doc(job_id, "settling", names))
+                etag = self._write_marker(client, bucket, base, prefix, self._doc(job_id, "settling", names),
+                                          conditional=conditional)
                 for name in names:
                     client.delete_object(Bucket=bucket, Key=prefix + name)
                 return False, etag
@@ -281,11 +378,12 @@ class S3SetAside:
                 from connectors.overwrite_set_aside import _refuse_ambiguous
 
                 raise _refuse_ambiguous(base, prefix, "s3")
-            return True, self._write_marker(client, bucket, base, prefix, self._doc(job_id, "set_aside", names))
+            return True, self._write_marker(client, bucket, base, prefix, self._doc(job_id, "set_aside", names),
+                                            conditional=conditional)
         verdict = self._verdict(base, prefix, doc, bool(live), job_id, job_status)
-        objects = [str(o) for o in doc.get("objects") or []]
+        objects = self._own_objects(base, prefix, doc)
         claimed = self._doc(job_id, "set_aside" if verdict == "adopt" else "settling", objects)
-        etag = self._write_marker(client, bucket, base, prefix, claimed, etag=etag)
+        etag = self._write_marker(client, bucket, base, prefix, claimed, etag=etag, conditional=conditional)
         if verdict == "adopt":
             return True, etag
         for name in objects:
@@ -295,19 +393,25 @@ class S3SetAside:
     # ----------------------------------------------------------- lifecycle
 
     def retire(self, cfg: dict[str, Any], table_name: str, schema: str | None, *,
-               job_id: str = "", job_status: JobStatus | None = None) -> str | None:
+               job_id: str = "", job_status: JobStatus | None = None, job_claims: Any = None) -> str | None:
         client = self._client(cfg)
         bucket = self._bucket(cfg)
         base = self._base(cfg, table_name, schema)
         if not self._bucket_exists(client, bucket):
             # The writer creates the bucket; there is no previous export.
             return None
+        conditional = self._conditional(client, cfg, bucket, base)
+        if not conditional:
+            self._claim(job_claims, cfg, bucket, base, job_id)
         prefix = self._backup_prefix(base)
         live = self._export_keys(client, bucket, base)
         stale = self._list(client, bucket, prefix)
+        if not stale and self._read_marker(client, bucket, prefix)[0] is not None:
+            stale = [prefix + MARKER]  # written since the listing: another run holds the key
         etag = ""
         if stale:
-            adopted, etag = self._settle_leftover(client, bucket, base, prefix, live, stale, job_id, job_status)
+            adopted, etag = self._settle_leftover(client, bucket, base, prefix, live, stale, job_id, job_status,
+                                                  conditional)
             if adopted:
                 return prefix
         if not live:
@@ -320,12 +424,27 @@ class S3SetAside:
                 f"{sorted(foreign)[0]} under backup {prefix} was not written by this product; "
                 f"move it out of {prefix}, then run again."))
         doc = self._doc(job_id, "setting_aside", live)
-        etag = self._write_marker(client, bucket, base, prefix, doc, etag=etag)
+        etag = self._write_marker(client, bucket, base, prefix, doc, etag=etag, conditional=conditional)
         for key in live:
             self._copy(client, bucket, key, prefix + key)
         # set_aside only once every object is copied: a copy cut short is dropped next run.
-        self._write_marker(client, bucket, base, prefix, {**doc, "state": "set_aside"}, etag=etag)
+        self._write_marker(client, bucket, base, prefix, {**doc, "state": "set_aside"}, etag=etag,
+                           conditional=conditional)
         return prefix
+
+    @staticmethod
+    def _own_objects(base: str, backup: str, doc: dict[str, Any]) -> list[str]:
+        """The marker's objects, each the export key or one of its parts; refuses any other."""
+        from connectors.object_store_common import object_parts_prefix
+
+        parts = object_parts_prefix(base)
+        objects = [str(o) for o in doc.get("objects") or []]
+        stray = [o for o in objects if o != base and not (o.startswith(parts) and len(o) > len(parts))]
+        if stray:
+            raise _refuse(base, (
+                f"backup {backup} lists {stray[0]!r}, which is not {base} or one of its parts; "
+                f"the marker was changed outside this product. Nothing was copied or deleted."))
+        return objects
 
     def _held(self, client: Any, bucket: str, base: str, backup: str) -> tuple[dict[str, Any], str]:
         doc, etag = self._read_marker(client, bucket, backup)
@@ -340,7 +459,7 @@ class S3SetAside:
         bucket = self._bucket(cfg)
         base = _live_name_from_backup(backup, "") or self._base(cfg, table_name, schema)
         doc, etag = self._held(client, bucket, base, backup)
-        objects = [str(o) for o in doc.get("objects") or []]
+        objects = self._own_objects(base, backup, doc)
         present = set(self._list(client, bucket, backup))
         if not objects or any(backup + name not in present for name in objects):
             raise TableDropError(base, f"backup {backup} is missing")
@@ -349,7 +468,8 @@ class S3SetAside:
         for name in objects:
             self._copy(client, bucket, backup + name, name)
         # Put back before anything is deleted: a restore cut short now leaves live as the truth.
-        self._write_marker(client, bucket, base, backup, {**doc, "state": "restored"}, etag=etag)
+        self._write_marker(client, bucket, base, backup, {**doc, "state": "restored"}, etag=etag,
+                           conditional=self._conditional(client, cfg, bucket, base))
         for name in objects:
             client.delete_object(Bucket=bucket, Key=backup + name)
         client.delete_object(Bucket=bucket, Key=backup + MARKER)
@@ -360,13 +480,15 @@ class S3SetAside:
         base = self._base(cfg, table_name, schema)
         try:
             doc, etag = self._held(client, bucket, base, backup)
+            objects = self._own_objects(base, backup, doc)
             # Committed before the job reports success: a drop cut short is dropped next run.
-            self._write_marker(client, bucket, base, backup, {**doc, "state": "committed"}, etag=etag)
+            self._write_marker(client, bucket, base, backup, {**doc, "state": "committed"}, etag=etag,
+                               conditional=self._conditional(client, cfg, bucket, base))
         except Exception as exc:  # noqa: BLE001 - re-raised: the job must not read plain success
             exc.uncommitted = True  # type: ignore[attr-defined]
             raise
         try:
-            for name in [str(o) for o in doc.get("objects") or []]:
+            for name in objects:
                 client.delete_object(Bucket=bucket, Key=backup + name)
             client.delete_object(Bucket=bucket, Key=backup + MARKER)
         except Exception as exc:  # noqa: BLE001 - re-raised: committed, the next run drops the rest

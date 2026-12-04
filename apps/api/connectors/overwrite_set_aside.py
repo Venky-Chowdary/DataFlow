@@ -157,6 +157,7 @@ def retire_set_aside(
     governance_loss_approved: bool = False,
     job_id: str = "",
     job_status: Any = None,
+    job_claims: Any = None,
 ) -> str | None:
     """Set the live object aside. Returns the backup name, or ``None`` when absent.
 
@@ -167,13 +168,16 @@ def retire_set_aside(
 
     S3 (D441): ``job_id`` owns the backup's lease, and ``job_status(job_id)``
     (the job store's status) settles a backup an earlier run left behind.
+    ``job_claims`` (the job store) holds the lease where the object store does
+    not enforce conditional writes.
     """
     handler = _HANDLERS.get(engine)
     if handler is None:
         raise TableDropError(table_name, f"no set-aside overwrite for {engine!r}")
     try:
         if engine == "s3":
-            return handler.retire(cfg, table_name, schema, job_id=job_id, job_status=job_status)
+            return handler.retire(cfg, table_name, schema, job_id=job_id, job_status=job_status,
+                                  job_claims=job_claims)
         return handler.retire(cfg, table_name, schema, approved=governance_loss_approved)
     except TableDropError:
         raise

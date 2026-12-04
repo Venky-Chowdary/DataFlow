@@ -329,7 +329,9 @@ def test_backup_not_provably_settled_refuses_naming_only_the_real_remedy(
     assert not any(w in error.lower() for w in _WRONG_REMEDY), error
     assert {k: _body(client, bucket, k) for k in _s3_keys(client, bucket, stem)} == before
     if marker == "unknown-owner":
-        assert "never-seen" in error, error
+        # Delta review LOW-3: no "wait for that job" for a job that does not exist.
+        assert "never-seen" in error and "no record" in error, error
+        assert f"delete the {backup} prefix" in error and "wait for" not in error.lower(), error
 
 
 def test_backup_owned_by_a_running_job_refuses_naming_it(s3):
@@ -391,3 +393,90 @@ def test_module_refusal_carries_no_generic_remedy(s3):
 
     assert "Grant DROP/DELETE" in str(FullRefreshDropFailed("t", "r"))  # other causes unchanged
     assert "Grant DROP/DELETE" not in str(FullRefreshDropFailed("t", "r", refused.value.remedy))
+
+
+# ------------------------------------------------- delta review (a462fc883)
+
+
+class _IgnoresConditions:
+    """An S3-compatible client that silently ignores If-Match / If-None-Match."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    def put_object(self, **kw: Any) -> Any:
+        kw.pop("IfMatch", None)
+        kw.pop("IfNoneMatch", None)
+        return self._inner.put_object(**kw)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+class _Claims:
+    """The job store's claim, as MongoDB answers it (one holder while unfinished)."""
+
+    def __init__(self, statuses: dict[str, str]) -> None:
+        self.statuses, self.held = statuses, {}
+
+    def claim_job_idempotency(self, *, key: str, job_id: str, ttl_seconds: int = 0):
+        holder = self.held.get(key)
+        if holder and holder != job_id and self.statuses.get(holder) == "running":
+            return False, holder, "running"
+        self.held[key] = job_id
+        return True, "", ""
+
+
+def test_conditional_write_probe_tells_an_enforcing_store_from_one_that_ignores(s3, monkeypatch):
+    from connectors.overwrite_set_aside_s3 import S3SetAside
+
+    cfg, client, bucket, stem, _ = s3
+    handler = S3SetAside()
+    assert handler._conditional(client, cfg, bucket, f"{stem}/a.json") is True
+    assert handler._conditional(_IgnoresConditions(client), cfg, bucket, f"{stem}/a.json") is False
+    assert not [k for k in _s3_keys(client, bucket, stem) if ".probe-" in k], "probe objects left behind"
+
+
+def test_store_that_ignores_conditions_takes_turns_through_the_job_store(s3, monkeypatch):
+    """Delta review MED-2: B lists an empty prefix before A's marker lands; the job-store claim refuses B."""
+    from connectors.overwrite_set_aside_s3 import S3SetAside
+
+    cfg, client, bucket, stem, _ = s3
+    key = f"{stem}/orders.json"
+    client.put_object(Bucket=bucket, Key=key, Body=b"ORIGINAL")
+    real_client, real_read = S3SetAside._client, S3SetAside._read_marker
+    monkeypatch.setattr(S3SetAside, "_client", staticmethod(lambda c: _IgnoresConditions(real_client(c))))
+    claims = _Claims({"A": "running", "B": "running"})
+    status = _statuses(A="running", B="running")
+    a = retire_set_aside("s3", cfg, key, job_id="A", job_status=status, job_claims=claims)
+    # B saw neither A's objects nor A's marker (the same instant): only the claim stands between them.
+    monkeypatch.setattr(S3SetAside, "_list", staticmethod(lambda *_a: []))
+    monkeypatch.setattr(S3SetAside, "_read_marker", lambda self, *_a: (None, ""))
+    with pytest.raises(TableDropError) as refused:
+        retire_set_aside("s3", cfg, key, job_id="B", job_status=status, job_claims=claims)
+    assert "job A" in str(refused.value) and "take turns" in str(refused.value)
+    monkeypatch.setattr(S3SetAside, "_read_marker", real_read)
+    client.put_object(Bucket=bucket, Key=key, Body=b"A-COMMITTED")
+    discard_set_aside("s3", cfg, key, a)
+    assert _body(client, bucket, key) == b"A-COMMITTED"
+
+
+def test_restore_refuses_a_marker_that_lists_an_object_outside_the_export(s3):
+    """Delta review LOW-4: a tampered marker never copies over an unrelated object."""
+    cfg, client, bucket, stem, _ = s3
+    key = f"{stem}/orders.json"
+    other = f"{stem}/payroll.json"
+    client.put_object(Bucket=bucket, Key=key, Body=b"[1]")
+    client.put_object(Bucket=bucket, Key=other, Body=b"KEEP")
+    backup = retire_set_aside("s3", cfg, key, job_id="j1")
+    client.put_object(Bucket=bucket, Key=backup + other, Body=b"EVIL")
+    _marker(client, bucket, backup, "set_aside", job_id="j1", objects=[key, other])
+    client.put_object(Bucket=bucket, Key=key, Body=b"[2] partial")
+
+    with pytest.raises(TableDropError) as refused:
+        restore_set_aside("s3", cfg, key, backup)
+    assert other in str(refused.value)
+    assert _body(client, bucket, other) == b"KEEP"
+    with pytest.raises(TableDropError):
+        discard_set_aside("s3", cfg, key, backup)
+    assert _body(client, bucket, backup + other) == b"EVIL", "nothing is deleted on a tampered marker"
