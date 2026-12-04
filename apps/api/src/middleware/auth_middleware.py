@@ -599,6 +599,15 @@ class AuthMiddleware(BaseHTTPMiddleware):
                 return held
 
             return await call_next(request)
+        except Exception as exc:
+            from services.platform_capacity import capacity_response
+
+            # D448: Datawrap out of threads / memory is a retriable 503 that
+            # names Datawrap, never a 401 or a bare 500 for a valid session.
+            capacity = capacity_response(exc)
+            if capacity is None:
+                raise
+            return capacity
         finally:
             if principal_context is not None and principal_token is not None:
                 principal_context.reset_request_principal(principal_token)

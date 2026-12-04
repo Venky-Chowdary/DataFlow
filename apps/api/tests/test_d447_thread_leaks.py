@@ -306,3 +306,61 @@ def test_a_job_refused_for_want_of_a_thread_never_runs_later(transfer_pool, monk
     assert scheduler.submit("job-next", lambda: ran.append("next") or "ok").result(5) == "ok"
     time.sleep(0.2)
     assert ran == ["next"]
+
+
+# -- /api/v1/health names the exhausted resource (AC-3) and recovers (AC-5) ----------
+
+
+@pytest.fixture
+def health_client(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from services import platform_capacity
+    from src.main import app
+
+    platform_capacity.reset_for_tests()
+    yield TestClient(app)
+    platform_capacity.reset_for_tests()
+
+
+def test_health_is_degraded_while_no_thread_can_start(health_client, monkeypatch):
+    """Round 82/83: /api/v1/health said "healthy" for eight hours while every
+    job failed "can't start new thread"."""
+    from services import platform_capacity
+
+    real_start = threading.Thread.start
+
+    def no_probe_thread(self, *a, **k):
+        if self.name == "df-capacity-probe":
+            raise RuntimeError("can't start new thread")
+        return real_start(self, *a, **k)
+
+    monkeypatch.setattr(threading.Thread, "start", no_probe_thread)
+    body = health_client.get("/api/v1/health").json()
+    assert body["status"] == "degraded", body
+    assert body["ready"] is False
+    assert "worker threads" in body["platform_capacity"]["exhausted"]
+    assert "worker thread" in body["detail"] and "Datawrap" in body["detail"]
+
+    monkeypatch.setattr(threading.Thread, "start", real_start)
+    monkeypatch.setenv("DATAFLOW_RESOURCE_FAILURE_WINDOW_SECONDS", "0.2")
+    time.sleep(0.3)
+    platform_capacity._SPAWN_CHECK["at"] = 0.0  # the cached probe answer has aged out
+    body = health_client.get("/api/v1/health").json()
+    assert body["status"] == "healthy", body
+
+
+def test_health_is_degraded_near_the_thread_budget_and_new_work_is_refused(health_client, monkeypatch):
+    from services import platform_capacity
+
+    monkeypatch.setenv("DATAFLOW_THREAD_BUDGET", str(max(2, threading.active_count())))
+    body = health_client.get("/api/v1/health").json()
+    assert body["status"] == "degraded"
+    assert "near the limit" in body["detail"]
+    with pytest.raises(platform_capacity.PlatformCapacityExhausted, match="Datawrap is out of worker threads"):
+        platform_capacity.ensure_thread_capacity("test_connector")
+    monkeypatch.setenv("DATAFLOW_THREAD_BUDGET", "100000")
+    monkeypatch.setenv("DATAFLOW_RESOURCE_FAILURE_WINDOW_SECONDS", "0")
+    assert health_client.get("/api/v1/health").json()["status"] == "healthy"
+    ready = health_client.get("/health/ready").json()
+    assert ready["platform_capacity"]["ok"] is True

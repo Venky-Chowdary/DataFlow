@@ -237,6 +237,37 @@ def capacity_message(what: str, resource: str = THREADS, detail: str = "") -> st
     )
 
 
+def raise_if_resource_failure(exc: BaseException, what: str) -> None:
+    """Re-raise a platform resource failure as :class:`PlatformCapacityExhausted`.
+
+    For callers that otherwise swallow errors into an answer ("no session",
+    "no tenant settings"): running out of threads is not that answer (D448).
+    """
+    resource = note_if_resource_failure(exc)
+    if resource:
+        raise PlatformCapacityExhausted(
+            capacity_message(what, resource, str(exc)), resource=resource
+        ) from exc
+
+
+def capacity_response(exc: BaseException, what: str = "this request") -> Any:
+    """A 503 naming Datawrap's capacity for ``exc``, or ``None`` when it is not one."""
+    resource = note_if_resource_failure(exc)
+    if not resource:
+        return None
+    from starlette.responses import JSONResponse
+
+    return JSONResponse(
+        {
+            "detail": capacity_message(what, resource),
+            "reason": "platform_capacity",
+            "retriable": True,
+        },
+        status_code=503,
+        headers={"Retry-After": "30"},
+    )
+
+
 def ensure_thread_capacity(what: str) -> None:
     """Refuse ``what`` up front when this process is at its thread budget."""
     budget = thread_budget()
