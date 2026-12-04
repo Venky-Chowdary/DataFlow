@@ -428,7 +428,10 @@ def boundary_append_insert_stmt(
     cols = ", ".join(quote(c) for c in columns)
     mark = boundary_mark(watermark)
     if not mark:
-        return f"INSERT INTO {dest_ref} ({cols}) SELECT {cols} FROM {staging_ref}", ()
+        # Bound even with no values: pymysql / psycopg2 interpolate any params
+        # tuple, so a ``%`` in an identifier must be doubled here too (LOW-1).
+        stmt = f"INSERT INTO {dest_ref} ({cols}) SELECT {cols} FROM {staging_ref}"  # nosec B608
+        return bind_statement(dialect, stmt, [])
     s_cur = f"s.{quote(cursor_col)}"
     at_mark, values = _sql_mark_eq(dialect, s_cur, mark)
     plain = {cursor_col, pk_col} - {""}
