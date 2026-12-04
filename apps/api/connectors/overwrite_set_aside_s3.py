@@ -19,6 +19,10 @@ now answers it, and doubles as the lease on the key:
 - every later change is a conditional put on the marker's ETag, so two runs
   can never both take over the same leftover.
 
+A leftover with no live export next to it is the only copy of the data. It
+is adopted as this run's backup unless its owner is still running (or the
+job store cannot be read), and no refusal ever suggests deleting it.
+
 A leftover is settled by its owning job's state in the job store:
 
 - ``committed`` / ``restored``, a ``setting_aside`` whose run is over, or an
@@ -64,6 +68,7 @@ import hashlib
 import json
 import logging
 import threading
+import time
 import uuid
 from typing import Any, Callable
 
@@ -82,7 +87,8 @@ _ENDED_UNCOMMITTED = {"failed", "cancelled"}
 #: What a job-status reader answers for a job the store has no record of.
 OWNER_MISSING = "missing"
 _CLAIM_TTL_SECONDS = 24 * 3600
-_PROBED: dict[tuple[str, str, str], bool] = {}
+_PROBE_TTL_SECONDS = 3600.0  # a store's settings can change; probe again after an hour
+_PROBED: dict[tuple[str, str, str], tuple[bool, float]] = {}
 _PROBE_LOCK = threading.Lock()
 
 JobStatus = Callable[[str], str]
@@ -187,8 +193,9 @@ class S3SetAside:
         """Whether this store enforces If-None-Match / If-Match on put (probed once, cached)."""
         cache = (self._where(cfg), bucket, type(client).__qualname__)
         with _PROBE_LOCK:
-            if cache in _PROBED:
-                return _PROBED[cache]
+            held = _PROBED.get(cache)
+            if held is not None and time.monotonic() - held[1] < _PROBE_TTL_SECONDS:
+                return held[0]
         probe = f"{base}.{SUFFIX}.probe-{uuid.uuid4().hex[:12]}"
         enforced = False
         try:
@@ -198,16 +205,24 @@ class S3SetAside:
         except Exception as exc:  # noqa: BLE001 - a store that cannot be probed is treated as unenforced
             logger.warning("S3 conditional-write probe failed on %s: %s", bucket, _code(exc) or type(exc).__name__)
         finally:
-            try:
-                client.delete_object(Bucket=bucket, Key=probe)
-            except Exception as exc:  # noqa: BLE001 - a leftover probe object holds no data
-                logger.warning("S3 probe object %s not deleted: %s", probe, type(exc).__name__)
+            self._delete_probe(client, bucket, probe)
         with _PROBE_LOCK:
-            _PROBED[cache] = enforced
+            _PROBED[cache] = (enforced, time.monotonic())
         if not enforced:
             logger.warning("S3 store at %s does not enforce conditional writes; overwrite leases "
                            "fall back to the job store", bucket)
         return enforced
+
+    @staticmethod
+    def _delete_probe(client: Any, bucket: str, probe: str) -> None:
+        """Delete the probe object, retrying once. File pickups skip it if it stays."""
+        for attempt in (1, 2):
+            try:
+                client.delete_object(Bucket=bucket, Key=probe)
+                return
+            except Exception as exc:  # noqa: BLE001 - a leftover probe object holds no data
+                logger.warning("S3 probe object %s not deleted (attempt %d): %s",
+                               probe, attempt, _code(exc) or type(exc).__name__)
 
     @staticmethod
     def _refused(client: Any, bucket: str, key: str, cond: dict[str, str]) -> bool:
@@ -326,6 +341,11 @@ class S3SetAside:
     def _verdict(self, base: str, prefix: str, doc: dict[str, Any], has_live: bool,
                  job_id: str, job_status: JobStatus | None) -> str:
         """``drop`` (live is the truth) or ``adopt`` (the backup is); refuses otherwise."""
+        if not doc and not has_live:
+            raise _refuse(base, (
+                f"backup {prefix} holds the only copy of {base} (there is no live export), and its "
+                f"marker is not one this product wrote. Copy its objects back to their keys without "
+                f"the {prefix} prefix, then run again. Do not delete {prefix} before that."))
         if not doc:
             raise _refuse(base, (
                 f"backup {prefix} from an earlier overwrite is still present next to {base}, and "
@@ -345,6 +365,10 @@ class S3SetAside:
             return verdict if not has_live else "drop"
         if status in _ENDED_UNCOMMITTED:
             return verdict
+        if not has_live and (not owner or status == OWNER_MISSING):
+            # No live export and no job to ask: the backup is the only copy.
+            # It becomes this run's backup, put back if this run fails.
+            return "adopt"
         if owner and status and status != OWNER_MISSING:
             raise _refuse(base, (
                 f"backup {prefix} next to {base} belongs to job {owner}, which is still {status}. "
@@ -354,6 +378,7 @@ class S3SetAside:
             raise _refuse(base, (
                 f"backup {prefix} next to {base} belongs to job {owner}, whose state could not be read "
                 "from the job store. Run again once the job store answers."))
+        # Reached only with a live export: both copies exist, so either may be released.
         objects = ", ".join(str(o) for o in doc.get("objects") or []) or base
         raise _refuse(base, (
             f"backup {prefix} next to {base} belongs to {who}, so which copy holds the data to keep "
