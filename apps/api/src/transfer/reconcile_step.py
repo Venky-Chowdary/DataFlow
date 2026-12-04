@@ -1766,16 +1766,21 @@ def _transform_applied_proof_impl(
                 acc[1].append(k)
 
         gained = [c in _pair_gained for c in _pair_cols]
+        # MED-D: a mark written before the boundary_columns record counts every
+        # column as gained, so a NULL-only difference may be an edit: named.
+        legacy = _tie_rec.get("boundary_columns_recorded") is False
         for k, img in pin_store.db.execute("SELECT k, img FROM ltie ORDER BY k"):
             if img is None:
                 note(unverified, k)
                 continue
             want = json.loads(img)
+            copies = [json.loads(h) for (h,) in pin_store.db.execute("SELECT img FROM ltie_dst WHERE k = ?", (k,))]
             if not any(
-                all(e == d or (g and d is None) for e, d, g in zip(want, json.loads(have), gained))
-                for (have,) in pin_store.db.execute("SELECT img FROM ltie_dst WHERE k = ?", (k,))
+                all(e == d or (g and d is None) for e, d, g in zip(want, have, gained)) for have in copies
             ):
                 note(changed, k)
+            elif legacy and not any(want == have for have in copies):
+                note(unverified, k)
         return changed, unverified
 
     from services.primary_key import sync_collapses_in_file_duplicates
@@ -2723,10 +2728,11 @@ def _transform_applied_proof_impl(
             "status": "unverifiable",
             "reason": (
                 f"{_unverified_n} boundary row(s) at the watermark instant were left out "
-                "as an earlier run's copy, but could not be compared with that copy (key "
+                "as an earlier run's copy, but could not be compared with that copy, or "
+                "differ only where it holds NULL on a mark older than its column record (key "
                 f"{', '.join(_unverified_keys[:8])}), so an edit made there without moving "
                 "the cursor is not ruled out"
-            )[:300],
+            )[:400],
             "recipe_hash": str(dest_summary.get("shape_recipe_hash") or ""),
             "earlier_boundary_keys_unverified": _unverified_keys,
             "earlier_boundary_keys_unverified_count": _unverified_n,

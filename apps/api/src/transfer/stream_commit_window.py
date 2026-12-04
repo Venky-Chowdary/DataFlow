@@ -454,6 +454,10 @@ def _restore_point(cfg: Any, cursor_key: str, before: Any) -> dict[str, Any]:
         # Batch undo removes this run's rows: the bound they were read under
         # goes with them, or the next run would not look for them again.
         point[HORIZON_KEY] = dict(window.previous_bound or {})
+    record = getattr(cfg, "route_boundary_columns", None)
+    if isinstance(record, dict) and record:
+        # The pre-run mark's column record goes back with it (MED-B).
+        point["boundary_columns"] = dict(record)
     return point
 
 
@@ -685,9 +689,10 @@ def replay_rows_already_landed(
             # *version*: its cursor value and its identity. Content is not part
             # of it — a row edited in place without moving its cursor is
             # out-of-window drift (D188), exactly as before the window re-read
-            # it. The tie group *at* the mark keeps the rule it always had
-            # (D124): (cursor, key) for a keyed append, every column otherwise,
-            # so an upsert still rewrites a peer whose content changed.
+            # it. The tie group *at* the mark is the boundary tie: a keyed
+            # append asks stream_boundary_keyed (key and values, 5c), anything
+            # else matches every column, so an upsert still rewrites a peer
+            # whose content changed.
             whole_key = [_map_target(k, cfg.mappings) for k in getattr(cfg, "replay_key", ()) or ()]
             version = (
                 list(
@@ -714,6 +719,10 @@ def replay_rows_already_landed(
             if version is None or not keyed_append:
                 content_cols, content_error = _content_match_columns(cfg, read_cols)
             state.update(
+                # HIGH-C: a keyed append's tie group at the mark is the
+                # boundary tie of every other engine — the key lands it only
+                # when a stored copy also holds its values (5c).
+                replay_keyed_tie=keyed_append,
                 replay_cols=read_cols,
                 replay_match=version if version is not None else content_cols,
                 replay_match_error=content_error if version is None else None,
@@ -746,7 +755,10 @@ def replay_rows_already_landed(
                 sort_key=key_dest, key_values=chunk,
             )
             lowered = [{str(k).lower(): v for k, v in dr.items()} for dr in dest_rows or []]
-            for cols, bucket in ((match_cols, state["fps"]), (tie_cols, state["replay_tie_fps"])):
+            buckets = [(match_cols, state["fps"])]
+            if not state.get("replay_keyed_tie"):  # a keyed tie group reads its own copies
+                buckets.append((tie_cols, state["replay_tie_fps"]))
+            for cols, bucket in buckets:
                 tups = [tuple(low.get(str(c).lower()) for c in cols) for low in lowered]
                 bucket.update(
                     fp
@@ -773,9 +785,18 @@ def replay_rows_already_landed(
             (tie_idx, tie_cols, state["replay_tie_fps"], state.get("new_cols") or [],
              state.get("replay_tie_error"), True),
         ):
+            peers_in = [rows[i] for i in group]
+            if at_mark and group and state.get("replay_keyed_tie"):
+                from .stream_boundary_keyed import append_boundary_rows_landed
+
+                drop = append_boundary_rows_landed(
+                    run, list(headers or []), peers_in, cursor_dest_col=cursor_dest,
+                    watermark=through, keyed=True, verify=verify,
+                )
+                landed.update(group[i] for i in drop)
+                continue
             if not (group and fps):
                 continue
-            peers_in = [rows[i] for i in group]
             try:
                 if error is not None:
                     raise error

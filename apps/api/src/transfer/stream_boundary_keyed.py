@@ -441,6 +441,10 @@ def _keyed_landed(run, headers, rows, mapped, tie, *, dialect, types, cursor_des
     match_cols, gained_cols = _keyed_value_cols(run, targets, key_cols, cursor_dest_col, dialect)
     vcols = match_cols if shaped is not None else []
     gained = [c in gained_cols for c in vcols]
+    # MED-D: with no boundary_columns record (a mark written before it) every
+    # column counts as gained, so a stored NULL may be "not written yet" or an
+    # edit made at the instant. Neither dropped silently nor refused: named.
+    recorded = seed_columns(cfg) is not None
 
     def cell(v: Any, c: str) -> str:
         return _fp((v,), [c], dialect, types)
@@ -475,6 +479,7 @@ def _keyed_landed(run, headers, rows, mapped, tie, *, dialect, types, cursor_des
             tie["key_columns"] = key_cols
             tie["match_columns"] = match_cols
             tie["gained_columns"] = gained_cols
+            tie["boundary_columns_recorded"] = recorded
             if keys[i] not in tie.setdefault("keys", []):
                 tie["keys"].append(keys[i])
             tie.setdefault("pre_copies", {})[token] = copies
@@ -486,8 +491,24 @@ def _keyed_landed(run, headers, rows, mapped, tie, *, dialect, types, cursor_des
                 if _writer_merges(cfg):
                     continue  # an upsert rewrites the key with the edit
                 raise BoundaryRowChanged(_changed_message(keys[i], watermark, cursor_dest_col))
+            exact = [False] * len(vcols)
+            if not recorded and tie is not None and not any(
+                _same_copy(stored, peer, exact) for stored in vcache.get(token, [])
+            ):
+                _note_unverified(state, tie, token, keys[i])
         landed.add(i)
     return landed
+
+
+def _note_unverified(state: dict, tie: dict, token: str, key: dict[str, Any]) -> None:
+    seen = state.setdefault("keyed_unverified", set())
+    if token in seen:
+        return
+    seen.add(token)
+    note = tie.setdefault("unverified", {"count": 0, "keys": []})
+    note["count"] += 1
+    if len(note["keys"]) < 32:
+        note["keys"].append(key)
 
 
 def _writer_merges(cfg: Any) -> bool:
@@ -610,6 +631,8 @@ def apply_boundary_duplicate_gate(recon: Any, *, validation_mode: str = "strict"
         _unmeasured(recon, reason, validation_mode)
         return _no_green_count_sentence(recon)
     recon["boundary_duplicates"] = dups
+    if not dups and isinstance(tie.get("unverified"), dict) and tie["unverified"].get("count"):
+        _unverified(recon, tie)
     if dups:
         named = "; ".join(
             ", ".join(f"{c}={v}" for c, v in (d.get("key") or {}).items())
@@ -700,12 +723,30 @@ def _unmeasured(recon: dict[str, Any], reason: str, validation_mode: str) -> Non
     recon["message"] = f"{note} {str(recon.get('message') or '').strip()}".strip()
 
 
+def _unverified(recon: dict[str, Any], tie: dict[str, Any]) -> None:
+    """MED-D: peers left out as an earlier copy on a NULL that may be an edit - never verified."""
+    note_rec = tie["unverified"]
+    named = "; ".join(", ".join(f"{c}={v}" for c, v in k.items()) for k in note_rec.get("keys", [])[:8])
+    reason = (
+        f"{note_rec['count']} row(s) at the stored watermark {tie.get('watermark')} were left out as "
+        f"an earlier run's copy ({named}), but differ from it where that copy holds NULL, and "
+        "this route's watermark predates the record of the columns its rows were written with, "
+        "so an edit made there without moving the cursor is not ruled out"
+    )
+    recon["boundary_check"] = {"status": "unverified", "reason": reason,
+                               "keys": list(note_rec.get("keys") or []), "count": note_rec["count"]}
+    recon["migration_proven"] = False
+    if recon.get("verification_verdict") in (None, "verified"):
+        recon["verification_verdict"] = "partial"
+    recon["message"] = f"{str(recon.get('message') or '').strip()} Exactly-once at the watermark is NOT proven: {reason}.".strip()
+
+
 def _no_green_count_sentence(recon: dict[str, Any]) -> dict[str, Any]:
     """A failed run, or one whose boundary check was not measured, never reads
     "Append delta verified". A clean run's message is left exactly as it was."""
     message = str(recon.get("message") or "")
     unproven = recon.get("passed") is False or (
-        (recon.get("boundary_check") or {}).get("status") == "unmeasured"
+        (recon.get("boundary_check") or {}).get("status") in ("unmeasured", "unverified")
     )
     if unproven and "Append delta verified" in message:
         recon["message"] = message.replace(
