@@ -18,20 +18,67 @@ export interface JobStatusSlice {
   color: string;
 }
 
-export function buildThroughputSeries(jobs: TransferJob[], days = 7, now: Date = new Date()): DayThroughput[] {
+const zoneDays = new Map<string, Intl.DateTimeFormat>();
+
+/** ``YYYY-MM-DD`` of ``ms`` on the calendar of ``timeZone``. */
+function zoneDateKey(ms: number, timeZone: string): string {
+  let format = zoneDays.get(timeZone);
+  if (!format) {
+    format = new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" });
+    zoneDays.set(timeZone, format);
+  }
+  return format.format(ms);
+}
+
+/** ``timeZone`` when this browser knows it, else ``"UTC"``. */
+export function knownTimeZone(timeZone: string | null | undefined): string {
+  const zone = String(timeZone || "").trim();
+  if (!zone) return "UTC";
+  try {
+    zoneDateKey(0, zone);
+    return zone;
+  } catch {
+    return "UTC";
+  }
+}
+
+/**
+ * Conserved rows per day for the last ``days`` days, newest last.
+ *
+ * With ``timeZone`` (the workspace's zone) a day is a calendar day there, so
+ * every viewer sees the same buckets (D415). Without it, the browser's days.
+ */
+export function buildThroughputSeries(
+  jobs: TransferJob[],
+  days = 7,
+  now: Date = new Date(),
+  timeZone?: string,
+): DayThroughput[] {
   const buckets: DayThroughput[] = [];
+  const zone = timeZone ? knownTimeZone(timeZone) : "";
+  const today = zone ? zoneDateKey(now.getTime(), zone).split("-").map(Number) : [];
 
   for (let i = days - 1; i >= 0; i--) {
-    const d = new Date(now);
-    d.setDate(d.getDate() - i);
-    d.setHours(0, 0, 0, 0);
-    const next = new Date(d);
-    next.setDate(next.getDate() + 1);
-
+    let inDay: (t: number) => boolean;
+    let label: string;
+    if (zone) {
+      const day = new Date(Date.UTC(today[0], today[1] - 1, today[2] - i));
+      const key = day.toISOString().slice(0, 10);
+      inDay = (t) => zoneDateKey(t, zone) === key;
+      label = day.toLocaleDateString(undefined, { weekday: "short", timeZone: "UTC" });
+    } else {
+      const d = new Date(now);
+      d.setDate(d.getDate() - i);
+      d.setHours(0, 0, 0, 0);
+      const next = new Date(d);
+      next.setDate(next.getDate() + 1);
+      inDay = (t) => t >= d.getTime() && t < next.getTime();
+      label = d.toLocaleDateString(undefined, { weekday: "short" });
+    }
     const dayJobs = jobs.filter((j) => {
       // The job store's timestamps are UTC without an offset: never read as local time (D415).
       const t = parseServerTimestampMs(j.created_at);
-      return t != null && t >= d.getTime() && t < next.getTime();
+      return t != null && inDay(t);
     });
     // The statuses the jobs list's "completed" filter returns (D415: the badge and the chart count the same runs).
     const completed = dayJobs.filter((j) => isJobSuccess(j.status));
@@ -40,11 +87,7 @@ export function buildThroughputSeries(jobs: TransferJob[], days = 7, now: Date =
       return dest == null ? s : s + dest;
     }, 0);
 
-    buckets.push({
-      label: d.toLocaleDateString(undefined, { weekday: "short" }),
-      rows,
-      jobs: dayJobs.length,
-    });
+    buckets.push({ label, rows, jobs: dayJobs.length });
   }
   return buckets;
 }

@@ -49,10 +49,17 @@ function job(id: string, daysAgo: number, rows: number) {
 const WEEK = [job("mon-1", 1, 300), job("mon-2", 1, 48), job("today", 0, 648)];
 let week = WEEK;
 let readMs = 0;
+let reads = 0;
 let release: (() => void) | null = null;
+/** The workspace settings' stored zone; ``null``: the settings cannot be read. */
+let storedZone: string | null = null;
 globalThis.fetch = (async (input: RequestInfo | URL) => {
   const url = String(input);
+  if (url.includes("/workspace/settings") && storedZone) {
+    return new Response(JSON.stringify({ org_name: "QA", timezone: storedZone, retention_days: 30 }));
+  }
   if (!url.includes("/connectors/jobs")) throw new Error("offline in test");
+  reads += 1;
   if (readMs < 0) {
     await new Promise<void>((resolve) => {
       release = resolve;
@@ -67,6 +74,8 @@ const { act, createElement } = await import("react");
 const { createRoot } = await import("react-dom/client");
 const { ToastProvider } = await import("../components/Toast.js");
 const { DashboardPage } = await import("./DashboardPage.js");
+const { throughputTiming } = await import("../lib/throughputWindow.js");
+const TIMING = { ...throughputTiming };
 
 function props(recent: ReturnType<typeof job>[], total = 400) {
   return {
@@ -158,6 +167,83 @@ describe("throughput card on a workspace switch", () => {
       week = WEEK;
       await view.unmount();
     }
+  });
+});
+
+describe("throughput card when the history is slow or busy (D415 review)", () => {
+  it("stops counting and says so when the week's read never answers", async () => {
+    readMs = -1;
+    throughputTiming.readTimeoutMs = 60;
+    const view = await mount([job("today-recent", 0, 12)]);
+    try {
+      await wait(150);
+      const shown = card(view.host);
+      assert.doesNotMatch(shown.badge, /Counting/);
+      assert.equal(shown.badge, "12 conserved");
+      assert.match(shown.text, /did not answer in time, so this counts only the 1 most recent runs/);
+    } finally {
+      release?.();
+      readMs = 0;
+      Object.assign(throughputTiming, TIMING);
+      await view.unmount();
+    }
+  });
+
+  it("reads once more after a burst of completed runs, not once per run", async () => {
+    throughputTiming.followUpMs = 100;
+    const view = await mount([job("today-recent", 0, 12)]);
+    try {
+      await wait(20);
+      assert.equal(card(view.host).badge, "996 conserved");
+      const before = reads;
+      for (let i = 1; i <= 6; i += 1) {
+        await view.render(props([job(`today-recent-${i}`, 0, 12)], 400 + i));
+        await wait(20);
+      }
+      await wait(250);
+      assert.equal(reads - before, 1, "one follow-up read for the burst");
+    } finally {
+      Object.assign(throughputTiming, TIMING);
+      await view.unmount();
+    }
+  });
+});
+
+describe("throughput days in the workspace's zone", () => {
+  it("names the zone its days are counted in: the stored zone, else UTC", async () => {
+    storedZone = "Asia/Tokyo";
+    let view = await mount([job("today-recent", 0, 12)]);
+    try {
+      await wait(20);
+      assert.match(card(view.host).text, /\(Asia\/Tokyo days\)/);
+    } finally {
+      storedZone = null;
+      await view.unmount();
+    }
+    view = await mount([job("today-recent", 0, 12)]);
+    try {
+      await wait(20);
+      assert.match(card(view.host).text, /\(UTC days\)/);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("bucket a run by the workspace zone's calendar, not the browser's", async () => {
+    const { buildThroughputSeries } = await import("../lib/overviewAnalytics.js");
+    const now = new Date(Date.UTC(2026, 11, 2, 20, 0, 0)); // Wed 2 Dec 15:00 New York, Thu 05:00 Tokyo
+    const run = {
+      _id: "tue-ny", status: "completed",
+      created_at: "2026-12-02T03:00:00", // Tue 22:00 in New York, Wed 12:00 in Tokyo
+      row_accounting: { conservation_kind: "overwrite", rows_written_source: "dest_count", dest_count: 7, balanced: true },
+    };
+    const tokyo = buildThroughputSeries([run as never], 7, now, "Asia/Tokyo");
+    assert.deepEqual(tokyo.map((d) => d.rows), [0, 0, 0, 0, 0, 7, 0]); // Wed of a week ending Thu
+    assert.equal(tokyo[6].label, new Date(Date.UTC(2026, 11, 3)).toLocaleDateString(undefined, { weekday: "short", timeZone: "UTC" }));
+    const utc = buildThroughputSeries([run as never], 7, now, "UTC");
+    assert.deepEqual(utc.map((d) => d.rows), [0, 0, 0, 0, 0, 0, 7]); // Wed of a week ending Wed
+    const unknown = buildThroughputSeries([run as never], 7, now, "Not/AZone");
+    assert.deepEqual(unknown.map((d) => d.rows), utc.map((d) => d.rows));
   });
 });
 
