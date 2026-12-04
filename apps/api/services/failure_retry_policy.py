@@ -297,6 +297,7 @@ _TRANSIENT_CODES = frozenset({
     "network.refused", "network.unreachable", "network.connect_timeout", "network.connection_lost",
     "timeout.lock", "timeout.deadlock", "capacity.connection_limit", "capacity.quota",
     "platform.job_store_unavailable", "platform.gateway_timeout", "platform.internal",
+    "platform.resource_exhausted",
 })
 #: Families a later attempt cannot repair: the configuration or the data must change.
 _DETERMINISTIC_FAMILIES = ("auth.", "access.", "config.", "query.", "value.")

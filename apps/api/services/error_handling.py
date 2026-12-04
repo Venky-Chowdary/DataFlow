@@ -694,6 +694,14 @@ def humanize_transfer_failure(
     """
     raw = format_raw_failure(error)
     text = raw.lower()
+    from services.platform_capacity import resource_failure
+
+    if resource_failure(error):
+        # D447: Datawrap's own process ran out of threads / memory / files.
+        # Decided before every driver rule: never "The database said".
+        from services.error_taxonomy import classify as _classify
+
+        return _taxonomy_failure(_classify(error, side=side, phase=phase, engine=engine), raw)
     # X-49: a SQL Server self-signed cert failure can arrive wrapped in any
     # error type (e.g. FullRefreshDropFailed) — classify it before the
     # generic branches so the user gets the cert fix, not a lock/grant guess

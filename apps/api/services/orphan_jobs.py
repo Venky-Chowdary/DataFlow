@@ -281,6 +281,9 @@ def settle_orphan(
     try:
         resubmit(job_id, request, resume)
     except Exception as exc:  # noqa: BLE001
+        deferred = _defer_for_capacity(mongo, job_id, exc, attempt, job.get("orphan_reclaims"))
+        if deferred is not None:
+            return deferred
         failed = _interrupted_message(job, f"resubmitting it failed ({exc})")
         _settle(
             mongo,
@@ -294,6 +297,38 @@ def settle_orphan(
         )
         return OrphanDisposition(job_id, "failed", "resubmit_failed")
     return OrphanDisposition(job_id, "resumed", "checkpoint" if resume else "fresh_start")
+
+
+def _defer_for_capacity(
+    mongo: Any, job_id: str, exc: BaseException, attempt: int, reclaims: Any
+) -> OrphanDisposition | None:
+    """D447: no thread to resubmit with is Datawrap's, not the job's: it waits.
+
+    The job stays queued for the next sweep and keeps its automatic resumes;
+    failing it told the user to start it again and named "can't start new
+    thread" as if the run had broken.
+    """
+    from services.error_taxonomy import new_reference
+    from services.platform_capacity import note_if_resource_failure
+
+    resource = note_if_resource_failure(exc)
+    if not resource:
+        return None
+    waiting = (
+        f"Waiting to resume: Datawrap's server had no free {resource} to restart this job. "
+        "This is a Datawrap platform failure, not a problem with your systems "
+        f"(Reference: {new_reference()}). It resumes automatically once capacity frees up."
+    )
+    _settle(
+        mongo,
+        {"_id": job_id, "status": "pending"},
+        "pending",
+        waiting,
+        phase="queued",
+        orphan_reclaims=int(reclaims or 0),
+        only_if_orphan_reclaims=attempt,
+    )
+    return OrphanDisposition(job_id, "deferred", "platform_capacity")
 
 
 def sweep_orphan_jobs(

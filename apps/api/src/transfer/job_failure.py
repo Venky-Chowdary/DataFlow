@@ -605,6 +605,33 @@ def _verification_interrupted(display: str, exc: BaseException, prev: dict[str, 
     return note
 
 
+def _platform_failure_rows_note(
+    display: str, exc: BaseException, prev: dict[str, Any], request: Any
+) -> str:
+    """D447 AC-4: a platform failure after rows landed says how many, and where.
+
+    A Qdrant -> PostgreSQL run wrote all 29 rows, then failed on Datawrap's own
+    thread exhaustion with a message that never mentioned them.
+    """
+    from services.platform_capacity import resource_failure
+
+    if not resource_failure(exc):
+        return display
+    counts = [prev.get("records_processed"), getattr(exc, "rows_written", None)]
+    rows = max((int(c) for c in counts if isinstance(c, int) and not isinstance(c, bool)), default=0)
+    if rows <= 0:
+        return display
+    dest = getattr(request, "destination", None)
+    name = str(getattr(dest, "table", "") or getattr(dest, "collection", "") or "").strip()
+    engine = str(getattr(dest, "format", "") or "").strip()
+    where = f" {name}" if name else ""
+    where += f" ({engine})" if engine else ""
+    return (
+        f"{display} {rows:,} row(s) this run had already committed are in the destination"
+        f"{where} and stay there."
+    )
+
+
 #: A failed write whose pre-run backup was restored (DATA-5).
 DESTINATION_RESTORED_NOTE = (
     "The destination was restored to its pre-run content from the backup taken before "
@@ -740,6 +767,8 @@ def _fail_runtime_job(
     display = str(exc) if cancelled else operator_msg
     if not cancelled and failed_at_phase in {"reconcile", "verify", "verifying", "validate_post_write"}:
         display = _verification_interrupted(display, exc, prev)
+    if not cancelled:
+        display = _platform_failure_rows_note(display, exc, prev, request)
     multi_undo = getattr(exc, "multi_stream_undo", None)
     if isinstance(multi_undo, list) and multi_undo:
         # C4: what the undo did to each table of a failed multi-table run is
