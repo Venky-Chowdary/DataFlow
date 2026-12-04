@@ -1171,11 +1171,18 @@ def _carry_text_attributes(old: str, new: str, dest_db: str = "") -> str | None:
         # The widen picked its own attributes (a national promotion).
         return new.upper()
     from services.collation_carry import _accepts_collation
-    from services.dest_dialect_facts import _normalize_dest_db
+    from services.dest_dialect_facts import (
+        _collation_compatible_with_dest,
+        _normalize_dest_db,
+    )
 
+    db = _normalize_dest_db(dest_db)
+    if was.collation and db and not _collation_compatible_with_dest(db, was.collation):
+        # Another engine's name on this carrier is not this engine's clause.
+        return new.upper()
     base = now.base.upper()
     if not _accepts_collation(base) or (
-        "oracle" in _normalize_dest_db(dest_db) and re.match(r"^N?CLOB\b", base)
+        "oracle" in db and re.match(r"^N?CLOB\b", base)
     ):
         return None
     tail = text_attributes_ddl(was, dest_db)
