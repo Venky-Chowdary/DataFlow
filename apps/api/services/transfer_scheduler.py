@@ -157,14 +157,22 @@ def submit(job_id: str, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> co
     # The heartbeat starts at submit, not when a pool thread is free. A job
     # queued behind TRANSFER_WORKERS running transfers otherwise loses its
     # lease while it waits and looks ownerless to another replica.
-    stop_heartbeat = start_lease_heartbeat(
-        _lease_store,
-        job_id,
-        ttl_seconds=ttl_seconds,
-        on_lost=_mark_lease_lost,
-        fence=fence,
-    )
+    try:
+        stop_heartbeat = start_lease_heartbeat(
+            _lease_store,
+            job_id,
+            ttl_seconds=ttl_seconds,
+            on_lost=_mark_lease_lost,
+            fence=fence,
+        )
+    except RuntimeError as exc:
+        _lease_store.release(job_id, fence=fence)
+        _raise_no_thread(exc, job_id)
+        raise
     mark_local_run(job_id)
+    #: Set when no worker thread could take the job: its queued item stays in
+    #: the pool's queue and must not run it later, unleased (D447).
+    refused = threading.Event()
 
     def _done() -> None:
         # Release only the lease THIS run took. After a same-process takeover
@@ -174,6 +182,8 @@ def submit(job_id: str, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> co
         unmark_local_run(job_id)
 
     def _leased_fn(*a: Any, **kw: Any) -> Any:
+        if refused.is_set():
+            return None
         detach_token = None
         try:
             from services.tracing import attach_context, detach_context
@@ -214,6 +224,11 @@ def submit(job_id: str, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> co
 
     try:
         future = executor.submit(_leased_fn, *args, **kwargs)
+    except RuntimeError as exc:
+        refused.set()
+        _done()
+        _raise_no_thread(exc, job_id)
+        raise
     except Exception:
         _done()
         raise
@@ -228,6 +243,21 @@ def submit(job_id: str, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> co
 
     future.add_done_callback(_forget)
     return future
+
+
+def _raise_no_thread(exc: RuntimeError, job_id: str) -> None:
+    """A job that could not get a worker thread: Datawrap's capacity, by name."""
+    from services.platform_capacity import (
+        PlatformCapacityExhausted,
+        capacity_message,
+        note_if_resource_failure,
+    )
+
+    resource = note_if_resource_failure(exc)
+    if resource:
+        raise PlatformCapacityExhausted(
+            capacity_message(f"transfer job {job_id}", resource, str(exc)), resource=resource
+        ) from exc
 
 
 def drain(grace_seconds: float | None = None) -> list[str]:

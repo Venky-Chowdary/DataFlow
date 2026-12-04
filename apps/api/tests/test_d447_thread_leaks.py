@@ -204,3 +204,105 @@ def test_mongo_introspect_closes_its_client_when_the_read_fails(monkeypatch):
     out = _introspect_mongodb(host="db.example.com", port=27017, database="d", table="t")
     assert out["ok"] is False
     assert closed == [True]
+
+
+# -- the connector executor when no thread can start -------------------------------
+
+
+def test_connector_pool_recovers_after_threads_could_not_start(monkeypatch):
+    """Pre-fix a call whose worker thread could not start stayed counted as in
+    flight for its workspace: after six of them every later connector call of
+    that workspace was refused "already has 6 connector calls in flight", even
+    once threads were free again, until a restart (AC-5)."""
+    from services import platform_capacity
+    from services.connector_executor import ConnectorExecutor
+
+    platform_capacity.reset_for_tests()
+    pool = ConnectorExecutor()
+    real_start = threading.Thread.start
+
+    def no_thread(self, *a, **k):
+        if self.name.startswith("connector-io"):
+            raise RuntimeError("can't start new thread")
+        return real_start(self, *a, **k)
+
+    monkeypatch.setattr(threading.Thread, "start", no_thread)
+    ran: list[int] = []
+    for i in range(pool.workspace_max + 2):
+        with pytest.raises(RuntimeError) as caught:
+            pool.run("test_connector", lambda i=i: ran.append(i), workspace="ws1", seconds=1,
+                     describe_timeout=lambda: "late")
+        # Named as Datawrap's capacity, never as the workspace's own calls.
+        assert "already has" not in str(caught.value)
+    assert platform_capacity.health(spawn_check=False)["exhausted"] == ["worker threads"]
+
+    monkeypatch.setattr(threading.Thread, "start", real_start)
+    assert pool.run("test_connector", lambda: "ok", workspace="ws1", seconds=5,
+                    describe_timeout=lambda: "late") == "ok"
+    time.sleep(0.2)
+    # The calls refused while no thread could start never run late.
+    assert ran == []
+    pool._pool.shutdown(wait=False)
+
+
+# -- the transfer pool when no thread can start -------------------------------------
+
+
+class _Leases:
+    def __init__(self) -> None:
+        self.held: set[str] = set()
+
+    def acquire(self, job_id, ttl_seconds=60):
+        self.held.add(job_id)
+        return True
+
+    def get_fence(self, job_id):
+        return 1
+
+    def release(self, job_id, fence=None):
+        self.held.discard(job_id)
+
+
+@pytest.fixture
+def transfer_pool(monkeypatch):
+    from services import lease_heartbeat, transfer_scheduler
+
+    leases = _Leases()
+    monkeypatch.setattr(lease_heartbeat, "start_lease_heartbeat", lambda *_a, **_k: (lambda: None))
+    monkeypatch.setattr(transfer_scheduler, "_lease_store", leases)
+    monkeypatch.setattr(transfer_scheduler, "_executor", None)
+    monkeypatch.setattr(transfer_scheduler, "_shutdown", False)
+    monkeypatch.setenv("DATAFLOW_TRANSFER_WORKERS", "2")
+    yield transfer_scheduler, leases
+    executor = transfer_scheduler._executor
+    if executor is not None:
+        executor.shutdown(wait=True, cancel_futures=True)
+    transfer_scheduler._executor = None
+
+
+def test_a_job_refused_for_want_of_a_thread_never_runs_later(transfer_pool, monkeypatch):
+    """Pre-fix the job's work item stayed queued after ``submit`` raised and its
+    lease was released: it ran later, unleased, when the next job started a
+    worker thread (a second writer for a job the orphan sweep may resubmit)."""
+    from services import platform_capacity
+
+    platform_capacity.reset_for_tests()
+    scheduler, leases = transfer_pool
+    real_start = threading.Thread.start
+
+    def no_thread(self, *a, **k):
+        if self.name.startswith("df-transfer-"):
+            raise RuntimeError("can't start new thread")
+        return real_start(self, *a, **k)
+
+    monkeypatch.setattr(threading.Thread, "start", no_thread)
+    ran: list[str] = []
+    with pytest.raises(RuntimeError) as caught:
+        scheduler.submit("job-refused", lambda: ran.append("refused"))
+    assert "Datawrap" in str(caught.value)
+    assert "job-refused" not in leases.held
+
+    monkeypatch.setattr(threading.Thread, "start", real_start)
+    assert scheduler.submit("job-next", lambda: ran.append("next") or "ok").result(5) == "ok"
+    time.sleep(0.2)
+    assert ran == ["next"]
