@@ -67,12 +67,20 @@ class RunWindow:
             seed_inclusive=self.seed_inclusive,
         )
 
-    def position(self, row: Any) -> str:
+    def position(self, row: Any, *, tiebreak_at_max: bool = True) -> str:
         """``in`` / ``before`` / ``after`` the window for one row.
 
         A row whose cursor is unreadable (NULL) is never selected by a seeded
         cursor read, so it sits outside the window ("before": no later run
         picks it up either). A first run with no seed read the whole table.
+
+        ``tiebreak_at_max=False`` is for a *destination* row: one at the
+        window's top cursor value is in the window whatever its key. Only this
+        run can have written a row at that value (an earlier run's window
+        ended at or below this run's seed), and the destination driver spells
+        a key its own way: an interval key reads back as ``timedelta(days=3)``
+        against the source's ``3 days`` in the stamped bookmark, and the text
+        tiebreak put this run's own watermark row "after" its window.
         """
         from services.sync_cursor import (
             compare_cursor_values,
@@ -103,6 +111,12 @@ class RunWindow:
 
                 candidate = encode_keyset_bookmark([candidate, str(row.get(self.pk) or "")])
             if compare_cursor_values(candidate, self.max) > 0:
+                if not tiebreak_at_max and candidate != str(raw):
+                    from services.keyset_pagination import split_cursor_bookmark
+
+                    top, _ = split_cursor_bookmark(self.max, has_tiebreak=True)
+                    if compare_cursor_values(str(raw), top) == 0:
+                        return IN_WINDOW
                 return AFTER_WINDOW
         return IN_WINDOW
 

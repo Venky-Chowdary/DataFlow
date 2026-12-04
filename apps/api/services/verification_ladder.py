@@ -884,8 +884,13 @@ def read_postgres_rows(
     connection_string: str = "",
     ssl: bool = False,
     max_rows: int = MAX_LADDER_ROWS,
+    where: tuple[str, list[Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Population read of a PostgreSQL table, bounded by the ladder row budget.
+
+    ``where`` is a compiled ``(predicate, binds)`` pair (validated identifiers,
+    every value a bind): the run's declared source filter, decided by the
+    source itself (F1).
 
     Uses a server-side cursor: the previous ``fetchall()`` on a client-side
     cursor buffered the whole result set in libpq *and* again as dicts, so a
@@ -942,7 +947,11 @@ def read_postgres_rows(
                 sql.Identifier(schema_n),
                 sql.Identifier(table),
             )
-            cur.execute(q)
+            if where and where[0]:
+                q = q + sql.SQL(" WHERE ") + sql.SQL(where[0])
+                cur.execute(q, tuple(where[1]))
+            else:
+                cur.execute(q)
             rows: list[dict[str, Any]] = []
             names: list[str] = []
             while True:
@@ -970,8 +979,11 @@ def read_mysql_rows(
     connection_string: str = "",
     ssl: bool = False,
     max_rows: int = MAX_LADDER_ROWS,
+    where: tuple[str, list[Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Population read of a MySQL table, bounded by the ladder row budget.
+
+    ``where``: as :func:`read_postgres_rows`.
 
     Same contract as :func:`read_postgres_rows` — without it every MySQL
     destination and source silently declined the cell-value ladder and the
@@ -1013,7 +1025,12 @@ def read_mysql_rows(
                 columns or None, _mysql_column_types(cur, str(table).rsplit(".", 1)[-1].strip("`"))
             )
             col_sql = projected or col_sql
-            cur.execute(f"SELECT {col_sql} FROM {table_ref}")  # nosec B608
+            if where and where[0]:
+                cur.execute(  # nosec B608 - compiled predicate, values bound
+                    f"SELECT {col_sql} FROM {table_ref} WHERE {where[0]}", tuple(where[1])
+                )
+            else:
+                cur.execute(f"SELECT {col_sql} FROM {table_ref}")  # nosec B608
             rows: list[dict[str, Any]] = []
             names: list[str] = []
             while True:
@@ -1041,8 +1058,11 @@ def read_sqlserver_rows(
     columns: list[str] | None = None,
     max_rows: int = MAX_LADDER_ROWS,
     options: dict[str, Any] | None = None,
+    where: tuple[str, list[Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Population read of a SQL Server table, bounded by the ladder row budget.
+
+    ``where``: as :func:`read_postgres_rows`.
 
     Mirrors the MySQL reader: pymssql streams through the same row-budget
     accounting so a tampered norecipe run can no longer stay count-only (X-22).
@@ -1071,7 +1091,12 @@ def read_sqlserver_rows(
 
         # DATETIME2(7): pymssql keeps six digits; read the seventh as text.
         col_sql = full_precision_select_list(cur, table_ref, list(columns) if columns else None)
-        cur.execute(f"SELECT {col_sql} FROM {table_ref}")  # nosec B608
+        if where and where[0]:
+            cur.execute(  # nosec B608 - compiled predicate, values bound
+                f"SELECT {col_sql} FROM {table_ref} WHERE {where[0]}", tuple(where[1])
+            )
+        else:
+            cur.execute(f"SELECT {col_sql} FROM {table_ref}")  # nosec B608
         rows: list[dict[str, Any]] = []
         names: list[str] = []
         while True:

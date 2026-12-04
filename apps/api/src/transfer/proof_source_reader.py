@@ -173,40 +173,192 @@ def oracle_zone_safe_rows(conn: Any, query: str, columns: list[str]) -> tuple[st
     return wrapped, _fix
 
 
+def _declared_filter(dest_summary: Any) -> dict[str, Any] | None:
+    """The run's declared ``source_filter`` when it is a filter object, else None.
+
+    The writer refuses any other shape before a row is read (``canonical_filter_spec``),
+    so a non-dict value was never applied and is never applied here either.
+    """
+    spec = dest_summary.get("source_filter") if isinstance(dest_summary, dict) else None
+    return spec if isinstance(spec, dict) and spec else None
+
+
+def declared_filter_types(dest_summary: Any, fallback: dict[str, str] | None = None) -> dict[str, str] | None:
+    """The declared source types the writer compared the filter by (F1)."""
+    types = dest_summary.get("source_filter_types") if isinstance(dest_summary, dict) else None
+    if isinstance(types, dict) and types:
+        return {str(k): str(v) for k, v in types.items()}
+    return dict(fallback) if isinstance(fallback, dict) and fallback else None
+
+
 def filter_columns_to_read(columns: list[str] | None, dest_summary: Any) -> tuple[list[str] | None, list[str]]:
     """``columns`` plus the declared source filter's columns, and which were added.
 
     A verification re-read of the source has to judge the rows the write
-    judged (D331 / D439): the filter's columns are read even when the mapping
-    does not carry them, then dropped again by :func:`apply_declared_source_filter`.
+    judged (D331 / D439 / D442): the filter's columns are read even when the
+    mapping does not carry them, then dropped again by
+    :func:`apply_declared_source_filter`. A filter column already read under
+    another letter case (``QTY`` for ``qty``) is not read twice.
     """
     from services.row_filter import filter_columns
 
-    spec = (dest_summary or {}).get("source_filter") if isinstance(dest_summary, dict) else None
+    spec = _declared_filter(dest_summary)
     if not spec or not columns:
         return columns, []
     have = {str(c).lower() for c in columns}
-    extra = [c for c in dict.fromkeys(filter_columns(spec)) if c and c.lower() not in have]
+    extra: list[str] = []
+    for c in filter_columns(spec):
+        if c and c.lower() not in have:
+            have.add(c.lower())
+            extra.append(c)
     return [*columns, *extra], extra
 
 
 def apply_declared_source_filter(
-    rows: list[dict[str, Any]], dest_summary: Any, extra: list[str] | None = None
+    rows: list[dict[str, Any]],
+    dest_summary: Any,
+    extra: list[str] | None = None,
+    *,
+    engine: str | None = None,
+    column_types: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
-    """The re-read rows the run's declared ``source_filter`` keeps (D439).
+    """The re-read rows the run's declared ``source_filter`` keeps (D439 / D442).
 
     The write filtered its pages with ``apply_row_filter``; a re-read compared
     unfiltered reported every row the filter removed by design as "among the
-    source rows this run compared but not on the destination". The same
-    evaluator runs here, so the NULL semantics match the writer's (D364).
+    source rows this run compared but not on the destination". The same typed
+    evaluator runs here, with the declared types the writer recorded (F1),
+    so the NULL semantics match the writer's (D364). ``engine`` is the source
+    engine (Oracle reads ``''`` as NULL).
     """
-    spec = (dest_summary or {}).get("source_filter") if isinstance(dest_summary, dict) else None
+    spec = _declared_filter(dest_summary)
     if not spec or not rows:
         return rows
     from services.row_filter import apply_row_filter
 
-    kept = apply_row_filter([r for r in rows if isinstance(r, dict)], spec)
-    if extra:
-        drop = set(extra)
-        kept = [{k: v for k, v in r.items() if k not in drop} for r in kept]
+    kept = apply_row_filter(
+        [r for r in rows if isinstance(r, dict)], spec, engine=engine,
+        column_types=declared_filter_types(dest_summary, column_types),
+    )
+    return _project_away(kept, extra)
+
+
+def _project_away(rows: list[dict[str, Any]], extra: list[str] | None) -> list[dict[str, Any]]:
+    if not extra:
+        return rows
+    drop = set(extra)
+    return [{k: v for k, v in r.items() if k not in drop} for r in rows]
+
+
+#: Engines whose ladder reader takes a parameterised WHERE, and how they quote.
+_PUSHDOWN = {
+    "postgresql": ("postgresql", '"'),
+    "redshift": ("postgresql", '"'),
+    "mysql": ("mysql", "`"),
+    "mariadb": ("mysql", "`"),
+    "sqlserver": ("sqlserver", "["),
+    "mssql": ("sqlserver", "["),
+    "azure_sql": ("sqlserver", "["),
+}
+
+
+def source_where(dest_summary: Any, src_type: str) -> tuple[str, list[Any]] | None:
+    """The declared filter as the source's own parameterised WHERE, or None.
+
+    Compiled by the CDC snapshot filter compiler (validated identifiers,
+    every value a bind). The source database then decides which rows the
+    filter keeps, so the verification no longer shares the writer's Python
+    evaluator: a row the writer kept that SQL does not keep is a row on the
+    destination the source does not have, and the ladder fails on it.
+    None when there is no filter, the engine's reader takes no WHERE, or the
+    filter has no SQL form (``regex``).
+    """
+    spec = _declared_filter(dest_summary)
+    target = _PUSHDOWN.get(str(src_type or "").strip().lower())
+    if not spec or target is None:
+        return None
+    from services.cdc_snapshot_filter import (
+        SnapshotFilterError,
+        compile_snapshot_filter_sql,
+        normalize_snapshot_filter,
+    )
+
+    dialect, quote = target
+    try:
+        sql, params = compile_snapshot_filter_sql(
+            normalize_snapshot_filter(dict(spec)), dialect=dialect, quote_char=quote
+        )
+    except SnapshotFilterError:
+        return None
+    return (sql, list(params)) if sql else None
+
+
+def filtered_source_reread(
+    dest_summary: Any,
+    src_type: str,
+    columns: list[str] | None,
+    read: Any,
+    *,
+    read_where: Any = None,
+    column_types: dict[str, str] | None = None,
+    report: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """The verification ladder's source re-read, narrowed to the rows the filter kept.
+
+    ``read(columns)`` reads the source population. With ``read_where(columns,
+    (sql, params))`` and a SQL source, the filter runs in the source's WHERE
+    (:func:`source_where`); otherwise the re-read reads the filter's columns
+    too, keeps the rows the typed evaluator keeps and projects the extra
+    columns away (D439 / D442). ``report["source_filter_reread"]`` says which
+    ran: ``"source_where"`` or ``"evaluator"``. No filter: a plain read.
+    """
+    if not _declared_filter(dest_summary):
+        return read(columns)
+    where = source_where(dest_summary, src_type) if read_where is not None else None
+    if where is not None:
+        try:
+            rows = read_where(columns, where)
+        except Exception as exc:  # the evaluator below is the declared fallback
+            import logging
+
+            logging.getLogger(__name__).info(
+                "source filter pushdown declined (%s); re-applying it in the verifier", type(exc).__name__
+            )
+        else:
+            if report is not None:
+                report["source_filter_reread"] = "source_where"
+            return rows
+    cols, extra = filter_columns_to_read(columns, dest_summary)
+    kept = apply_declared_source_filter(
+        read(cols), dest_summary, extra, engine=src_type, column_types=column_types
+    )
+    if report is not None:
+        report["source_filter_reread"] = "evaluator"
     return kept
+
+
+def filter_leak_keys(
+    target_rows: list[dict[str, Any]],
+    kept_rows: list[dict[str, Any]],
+    all_rows: list[dict[str, Any]],
+    key_pairs: list[tuple[str, str]],
+    key_of: Any,
+) -> list[tuple[str, ...]]:
+    """Destination keys the source holds but its own WHERE does not keep (F1).
+
+    ``kept_rows`` came back from the source with the declared filter pushed
+    down; ``all_rows`` is the same table's keys unfiltered. A destination row
+    whose key is in the table but not in what the filter keeps is a row the
+    writer kept and SQL does not: the writer's evaluator diverged, and the
+    proof says so instead of grading the leaked row against itself.
+    ``key_of(row, cols)`` spells a key the way the ladder matches rows.
+    Only meaningful when every destination row is this run's write.
+    """
+    src_cols = [s for s, _ in key_pairs]
+    tgt_cols = [t for _, t in key_pairs]
+    kept = {key_of(r, src_cols) for r in kept_rows}
+    rejected = {key_of(r, src_cols) for r in all_rows} - kept
+    rejected.discard(None)
+    if not rejected:
+        return []
+    return sorted({k for k in (key_of(r, tgt_cols) for r in target_rows) if k in rejected})
