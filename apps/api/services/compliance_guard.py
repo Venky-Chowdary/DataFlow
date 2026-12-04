@@ -75,7 +75,9 @@ _NAME_PATTERN_GROUPS: dict[str, tuple[tuple[str, ...], float]] = {
         r"display_?name",
     ), 0.18),
     "address": ((
-        r"address",
+        # A postal address. ``ip_address`` / ``remote_address`` is the IP
+        # category's, not a street address (it was tagged both).
+        r"(?<!ip_)(?<!ip)(?<!ipv4_)(?<!ipv6_)(?<!remote_)address",
         r"street",
         r"\bcity\b",
         r"\bzip\b",
@@ -492,6 +494,49 @@ def _is_passport_mrz(text: str) -> bool:
     )
 
 
+#: A bare passport number: one or two issuing-series letters and 6-8 digits
+#: (India ``K1234567``, Canada ``AB123456``, US next-generation ``A12345678``).
+#: One value of this shape is a SKU as often as a passport, so it is never
+#: judged per value; a column is, under every rule below.
+_PASSPORT_NUMBER_RE = re.compile(r"^([A-Z]{1,2})(\d{6,8})$")
+#: Share of non-empty sampled values that must be passport-shaped, as for
+#: bare-digit phones and numeric PANs.
+PASSPORT_NUMBER_SHARE = 0.8
+#: Fewer hits than this prove nothing about a column.
+PASSPORT_NUMBER_MIN_HITS = 3
+#: Content categories that make a column of passport-shaped codes a person's
+#: document number rather than a product or order code: the same table holds
+#: people's contact or government identifiers by value.
+_PASSPORT_CONTEXT_CATEGORIES = frozenset({"email", "phone", "ip_address", "ssn", "pci_pan"})
+
+
+def _passport_number_column(values: list[str]) -> bool:
+    """A column of bare passport numbers by its shape alone (context is checked
+    by the caller, :func:`detect_pii_fields`).
+
+    Strong-format rules against look-alikes: 80% of at least three non-empty
+    values match; values are distinct (a SKU or order line repeats); at least
+    two issuing-series letter prefixes (an order or SKU code shares one); the
+    numbers are not a near-consecutive run (an invoice or ticket sequence).
+
+    Limitation (stated in the hold, not hidden): passports of one issuing
+    series (every value ``A…``), formats outside this shape (France
+    ``12AB34567``, Germany ``C01X00T47``, all-digit US/UK numbers) and a
+    passport column in a table with no other identifier content are found by
+    the column name (``passport``, ``travel_doc``) or the MRZ only.
+    """
+    non_empty = [v for v in values if v]
+    matches = [m for m in (_PASSPORT_NUMBER_RE.match(v) for v in non_empty) if m]
+    if len(matches) < PASSPORT_NUMBER_MIN_HITS or len(matches) / len(non_empty) < PASSPORT_NUMBER_SHARE:
+        return False
+    if len({m.group(0) for m in matches}) < 0.9 * len(matches):
+        return False
+    if len({m.group(1) for m in matches}) < 2:
+        return False
+    numbers = sorted(int(m.group(2)) for m in matches)
+    return numbers[-1] - numbers[0] >= 100 * len(numbers)
+
+
 def pii_value_category(
     value: Any, *, bare_digit_phones: bool = True, bare_digit_pans: bool = True
 ) -> str:
@@ -678,6 +723,7 @@ def detect_pii_fields(
 
     field_evidence: dict[str, list[dict[str, str]]] = {}
     advisories: list[dict[str, Any]] = []
+    passport_candidates: list[str] = []
 
     for col in columns:
         name_hits = _field_hits(col)
@@ -755,6 +801,14 @@ def detect_pii_fields(
             # (PCI tag, visible) instead of a high-risk account number that
             # forces review on a synthetic numeric table.
             name_hits = ["identifier" if h == "account" else h for h in name_hits]
+        if (
+            "passport" not in name_hits
+            and "passport" not in value_hits
+            and not numeric
+            and not _UUID_DECLARED_RE.match(declared)
+            and _passport_number_column(sample_values)
+        ):
+            passport_candidates.append(col)
         categories = list(dict.fromkeys(name_hits + value_hits + embedded_hits))
         if not categories:
             continue
@@ -782,6 +836,10 @@ def detect_pii_fields(
         ):
             high_risk_fields.append(col)
 
+    _flag_passport_numbers(
+        passport_candidates, field_risk, field_evidence, sensitive_fields, high_risk_fields
+    )
+
     risk_level = "low"
     if high_risk_fields:
         risk_level = "high"
@@ -803,14 +861,61 @@ def detect_pii_fields(
     }
 
 
-#: Direct identifiers under GDPR art. 4: medium weight alone, but a table
-#: made of them is a review hold, not a warning (D94).
-_DIRECT_IDENTIFIER_CATEGORIES = frozenset({"email", "phone", "ip_address"})
+def _flag_passport_numbers(
+    candidates: list[str],
+    field_risk: dict[str, list[str]],
+    field_evidence: dict[str, list[dict[str, str]]],
+    sensitive_fields: list[str],
+    high_risk_fields: list[str],
+) -> None:
+    """Flag passport-shaped columns (:func:`_passport_number_column`) when the
+    table also holds people's identifiers by content — the contextual signal
+    that a code column belongs to a person, not a product (D94)."""
+    for col in candidates:
+        context = sorted(
+            {
+                str(item.get("category"))
+                for other, items in field_evidence.items()
+                if other != col
+                for item in items
+                if str(item.get("category")) in _PASSPORT_CONTEXT_CATEGORIES
+                and str(item.get("rule")) in _CONTENT_RULES
+                and item.get("shape") != "bare_digits"
+            }
+        )
+        if not context:
+            continue
+        if col not in field_risk:
+            sensitive_fields.append(col)
+            field_risk[col] = []
+            field_evidence[col] = []
+        field_risk[col].append("passport")
+        field_evidence[col].append(
+            {"category": "passport", "rule": "sample_value", "shape": "passport_number",
+             "context": ",".join(context)}
+        )
+        if col not in high_risk_fields:
+            high_risk_fields.append(col)
+
+
+#: Direct identifiers: a value that names one person. Email, phone and IP
+#: (GDPR art. 4 online identifiers) are medium weight alone, but a table made
+#: of them is a review hold, not a warning (D94). SSN, passport and card
+#: numbers already force review alone; they are counted here so the hold
+#: states every identifier column, not only the medium ones.
+_DIRECT_IDENTIFIER_CATEGORIES = frozenset(
+    {"email", "phone", "ip_address", "ssn", "passport", "pci_pan"}
+)
+_DIRECT_IDENTIFIER_LABELS = (
+    ("email", "email"), ("phone", "phone"), ("ip_address", "IP"),
+    ("ssn", "SSN"), ("passport", "passport"), ("pci_pan", "card number"),
+)
 _CONTENT_RULES = frozenset({"sample_value", "embedded_value"})
 
 
 def direct_identifier_columns(pii_report: dict[str, Any]) -> list[str]:
-    """Columns whose *content* is an email, phone or IP address.
+    """Columns whose *content* is an email, phone, IP address, SSN, passport
+    or card number.
 
     Content evidence only: ``email_opt_in`` holds booleans, not addresses,
     and an empty or sparse table has shown nothing yet. A name-only finding
@@ -832,17 +937,22 @@ def direct_identifier_columns(pii_report: dict[str, Any]) -> list[str]:
     return sorted(out)
 
 
-def direct_identifier_review_reason(direct: list[str], column_count: int) -> str:
+def direct_identifier_review_reason(
+    direct: list[str], column_count: int, categories: Iterable[str] = ()
+) -> str:
     """Why a set of direct identifiers forces review, or ``""``.
 
     Three or more identifier columns, or identifiers in at least half of a
     table's columns (two minimum), is a table *of* personal data. A single
     customer ``email`` beside twenty business columns stays a warning.
+    ``categories`` are the identifier kinds found, named in the reason.
     """
     n = len(direct)
     if n >= 3 or (n >= 2 and 2 * n >= max(column_count, 1)):
+        found = set(categories)
+        kinds = "/".join(label for cat, label in _DIRECT_IDENTIFIER_LABELS if cat in found)
         return (
-            f"direct identifiers (email/phone/IP) in {n} of {column_count} column(s): "
+            f"direct identifiers{f' ({kinds})' if kinds else ''} in {n} of {column_count} column(s): "
             + ", ".join(direct)
         )
     return ""
@@ -918,8 +1028,14 @@ def score_compliance_risk(
 
     direct = direct_identifier_columns(pii_report)
     protected = {str(c) for c in protected_columns}
+    open_direct = [c for c in direct if c not in protected]
     review_reason = direct_identifier_review_reason(
-        [c for c in direct if c not in protected], len(columns)
+        open_direct,
+        len(columns),
+        categories={
+            cat for c in open_direct for cat in field_risk.get(c, [])
+            if cat in _DIRECT_IDENTIFIER_CATEGORIES
+        },
     )
     if review_reason:
         risk_level = "high"
