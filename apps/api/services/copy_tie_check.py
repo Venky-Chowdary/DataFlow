@@ -1,6 +1,6 @@
 """5c on the incremental COPY route: the tie group at the stored mark, in SQL.
 
-``copy_incremental.boundary_append_insert_sql`` leaves out a staged row at the
+``copy_incremental.boundary_append_insert_stmt`` leaves out a staged row at the
 mark when the destination holds its key there. On a keyed append that alone
 dropped an edit made at the watermark instant without moving the cursor.
 Before the insert, :func:`check_staged_tie_group` asks the run's bound check
@@ -33,13 +33,10 @@ def reset_tie_check(token: Any) -> None:
 
 
 def tie_mark(watermark: Any) -> str:
-    """The cursor value of the tie group, as ``boundary_append_insert_sql`` reads it."""
-    from services.keyset_pagination import split_cursor_bookmark
+    """The cursor value of the tie group, as the staged insert reads it."""
+    from services.copy_incremental import boundary_mark
 
-    if watermark is None or str(watermark) == "":
-        return ""
-    cur_val, _tb = split_cursor_bookmark(str(watermark), has_tiebreak=True)
-    return str(getattr(watermark, "replay_through", "") or cur_val)
+    return boundary_mark(watermark)
 
 
 def check_staged_tie_group(dst_cur: Any, *, mode: str, watermark: Any, key_col: str, **kw: Any) -> None:
@@ -52,22 +49,25 @@ def check_staged_tie_group(dst_cur: Any, *, mode: str, watermark: Any, key_col: 
 
 
 class TieGroupSql:
-    """The staged tie group and its destination copies, read on the apply's cursor."""
+    """The staged tie group and its destination copies, read on the apply's cursor.
+
+    Every value is bound (the mark, the keys); identifiers arrive quoted by
+    the route. A staged row at the mark has a cursor and its key is the
+    mapped primary key, so the join to its destination copies is plain ``=``
+    on both — the destination's key index serves it. NULL-safe equality is
+    kept for the value columns, where NULL is a value.
+    """
 
     def __init__(self, dst_cur: Any, *, dialect: str, dest_ref: str, staging_ref: str, quote,
                  cursor_col: str, key_col: str, columns: list[str], mark: str) -> None:
-        from services.copy_incremental import _sql_null_safe_eq, _sql_text_eq
+        from services.copy_incremental import _sql_mark_eq
 
         self.cur, self.dialect, self.mark = dst_cur, dialect, mark
         self.dest_ref, self.staging_ref, self.q = dest_ref, staging_ref, quote
         self.cursor_col, self.key_col, self.columns = cursor_col, key_col, list(columns)
-        s_cur = f"s.{quote(cursor_col)}"
-        self.at_mark = _sql_text_eq(dialect, s_cur, mark)
-        # The same predicate in a statement that also binds parameters.
-        self.at_mark_bound = self.at_mark if dialect == "sqlite" else self.at_mark.replace("%", "%%")
+        self.at_mark, self.at_mark_values = _sql_mark_eq(dialect, f"s.{quote(cursor_col)}", mark)
         self.same_version = (
-            f"{_sql_null_safe_eq(dialect, f'd.{quote(cursor_col)}', s_cur)} AND "
-            f"{_sql_null_safe_eq(dialect, f'd.{quote(key_col)}', f's.{quote(key_col)}')}"
+            f"d.{quote(cursor_col)} = s.{quote(cursor_col)} AND d.{quote(key_col)} = s.{quote(key_col)}"
         )
 
     def _identical(self, col: str) -> str:
@@ -78,36 +78,49 @@ class TieGroupSql:
             return f"(typeof({d}) = typeof({s}) AND CAST({d} AS BLOB) IS CAST({s} AS BLOB))"
         return f'({d})::text COLLATE "C" IS NOT DISTINCT FROM ({s})::text COLLATE "C"'
 
+    def _execute(self, sql: str, values: list[Any]) -> None:
+        from services.copy_incremental import bind_statement
+
+        self.cur.execute(*bind_statement(self.dialect, sql, values))
+
     def group(self, value_cols: list[str]) -> list[tuple[Any, int, bool]]:
-        """``(key, copies at the mark, every copy differs byte-wise)`` per staged row at the mark."""
+        """``(key, copies at the mark, every copy differs byte-wise)`` per staged key at the mark.
+
+        One join of the staged tie group to the destination (not a probe per
+        row), read in chunks.
+        """
         k = self.q(self.key_col)
         ident = " AND ".join(self._identical(c) for c in value_cols) or "1=1"
         sql = (
-            f"SELECT s.{k}, "  # nosec B608 - identifiers quoted by the route
-            f"(SELECT COUNT(*) FROM {self.dest_ref} d WHERE {self.same_version}), "
-            f"CASE WHEN EXISTS (SELECT 1 FROM {self.dest_ref} d WHERE {self.same_version} AND {ident}) "
-            "THEN 0 ELSE 1 END "
-            f"FROM {self.staging_ref} s WHERE {self.at_mark}"
+            f"SELECT s.{k}, COUNT(d.{k}), "  # nosec B608 - identifiers quoted by the route; values bound
+            f"MAX(CASE WHEN d.{k} IS NOT NULL AND {ident} THEN 1 ELSE 0 END) "
+            f"FROM {self.staging_ref} s LEFT JOIN {self.dest_ref} d ON {self.same_version} "
+            f"WHERE {self.at_mark} GROUP BY s.{k}"
         )
-        self.cur.execute(sql)
-        return [(r[0], int(r[1] or 0), bool(int(r[2] or 0))) for r in self.cur.fetchall()]
+        self._execute(sql, self.at_mark_values)
+        out: list[tuple[Any, int, bool]] = []
+        while True:
+            batch = self.cur.fetchmany(CHUNK)
+            if not batch:
+                return out
+            out.extend((r[0], int(r[1] or 0), not int(r[2] or 0)) for r in batch)
 
     def rows(self, keys: list[Any], value_cols: list[str]) -> Iterator[tuple[list[tuple], list[tuple]]]:
         """Per chunk of keys: the staged rows and their destination copies, ``(key, *values)``."""
-        ph = "?" if self.dialect == "sqlite" else "%s"
+        from services.copy_incremental import BIND
+
         k = self.q(self.key_col)
         sel_s = ", ".join([f"s.{k}", *(f"s.{self.q(c)}" for c in value_cols)])
         sel_d = ", ".join([f"s.{k}", *(f"d.{self.q(c)}" for c in value_cols)])
         for start in range(0, len(keys), CHUNK):
-            chunk = keys[start : start + CHUNK]
-            # Identifiers are quoted by the route; the keys are bound.
-            where = f"WHERE {self.at_mark_bound} AND s.{k} IN ({', '.join([ph] * len(chunk))})"
-            staged_sql = f"SELECT {sel_s} FROM {self.staging_ref} s {where}"  # nosec B608
-            copies_sql = (
-                f"SELECT {sel_d} FROM {self.staging_ref} s JOIN {self.dest_ref} d "  # nosec B608
-                f"ON {self.same_version} {where}"
-            )
-            self.cur.execute(staged_sql, tuple(chunk))
+            chunk = list(keys[start : start + CHUNK])
+            where = f"WHERE {self.at_mark} AND s.{k} IN ({', '.join([BIND] * len(chunk))})"
+            values = [*self.at_mark_values, *chunk]
+            staged_sql = f"SELECT {sel_s} FROM {self.staging_ref} s {where}"  # nosec B608 - values bound
+            self._execute(staged_sql, values)
             staged = [tuple(r) for r in self.cur.fetchall()]
-            self.cur.execute(copies_sql, tuple(chunk))
+            copies_sql = (  # nosec B608 - values bound
+                f"SELECT {sel_d} FROM {self.staging_ref} s JOIN {self.dest_ref} d ON {self.same_version} {where}"
+            )
+            self._execute(copies_sql, values)
             yield staged, [tuple(r) for r in self.cur.fetchall()]

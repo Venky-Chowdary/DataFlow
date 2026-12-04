@@ -1,7 +1,7 @@
 """Gate-6 regression pins for the batch-1 fixes.
 
-- ``boundary_append_insert_sql`` must compare the staging cursor against the
-  watermark literal in a separator-normalized text form on every dialect:
+- ``boundary_append_insert_stmt`` must compare the staging cursor against the
+  watermark value in a separator-normalized text form on every dialect:
   the bookmark literal is rendered ISO ``YYYY-MM-DDT…`` while an engine's
   temporal ``::text``/CHAR cast renders space-separated, so a raw text-eq
   never matched and the boundary row re-inserted on run 2 (UniqueViolation).
@@ -12,7 +12,7 @@
   genuinely measured and closes the keyed ledger.
 """
 
-from services.copy_incremental import boundary_append_insert_sql
+from services.copy_incremental import boundary_append_insert_stmt
 from services.row_conservation import (
     DEST_READBACK,
     dest_count_from_recon,
@@ -20,7 +20,7 @@ from services.row_conservation import (
 
 
 def test_boundary_append_insert_sql_normalizes_iso_separator_pg():
-    sql = boundary_append_insert_sql(
+    sql, params = boundary_append_insert_stmt(
         'public."dst"',
         'public."_df_stg_dst"',
         ["id", "updated_at"],
@@ -30,15 +30,16 @@ def test_boundary_append_insert_sql_normalizes_iso_separator_pg():
         watermark="2024-12-02T12:00:00",
         pk_col="id",
     )
-    # The literal is normalized to the engine's space-separated text form…
-    assert "'2024-12-02 12:00:00'" in sql
+    # The bound value is normalized to the engine's space-separated text form…
+    assert params == ("2024-12-02 12:00:00", "2024-12-02 12:00:00")
+    assert "2024-12-02" not in sql
     # …and the staging side applies the same ISO-T → space normalization.
     assert 'substring(s."updated_at"::text from 1 for 10)' in sql
     assert 's."updated_at"::text ~ ' in sql
 
 
 def test_boundary_append_insert_sql_normalizes_iso_separator_sqlite():
-    sql = boundary_append_insert_sql(
+    sql, params = boundary_append_insert_stmt(
         '"dst"',
         '"_df_stg_dst"',
         ["id", "updated_at"],
@@ -48,7 +49,7 @@ def test_boundary_append_insert_sql_normalizes_iso_separator_sqlite():
         watermark="2024-12-02T12:00:00",
         pk_col="id",
     )
-    assert "'2024-12-02 12:00:00'" in sql
+    assert params == ("2024-12-02 12:00:00", "2024-12-02 12:00:00") and "2024" not in sql
     # sqlite reuses the shared cursor sort normalizer on the staging side.
     assert 'CAST(s."updated_at" AS TEXT)' in sql and "GLOB" in sql
 

@@ -338,45 +338,70 @@ def _sql_null_safe_eq(dialect: str, left: str, right: str) -> str:
     return f"{left} IS NOT DISTINCT FROM {right}"
 
 
-def _sql_text_eq(dialect: str, ident: str, literal: str) -> str:
-    # The bookmark literal comes from present_cell_text (ISO ``T``), while an
-    # engine's temporal text form renders space-separated — compare both sides
-    # in the same separator-normalized form (same rule as
-    # sqlite_cursor_sort_expr / sqlite_normalize_cursor_watermark, MX3-04).
-    lit = (
-        "'"
-        + sqlite_normalize_cursor_watermark(str(literal)).replace("'", "''")
-        + "'"
-    )
-    # Try the engine's own typed equality first: it binds the literal in the
+# A value slot in a statement composed of route-quoted identifiers; the value
+# itself is always bound (:func:`bind_statement`), never written into the SQL.
+# A text literal escaped by hand is not one on MariaDB, where a backslash is an
+# escape character: ``'back\\slash'`` read as ``backslash``.
+BIND = "\x00bind\x00"
+
+
+def bind_statement(dialect: str, sql: str, params: list[Any]) -> tuple[str, tuple]:
+    """``(sql, params)`` for the DB-API cursor: each :data:`BIND` slot, in order."""
+    if dialect == "sqlite":
+        return sql.replace(BIND, "?"), tuple(params)
+    # pymysql / psycopg2 interpolate with ``%``: a literal one is doubled.
+    return sql.replace("%", "%%").replace(BIND, "%s"), tuple(params)
+
+
+def _sql_mark_eq(dialect: str, ident: str, mark: str) -> tuple[str, list[Any]]:
+    """``(predicate, values)``: ``ident`` is the stored mark's cursor value.
+
+    The bookmark value comes from present_cell_text (ISO ``T``), while an
+    engine's temporal text form renders space-separated — compare both sides
+    in the same separator-normalized form (same rule as
+    sqlite_cursor_sort_expr / sqlite_normalize_cursor_watermark, MX3-04).
+    """
+    value = sqlite_normalize_cursor_watermark(str(mark))
+    # Try the engine's own typed equality first: it binds the value in the
     # column's domain, which a pure text compare cannot do — a MySQL
     # ``datetime(6)`` column CAST AS CHAR renders ``...:00.000000`` and never
-    # equals a second-precision literal, so the boundary dedupe silently
+    # equals a second-precision value, so the boundary dedupe silently
     # dropped no rows and the append INSERT hit Duplicate entry. For a TEXT
     # staging cell in ``T`` form the typed compare misses instead, so the
     # separator-normalized text form stays as the fallback.
-    typed = _sql_null_safe_eq(dialect, ident, lit)
+    typed = _sql_null_safe_eq(dialect, ident, BIND)
     if dialect == "mysql":
         text_eq = (
             f"(CASE WHEN CAST({ident} AS CHAR) REGEXP "
             "'^[0-9]{4}-[0-9]{2}-[0-9]{2}T' THEN "
             f"CONCAT(SUBSTRING(CAST({ident} AS CHAR), 1, 10), ' ', "
             f"SUBSTRING(CAST({ident} AS CHAR), 12)) "
-            f"ELSE CAST({ident} AS CHAR) END) = {lit}"
+            f"ELSE CAST({ident} AS CHAR) END) = {BIND}"
         )
-        return f"({typed} OR {text_eq})"
-    if dialect == "sqlite":
-        text_eq = f"{sqlite_cursor_sort_expr(f'CAST({ident} AS TEXT)')} = {lit}"
-        return f"({typed} OR {text_eq})"
-    text_eq = (
-        f"(CASE WHEN {ident}::text ~ '^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}T' THEN "
-        f"substring({ident}::text from 1 for 10) || ' ' || "
-        f"substring({ident}::text from 12) ELSE {ident}::text END) = {lit}"
-    )
-    return f"({typed} OR {text_eq})"
+    elif dialect == "sqlite":
+        text_eq = f"{sqlite_cursor_sort_expr(f'CAST({ident} AS TEXT)')} = {BIND}"
+    else:
+        text_eq = (
+            f"(CASE WHEN {ident}::text ~ '^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}T' THEN "
+            f"substring({ident}::text from 1 for 10) || ' ' || "
+            f"substring({ident}::text from 12) ELSE {ident}::text END) = {BIND}"
+        )
+    return f"({typed} OR {text_eq})", [value, value]
 
 
-def boundary_append_insert_sql(
+def boundary_mark(watermark: Any) -> str:
+    """The cursor value of the tie group at the stored watermark ("" when none).
+
+    A seed that re-reads behind the stored mark names the mark itself: the
+    tie group is at the stored watermark, not at the lowered seed.
+    """
+    if watermark is None or str(watermark) == "":
+        return ""
+    cur_val, _tb = split_cursor_bookmark(str(watermark), has_tiebreak=True)
+    return str(getattr(watermark, "replay_through", "") or cur_val)
+
+
+def boundary_append_insert_stmt(
     dest_ref: str,
     staging_ref: str,
     columns: list[str],
@@ -386,34 +411,37 @@ def boundary_append_insert_sql(
     cursor_col: str,
     watermark: str | None,
     pk_col: str = "",
-) -> str:
-    """Append INSERT FROM staging that re-reads the tie group at the watermark.
+) -> tuple[str, tuple]:
+    """``(sql, params)``: append INSERT FROM staging that re-reads the tie group.
 
     The source seed is ``cursor >= watermark``, so staging can carry rows the
     destination already holds. Boundary rows (``cursor == watermark``) are
     inserted only when absent: keyed loads match by the mapped primary key,
     unkeyed loads by full-row content. Rows past the watermark always pass;
     a conflicting key there still fails closed on the destination PK.
+
+    The mark is bound, never inlined. Cursor and key are matched with plain
+    ``=`` (a row at the mark has a cursor, a key is never NULL), so the
+    destination's index serves the anti-join; NULL-safe equality is kept for
+    the value columns an unkeyed load matches on.
     """
     cols = ", ".join(quote(c) for c in columns)
-    if watermark is None or str(watermark) == "":
-        return f"INSERT INTO {dest_ref} ({cols}) SELECT {cols} FROM {staging_ref}"
-    cur_val, _tb = split_cursor_bookmark(str(watermark), has_tiebreak=True)
-    # A seed that re-reads behind the stored mark names the mark itself: the
-    # tie group is at the stored watermark, not at the lowered seed.
-    cur_val = str(getattr(watermark, "replay_through", "") or cur_val)
-    eq = lambda l, r: _sql_null_safe_eq(dialect, l, r)  # noqa: E731
+    mark = boundary_mark(watermark)
+    if not mark:
+        return f"INSERT INTO {dest_ref} ({cols}) SELECT {cols} FROM {staging_ref}", ()
     s_cur = f"s.{quote(cursor_col)}"
-    match_cols = [pk_col] if pk_col else list(columns)
-    match = " AND ".join(eq(f"d.{quote(c)}", f"s.{quote(c)}") for c in match_cols)
-    return (
-        f"INSERT INTO {dest_ref} ({cols}) SELECT {cols} FROM {staging_ref} s "
-        f"WHERE NOT EXISTS ("
-        f"SELECT 1 FROM {dest_ref} d "
-        f"WHERE {eq(f'd.{quote(cursor_col)}', s_cur)} "
-        f"AND {_sql_text_eq(dialect, s_cur, cur_val)} "
-        f"AND {match})"
+    at_mark, values = _sql_mark_eq(dialect, s_cur, mark)
+    plain = {cursor_col, pk_col} - {""}
+    match = " AND ".join(
+        f"d.{quote(c)} = s.{quote(c)}" if c in plain
+        else _sql_null_safe_eq(dialect, f"d.{quote(c)}", f"s.{quote(c)}")
+        for c in dict.fromkeys([cursor_col, *([pk_col] if pk_col else columns)])
     )
+    stmt = (
+        f"INSERT INTO {dest_ref} ({cols}) SELECT {cols} FROM {staging_ref} s "  # nosec B608
+        f"WHERE NOT EXISTS (SELECT 1 FROM {dest_ref} d WHERE {match} AND {at_mark})"
+    )
+    return bind_statement(dialect, stmt, values)
 
 
 def replay_prune_sql(
@@ -424,22 +452,21 @@ def replay_prune_sql(
     quote,
     cursor_col: str,
     match_cols: list[str],
-    through_literal: str,
-) -> tuple[str, str]:
-    """``(count, delete)`` statements for staged re-reads the destination holds.
+    through: str,
+) -> tuple[tuple[str, tuple], tuple[str, tuple]]:
+    """``(count, delete)`` bound statements for staged re-reads the destination holds.
 
-    Identifiers arrive quoted by the route's own ``quote``; ``through_literal``
-    is the stored watermark's cursor value rendered by the destination driver.
+    Identifiers arrive quoted by the route's own ``quote``; ``through`` is the
+    stored watermark's cursor value, bound (never inlined).
     Strictly below the stored mark: the tie group at it keeps its own rule (an
     upsert rewrites a changed peer; an append drops delivered peers —
-    :func:`boundary_append_insert_sql`).
+    :func:`boundary_append_insert_stmt`).
     """
     s_cur = f"s.{quote(cursor_col)}"
-    same = " AND ".join(
-        _sql_null_safe_eq(dialect, f"d.{quote(c)}", f"s.{quote(c)}")
-        for c in dict.fromkeys([cursor_col, *match_cols])
-    )
-    below = f"{s_cur} < {through_literal}"
+    # Below the mark a row has a cursor, and identity columns are keys: plain
+    # ``=`` lets the destination's index serve the probe (NULL-safe does not).
+    same = " AND ".join(f"d.{quote(c)} = s.{quote(c)}" for c in dict.fromkeys([cursor_col, *match_cols]))
+    below = f"{s_cur} < {BIND}"
     landed = f"{below} AND EXISTS (SELECT 1 FROM {dest_ref} d WHERE {same})"
     count_sql = f"SELECT COUNT(*) FROM {staging_ref} s WHERE {below}"  # nosec B608
     if dialect == "mysql":
@@ -451,7 +478,7 @@ def replay_prune_sql(
         )
     else:
         delete_sql = f"DELETE FROM {staging_ref} s WHERE {landed}"  # nosec B608
-    return count_sql, delete_sql
+    return bind_statement(dialect, count_sql, [through]), bind_statement(dialect, delete_sql, [through])
 
 
 def prune_replayed_staging(
@@ -483,22 +510,17 @@ def prune_replayed_staging(
     staged = int(result.source_rows)
     if not through or not staged:
         return result, staged
-    if dialect == "mysql":
-        literal = dst_cur.mogrify("%s", (through,))
-        literal = literal.decode() if isinstance(literal, bytes) else str(literal)
-    elif dialect == "sqlite":
-        literal = _sqlite_quoted_literal(sqlite_normalize_cursor_watermark(through))
-    else:
-        literal = _pg_quoted_literal(dst_cur, through)
-    count_sql, delete_sql = replay_prune_sql(
+    if dialect == "sqlite":
+        through = sqlite_normalize_cursor_watermark(through)
+    count_stmt, delete_stmt = replay_prune_sql(
         dialect=dialect, dest_ref=dest_ref, staging_ref=staging_ref, quote=quote,
-        cursor_col=cursor_col, match_cols=match_cols, through_literal=literal,
+        cursor_col=cursor_col, match_cols=match_cols, through=through,
     )
-    dst_cur.execute(count_sql)
+    dst_cur.execute(*count_stmt)
     replayed = int(dst_cur.fetchone()[0] or 0)
     if not replayed:
         return result, staged
-    dst_cur.execute(delete_sql)
+    dst_cur.execute(*delete_stmt)
     removed = max(0, int(dst_cur.rowcount or 0))
     remaining = max(0, staged - removed)
     snapshot = dict(result.source_snapshot or {})
@@ -795,7 +817,7 @@ def _apply_staging_to_mysql(
         cursor_col=dest_cursor, columns=target_cols,
     )
     dst_cur.execute(
-        boundary_append_insert_sql(
+        *boundary_append_insert_stmt(
             dest_q,
             staging_q,
             target_cols,
@@ -910,7 +932,7 @@ def _apply_staging_to_pg(
         cursor_col=dest_cursor, columns=target_cols,
     )
     dst_cur.execute(
-        boundary_append_insert_sql(
+        *boundary_append_insert_stmt(
             dest_ref,
             staging_ref,
             target_cols,
@@ -1032,7 +1054,7 @@ def _apply_staging_to_sqlite(
         cursor_col=dest_cursor, columns=target_cols,
     )
     dst_cur.execute(
-        boundary_append_insert_sql(
+        *boundary_append_insert_stmt(
             dest_q,
             staging_q,
             target_cols,

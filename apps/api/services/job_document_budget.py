@@ -174,10 +174,47 @@ def slim_checkpoint_for_job_store(checkpoint: Any) -> dict[str, Any] | Any:
     return out
 
 
+# The pre-run watermark metadata a batch undo puts back travels on the run's
+# own summary (restore reads that, in the run). The job copy keeps its scalars
+# and short lists; a long list (a route's quarantined keys, up to 10 000) is
+# named with its length instead.
+RESTORE_METADATA_LIST_MAX = 64
+_RESTORE_POINT_KEY = "watermark_restore_point"
+
+
+def slim_restore_point(point: Any) -> Any:
+    """``point`` with its long metadata lists replaced by their lengths (a copy)."""
+    if not isinstance(point, dict) or not isinstance(point.get("metadata"), dict):
+        return point
+    meta: dict[str, Any] = {}
+    trimmed: dict[str, int] = {}
+    for key, value in point["metadata"].items():
+        if isinstance(value, (list, tuple)) and len(value) > RESTORE_METADATA_LIST_MAX:
+            trimmed[str(key)] = len(value)
+        else:
+            meta[key] = value
+    if not trimmed:
+        return point
+    return {**point, "metadata": meta, "metadata_trimmed": trimmed}
+
+
+def _slim_restore_points(value: Any, depth: int = 0) -> Any:
+    if depth > 3:
+        return value
+    if isinstance(value, dict):
+        return {
+            k: slim_restore_point(v) if k == _RESTORE_POINT_KEY else _slim_restore_points(v, depth + 1)
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_slim_restore_points(v, depth + 1) for v in value]
+    return value
+
+
 def slim_destination_summary(summary: Any) -> dict[str, Any] | Any:
     if not isinstance(summary, dict):
         return summary
-    out = dict(summary)
+    out = _slim_restore_points(dict(summary))
     details = out.get("rejected_details")
     if isinstance(details, list):
         preview, total, truncated = slim_rejected_details(details)
