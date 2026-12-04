@@ -1606,10 +1606,39 @@ def _transform_applied_proof_impl(
             validation_mode=validation_mode,
         )
 
+    from services.append_proof_scope import at_seed_tie
+
+    # D359: a tie peer at the inclusive seed that this run did not write (the
+    # boundary dedupe found an earlier run's copy) is not this run's append.
+    # The raw-pin ledger holds every key the write consumed; a re-read peer
+    # outside it is excluded on both sides, and only the destination copies
+    # of exactly those keys at that cursor value. A key this run did write is
+    # graded as always, so a doubled or wrong boundary write still fails.
+    _landed_tie: set[str] = set()
+    _pin_src_keys = list((pin_meta or {}).get("key_columns") or []) if keyed else []
+
+    def _landed_peer(row: dict[str, Any]) -> bool:
+        if not (append_versions and _pin_src_keys and at_seed_tie(_proof_window, row)):
+            return False
+        k = "\x1f".join(_key_norm(row.get(c)) for c in _pin_src_keys)
+        # Either spelling the ledger may hold: the join form, or the wire form
+        # the write hashed it in. Pinned in either means this run wrote it.
+        wire = "\x1f".join(_src_norm(row.get(c), _src_ddl(c)) for c in _pin_src_keys)
+        if pin_store.db.execute("SELECT 1 FROM pin WHERE k IN (?, ?)", (k, wire)).fetchone():
+            return False
+        _landed_tie.add(k)
+        return True
+
     def _dest_in_this_run(row: dict[str, Any]) -> bool:
         # D359: only the versions this run appended, not an older copy of the key.
         if _dest_window is not None:
-            return _dest_window.position(row) == IN_WINDOW
+            if _dest_window.position(row) != IN_WINDOW:
+                return False
+            return not (
+                _landed_tie
+                and at_seed_tie(_dest_window, row)
+                and "\x1f".join(_key_norm(row.get(c)) for c in pin_key_cols) in _landed_tie
+            )
         return True
 
     from services.primary_key import sync_collapses_in_file_duplicates
@@ -1770,7 +1799,7 @@ def _transform_applied_proof_impl(
                 batch = [
                     {k: v for k, v in r.items() if k not in _extra}
                     for r in batch
-                    if _proof_window.position(r) == IN_WINDOW
+                    if _proof_window.position(r) == IN_WINDOW and not _landed_peer(r)
                 ]
                 if not batch:
                     continue
@@ -2569,6 +2598,9 @@ def _transform_applied_proof_impl(
                 "scd2_invariants": bool(scd2_provenance),
             },
         }
+        if _landed_tie:
+            # D359: tie peers an earlier run appended; not this run's write.
+            verified["earlier_boundary_keys_not_graded"] = sorted(_landed_tie)[:32]
         return verified
 
     # G-1a: the re-read runs AFTER the write — a busy source may have
