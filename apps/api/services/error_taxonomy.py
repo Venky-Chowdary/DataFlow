@@ -602,6 +602,10 @@ _DUP_ENTRY = re.compile(r"Duplicate entry '[^']*'")
 _KEY_VALUE = re.compile(r"Key \(([^)]*)\)=\([^)]*\)")
 _WS = re.compile(r"\s+")
 _SENTENCE_MAX = 220
+#: Raw driver text read for a sentence (4x its limit, within these bounds);
+#: the rest could only be cut off afterwards.
+_RAW_SCAN_MIN = 8192
+_RAW_SCAN_MAX = 65536
 
 
 def _shorten(text: str, limit: int = _SENTENCE_MAX) -> str:
@@ -644,7 +648,11 @@ def _raw_driver_text_inner(exc: Any) -> str:
 
 def driver_sentence(exc: Any, *, limit: int = _SENTENCE_MAX) -> str:
     """The driver's own sentence, safe to show a user. Never SQL, values or hosts."""
-    text = _raw_driver_text(exc)
+    # Bound the work before any pattern runs: the scrubbing and redaction
+    # below are per-character, and a 1 MB driver message (a quarantined Kafka
+    # payload echoed into an error) took minutes to redact before it was cut
+    # to ``limit`` characters (D286 review).
+    text = _raw_driver_text(exc)[: min(max(4 * limit, _RAW_SCAN_MIN), _RAW_SCAN_MAX)]
     text = _BACKGROUND.sub(" ", text)
     text = _SQL_BLOCK.sub(" ", text)
     text = _PARAMS_BLOCK.sub(" ", text)

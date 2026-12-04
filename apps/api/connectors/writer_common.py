@@ -1673,6 +1673,8 @@ def summarize_reject_findings(
     correct action (fix the mapping, widen the destination, allow quarantine)
     is obvious from the run itself.
     """
+    from connectors.reject_row_ref import reject_row_ref
+
     seen: list[str] = []
     for d in rejected_details or []:
         # ``target`` is the table/index the writer refused into; ``column`` is
@@ -1682,7 +1684,7 @@ def summarize_reject_findings(
         reason = " ".join(str(d.get("reason") or "").split())[:180]
         if not col and not reason:
             continue
-        row = d.get("row")
+        row = reject_row_ref(d.get("row"))
         where = f"{col} (row {row})" if col and row else col or f"row {row}"
         entry = f"{where}: {reason}" if reason else where
         if entry not in seen:

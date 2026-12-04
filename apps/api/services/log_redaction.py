@@ -114,8 +114,12 @@ _WEBHOOK_URLS = (
         r"""(?i)(https://(?:www\.|ptb\.|canary\.)?discord(?:app)?\.com)/api/webhooks/[^\s"'<>]+"""
     ),
 )
+# Every unbounded run below starts only where its token starts (a lookbehind
+# or a fixed prefix) or is bounded: a pattern that may start anywhere inside a
+# long run and scan to its end is quadratic in the run's length. A 32 KB
+# base64 Kafka payload in a job error took 80 s to redact (D286 review).
 _URI_USERINFO = re.compile(
-    r"(?i)\b([a-z][a-z0-9+.-]*://[^:/\s@]*:)[^@\s/]+(@)"
+    r"(?i)\b([a-z][a-z0-9+.-]{0,31}://[^:/\s@]*:)[^@\s/]+(@)"
 )
 _VENDOR_TOKEN_PATTERNS = (
     re.compile(
@@ -145,8 +149,13 @@ _VENDOR_TOKEN_PATTERNS = (
 _SENSITIVE_QUERY = re.compile(
     r"""(?i)([?&](?:code|session_state|key|apikey|api_key|access_token)=)[^&\s#"']+"""
 )
+#: Longest field name read as a key; nothing sensitive is spelled longer.
+_MAX_KEY_LEN = 128
+#: Nested ``a=b:c=...`` levels a value is re-read for; deeper is redacted.
+_MAX_NESTED_ASSIGNMENTS = 8
 _KEY_VALUE_ASSIGNMENT = re.compile(
-    r"""(?P<key_open>["']?)(?P<key>[A-Za-z0-9_.-]+)(?P<key_close>["']?)"""
+    (r"""(?P<key_open>["']?)(?<![A-Za-z0-9_.-])(?P<key>[A-Za-z0-9_.-]{1,%d})""" % _MAX_KEY_LEN)
+    + r"""(?P<key_close>["']?)"""
     r"""(?P<separator>\s*[:=]\s*)(?P<value_open>["']?)"""
     r"""(?P<value>[^\s,;&"'})\]]+)"""
 )
@@ -209,7 +218,7 @@ def is_redactable_value(value: Any, key: object | None = None) -> bool:
     return True
 
 
-def _redact_assignment(match: re.Match[str]) -> str:
+def _redact_assignment(match: re.Match[str], depth: int = 0) -> str:
     prefix = (
         match.group("key_open")
         + match.group("key")
@@ -218,7 +227,13 @@ def _redact_assignment(match: re.Match[str]) -> str:
         + match.group("value_open")
     )
     if not is_sensitive_key(match.group("key")):
-        nested = _KEY_VALUE_ASSIGNMENT.sub(_redact_assignment, match.group("value"))
+        if depth >= _MAX_NESTED_ASSIGNMENTS:
+            # ``a=a=a=...``: re-reading every suffix is quadratic (and used to
+            # hit the recursion limit and redact the whole line). Past the
+            # bound, the rest of the chain is redacted, never echoed.
+            return prefix + REDACTED
+        nested = _KEY_VALUE_ASSIGNMENT.sub(
+            lambda inner: _redact_assignment(inner, depth + 1), match.group("value"))
         return prefix + nested
     if (
         re.sub(r"[^a-z0-9]", "", match.group("key").lower())
