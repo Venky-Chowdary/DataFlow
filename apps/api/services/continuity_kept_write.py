@@ -23,7 +23,11 @@ append adopts that fingerprint as its baseline only when all of these hold:
   the source sent, less declared hold-outs), the destination could be read
   back, and no row inside the cursor window or at the boundary landed twice.
   A check that is missing, unknown or failed refuses adoption; and the table
-  holds exactly the last verified rows plus the rows that run wrote;
+  holds exactly the last verified rows plus the rows that run wrote. The cell
+  ladder declines a shaped run (its source no longer holds what the recipe
+  wrote), so there the transform proof stands in for L1: it must have verified
+  exactly the rows Gate-8's append delta says landed. A failed transform proof
+  always proves the rows wrong;
 * the run adopting it is a NEW job. A same-job automatic retry never adopts
   the rows its own failed attempt kept, and never builds on a baseline adopted
   from them: otherwise the retry turns a genuinely failed job green.
