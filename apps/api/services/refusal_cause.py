@@ -52,21 +52,20 @@ def _field_name(loc: Any) -> str:
 
 
 def without_submitted_value(msg: str, value: Any) -> str:
-    """``msg`` with the submitted scalar ``value`` cut out (SEC-8).
+    """``msg`` with the submitted string ``value`` cut out where it is quoted (SEC-8).
 
-    pydantic's own texts do not quote the input, but a custom validator's do
-    ("Invalid interval '<value>'"). A quoted copy is always cut; a bare copy
-    when it is long enough (8+ characters) not to be a word of the rule.
+    pydantic's own rule texts never quote the input ("String should have at
+    least 12 characters", "Input should be 'hourly', 'daily' or 'weekly'").
+    A custom validator's text ("Value error, Invalid interval '<value>'") can,
+    so only those texts are touched, and only the quoted copy (its ``repr``):
+    a word or a bound of the rule that matches the value is left alone.
     """
-    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+    if not isinstance(value, str) or not value.strip() or not msg:
         return msg
-    text = str(value)
-    if not text.strip() or not msg:
+    if not _RULE_PREFIX.match(msg):
         return msg
-    for quoted in (f"'{text}'", f'"{text}"', repr(text)):
+    for quoted in dict.fromkeys((repr(value), f"'{value}'", f'"{value}"')):
         msg = msg.replace(quoted, "the submitted value")
-    if len(text) >= 8:
-        msg = msg.replace(text, "the submitted value")
     return msg
 
 

@@ -91,13 +91,30 @@ def test_value_error_prefix_is_not_shown():
 
 @pytest.mark.parametrize("msg,value,expected", [
     ("Value error, Invalid interval 'abc'", "abc", "Value error, Invalid interval the submitted value"),
-    ('bad "q1"', "q1", "bad the submitted value"),
-    ("cron 0 0 * * 9 is not valid", "0 0 * * 9", "cron the submitted value is not valid"),
-    # A short bare value may be a word of the rule: left alone.
-    ("Input should be a valid integer", "valid", "Input should be a valid integer"),
+    ('Value error, bad "q1"', "q1", "Value error, bad the submitted value"),
+    # Only a validator's quoted copy is cut; a bare value may be a word of the rule.
+    ("Value error, cron 0 0 * * 9 is not valid", "0 0 * * 9", "Value error, cron 0 0 * * 9 is not valid"),
+    # pydantic's own rule texts never quote the input: a word or bound is not the value.
+    ("String should have at least 12 characters", "characters", "String should have at least 12 characters"),
+    ("Input should be 'hourly', 'daily' or 'weekly'", "daily", "Input should be 'hourly', 'daily' or 'weekly'"),
+    ("Value should be greater than 100000000", 100000000, "Value should be greater than 100000000"),
     ("Input should be a valid integer", {"nested": "x"}, "Input should be a valid integer"),
 ])
 def test_submitted_value_is_cut_from_the_rule(msg, value, expected):
     from services.refusal_cause import without_submitted_value
 
     assert without_submitted_value(msg, value) == expected
+
+
+def test_a_policy_word_field_never_echoes_an_object(client):  # noqa: F811
+    """PolicyValueError named any value with repr(): a pasted object came back whole."""
+    from services.transfer_policy_values import PolicyValueError
+
+    assert SECRET not in str(PolicyValueError("validation_mode", {"note": SECRET}))
+    assert "'strictt'" in str(PolicyValueError("validation_mode", "strictt"))
+    r = client.post("/api/v1/schedules/", json={
+        "name": "x", "source_connector_id": "a", "source_table": "t",
+        "dest_connector_id": "b", "dest_table": "t", "validation_mode": {"note": SECRET},
+    })
+    assert r.status_code == 422, r.text
+    assert SECRET not in r.text, r.text
