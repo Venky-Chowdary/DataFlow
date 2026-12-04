@@ -5,8 +5,9 @@ as Neo4j stores them) failed into PostgreSQL, SQL Server and Qdrant with
 "EMPTY_VALUE_NOT_NULLABLE ... row 23 payload→payload: Empty value cannot
 coerce to json". The reader spelled an absent property as ``""`` — the
 spelling of a real empty string — so Validate and the writer saw an empty
-value where the node simply had no property. It now rides the missing
-sentinel, like MongoDB and Couchbase documents; a real ``""`` stays ``""``.
+value where the node simply had no property. It is now SQL NULL — Neo4j's
+own NULL, since the reader returns whole nodes — so an upsert also clears a
+property removed since the last run (review H1); a real ``""`` stays ``""``.
 
 The graph is served by a fake HTTP Cypher endpoint (no Neo4j in CI); the
 destination is a live PostgreSQL (skipped when PG* is not configured).
@@ -79,17 +80,19 @@ def _graph(nodes: list[dict]):
     return run
 
 
-def test_absent_property_is_the_missing_sentinel_and_empty_string_stays_empty():
+def test_absent_property_is_sql_null_and_empty_string_stays_empty():
     nodes = [_node(i, empty_payload=True) for i in range(1, 31)]
     with patch.object(neo4j, "_run_cypher", _graph(nodes)):
         batch = neo4j.read_object(cfg={"host": "graph.example.test"}, object=LABEL, limit=50)
     col = batch.headers.index("payload")
     amt = batch.headers.index("amount")
     by_id = {int(r[batch.headers.index("id")]): r for r in batch.rows}
+    # The reader returns whole nodes: an absent property is Neo4j's NULL (a
+    # known value), not a "not read" pad an upsert would skip.
     for i in NO_PAYLOAD:
-        assert by_id[i][col] == DF_MISSING_SENTINEL, i
+        assert by_id[i][col] == SQL_NULL_SENTINEL, i
     for i in NO_AMOUNT:
-        assert by_id[i][amt] == DF_MISSING_SENTINEL, i
+        assert by_id[i][amt] == SQL_NULL_SENTINEL, i
     assert by_id[8][col] == ""  # a real empty string is not absence
     assert by_id[1][col].startswith("{")
 
@@ -187,6 +190,50 @@ def test_an_empty_string_payload_is_still_refused_as_an_empty_value():
     gates = _validate([_node(i, empty_payload=True) for i in range(1, 31)])
     assert "Empty value cannot coerce to json" in gates
     assert "row 8" in gates or "payload" in gates
+
+
+def _note_rows(table: str) -> dict[str, object]:
+    return {
+        str(code): note
+        for code, note in run_sql(
+            "postgresql", f'SELECT "code", "note" FROM "{table}"'  # nosec B608
+        )
+    }
+
+
+@pytest.mark.parametrize(
+    "skip_preflight",
+    [pytest.param(True, id="no-preflight"), pytest.param(False, id="lenient-preflight")],
+)
+def test_upsert_rerun_clears_a_property_removed_from_the_node_pg(isolated, skip_preflight):
+    """Review H1: run 1 upserts code=A note='hello'; the property is then
+    removed from the node (Neo4j's NULL). Run 2, keyed on code, must land
+    note=NULL — not keep 'hello' and report green."""
+    table = f"d446u_{token()}"
+    dest = endpoint("postgresql", table)
+    contract = [{"name": LABEL, "primary_key": ["code"], "sync_mode": "upsert", "selected": True}]
+    runs = (
+        [{"id": 1, "code": "A", "note": "hello"}, {"id": 2, "code": "B", "note": "kept"}],
+        [{"id": 1, "code": "A"}, {"id": 2, "code": "B", "note": "kept"}],
+    )
+    try:
+        for run, nodes in enumerate(runs, start=1):
+            with patch.object(neo4j, "_run_cypher", _graph(nodes)):
+                result = execute(
+                    isolated,
+                    endpoint_for_graph(),
+                    dest,
+                    sync_mode="upsert",
+                    stream_contracts=contract,
+                    skip_preflight=skip_preflight,
+                    validation_mode="lenient",
+                )
+            assert result.success, f"run {run}: {result.error}"
+            if run == 1:
+                assert _note_rows(table) == {"A": "hello", "B": "kept"}
+        assert _note_rows(table) == {"A": None, "B": "kept"}
+    finally:
+        drop("postgresql", table)
 
 
 def endpoint_for_graph():

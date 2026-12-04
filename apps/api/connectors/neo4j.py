@@ -140,16 +140,18 @@ def _node_record_from_row(row: list[Any]) -> dict[str, Any]:
 
 
 def _node_cell(record: dict[str, Any], header: str) -> str:
-    """One node's cell — a property the node does not carry is absent, not "".
+    """One node's cell — a property the node does not carry is SQL NULL, not "".
 
-    Neo4j stores no NULL properties: a sparse label simply omits them. Spelling
-    the absence as ``""`` made Validate refuse it as an empty value ("Empty
-    value cannot coerce to json", D446). Absent rides the missing sentinel
-    (SQL NULL on a dense insert, an omitted key on a sparse upsert) — the same
-    rule as MongoDB and Couchbase. A real empty string stays ``""``.
+    Neo4j stores no NULL properties: ``SET n.p = null`` removes the property,
+    so absence *is* Neo4j's NULL. Spelling it ``""`` made Validate refuse it as
+    an empty value ("Empty value cannot coerce to json", D446). The reader
+    always returns whole nodes, so an absent property is a known NULL — not a
+    "not read" pad: an upsert must clear the stored value when the property is
+    removed, which the missing sentinel (skip on sparse upsert) would not do.
+    A real empty string stays ``""``.
     """
     if header not in record:
-        return DF_MISSING_SENTINEL
+        return SQL_NULL_SENTINEL
     value = record[header]
     if value is None:
         return SQL_NULL_SENTINEL
