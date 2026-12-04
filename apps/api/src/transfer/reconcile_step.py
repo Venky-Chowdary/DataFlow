@@ -1325,6 +1325,29 @@ def _transform_applied_proof_impl(
         ss = source_schema or {}
         return str(ss.get(col) or ss.get(col.lower()) or "")
 
+    def _kkey(row: dict[str, Any], cols: list[str]) -> str:
+        # D331: one key spelling on every side of the proof. A DATE key comes
+        # back from the re-read as the reader's text '2026-01-01' (only numbers
+        # and zoneless timestamps are decoded) while the destination driver
+        # returns a date that canonicalizes to '2026-01-01T00:00:00', and the
+        # write-time pin canonicalizes by the source type. Keyed by the
+        # literal text, no destination row matched an expected key: "29 of 29
+        # keys do not hold the recipe output; 0 proven" over exact data. A
+        # text cell in a column declared non-text is read as that type, as
+        # the pin reads it; declared text keys stay literal ('01' != '1').
+        parts = []
+        for c in cols:
+            v = row.get(c)
+            ddl = _src_ddl(_key_src.get(c, c)) or _val_ddl(c)
+            if isinstance(v, str) and ddl and not _TEXT_FAMILY_DDL_RE.match(ddl.strip()):
+                try:
+                    parts.append(normalize_cell(v, ddl_type=ddl, engine=""))
+                    continue
+                except Exception:
+                    pass
+            parts.append(_key_norm(v))
+        return "\x1f".join(parts)
+
     def _step_cols(s: dict[str, Any]) -> list[str]:
         opts = s.get("options") or {}
         col = (
@@ -1353,6 +1376,11 @@ def _transform_applied_proof_impl(
             declared_src.extend(cols)
 
     mappings = mappings or []
+    _key_src = {
+        str(m.get("target")): str(m.get("source"))
+        for m in mappings
+        if isinstance(m, dict) and m.get("source") and m.get("target")
+    }
     dest_db_type = resolve_driver_type(endpoint.format or "")
     accepted_bson_ms: set[str] = set()
 
@@ -1620,7 +1648,7 @@ def _transform_applied_proof_impl(
     def _landed_peer(row: dict[str, Any]) -> bool:
         if not (append_versions and _pin_src_keys and at_seed_tie(_proof_window, row)):
             return False
-        k = "\x1f".join(_key_norm(row.get(c)) for c in _pin_src_keys)
+        k = _kkey(row, _pin_src_keys)
         # Either spelling the ledger may hold: the join form, or the wire form
         # the write hashed it in. Pinned in either means this run wrote it.
         wire = "\x1f".join(_src_norm(row.get(c), _src_ddl(c)) for c in _pin_src_keys)
@@ -1637,7 +1665,7 @@ def _transform_applied_proof_impl(
             return not (
                 _landed_tie
                 and at_seed_tie(_dest_window, row)
-                and "\x1f".join(_key_norm(row.get(c)) for c in pin_key_cols) in _landed_tie
+                and _kkey(row, pin_key_cols) in _landed_tie
             )
         return True
 
@@ -1740,9 +1768,7 @@ def _transform_applied_proof_impl(
             if keyed:
                 _exp_buf.append(
                     (
-                        "\x1f".join(
-                            _key_norm(orow.get(c)) for c in pin_key_cols
-                        ),
+                        _kkey(orow, pin_key_cols),
                         _fph(orow),
                         json.dumps(
                             {
@@ -1754,7 +1780,7 @@ def _transform_applied_proof_impl(
                 )
             if scope_keys is not None:
                 scope_keys.add(
-                    "\x1f".join(_key_norm(orow.get(c)) for c in scope_pk)
+                    _kkey(orow, scope_pk)
                 )
             for sc, tc in col_pairs:
                 _cv_buf.append(
@@ -1829,10 +1855,7 @@ def _transform_applied_proof_impl(
                 if keyed:
                     _rawh_buf.append(
                         (
-                            "\x1f".join(
-                                _key_norm(trow.get(c))
-                                for c in pin_key_cols
-                            ),
+                            _kkey(trow, pin_key_cols),
                             hashlib.sha256(
                                 "\x1f".join(
                                     _src_norm(row.get(c), _src_ddl(c))
@@ -2197,9 +2220,7 @@ def _transform_applied_proof_impl(
                         if not _dest_in_this_run(r):
                             continue
                         if scope_keys is not None and (
-                            "\x1f".join(
-                                _key_norm(r.get(c)) for c in scope_pk
-                            )
+                            _kkey(r, scope_pk)
                             not in scope_keys
                         ):
                             continue
@@ -2213,10 +2234,7 @@ def _transform_applied_proof_impl(
                         if keyed:
                             _destk_buf.append(
                                 (
-                                    "\x1f".join(
-                                        _key_norm(row.get(c))
-                                        for c in pin_key_cols
-                                    ),
+                                    _kkey(row, pin_key_cols),
                                     _fph(row),
                                     json.dumps(
                                         {
@@ -2714,9 +2732,7 @@ def _transform_applied_proof_impl(
                             if not _dest_in_this_run(r):
                                 continue
                             if scope_keys is not None and (
-                                "\x1f".join(
-                                    _key_norm(r.get(c)) for c in scope_pk
-                                )
+                                _kkey(r, scope_pk)
                                 not in scope_keys
                             ):
                                 continue
@@ -2733,10 +2749,7 @@ def _transform_applied_proof_impl(
                             if keyed:
                                 _destk_buf.append(
                                     (
-                                        "\x1f".join(
-                                            _key_norm(row.get(c))
-                                            for c in pin_key_cols
-                                        ),
+                                        _kkey(row, pin_key_cols),
                                         _fph(row),
                                         json.dumps(
                                             {
@@ -4130,13 +4143,22 @@ def _maybe_attach_verification_ladder(
             src_cfg = resolve_connector_config(source_endpoint)
             try:
                 source_reread = True
-                source_rows = _read_verify_rows(
-                    src_type,
-                    src_cfg,
-                    table=str(source_endpoint.table or src_cfg.get("table") or ""),
-                    columns=(
-                        _mapped_sources(mappings, target_cols) if rewrites else target_cols
+                from .proof_source_reader import apply_declared_source_filter, filter_columns_to_read
+
+                # D439: the rows the write's source_filter kept, never the raw table.
+                _read, _filter_extra = filter_columns_to_read(
+                    _mapped_sources(mappings, target_cols) if rewrites else target_cols,
+                    dest_summary,
+                )
+                source_rows = apply_declared_source_filter(
+                    _read_verify_rows(
+                        src_type,
+                        src_cfg,
+                        table=str(source_endpoint.table or src_cfg.get("table") or ""),
+                        columns=_read,
                     ),
+                    dest_summary,
+                    _filter_extra,
                 )
             except PopulationTooLarge as exc:
                 return _return(

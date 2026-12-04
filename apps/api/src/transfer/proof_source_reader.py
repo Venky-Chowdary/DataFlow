@@ -171,3 +171,42 @@ def oracle_zone_safe_rows(conn: Any, query: str, columns: list[str]) -> tuple[st
         }
 
     return wrapped, _fix
+
+
+def filter_columns_to_read(columns: list[str] | None, dest_summary: Any) -> tuple[list[str] | None, list[str]]:
+    """``columns`` plus the declared source filter's columns, and which were added.
+
+    A verification re-read of the source has to judge the rows the write
+    judged (D331 / D439): the filter's columns are read even when the mapping
+    does not carry them, then dropped again by :func:`apply_declared_source_filter`.
+    """
+    from services.row_filter import filter_columns
+
+    spec = (dest_summary or {}).get("source_filter") if isinstance(dest_summary, dict) else None
+    if not spec or not columns:
+        return columns, []
+    have = {str(c).lower() for c in columns}
+    extra = [c for c in dict.fromkeys(filter_columns(spec)) if c and c.lower() not in have]
+    return [*columns, *extra], extra
+
+
+def apply_declared_source_filter(
+    rows: list[dict[str, Any]], dest_summary: Any, extra: list[str] | None = None
+) -> list[dict[str, Any]]:
+    """The re-read rows the run's declared ``source_filter`` keeps (D439).
+
+    The write filtered its pages with ``apply_row_filter``; a re-read compared
+    unfiltered reported every row the filter removed by design as "among the
+    source rows this run compared but not on the destination". The same
+    evaluator runs here, so the NULL semantics match the writer's (D364).
+    """
+    spec = (dest_summary or {}).get("source_filter") if isinstance(dest_summary, dict) else None
+    if not spec or not rows:
+        return rows
+    from services.row_filter import apply_row_filter
+
+    kept = apply_row_filter([r for r in rows if isinstance(r, dict)], spec)
+    if extra:
+        drop = set(extra)
+        kept = [{k: v for k, v in r.items() if k not in drop} for r in kept]
+    return kept
