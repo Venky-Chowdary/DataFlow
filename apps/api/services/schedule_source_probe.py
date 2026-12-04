@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import contextvars
 import logging
-import threading
 from dataclasses import dataclass
 from typing import Any, Mapping
 
@@ -41,6 +40,8 @@ SOURCE_TABLE_REQUIRED = "SOURCE_TABLE_REQUIRED"
 #: the create request for a driver's full connect timeout; past this the
 #: answer is "unknown" and the save goes ahead with a warning.
 PROBE_SECONDS = 8.0
+#: Source probes still running after their caller gave up (D447).
+PROBE_THREADS = 4
 
 #: Drivers ``destination_table_exists`` answers for (plus the generic_sql family).
 _PROBED_DRIVERS = frozenset(
@@ -131,11 +132,13 @@ def _bounded_exists(driver: str, cfg: dict[str, Any], schema: str, table: str) -
             box["exists"] = None
 
     # The caller's workspace binding goes with the probe (follow-up review 5, H1).
-    worker = threading.Thread(target=contextvars.copy_context().run, args=(_run,), name="schedule-source-probe",
-                              daemon=True)
-    worker.start()
-    worker.join(PROBE_SECONDS)
-    return box.get("exists") if not worker.is_alive() else None
+    # Probes abandoned at the deadline are bounded (D447).
+    from services.platform_capacity import run_bounded
+
+    ctx = contextvars.copy_context()
+    finished, _ = run_bounded("schedule-source-probe", lambda: ctx.run(_run),
+                              seconds=PROBE_SECONDS, limit=PROBE_THREADS)
+    return box.get("exists") if finished else None
 
 
 def probe_schedule_source(data: Mapping[str, Any]) -> SourceProbe:

@@ -23,13 +23,14 @@ trips if that changes, so this door is updated with it).
 from __future__ import annotations
 
 import contextvars
-import threading
 from typing import Any, Iterable, Mapping
 
 from services.api_errors import ApiError
 
 UPSERT_KEY_CODE = "UPSERT_KEY_REQUIRED"
 PROBE_SECONDS = 8.0
+#: Catalog probes still running after their caller gave up (D447).
+PROBE_THREADS = 4
 
 
 class UpsertKeyRequired(ApiError, ValueError):
@@ -86,11 +87,14 @@ def _catalog_key(connector_id: str, table: str, schema: str, database: str) -> l
             return
 
     # The caller's workspace binding goes with the probe (follow-up review 5, H1).
-    worker = threading.Thread(target=contextvars.copy_context().run, args=(_run,), name="upsert-key-door",
-                              daemon=True)
-    worker.start()
-    worker.join(PROBE_SECONDS)
-    return None if worker.is_alive() else box.get("keys")
+    # A probe abandoned at its deadline is bounded, never one more thread per
+    # call (D447: they piled up until no thread could start).
+    from services.platform_capacity import run_bounded
+
+    ctx = contextvars.copy_context()
+    finished, _ = run_bounded("upsert-key-door", lambda: ctx.run(_run),
+                              seconds=PROBE_SECONDS, limit=PROBE_THREADS)
+    return box.get("keys") if finished else None
 
 
 def assert_upsert_key_resolvable(
