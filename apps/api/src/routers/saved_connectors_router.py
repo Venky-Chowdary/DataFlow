@@ -692,32 +692,46 @@ async def test_saved_connector(
     request: Request,
     workspace_id: str = Header(default="", alias="X-Workspace-Id"),
 ):
-    """Probe a saved connector, on the connector lane under the probe deadline.
+    """Probe a saved connector, on the connector lane under its own deadline.
 
     As a plain ``def`` route the probe held a token of the thread pool the
     middlewares and metadata routes share for as long as a silent host kept
-    it, with no deadline (D321). At the deadline the answer is a failed test
-    that names what was waiting; a full lane is a 503 with Retry-After.
+    it, with no deadline (D321). The workspace and access checks (404/403)
+    run first, off the loop: a caller who may not test the connector never
+    takes a lane slot. At the deadline (``DATAFLOW_SAVED_TEST_DEADLINE_SECONDS``,
+    50 s, under the web's 60 s) the answer is a failed test that names what
+    was waiting, and the abandoned probe records nothing afterwards; a full
+    lane is a 503 with Retry-After.
     """
+    from starlette.concurrency import run_in_threadpool
+
     from services.connector_lane import run_connector_route
-    from src.ai.copilot.tool_deadline import deadline_seconds
+    from src.ai.copilot.tool_deadline import saved_test_deadline_seconds
+
+    workspace_id, conn = await run_in_threadpool(
+        _authorized_test_target, connector_id, request, workspace_id
+    )
 
     def _timed_out(message: str) -> dict[str, Any]:
         return {"success": False, "message": message, "last_test_ok": False, "auth_source": ""}
 
     return await run_connector_route(
-        "test_connector", lambda: _test_saved_connector(connector_id, request, workspace_id),
-        seconds=deadline_seconds("test_connector"), on_timeout=_timed_out, what="Connector test",
+        "test_saved_connector", lambda: _test_saved_connector(connector_id, conn, workspace_id),
+        seconds=saved_test_deadline_seconds(), on_timeout=_timed_out, what="Testing this connector",
     )
 
 
-def _test_saved_connector(connector_id: str, request: Request, workspace_id: str) -> dict[str, Any]:
+def _authorized_test_target(connector_id: str, request: Request, workspace_id: str) -> tuple[str, Any]:
+    """The connector this caller may test (404/403 otherwise): store reads, no dial."""
     workspace_id = _resolve_workspace(request, workspace_id)
     conn = get_connector(connector_id, workspace_id=workspace_id)
     if not conn or not _can_access_connector(request, conn):
         raise HTTPException(status_code=404, detail="Connector not found")
     require_admin_connector_access(request, conn.type)
+    return workspace_id, conn
 
+
+def _test_saved_connector(connector_id: str, conn: Any, workspace_id: str) -> dict[str, Any]:
     from services.connector_probe import probe_saved_connector
     from services.export_paths import connector_export_scope
 
@@ -733,6 +747,12 @@ def _test_saved_connector(connector_id: str, request: Request, workspace_id: str
             surface="saved_test",
         )
 
+    from src.ai.copilot.tool_deadline import call_abandoned
+
+    if call_abandoned():
+        # The route already answered "failed" at the deadline: a late probe
+        # result must not turn the stored badge green behind it (D321 r2).
+        return {"success": ok, "message": message, "last_test_ok": ok, "auth_source": ""}
     # Persist any auto-resolved auth fields (e.g., MongoDB authSource) so the
     # saved connector works end-to-end without re-entering the connection string.
     if ok and cfg.get("auth_source") and cfg.get("auth_source") != (conn.auth_source or ""):

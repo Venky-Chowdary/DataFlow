@@ -223,7 +223,8 @@ async def preview_recipe(body: _PreviewBody) -> dict[str, Any]:
 
     return await run_connector_route(
         "shape_preview", lambda: _preview_sync(body, deadline, budget), seconds=budget,
-        reserve=ANSWER_RESERVE_SECONDS, on_timeout=_timed_out, what="Shape preview",
+        reserve=ANSWER_RESERVE_SECONDS, on_timeout=_timed_out,
+        what="Previewing the recipe against the destination",
     )
 
 

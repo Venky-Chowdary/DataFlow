@@ -1422,7 +1422,8 @@ async def _cdc_resume_attach_refusal(xfer_req: Any) -> str:
         # default-executor thread GET /jobs needs (D321).
         gates = await run_connector_route(
             "cdc_resume_attach", lambda: _cdc_log_capture_gates(contracts, **gate_kwargs),
-            seconds=RESUME_ATTACH_DEADLINE_SECONDS, on_timeout=_slow, what="Resume",
+            seconds=RESUME_ATTACH_DEADLINE_SECONDS, on_timeout=_slow,
+            what="Checking the source's change log before resuming",
         )
     except asyncio.TimeoutError:
         return (
@@ -2827,7 +2828,8 @@ async def replay_job_quarantine(job_id: str, body: QuarantineReplayRequest, requ
             lambda: replay_destination_duplicate_keys(
                 dest_cfg, dest_kind=dup_kind, table=str(dest.table), key_columns=list(conflict_columns),
             ),
-            seconds=preflight_deadline_seconds(), on_timeout=lambda _message: None, what="Replay",
+            seconds=preflight_deadline_seconds(), on_timeout=lambda _message: None,
+            what="Checking the destination for duplicate keys before the replay",
         )
         if dup_refusal:
             raise HTTPException(status_code=409, detail=dup_refusal)

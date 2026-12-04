@@ -7,9 +7,11 @@
 3. An abandoned probe must not shut a session the live call is using: a
    session handed back to the endpoint scope leaves the probe's registry, and
    registering a connection moves its ownership.
-4. A pooled connection stays registered across checkin, so the pre-ping that
-   SQLAlchemy runs *before* the checkout event is interruptible too; close and
-   invalidate unregister it.
+4. The pre-ping SQLAlchemy runs *before* the checkout event is interruptible
+   too: the pinging call claims the connection. A pooled connection belongs to
+   no call between checkin and the next checkout (D321 round 2: keeping it
+   registered across checkin let a hung call's deadline shut the socket a
+   transfer job had checked out since); close and invalidate unregister it.
 5. A descriptor number reused by another socket after the worker closed its
    connection is never shut: the socket's identity is checked first.
 6. A superseded attempt's pulse stops instead of overwriting the resumed run.
@@ -225,27 +227,31 @@ def test_registering_a_connection_moves_it_out_of_the_previous_owner():
     assert conn.cancelled == 1
 
 
-# --- 4: pooled connections stay registered across checkin -------------------
+# --- 4: the pre-ping is claimed by the pinging call; checkin ends ownership --
 
 
-def test_pooled_connection_stays_registered_across_checkin_until_closed(tmp_path):
+def test_pooled_connection_is_claimed_by_its_pinging_call_and_freed_at_checkin(tmp_path):
     sa = pytest.importorskip("sqlalchemy")
     from services import statement_budget
 
     statement_budget.install()
     engine = sa.create_engine(f"sqlite:///{tmp_path / 'p.db'}", pool_pre_ping=True, pool_size=1)
     progress = td._Progress(limit=30)
+    owners = getattr(td, "_owners", {})
     token = td._progress.set(progress)
     try:
         with engine.connect() as c:
             c.execute(sa.text("SELECT 1"))
             raw = c.connection.dbapi_connection
-        # Checked in: still owned by the call, so the next checkout's pre-ping
-        # on a socket that went silent could be interrupted. (SQLAlchemy runs
-        # the ping before the checkout event: a connection unregistered at
-        # checkin is uninterruptible exactly then.)
-        owners = getattr(td, "_owners", {})
-        assert owners.get(id(raw)) is progress, "pooled connection not registered after checkin"
+        # Checked in: no call holds it, so no call's deadline can shut it under
+        # the next consumer (D321 round 2).
+        assert owners.get(id(raw)) is None, "a checked-in connection stayed registered"
+        # The next checkout's pre-ping (before the checkout event) runs on the
+        # call's thread: the call claims the connection, so a ping on a socket
+        # that went silent is interruptible (the original D281 shape).
+        with engine.connect() as c:
+            assert c.connection.dbapi_connection is raw
+            assert owners.get(id(raw)) is progress, "pinged connection not registered to its call"
         engine.dispose()  # closes the pooled connection -> unregistered
         assert owners.get(id(raw)) is None, "closed pooled connection still registered"
     finally:

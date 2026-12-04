@@ -961,34 +961,19 @@ async def health_check():
     other route stays closed until they are fixed.
     """
     errors = list(getattr(app.state, "config_errors", None) or [])
-    # Cheap in-memory counters (D181): liveness stays liveness, but the
-    # numbers show a pool held by stuck connector calls, and ``ready`` says
-    # whether a connector call can start at all (D281: "healthy and ready"
-    # while every row read hung).
-    pool = connector_executor.readiness()
-    # D447: threads, memory and open files of this process. "healthy" stood for
-    # eight hours while no thread could start; the exhausted resource is named.
-    # The public body carries the resource, a fixed sentence and the age only.
-    capacity = _capacity_with_claim_loop()
-    # D321: the threads /api/v1 requests wait on, and the connector lane. This
-    # route needs none of them, so it said "healthy" while every /api/v1 route
-    # waited 17 s for a thread. Still HTTP 200 (liveness: a restart would not
-    # bring a dead tunnel back), but "degraded" and not ready.
-    api_pool = api_pool_health.health()
-    lane = connector_lane.readiness()
-    degraded = _degraded_reasons(capacity, api_pool, pool, lane)
-    status = "misconfigured" if errors else "degraded" if degraded else "healthy"
+    state = _health_state()
+    status = "misconfigured" if errors else "degraded" if state["degraded"] else "healthy"
     return {
         "status": status,
-        **({"detail": "; ".join(degraded)} if status == "degraded" else {}),
+        **({"detail": "; ".join(state["degraded"])} if status == "degraded" else {}),
         "liveness": True,
         "version": "1.0.0",
         "commit": _BUILD_COMMIT,
-        "ready": bool(getattr(app.state, "ready", False)) and not errors and not degraded,
-        "connector_pool": pool,
-        "connector_lane": lane,
-        "api_pool": api_pool,
-        "platform_capacity": capacity,
+        "ready": bool(getattr(app.state, "ready", False)) and not errors and state["serving"],
+        "connector_pool": state["connector_pool"],
+        "connector_lane": state["connector_lane"],
+        "api_pool": state["api_pool"],
+        "platform_capacity": state["platform_capacity"],
         # Present only after proxy-write hardening is deployed. Use this to
         # confirm Railway is not still running a pre-fix API image.
         "features": {
@@ -998,21 +983,47 @@ async def health_check():
     }
 
 
-def _degraded_reasons(capacity: dict, api_pool: dict, pool: dict, lane: dict) -> list[str]:
-    """Why the API is degraded, in fixed public sentences (empty when it is not).
+def _health_state() -> dict:
+    """What the health routes report, in counts, booleans and fixed sentences.
 
-    The capacity reason comes first and alone when it is the only one (D447).
-    The pools' own reasons can name the hosts stuck calls wait on, so they
-    stay in their own fields; ``detail`` says which pool.
+    The bodies are public: no workspace id, host, port or step of a customer's
+    call (D321 round 2); the detail of a stuck call goes to the server log.
+
+    ``serving`` is what readiness may fail on, and only server-wide conditions
+    that a restart or another pod can fix are in it:
+
+    * D447 platform capacity: this process cannot start a thread, is near its
+      memory or file limits, or its claim loop died;
+    * D321 sustained API-pool starvation: ``/api/v1`` requests have got no
+      thread for ``DATAFLOW_API_POOL_NOT_READY_SECONDS`` (hysteresis to
+      recover), never a momentary burst.
+
+    The connector pool and the connector lane only mark the pod "degraded"
+    (D281 AC-3: black-hole calls in flight leave ``/api/v1/health`` ready).
+    Their saturation comes from customers' systems: one tenant's dead tunnel,
+    retried across pods, would otherwise take every pod out of rotation, an
+    outage for every tenant, while the per-workspace and per-tenant shares
+    already refuse the calls that would pile up.
     """
-    reasons = [capacity["reason"]] if not capacity["ok"] else []
+    pool = connector_executor.public_health()
+    capacity = _capacity_with_claim_loop()
+    api_pool = api_pool_health.health()
+    lane = connector_lane.public_health()
+    degraded = [capacity["reason"]] if not capacity["ok"] else []
     if not api_pool["ok"]:
-        reasons.append(api_pool["reason"])
+        degraded.append(api_pool["reason"])
     if not pool["ok"]:
-        reasons.append("connector pool saturated or holding an over-age call")
+        degraded.append(pool["reason"])
     if not lane["ok"]:
-        reasons.append("connector lane saturated or holding an over-age call")
-    return [r for r in reasons if r]
+        degraded.append(lane["reason"])
+    return {
+        "degraded": [r for r in degraded if r],
+        "serving": bool(capacity["ok"]) and bool(api_pool["ready"]),
+        "connector_pool": pool,
+        "connector_lane": lane,
+        "api_pool": api_pool,
+        "platform_capacity": capacity,
+    }
 
 
 def _capacity_with_claim_loop() -> dict:
@@ -1040,7 +1051,11 @@ async def health_ready():
 
     Returns 503 Service Unavailable until warm-up completes and all
     dependency checks report healthy so Railway does not route traffic
-    to a pod that cannot accept transfer jobs.
+    to a pod that cannot accept transfer jobs. After that it fails only on
+    server-wide conditions another pod or a restart can fix: the process is
+    out of threads, memory or files (D447), or ``/api/v1`` requests have got
+    no thread for ``DATAFLOW_API_POOL_NOT_READY_SECONDS`` (D321). A saturated
+    connector pool or lane is "degraded" but stays ready (D281 AC-3).
     """
     # Off the event loop and shared between close probes (M-8): the checks
     # open a database connection and touch the data directory. They run on the
@@ -1048,26 +1063,16 @@ async def health_ready():
     from services.call_lanes import middleware_lane
 
     payload = await middleware_lane.run_sync(health_service.cached_health)
-    pool = connector_executor.readiness()
-    payload["connector_pool"] = pool
-    if not pool["ok"] and payload.get("status") == "healthy":
+    state = _health_state()
+    for key in ("connector_pool", "connector_lane", "api_pool", "platform_capacity"):
+        payload[key] = state[key]
+    dependencies_ok = payload.get("status") == "healthy"
+    if dependencies_ok and state["degraded"]:
+        # Informational (connector pool / lane) or the reason readiness fails.
         payload["status"] = "degraded"
-        payload["detail"] = pool["reason"]
-    lane = payload["connector_lane"] = connector_lane.readiness()
-    if not lane["ok"] and payload.get("status") == "healthy":
-        payload["status"] = "degraded"
-        payload["detail"] = "connector lane saturated or holding an over-age call"
-    # D321 AC-2: /api/v1 cannot get a thread, so this pod should not get traffic.
-    api_pool = payload["api_pool"] = api_pool_health.health()
-    if not api_pool["ok"] and payload.get("status") == "healthy":
-        payload["status"] = "degraded"
-        payload["detail"] = api_pool["reason"]
-    capacity = payload["platform_capacity"] = _capacity_with_claim_loop()
-    if not capacity["ok"] and payload.get("status") == "healthy":
-        payload["status"] = "degraded"
-        payload["detail"] = capacity["reason"]
+        payload["detail"] = "; ".join(state["degraded"])
     warm = bool(getattr(app.state, "ready", False))
-    payload["ready"] = warm and payload.get("status") == "healthy"
+    payload["ready"] = warm and dependencies_ok and state["serving"]
     if not payload["ready"] and payload.get("status") == "healthy":
         payload["status"] = "starting"
     status_code = 200 if payload["ready"] else 503

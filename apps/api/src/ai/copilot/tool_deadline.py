@@ -158,6 +158,10 @@ class _Progress:
     #: blocking I/O nobody will end.
     interrupted: bool = False
     interrupted_threads: set[int] = field(default_factory=set)
+    #: The caller stopped waiting (deadline or disconnect): the route has
+    #: answered without this call's result, so the call must not persist a
+    #: result of its own afterwards (:func:`call_abandoned`, D321 round 2).
+    abandoned: bool = False
 
     # Read-only views of the call's own (first) step, kept for callers that
     # inspect a single step.
@@ -642,6 +646,19 @@ def _interrupt_connection(entry: Any) -> bool:
     return False
 
 
+def call_abandoned() -> bool:
+    """Whether the caller of the running call already answered without it.
+
+    A route body checks it right before it persists an outcome (a connector's
+    ``last_test_ok``, a Validate approval): past the deadline the route has
+    answered "failed" or "timed out", and a late write would contradict that
+    answer. A write that started before the deadline completes; one that
+    would start after it never does.
+    """
+    progress = _progress.get()
+    return progress is not None and progress.abandoned
+
+
 def interrupt_connections(progress: _Progress, thread: int | None = None) -> int:
     """Interrupt the connections a call (or one of its threads) still holds.
 
@@ -1102,6 +1119,24 @@ PREFLIGHT_DEADLINE_ENV = "DATAFLOW_PREFLIGHT_DEADLINE_SECONDS"
 
 def preflight_deadline_seconds() -> float:
     return _seconds_from_env(PREFLIGHT_DEADLINE_ENV, DEFAULT_QUERY_DEADLINE_SECONDS)
+
+
+#: ``POST /transfer/introspect``: a Snowflake warehouse's cold start takes one
+#: to two minutes, and the web waits 180 s; the server answers first (D321 r2).
+DEFAULT_INTROSPECT_DEADLINE_SECONDS = 150.0
+#: ``POST /connectors/saved/{id}/test``: the web gives up at 60 s, so the
+#: server's "did not answer" (naming the host) arrives before that (D321 r2).
+DEFAULT_SAVED_TEST_DEADLINE_SECONDS = 50.0
+
+
+def introspect_deadline_seconds() -> float:
+    """``DATAFLOW_INTROSPECT_DEADLINE_SECONDS`` (default 150)."""
+    return _seconds_from_env("INTROSPECT_DEADLINE_SECONDS", DEFAULT_INTROSPECT_DEADLINE_SECONDS)
+
+
+def saved_test_deadline_seconds() -> float:
+    """``DATAFLOW_SAVED_TEST_DEADLINE_SECONDS`` (default 50)."""
+    return _seconds_from_env("SAVED_TEST_DEADLINE_SECONDS", DEFAULT_SAVED_TEST_DEADLINE_SECONDS)
 
 
 @contextlib.contextmanager

@@ -16,9 +16,17 @@ Those route bodies now run here, on a :class:`ConnectorExecutor` of their own
 (threads named ``connector-lane``), never on a pool a middleware or a metadata
 route waits for:
 
-* a fixed number of workers (``DATAFLOW_CONNECTOR_LANE_WORKERS``, default 16)
-  and a share per workspace (``DATAFLOW_CONNECTOR_LANE_WORKSPACE_MAX``,
-  default 6);
+* a fixed number of workers (``DATAFLOW_CONNECTOR_LANE_WORKERS``, default 16),
+  a share per workspace (``DATAFLOW_CONNECTOR_LANE_WORKSPACE_MAX``, default 6)
+  and per tenant (``DATAFLOW_CONNECTOR_LANE_TENANT_MAX``, default 10): the
+  tenant is the workspace's organization, or the signed-in account when the
+  workspace has none, so one person across many workspaces cannot take every
+  worker (D321 round 2);
+* stuck shares: calls past their deadline that are still running count
+  against ``DATAFLOW_CONNECTOR_LANE_WORKSPACE_STUCK_MAX`` (default 3) and
+  ``DATAFLOW_CONNECTOR_LANE_TENANT_STUCK_MAX`` (default 6, and never more
+  than workers minus the tenant share), so one tenant's dead tunnel cannot use
+  up the replacement workers every tenant shares;
 * a deadline per call: the route's own budget (Validate's preflight deadline,
   the tool deadline for introspect and probes). At the deadline the caller
   answers, the connections the call opened are interrupted, and the call stops
@@ -28,10 +36,20 @@ route waits for:
   and the lane starts at most one replacement per abandoned call, up to
   ``max_workers`` extra. When abandoned calls hold every worker the lane may
   run (``2 x max_workers``), every new call is refused;
-* fast refusal: a call that finds its workspace share or every worker taken is
-  answered ``503`` ``CONNECTOR_LANE_BUSY`` with ``Retry-After`` at once (the
-  ``ApiError`` envelope ``SCHEDULE_SAVES_BUSY`` uses), never queued. Nothing
-  reached the customer's system.
+* fast refusal: a call that finds a share or every worker taken is answered
+  ``503`` ``CONNECTOR_LANE_BUSY`` with ``Retry-After`` at once (the
+  ``ApiError`` envelope ``SCHEDULE_SAVES_BUSY`` uses), never queued; its
+  ``scope`` is ``workspace``, ``tenant`` or ``server``. Nothing reached the
+  customer's system;
+* a call the route stopped waiting for is marked abandoned
+  (:func:`src.ai.copilot.tool_deadline.call_abandoned`): a route body checks
+  it before it persists an outcome, so a late write never contradicts the
+  answer the route already gave.
+
+The lane's state is informational for health: it marks ``/health``
+"degraded" and is logged when it turns unhealthy, but never takes the pod
+out of rotation (one customer's dead tunnel retried across pods would drain
+every pod); the shares above contain a tenant's problem.
 
 The waiting itself takes no thread: the route awaits the worker's future.
 A route body may still call the connector executor itself (a parallel probe,
@@ -44,15 +62,19 @@ from __future__ import annotations
 import inspect
 import logging
 import threading
+import time
 from collections.abc import Callable
 from typing import Any
 
 from services.api_errors import ApiError
 from services.connector_executor import (
+    DEFAULT_WORKERS,
+    DEFAULT_WORKSPACE_MAX,
     ConnectorCallTimeout,
     ConnectorCapacityExceeded,
     ConnectorExecutor,
-    ConnectorPoolSaturated,
+    ConnectorShareExceeded,
+    _int_setting,
 )
 
 logger = logging.getLogger(__name__)
@@ -63,8 +85,13 @@ RETRY_AFTER_SECONDS = 5
 #: ... and while abandoned calls hold every worker (they end on their own).
 STUCK_RETRY_AFTER_SECONDS = 30
 
+#: How long a workspace's organization is remembered for the tenant share.
+TENANT_CACHE_SECONDS = 300.0
+_TENANT_CACHE_MAX = 4096
+
 _lane: ConnectorExecutor | None = None
 _lane_lock = threading.Lock()
+_orgs: dict[str, tuple[str, float]] = {}
 
 
 class ConnectorLaneBusy(ApiError):
@@ -87,8 +114,11 @@ def get_lane() -> ConnectorExecutor:
             _lane = ConnectorExecutor(
                 name="connector-lane",
                 label="connector lane",
-                workers_setting="DATAFLOW_CONNECTOR_LANE_WORKERS",
-                workspace_setting="DATAFLOW_CONNECTOR_LANE_WORKSPACE_MAX",
+                max_workers=_int_setting("DATAFLOW_CONNECTOR_LANE_WORKERS", DEFAULT_WORKERS),
+                workspace_max=_int_setting("DATAFLOW_CONNECTOR_LANE_WORKSPACE_MAX", DEFAULT_WORKSPACE_MAX),
+                tenant_max=_int_setting("DATAFLOW_CONNECTOR_LANE_TENANT_MAX", 10),
+                workspace_stuck_max=_int_setting("DATAFLOW_CONNECTOR_LANE_WORKSPACE_STUCK_MAX", 3),
+                tenant_stuck_max=_int_setting("DATAFLOW_CONNECTOR_LANE_TENANT_STUCK_MAX", 6),
             )
         return _lane
 
@@ -98,7 +128,17 @@ def snapshot() -> dict[str, Any]:
 
 
 def readiness() -> dict[str, Any]:
+    """Full state, workspace ids and stuck hosts included: server-side use only."""
     return get_lane().readiness()
+
+
+def public_health() -> dict[str, Any]:
+    """Counts and booleans for the public health bodies (D321 round 2)."""
+    return get_lane().public_health()
+
+
+def prometheus_lines() -> list[str]:
+    return get_lane().prometheus_lines("connector_lane")
 
 
 def reset_for_tests() -> None:
@@ -109,6 +149,49 @@ def reset_for_tests() -> None:
             # Idle workers end now; a worker still running ends with its call.
             _lane._pool.shutdown(wait=False)
         _lane = None
+    _orgs.clear()
+
+
+def _org_of(workspace: str) -> str:
+    """The organization a workspace belongs to ("" when none or unreadable)."""
+    try:
+        from services.team_store import get_workspace
+
+        ws = get_workspace(workspace)
+    except Exception as exc:  # noqa: BLE001 - the share falls back to the account
+        logger.debug("connector lane: organization of %s not read: %s", workspace, exc)
+        return ""
+    return str(getattr(ws, "org_id", "") or "") if ws is not None else ""
+
+
+async def _tenant_key(workspace: str) -> str:
+    """The share key above the workspace: its organization, else the account.
+
+    The organization is read once per workspace and remembered for
+    ``TENANT_CACHE_SECONDS``; the read runs on the middleware lane (a store
+    read, like the auth middleware's), never on the event loop.
+    """
+    from services.workspace_filter import current_actor
+
+    org = ""
+    if workspace:
+        now = time.monotonic()
+        cached = _orgs.get(workspace)
+        if cached is not None and cached[1] > now:
+            org = cached[0]
+        else:
+            from services.call_lanes import middleware_lane
+
+            org = await middleware_lane.run_sync(_org_of, workspace)
+            if len(_orgs) >= _TENANT_CACHE_MAX:
+                _orgs.clear()
+            _orgs[workspace] = (org, now + TENANT_CACHE_SECONDS)
+    if org:
+        return f"org:{org}"
+    actor = current_actor()
+    if actor:
+        return f"account:{actor}"
+    return f"workspace:{workspace}"
 
 
 def _busy(exc: ConnectorCapacityExceeded, what: str) -> ConnectorLaneBusy:
@@ -118,22 +201,33 @@ def _busy(exc: ConnectorCapacityExceeded, what: str) -> ConnectorLaneBusy:
     hosts, so the body carries a fixed sentence and counts only.
     """
     snap = get_lane().snapshot()
-    stuck = snap["stuck_workers"] >= snap["max_workers"]
     logger.warning("connector lane refused %s: %s", what, exc)
-    if not isinstance(exc, ConnectorPoolSaturated):
+    if isinstance(exc, ConnectorShareExceeded):
+        if exc.scope == "workspace":
+            subject, own = "this workspace already has", "its"
+        else:  # tenant: the organization's (or account's) workspaces together
+            subject, own = "your workspaces already have", "their"
+        if exc.stuck:
+            return ConnectorLaneBusy(
+                f"{what} was not started: {subject} {exc.held} calls past their deadline "
+                "that are still waiting on connected systems. Nothing reached your system. "
+                "Check the systems those calls are waiting on; Datawrap frees their workers "
+                "as they end.",
+                scope=exc.scope,
+                retry_after=STUCK_RETRY_AFTER_SECONDS,
+            )
         return ConnectorLaneBusy(
-            f"{what} was not started: this workspace already has "
-            f"{snap['workspace_max']} calls waiting on connected systems, its share "
-            "of the connector lane. Nothing reached your system. Try again in a few "
-            "seconds, or check the systems those calls are waiting on.",
-            scope="workspace",
+            f"{what} was not started: {subject} {exc.held} calls waiting on connected "
+            f"systems, {own} share of this server. Nothing reached your system. Try again "
+            "in a few seconds, or check the systems those calls are waiting on.",
+            scope=exc.scope,
             retry_after=RETRY_AFTER_SECONDS,
         )
+    stuck = snap["stuck_workers"] >= snap["max_workers"]
     return ConnectorLaneBusy(
-        f"{what} was not started: every connector-lane worker on this server is "
-        f"busy ({snap['in_flight']} calls waiting on connected systems, "
-        f"{snap['stuck_workers']} of them past their deadline). Nothing reached your "
-        "system. Try again shortly.",
+        f"{what} was not started: every worker this server has for calls to connected "
+        f"systems is busy ({snap['in_flight']} calls, {snap['stuck_workers']} of them past "
+        "their deadline). Nothing reached your system. Try again shortly.",
         scope="server",
         retry_after=STUCK_RETRY_AFTER_SECONDS if stuck else RETRY_AFTER_SECONDS,
     )
@@ -145,19 +239,23 @@ async def run_connector_route(
     *,
     seconds: float,
     on_timeout: Callable[[str], Any],
+    what: str,
     reserve: float = 0.0,
-    what: str = "",
-    title: str = "",
     interrupt: bool = True,
 ) -> Any:
     """Run ``fn`` on the connector lane under a ``seconds`` deadline.
 
+    ``tool`` is the internal name (logs, the operator's stuck-call labels);
+    ``what`` is what the user asked for, in their words ("Validate",
+    "Reading the schemas"): every message the user sees names ``what``.
+
     ``fn`` runs inside ``deadline_scope(seconds)``: its statements carry the
     remaining budget and its optional steps are bounded. The caller waits
     ``seconds + reserve`` (the reserve lets ``fn`` answer with what it has),
-    then answers ``on_timeout(message)`` (awaited when it is a coroutine) and
-    the call's connections are interrupted unless ``interrupt`` is False.
-    A refusal raises :class:`ConnectorLaneBusy` (503 with Retry-After).
+    then answers ``on_timeout(message)`` (awaited when it is a coroutine); the
+    call is marked abandoned (:func:`call_abandoned`) and its connections are
+    interrupted unless ``interrupt`` is False. A refusal raises
+    :class:`ConnectorLaneBusy` (503 with Retry-After).
     """
     from services.workspace_filter import current_workspace_stamp
     from src.ai.copilot.tool_deadline import (
@@ -174,18 +272,26 @@ async def run_connector_route(
         with deadline_scope(seconds, progress):
             return fn()
 
+    def abandoned() -> None:
+        progress.abandoned = True
+        if interrupt:
+            interrupt_connections(progress)
+
+    workspace = current_workspace_stamp(for_write=False)
+    tenant = await _tenant_key(workspace)
     try:
         return await get_lane().run_async(
             tool,
             work,
-            workspace=current_workspace_stamp(for_write=False),
+            workspace=workspace,
+            tenant=tenant,
             seconds=seconds + reserve,
-            describe_timeout=lambda: deadline_timeout_message(title or tool, seconds, progress),
+            describe_timeout=lambda: deadline_timeout_message(what, seconds, progress),
             label=lambda: stuck_label(tool, progress),
-            interrupt=(lambda: interrupt_connections(progress)) if interrupt else None,
+            interrupt=abandoned,
         )
     except ConnectorCallTimeout as exc:
         answer = on_timeout(str(exc))
         return await answer if inspect.isawaitable(answer) else answer
     except ConnectorCapacityExceeded as exc:
-        raise _busy(exc, what or tool) from None
+        raise _busy(exc, what) from None

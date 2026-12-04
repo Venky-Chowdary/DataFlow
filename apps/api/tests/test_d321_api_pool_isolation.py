@@ -52,9 +52,19 @@ LANE_ENV = (
     "DATAFLOW_CONNECTOR_WORKSPACE_MAX",
     "DATAFLOW_CONNECTOR_LANE_WORKERS",
     "DATAFLOW_CONNECTOR_LANE_WORKSPACE_MAX",
+    "DATAFLOW_CONNECTOR_LANE_TENANT_MAX",
+    "DATAFLOW_CONNECTOR_LANE_WORKSPACE_STUCK_MAX",
+    "DATAFLOW_CONNECTOR_LANE_TENANT_STUCK_MAX",
+    "DATAFLOW_CONNECTOR_READY_MAX_AGE_SECONDS",
     "DATAFLOW_PREFLIGHT_DEADLINE_SECONDS",
     "DATAFLOW_TOOL_DEADLINE_SECONDS",
     "DATAFLOW_QUERY_TOOL_DEADLINE_SECONDS",
+    "DATAFLOW_INTROSPECT_DEADLINE_SECONDS",
+    "DATAFLOW_SAVED_TEST_DEADLINE_SECONDS",
+    "DATAFLOW_API_POOL_PROBE_SECONDS",
+    "DATAFLOW_API_POOL_SAMPLE_SECONDS",
+    "DATAFLOW_API_POOL_NOT_READY_SECONDS",
+    "DATAFLOW_API_POOL_RECOVER_SECONDS",
 )
 
 
@@ -341,9 +351,12 @@ def test_45_hung_validates_fill_the_lane_not_the_api_pool(hole, monkeypatch):
 
     The lane runs its 16 workers, the 29 others are refused 503 at once, no
     anyio token and no default-executor thread is taken, every metadata
-    route and both healths answer fast, and /health says degraded, not ready.
+    route and both healths answer fast, and /health says degraded. The pod
+    stays ready: a saturated lane is customers' systems, not this pod
+    (round 2; D281 AC-3).
     """
     monkeypatch.setenv("DATAFLOW_CONNECTOR_LANE_WORKSPACE_MAX", "64")
+    monkeypatch.setenv("DATAFLOW_CONNECTOR_LANE_TENANT_MAX", "64")
     _reset_pools()
 
     async def validate(client, _i):
@@ -361,11 +374,13 @@ def test_45_hung_validates_fill_the_lane_not_the_api_pool(hole, monkeypatch):
     assert len(refused) == 45 - 16 == len(early), (len(refused), len(early))
     _assert_busy_503(refused, "server")
     _assert_answers(during, baseline)
-    # AC-2: the saturation is reported, and liveness stays 200.
+    # The saturation is reported; liveness stays 200 and the API pools are
+    # fine, so the pod stays ready (informational, round 2).
     for name in ("root_health", "health"):
         _latency, status, body = during[name]
         assert status == 200
-        assert body["status"] == "degraded" and body["ready"] is False, body
+        assert body["status"] == "degraded", body
+        assert body["api_pool"]["ready"] is True, body["api_pool"]
         assert body["connector_lane"]["ok"] is False, body["connector_lane"]
         assert "connector lane" in body["detail"], body["detail"]
     # Every Validate got an answer; the hung ones once the host let go.
@@ -395,6 +410,7 @@ def test_hung_introspects_never_take_the_default_executor(hole, monkeypatch):
     """The probe's {'jobs': (17.3, 200)}: introspect held the 8 default-executor
     threads GET /jobs needs. Now 24 of them fill the lane, 8 are refused."""
     monkeypatch.setenv("DATAFLOW_CONNECTOR_LANE_WORKSPACE_MAX", "64")
+    monkeypatch.setenv("DATAFLOW_CONNECTOR_LANE_TENANT_MAX", "64")
     _reset_pools()
 
     async def introspect(client, _i):
@@ -418,19 +434,23 @@ def test_hung_introspects_never_take_the_default_executor(hole, monkeypatch):
     assert during["health"][2]["status"] == "degraded"
 
 
-def test_a_saturated_api_pool_is_reported_and_middlewares_do_not_wait_for_it():
+def test_a_saturated_api_pool_is_reported_and_middlewares_do_not_wait_for_it(monkeypatch):
     """AC-2 and middleware isolation, with anyio's default pool held for real.
 
-    45 blocking calls hold all 40 tokens (5 more wait). /health answers fast,
-    says degraded and not ready, /health/ready is 503, and GET /jobs, which
-    passes the tenant, auth and audit middlewares and needs no anyio token,
-    answers fast: middleware work no longer queues behind route work.
+    45 blocking calls hold all 40 tokens (5 more wait). /health answers fast
+    and says degraded at once; held past the not-ready window (lowered for
+    the test, never raised) it says not ready and /health/ready is 503. GET
+    /jobs, which passes the tenant, auth and audit middlewares and needs no
+    anyio token, answers fast throughout: middleware work no longer queues
+    behind route work.
     """
     import anyio.to_thread
     from starlette.concurrency import run_in_threadpool
 
     from src.main import app
 
+    monkeypatch.setenv("DATAFLOW_API_POOL_SAMPLE_SECONDS", "0.2")
+    monkeypatch.setenv("DATAFLOW_API_POOL_NOT_READY_SECONDS", "1.5")
     release = threading.Event()
 
     async def main():
@@ -445,35 +465,43 @@ def test_a_saturated_api_pool_is_reported_and_middlewares_do_not_wait_for_it():
                 asyncio.ensure_future(run_in_threadpool(release.wait, RELEASE_AFTER))
                 for _ in range(45)
             ]
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(0.8)
             stats = anyio.to_thread.current_default_thread_limiter().statistics()
             try:
+                early = await _metadata(client, ("root_health", "health", "jobs"))
+                await asyncio.sleep(2.0)  # past the not-ready window
                 during = await _metadata(client, ("root_health", "health", "jobs"))
                 ready = await _timed(client, "GET", "/health/ready")
             finally:
                 release.set()
                 await asyncio.gather(*hogs)
-            return baseline, stats, during, ready
+            return baseline, stats, early, during, ready
 
-    baseline, stats, during, ready = asyncio.run(main())
+    baseline, stats, early, during, ready = asyncio.run(main())
     print(
         f"\nD321[api pool held] anyio={stats.borrowed_tokens}/{stats.total_tokens} "
         f"waiting={stats.tasks_waiting} during={ {k: v[:2] for k, v in during.items()} } "
         f"ready={ready[:2]} status={during['root_health'][2].get('status')}"
     )
-    assert stats.borrowed_tokens == stats.total_tokens and stats.tasks_waiting == 5, stats
-    _assert_answers(
-        during, {**baseline, "health": baseline["root_health"]}, ("root_health", "health", "jobs")
-    )
+    # The limiter's own count may include the sampler's heartbeat (one at
+    # most); the reported count is the requests' alone (D321 round 2, #9).
+    assert stats.borrowed_tokens == stats.total_tokens and stats.tasks_waiting in (5, 6), stats
+    assert early["health"][2]["api_pool"]["pools"]["threadpool"]["waiting"] == 5, early["health"][2]
+    widened = {**baseline, "health": baseline["root_health"]}
+    for measured in (early, during):
+        _assert_answers(measured, widened, ("root_health", "health", "jobs"))
     for name in ("root_health", "health"):
-        body = during[name][2]
-        assert body["status"] == "degraded" and body["ready"] is False, body
+        body = early[name][2]
+        assert body["status"] == "degraded", body
         pools = body["api_pool"]["pools"]
         assert pools["threadpool"]["saturated"] is True, pools
         assert pools["middleware"]["saturated"] is False, pools
+        body = during[name][2]
+        assert body["status"] == "degraded" and body["ready"] is False, body
+        assert body["api_pool"]["pools"]["threadpool"]["starved"] is True, body["api_pool"]
     latency, status, body = ready
     assert status == 503 and latency < CEILING, (latency, status)
-    assert body["api_pool"]["ok"] is False
+    assert body["api_pool"]["ready"] is False
 
 
 def test_abandoned_lane_threads_are_counted_capped_and_refused_past_the_cap(monkeypatch):

@@ -335,9 +335,14 @@ async def run_preflight(body: PreflightRequest, http_request: Request):
             collect_budget_findings,
         )
 
+        from ..ai.copilot.tool_deadline import call_abandoned
+
         with collect_budget_findings() as found:
             result = _with_reference(attach_budget_findings(_run_preflight_blocking(body, http_request), found))
-        _record_validate_approval(body, result)
+        # Past the deadline the route already answered a blocked run: a late
+        # pass must not record an approval Execute would honour (D321 r2).
+        if not call_abandoned():
+            _record_validate_approval(body, result)
         return result
 
     async def _refused(message: str) -> Any:
@@ -346,7 +351,7 @@ async def run_preflight(body: PreflightRequest, http_request: Request):
 
     return await run_connector_route(
         "preflight", _bounded, seconds=seconds, reserve=ANSWER_RESERVE_SECONDS,
-        on_timeout=_refused, what="Validate", title="Preflight",
+        on_timeout=_refused, what="Validate",
     )
 
 
@@ -918,6 +923,12 @@ def _run_preflight_blocking(body: PreflightRequest, http_request: Request):
         ),
         validation_mode=body.validation_mode,
     )
+    from ..ai.copilot.tool_deadline import call_abandoned
+
+    if call_abandoned():
+        # The route already answered (a blocked run at the deadline) and saved
+        # that run: this late result is nobody's, never a second run (D321 r2).
+        return gated
     from services.preflight_run_store import save_preflight_run
 
     dest_label = (

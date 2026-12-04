@@ -1502,8 +1502,9 @@ async def query_schemas(
     # Both dial the connector: on the connector lane under the probe deadline,
     # never on the default executor GET /jobs waits for, nor on the loop (D321).
     ok, probe_message, live = await run_connector_route(
-        "test_connector", _probe_and_list, seconds=deadline_seconds("test_connector"),
-        on_timeout=lambda message: (False, message, None), what="Schema browse",
+        "query_schemas", _probe_and_list, seconds=deadline_seconds("test_connector"),
+        on_timeout=lambda message: (False, message, None),
+        what="Listing this connector's databases and schemas",
     )
     if not ok:
         # ERR-25: a failed connection is not "connected" with a configured node.

@@ -61,8 +61,10 @@ Settings (``DATAWRAP_*`` is read before ``DATAFLOW_*``):
 
 ``DATAFLOW_CONNECTOR_POOL_WORKERS``          workers (default 16)
 ``DATAFLOW_CONNECTOR_WORKSPACE_MAX``         calls in flight per workspace (default 6)
-``DATAFLOW_CONNECTOR_READY_MAX_AGE_SECONDS`` readiness fails when the oldest call
-                                             has run longer than this (default 300)
+``DATAFLOW_CONNECTOR_READY_MAX_AGE_SECONDS`` ``/health`` says "degraded" when the
+                                             oldest call has run longer than this
+                                             (default 300); informational only
+                                             (D321 round 2), never a readiness 503
 """
 
 from __future__ import annotations
@@ -100,6 +102,20 @@ class ConnectorCapacityExceeded(RuntimeError):
     """A workspace already has its share of connector calls in flight."""
 
 
+class ConnectorShareExceeded(ConnectorCapacityExceeded):
+    """A workspace or tenant already has its share of the pool (D321 round 2).
+
+    ``scope`` is ``"workspace"`` or ``"tenant"``; ``stuck`` is True when the
+    share is taken by calls past their deadline that are still running.
+    """
+
+    def __init__(self, message: str, *, scope: str, stuck: bool = False, held: int = 0) -> None:
+        super().__init__(message)
+        self.scope = scope
+        self.stuck = stuck
+        self.held = held
+
+
 class ConnectorPoolSaturated(ConnectorCapacityExceeded):
     """Every worker the pool may run is held by a call that is still stuck.
 
@@ -127,6 +143,7 @@ def _float_setting(name: str, default: float) -> float:
 class _Call:
     __slots__ = (
         "workspace",
+        "tenant",
         "tool",
         "submitted",
         "started",
@@ -144,8 +161,13 @@ class _Call:
         child: bool = False,
         label: Callable[[], str] | None = None,
         interrupt: Callable[[], None] | None = None,
+        tenant: str = "",
     ) -> None:
         self.workspace = workspace
+        #: The organization (or account) the workspace belongs to: a second
+        #: share key, so one tenant across many workspaces cannot take the
+        #: whole pool (D321 round 2). "" = not tracked.
+        self.tenant = tenant
         self.tool = tool
         self.submitted = time.monotonic()
         self.started: float | None = None
@@ -177,15 +199,34 @@ class ConnectorExecutor:
         *,
         name: str = "connector-io",
         label: str = "connector pool",
-        workers_setting: str = "DATAFLOW_CONNECTOR_POOL_WORKERS",
-        workspace_setting: str = "DATAFLOW_CONNECTOR_WORKSPACE_MAX",
+        max_workers: int | None = None,
+        workspace_max: int | None = None,
+        tenant_max: int = 0,
+        workspace_stuck_max: int = 0,
+        tenant_stuck_max: int = 0,
     ) -> None:
         #: Thread name prefix and the pool's name in its own messages.
         self.name = name
         #: How messages and readiness name this pool.
         self.label = label
-        self.max_workers = _int_setting(workers_setting, DEFAULT_WORKERS)
-        self.workspace_max = _int_setting(workspace_setting, DEFAULT_WORKSPACE_MAX)
+        # Each caller reads its own settings by name (the configuration
+        # reference lists them); the MCP pool's are the defaults here.
+        self.max_workers = max_workers or _int_setting("DATAFLOW_CONNECTOR_POOL_WORKERS", DEFAULT_WORKERS)
+        self.workspace_max = workspace_max or _int_setting(
+            "DATAFLOW_CONNECTOR_WORKSPACE_MAX", DEFAULT_WORKSPACE_MAX
+        )
+        # Shares beyond the live per-workspace one (D321 round 2); 0 = no cap.
+        self.tenant_max = max(0, int(tenant_max))
+        self.workspace_stuck_max = max(0, int(workspace_stuck_max))
+        # A tenant's calls past their deadline plus the live ones it may still
+        # start must stay under the replacement workers the pool may add
+        # (max_workers): one tenant's dead tunnel then never takes a worker
+        # from anyone else, whatever the settings say.
+        tenant_stuck = max(0, int(tenant_stuck_max))
+        if tenant_stuck and self.tenant_max:
+            tenant_stuck = min(tenant_stuck, max(1, self.max_workers - self.tenant_max))
+        self.tenant_stuck_max = tenant_stuck
+        self._was_ok = True
         self._pool = concurrent.futures.ThreadPoolExecutor(
             max_workers=self.max_workers, thread_name_prefix=name
         )
@@ -207,6 +248,7 @@ class ConnectorExecutor:
         describe_timeout: Callable[[], str],
         label: Callable[[], str] | None = None,
         interrupt: Callable[[], None] | None = None,
+        tenant: str = "",
     ) -> Any:
         """Run ``fn`` on the pool; return its value or raise at the deadline.
 
@@ -214,7 +256,7 @@ class ConnectorExecutor:
         ``interrupt`` is called once if the call is abandoned, to end the
         worker's blocking I/O.
         """
-        call = self._admit(tool, workspace, label, interrupt, need_free_worker=False)
+        call = self._admit(tool, workspace, label, interrupt, need_free_worker=False, tenant=tenant)
         future = self._submit(call, tool, self._work(call, contextvars.copy_context(), fn))
         try:
             return future.result(timeout=seconds)
@@ -232,6 +274,7 @@ class ConnectorExecutor:
         describe_timeout: Callable[[], str],
         label: Callable[[], str] | None = None,
         interrupt: Callable[[], None] | None = None,
+        tenant: str = "",
     ) -> Any:
         """:meth:`run` for a coroutine: no thread waits for the worker (D321).
 
@@ -244,7 +287,7 @@ class ConnectorExecutor:
         """
         import asyncio
 
-        call = self._admit(tool, workspace, label, interrupt, need_free_worker=True)
+        call = self._admit(tool, workspace, label, interrupt, need_free_worker=True, tenant=tenant)
         future = self._submit(call, tool, self._work(call, contextvars.copy_context(), fn))
         waiter = asyncio.wrap_future(future)
         # An abandoned call's late outcome is nobody's: never "never retrieved".
@@ -267,9 +310,10 @@ class ConnectorExecutor:
         interrupt: Callable[[], None] | None,
         *,
         need_free_worker: bool,
+        tenant: str = "",
     ) -> _Call:
         key = workspace or _NO_WORKSPACE
-        call = _Call(key, tool, label=label, interrupt=interrupt)
+        call = _Call(key, tool, label=label, interrupt=interrupt, tenant=tenant)
         from services.platform_capacity import ensure_thread_capacity
 
         ensure_thread_capacity(tool)
@@ -278,20 +322,10 @@ class ConnectorExecutor:
             if stuck:
                 self._rejected_total += 1
                 raise ConnectorPoolSaturated(stuck)
-            # An abandoned call is over for its caller: it no longer holds the
-            # workspace's share (its worker is still counted by the pool).
-            held = sum(
-                1
-                for c in self._calls
-                if c.workspace == key and not c.abandoned and not c.child
-            )
-            if held >= self.workspace_max:
+            refusal = self._share_refusal_locked(tool, key, tenant)
+            if refusal is not None:
                 self._rejected_total += 1
-                raise ConnectorCapacityExceeded(
-                    f"Workspace {key} already has {held} connector calls in flight "
-                    f"(limit {self.workspace_max}); {tool} was not started. "
-                    "Wait for them to finish or check the sources they are waiting on."
-                )
+                raise refusal
             cap = self._pool._max_workers
             if need_free_worker and len(self._calls) >= cap:
                 self._rejected_total += 1
@@ -302,6 +336,54 @@ class ConnectorExecutor:
                 )
             self._calls.add(call)
         return call
+
+    def _share_refusal_locked(
+        self, tool: str, key: str, tenant: str
+    ) -> ConnectorShareExceeded | None:
+        """The share this call would exceed, or None.
+
+        Live calls: an abandoned call is over for its caller, so it no longer
+        holds its workspace's (or tenant's) live share; its worker is still
+        counted by the pool. Calls past their deadline that still run count
+        against a stuck share of their own (when configured), so one
+        workspace's or tenant's dead tunnel cannot use up the replacement
+        workers every tenant shares (D321 round 2).
+        """
+        own = [c for c in self._calls if not c.child]
+        live_ws = sum(1 for c in own if c.workspace == key and not c.abandoned)
+        stuck_ws = sum(1 for c in own if c.workspace == key and c.abandoned and c.started is not None)
+        live_t = sum(1 for c in own if tenant and c.tenant == tenant and not c.abandoned)
+        stuck_t = sum(
+            1 for c in own if tenant and c.tenant == tenant and c.abandoned and c.started is not None
+        )
+        if self.workspace_stuck_max and stuck_ws >= self.workspace_stuck_max:
+            return ConnectorShareExceeded(
+                f"Workspace {key} has {stuck_ws} connector calls past their deadline that are "
+                f"still waiting on their systems (limit {self.workspace_stuck_max}); {tool} was "
+                "not started. Check the systems they wait on; the pool frees them as they end.",
+                scope="workspace", stuck=True, held=stuck_ws,
+            )
+        if tenant and self.tenant_stuck_max and stuck_t >= self.tenant_stuck_max:
+            return ConnectorShareExceeded(
+                f"Tenant {tenant} has {stuck_t} connector calls past their deadline that are "
+                f"still waiting on their systems (limit {self.tenant_stuck_max}); {tool} was "
+                "not started.",
+                scope="tenant", stuck=True, held=stuck_t,
+            )
+        if live_ws >= self.workspace_max:
+            return ConnectorShareExceeded(
+                f"Workspace {key} already has {live_ws} connector calls in flight "
+                f"(limit {self.workspace_max}); {tool} was not started. "
+                "Wait for them to finish or check the sources they are waiting on.",
+                scope="workspace", held=live_ws,
+            )
+        if tenant and self.tenant_max and live_t >= self.tenant_max:
+            return ConnectorShareExceeded(
+                f"Tenant {tenant} already has {live_t} connector calls in flight "
+                f"(limit {self.tenant_max}); {tool} was not started.",
+                scope="tenant", held=live_t,
+            )
+        return None
 
     def _give_up(
         self,
@@ -537,10 +619,13 @@ class ConnectorExecutor:
             queued = len(self._calls) - len(running)
             oldest = max((now - c.started for c in running), default=0.0)  # type: ignore[operator]
             per_workspace: dict[str, int] = {}
+            per_tenant: dict[str, int] = {}
             for c in self._calls:
                 if c.child or c.abandoned:
                     continue
                 per_workspace[c.workspace] = per_workspace.get(c.workspace, 0) + 1
+                if c.tenant:
+                    per_tenant[c.tenant] = per_tenant.get(c.tenant, 0) + 1
             stuck_workers = [c for c in running if c.abandoned]
             stuck = sum(1 for c in stuck_workers if not c.child)
             stuck_probes = len(stuck_workers) - stuck
@@ -568,6 +653,10 @@ class ConnectorExecutor:
                 "rejected_total": self._rejected_total,
                 "oldest_in_flight_seconds": round(oldest, 1),
                 "per_workspace": per_workspace,
+                "per_tenant": per_tenant,
+                "tenant_max": self.tenant_max,
+                "workspace_stuck_max": self.workspace_stuck_max,
+                "tenant_stuck_max": self.tenant_stuck_max,
             }
 
     def readiness(self) -> dict[str, Any]:
@@ -597,6 +686,64 @@ class ConnectorExecutor:
             )
         return {"ok": not reason, "reason": reason, **snap}
 
+    def public_health(self) -> dict[str, Any]:
+        """Counts and booleans for the unauthenticated health bodies (D321 round 2).
+
+        :meth:`readiness` names workspaces, the stuck calls and the hosts
+        they wait on: that detail goes to the server log when the pool turns
+        unhealthy, never into a public body. Saturation here is informational:
+        it marks ``/health`` degraded but never takes the pod out of rotation
+        (D281 AC-3); the per-workspace and per-tenant shares refuse the calls.
+        """
+        state = self.readiness()
+        public = {key: state[key] for key in _PUBLIC_FIELDS}
+        public["workspaces_in_flight"] = len(state["per_workspace"])
+        public["ok"] = state["ok"]
+        public["reason"] = "" if state["ok"] else f"{self.label} saturated or holding an over-age call"
+        with self._lock:
+            changed = self._was_ok != state["ok"]
+            self._was_ok = state["ok"]
+        if changed and not state["ok"]:
+            logger.warning("%s unhealthy: %s", self.label, state["reason"])
+        elif changed:
+            logger.info("%s healthy again", self.label)
+        return public
+
+    def prometheus_lines(self, metric: str) -> list[str]:
+        """Gauges and counters for ``/metrics`` (platform administrators)."""
+        snap = self.snapshot()
+        prefix = f"dataflow_{metric}"
+        rows = (
+            ("in_flight", "gauge", snap["in_flight"], "calls running on a worker"),
+            ("stuck_workers", "gauge", snap["stuck_workers"], "workers held by calls past their deadline"),
+            ("max_workers", "gauge", snap["max_workers"], "configured workers"),
+            ("saturated", "gauge", int(snap["saturated"]), "1 when no new call can start"),
+            ("rejected_total", "counter", snap["rejected_total"], "calls refused at admission"),
+            ("abandoned_lifetime", "counter", snap["abandoned_lifetime"], "calls abandoned at their deadline"),
+        )
+        lines: list[str] = []
+        for name, kind, value, text in rows:
+            lines += [f"# HELP {prefix}_{name} {self.label}: {text}", f"# TYPE {prefix}_{name} {kind}"]
+            lines.append(f"{prefix}_{name} {value}")
+        return lines
+
+
+#: What the public health bodies may carry: counts and booleans only.
+_PUBLIC_FIELDS = (
+    "max_workers",
+    "workspace_max",
+    "in_flight",
+    "queued",
+    "abandoned",
+    "saturated",
+    "stuck_workers",
+    "abandoned_total",
+    "abandoned_lifetime",
+    "abandoned_probes",
+    "abandoned_probes_lifetime",
+    "rejected_total",
+    "oldest_in_flight_seconds",
+)
 
 _executor: ConnectorExecutor | None = None
 _executor_lock = threading.Lock()
@@ -621,6 +768,13 @@ def readiness() -> dict[str, Any]:
     from services.call_lanes import snapshot as lane_snapshot
 
     return {**get_executor().readiness(), "lanes": lane_snapshot()}
+
+
+def public_health() -> dict[str, Any]:
+    """:func:`readiness` without workspace ids, stuck calls or hosts (D321 round 2)."""
+    from services.call_lanes import snapshot as lane_snapshot
+
+    return {**get_executor().public_health(), "lanes": lane_snapshot()}
 
 
 def reset_for_tests() -> None:
