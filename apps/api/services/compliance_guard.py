@@ -502,28 +502,69 @@ _PASSPORT_NUMBER_RE = re.compile(r"^([A-Z]{1,2})(\d{6,8})$")
 #: Share of non-empty sampled values that must be passport-shaped, as for
 #: bare-digit phones and numeric PANs.
 PASSPORT_NUMBER_SHARE = 0.8
-#: Fewer hits than this prove nothing about a column.
-PASSPORT_NUMBER_MIN_HITS = 3
+#: Evidence floor: fewer hits, or fewer distinct issuing-series prefixes,
+#: prove nothing about a column (a two-airline booking list has two).
+PASSPORT_NUMBER_MIN_HITS = 5
+PASSPORT_NUMBER_MIN_PREFIXES = 3
+#: Column-name stems of codes that share the passport shape and are not
+#: passports: booking references, ticket and order numbers, vehicle plates,
+#: SKUs, membership and invoice numbers. Matched per name token.
+_PASSPORT_LOOKALIKE_NAME_STEMS = (
+    "ref", "booking", "order", "ticket", "plate", "sku", "member", "invoice",
+)
+#: Column-name tokens that make passport-shaped values a travel document:
+#: ``doc_no``, ``travel_document``, ``pp_number``. (``passport`` /
+#: ``travel_doc`` are already flagged by the name rule alone.)
+_PASSPORT_HINT_NAME_STEMS = ("doc", "travel")
+_PASSPORT_HINT_NAME_TOKENS = frozenset({"pp", "ppn", "ppno"})
 #: Content categories that make a column of passport-shaped codes a person's
 #: document number rather than a product or order code: the same table holds
 #: people's contact or government identifiers by value.
 _PASSPORT_CONTEXT_CATEGORIES = frozenset({"email", "phone", "ip_address", "ssn", "pci_pan"})
 
 
+def _name_tokens(col: str) -> list[str]:
+    """``bookingRef2`` / ``booking_ref`` -> ``["booking", "ref2"]``."""
+    snake = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", str(col or ""))
+    return [t for t in re.split(r"[^a-z0-9]+", snake.lower()) if t]
+
+
+def _passport_lookalike_name(col: str) -> bool:
+    """A name that says the codes are bookings, tickets, plates, orders... ."""
+    return any(
+        tok.startswith(stem) for tok in _name_tokens(col) for stem in _PASSPORT_LOOKALIKE_NAME_STEMS
+    )
+
+
+def _passport_hint_name(col: str) -> bool:
+    """A name that says the codes are a travel document (``doc_no``)."""
+    return any(
+        tok in _PASSPORT_HINT_NAME_TOKENS
+        or any(tok.startswith(stem) for stem in _PASSPORT_HINT_NAME_STEMS)
+        for tok in _name_tokens(col)
+    )
+
+
 def _passport_number_column(values: list[str]) -> bool:
     """A column of bare passport numbers by its shape alone (context is checked
     by the caller, :func:`detect_pii_fields`).
 
-    Strong-format rules against look-alikes: 80% of at least three non-empty
+    Strong-format rules against look-alikes: 80% of at least five non-empty
     values match; values are distinct (a SKU or order line repeats); at least
-    two issuing-series letter prefixes (an order or SKU code shares one); the
-    numbers are not a near-consecutive run (an invoice or ticket sequence).
+    three issuing-series letter prefixes (an order or SKU code shares one, a
+    two-carrier booking list has two); the numbers are not a near-consecutive
+    run (an invoice or ticket sequence).
 
-    Limitation (stated in the hold, not hidden): passports of one issuing
+    The shape alone is never a passport: booking references (``LH482913``),
+    ticket codes, plates (``MH120934``) and member codes share it. Values-only
+    is a medium "possible passport" advisory; high risk needs a travel-document
+    column name or an MRZ in the table as well (see :func:`_flag_passport_numbers`).
+
+    Limitation (stated in docs/migration-rules.md): passports of one issuing
     series (every value ``A…``), formats outside this shape (France
-    ``12AB34567``, Germany ``C01X00T47``, all-digit US/UK numbers) and a
-    passport column in a table with no other identifier content are found by
-    the column name (``passport``, ``travel_doc``) or the MRZ only.
+    ``12AB34567``, Germany ``C01X00T47``, all-digit US/UK numbers, lowercase
+    values) are found by the column name (``passport``, ``travel_doc``) or the
+    MRZ only.
     """
     non_empty = [v for v in values if v]
     matches = [m for m in (_PASSPORT_NUMBER_RE.match(v) for v in non_empty) if m]
@@ -531,7 +572,7 @@ def _passport_number_column(values: list[str]) -> bool:
         return False
     if len({m.group(0) for m in matches}) < 0.9 * len(matches):
         return False
-    if len({m.group(1) for m in matches}) < 2:
+    if len({m.group(1) for m in matches}) < PASSPORT_NUMBER_MIN_PREFIXES:
         return False
     numbers = sorted(int(m.group(2)) for m in matches)
     return numbers[-1] - numbers[0] >= 100 * len(numbers)
@@ -806,6 +847,7 @@ def detect_pii_fields(
             and "passport" not in value_hits
             and not numeric
             and not _UUID_DECLARED_RE.match(declared)
+            and not _passport_lookalike_name(col)
             and _passport_number_column(sample_values)
         ):
             passport_candidates.append(col)
@@ -837,7 +879,8 @@ def detect_pii_fields(
             high_risk_fields.append(col)
 
     _flag_passport_numbers(
-        passport_candidates, field_risk, field_evidence, sensitive_fields, high_risk_fields
+        passport_candidates, field_risk, field_evidence, sensitive_fields, high_risk_fields,
+        advisories,
     )
 
     risk_level = "low"
@@ -867,11 +910,29 @@ def _flag_passport_numbers(
     field_evidence: dict[str, list[dict[str, str]]],
     sensitive_fields: list[str],
     high_risk_fields: list[str],
+    advisories: list[dict[str, Any]],
 ) -> None:
-    """Flag passport-shaped columns (:func:`_passport_number_column`) when the
-    table also holds people's identifiers by content — the contextual signal
-    that a code column belongs to a person, not a product (D94)."""
+    """Flag passport-shaped columns (:func:`_passport_number_column`).
+
+    High risk (``passport``, a direct identifier that forces review) needs
+    more than the values: a travel-document column name (``doc_no``) or a
+    passport MRZ elsewhere in the table. Values alone, in a table that holds
+    people's identifiers by content, are a medium ``possible_passport``
+    finding plus a non-blocking advisory: booking references, ticket codes,
+    plates and member codes share the shape, and held transfers for it (D94
+    review). Neither applies with no person context and no corroboration.
+    """
+    mrz_in_table = any(
+        str(item.get("category")) == "passport"
+        and str(item.get("rule")) in _CONTENT_RULES
+        and item.get("shape") != "passport_number"
+        for items in field_evidence.values()
+        for item in items
+    )
     for col in candidates:
+        corroboration = (
+            "column_name" if _passport_hint_name(col) else "mrz_in_table" if mrz_in_table else ""
+        )
         context = sorted(
             {
                 str(item.get("category"))
@@ -883,19 +944,36 @@ def _flag_passport_numbers(
                 and item.get("shape") != "bare_digits"
             }
         )
-        if not context:
+        if not context and not corroboration:
             continue
+        category = "passport" if corroboration else "possible_passport"
         if col not in field_risk:
             sensitive_fields.append(col)
             field_risk[col] = []
             field_evidence[col] = []
-        field_risk[col].append("passport")
+        field_risk[col].append(category)
         field_evidence[col].append(
-            {"category": "passport", "rule": "sample_value", "shape": "passport_number",
-             "context": ",".join(context)}
+            {"category": category, "rule": "sample_value", "shape": "passport_number",
+             **({"context": ",".join(context)} if context else {}),
+             **({"corroborated_by": corroboration} if corroboration else {})}
         )
-        if col not in high_risk_fields:
-            high_risk_fields.append(col)
+        if corroboration:
+            if col not in high_risk_fields:
+                high_risk_fields.append(col)
+            continue
+        advisories.append({
+            "column": col,
+            "category": "possible_passport",
+            "risk": "medium",
+            "blocking": False,
+            "note": (
+                f"'{col}' holds passport-shaped codes (1-2 letters + 6-8 digits) in a table "
+                f"with people's identifiers ({', '.join(context)}). The shape alone is also "
+                "a booking reference, ticket, plate or member code, so this is not a hold. "
+                "Review the column; rename it (passport, travel_doc) or mask it if it holds "
+                "passport numbers."
+            ),
+        })
 
 
 #: Direct identifiers: a value that names one person. Email, phone and IP
@@ -988,6 +1066,7 @@ def score_compliance_risk(
         "dob": 0.42,
         "ssn": 0.5,
         "passport": 0.5,
+        "possible_passport": 0.18,
         "ip_address": 0.18,
         "account": 0.4,
         "pci_pan": 0.45,

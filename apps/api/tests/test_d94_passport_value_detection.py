@@ -6,11 +6,14 @@ and SSNs was held for review, but ``c_d`` (passport numbers) was not named:
 a bare passport number was judged per value, where it is indistinguishable
 from a SKU, so only the column name or an MRZ line could flag it.
 
-A column is now passport numbers by value when 80% of at least three sampled
-values are 1-2 letters + 6-8 digits, distinct, from at least two letter
-series, not a near-consecutive run, and the table holds people's identifiers
-by content (email/phone/IP/SSN/card) — the contextual signal. Random IDs,
-SKUs and order numbers stay clean, also beside an email column.
+A column is passport-shaped by value when 80% of at least five sampled values
+are 1-2 letters + 6-8 digits, distinct, from at least three letter series, and
+not a near-consecutive run. With people's identifiers by content in the table
+(email/phone/IP/SSN/card) that is a medium "possible passport" advisory;
+high risk also needs a travel-document column name (``doc_no``) or a passport
+MRZ in the table (review of 720560bc4: booking refs, ticket codes, plates and
+member codes were held as high-risk passports). Random IDs, SKUs and order
+numbers stay clean, also beside an email column.
 
 Cosmetic: ``ip_address`` is no longer also tagged a postal ``address``; the
 direct-identifier hold names SSN / passport / card columns too (they already
@@ -37,7 +40,11 @@ _ROWS = [
      "reach bob@example.org", "5500005555555559", "078-05-1120", "fe80::1"),
     (3, "carol@example.net", "+44 20 7946 0958", "8.8.8.8", "P1234567",
      "ip was 8.8.8.8", "340000000000009", "219-09-9999", "2001:4860:4860::8888"),
-    (4, None, None, None, None, None, None, None, None),
+    (4, "dave@example.io", "+1 646 555 0123", "172.16.4.9", "M4455667",
+     "dave@example.io", "4012888888881881", "321-54-9876", "2001:db8::2"),
+    (5, "erin@example.com", "+1 312 555 0144", "10.1.2.3", "Z8899001",
+     "erin@example.com", "6011111111111117", "456-12-7890", "2001:db8::3"),
+    (6, None, None, None, None, None, None, None, None),
 ]
 
 
@@ -45,12 +52,17 @@ def _rows(cols, rows):
     return [dict(zip(cols, r)) for r in rows]
 
 
-def test_passport_numbers_are_flagged_by_value_under_a_neutral_name():
+def test_passport_numbers_under_a_neutral_name_are_a_possible_passport():
+    """Values only (review of 720560bc4): a medium "possible passport"
+    finding and a non-blocking advisory, never high risk on the shape."""
     report = detect_pii_fields(_COLS, _rows(_COLS, _ROWS))
-    assert "passport" in report["field_risk"]["c_d"], report["field_risk"]
-    assert "c_d" in report["high_risk_fields"]
-    (evidence,) = [e for e in report["field_evidence"]["c_d"] if e["category"] == "passport"]
+    assert report["field_risk"]["c_d"] == ["possible_passport"], report["field_risk"]
+    assert "c_d" not in report["high_risk_fields"]
+    (evidence,) = report["field_evidence"]["c_d"]
     assert evidence["rule"] == "sample_value" and evidence["shape"] == "passport_number"
+    (advisory,) = [a for a in report["advisories"] if a.get("column") == "c_d"]
+    assert advisory["category"] == "possible_passport" and advisory["risk"] == "medium"
+    assert advisory["blocking"] is False
     # Every other neutral column is flagged by its values as before.
     expect = {"c_a": "email", "c_b": "phone", "c_c": "ip_address", "c_f": "pci_pan",
               "c_g": "ssn", "c_h": "ip_address"}
@@ -80,10 +92,11 @@ _PEOPLE = ["ann@example.com", "ben@example.org", "cid@example.net", "dee@example
     ["K1234567", "X9876543", "P1234567", "pending", "n/a", "unknown"],
 ])
 def test_codes_beside_an_email_column_are_not_passports(codes):
-    cols = ["id", "contact", "ref"]
-    rows = [{"id": i, "contact": e, "ref": c} for i, (e, c) in enumerate(zip(_PEOPLE, codes))]
+    cols = ["id", "contact", "c_x"]
+    rows = [{"id": i, "contact": e, "c_x": c} for i, (e, c) in enumerate(zip(_PEOPLE, codes))]
     report = detect_pii_fields(cols, rows)
-    assert "passport" not in report["field_risk"].get("ref", []), (codes, report["field_risk"])
+    cats = report["field_risk"].get("c_x", [])
+    assert "passport" not in cats and "possible_passport" not in cats, (codes, report["field_risk"])
 
 
 def test_passport_shaped_codes_without_identifier_context_are_not_flagged():
@@ -105,7 +118,14 @@ def test_ip_address_column_is_not_a_postal_address():
 def test_direct_identifier_hold_counts_ssn_passport_and_card_columns():
     out = score_compliance_risk(_COLS, _rows(_COLS, _ROWS))
     assert out["requires_review"] is True
-    assert out["direct_identifier_columns"] == ["c_a", "c_b", "c_c", "c_d", "c_e", "c_f", "c_g", "c_h"]
+    # c_d is a possible passport by values only: not a direct identifier.
+    assert out["direct_identifier_columns"] == ["c_a", "c_b", "c_c", "c_e", "c_f", "c_g", "c_h"]
+    assert out["review_reason"].startswith(
+        "direct identifiers (email/phone/IP/SSN/card number) in 7 of 9 column(s): "
+    ), out["review_reason"]
+    corroborated = [c if c != "c_d" else "doc_no" for c in _COLS]
+    out = score_compliance_risk(corroborated, _rows(corroborated, _ROWS))
+    assert "doc_no" in out["direct_identifier_columns"]
     assert out["review_reason"].startswith(
         "direct identifiers (email/phone/IP/SSN/passport/card number) in 8 of 9 column(s): "
     ), out["review_reason"]
@@ -146,5 +166,5 @@ def test_strict_plan_names_the_passport_column_found_by_value(client):
         "sync_mode": "full_refresh_overwrite", "validation_mode": "strict", "primary_key": "id"})
     text = " ".join(str(b) for b in h.blockers_of(staged)) + " " + str(staged)
     assert "PII/compliance review required" in text, text[:2000]
-    assert "c_d (passport by sample value)" in text, text[:3000]
+    assert "c_d (possible_passport by sample value)" in text, text[:3000]
     assert "c_f (pci_pan by sample value)" in text, text[:3000]

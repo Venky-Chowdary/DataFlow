@@ -1844,6 +1844,8 @@ export interface ComplianceAdvisory {
   card_values?: number;
   sampled_values?: number;
   blocking?: boolean;
+  /** "medium" on a possible-passport note (D94 review). */
+  risk?: string;
 }
 
 export interface ScheduleRun {
