@@ -1767,7 +1767,7 @@ class UniversalTransferEngine:
                     schema,
                 )
             _settle_locales(request, records, columns)
-            shape_runner = _open_shape_runner(request, columns, schema)
+            shape_runner = _open_shape_runner(request, columns, schema, records)
             if shape_runner is not None:
                 records, columns, schema = _shape_materialized_read(
                     shape_runner, records, columns, schema
@@ -3255,7 +3255,7 @@ class UniversalTransferEngine:
             from services.execute_shape_route import open_execute_shape
 
             shape_plan = open_execute_shape(
-                request, columns, job_id=job_id, schema=schema
+                request, columns, job_id=job_id, schema=schema, rows=sample_rows
             )
             if shape_plan.failure is not None:
                 return shape_plan.failure
@@ -4456,7 +4456,7 @@ class UniversalTransferEngine:
             # the sample's effects are design-time and must not be added to the
             # population accounting the ledger publishes.
             _settle_locales(request, sample_rows, columns)
-            shape_runner = _open_shape_runner(request, columns, schema)
+            shape_runner = _open_shape_runner(request, columns, schema, sample_rows)
             if shape_runner is not None:
                 sample_probe = shape_runner.fork()
                 sample_rows = sample_probe.records(sample_rows)

@@ -30,10 +30,32 @@ except (
 from .models import TransferRequest
 
 
+def recipe_column_lineage(
+    request: TransferRequest, rows: Sequence[Any] | None = None
+) -> dict[str, str]:
+    """``{child: parent}`` a flattening document source's reader produced.
+
+    MongoDB / DynamoDB read ``payload: {k, nested: {a}}`` as ``payload`` plus
+    ``payload_k``, ``payload_nested`` and ``payload_nested_a``; a recipe that
+    drops ``payload`` drops those too (D443). Empty for every other source.
+    """
+    from services.flatten_protection import coverage_lineage
+
+    source = getattr(request, "source", None)
+    cfg = dict(getattr(source, "extra", None) or {})
+    return coverage_lineage(
+        str(getattr(source, "format", "") or ""),
+        cfg,
+        list(rows or [])[:500],
+        getattr(request, "mappings", None),
+    )
+
+
 def _open_shape_runner(
     request: TransferRequest,
     columns: list[str] | None,
     schema: dict[str, str] | None = None,
+    rows: Sequence[Any] | None = None,
 ) -> "ShapeRunner | None":
     """The declared shaping recipe, refused unless it is the approved one.
 
@@ -53,6 +75,7 @@ def _open_shape_runner(
         approved_hash=str(getattr(request, "approved_shape_recipe_hash", "") or ""),
         approved_set_hash=str(getattr(request, "approved_set_hash", "") or ""),
         workspace_id=str(getattr(request, "workspace_id", "") or ""),
+        column_lineage=recipe_column_lineage(request, rows),
         # X-1 live: the materialized-read path ran the recipe untyped, so
         # database-sourced '' / '   ' collapsed to NULL at write while the
         # proof's expected side (typed re-read) still held them — every

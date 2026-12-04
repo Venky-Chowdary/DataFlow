@@ -69,6 +69,7 @@ def shaped_preflight_image(
     column_types: Mapping[str, str],
     sample_rows: Sequence[Mapping[str, Any]] | None,
     typed_values: bool = False,
+    source_format: str = "",
 ) -> ShapedPreflightImage:
     """Apply an approved recipe to the Validate image, or pass it through.
 
@@ -93,7 +94,15 @@ def shaped_preflight_image(
     )
 
     try:
-        recipe = ShapeRecipe.parse(recipe_payload, source_columns=declared or None)
+        from services.flatten_protection import coverage_lineage
+
+        recipe = ShapeRecipe.parse(
+            recipe_payload,
+            source_columns=declared or None,
+            # A dropped document field drops its flattened columns (D443): the
+            # plan shows the column set Execute writes.
+            column_lineage=coverage_lineage(source_format, {}, rows[:500]),
+        )
     except ShapeError as exc:
         raise ShapePreflightRefused(
             f"The approved transform recipe cannot run against this source: {exc}"

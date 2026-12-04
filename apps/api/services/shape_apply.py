@@ -261,6 +261,13 @@ class ShapeRunner:
             "output_columns": list(self.recipe.output_columns),
             "effect": effect.to_dict(),
             "balanced": effect.balanced,
+            # The flattened columns drop_column also removed (D443): the proof
+            # re-parses with them so it compares the column set it wrote.
+            **(
+                {"column_lineage": self.recipe.descendant_lineage()}
+                if self.recipe.dropped_descendants
+                else {}
+            ),
         }
 
 
@@ -329,8 +336,12 @@ def build_shape_runner(
     sample_limit: int = 25,
     workspace_id: str = "",
     typed_values: bool = False,
+    column_lineage: Mapping[str, str] | None = None,
 ) -> ShapeRunner | None:
     """Parse a recipe payload into a runner, or ``None`` when there is nothing to do.
+
+    ``column_lineage`` — a flattening document source's ``{child: parent}``:
+    ``drop_column`` on a parent drops every child (D443).
 
     ``approved_hash`` is the row-recipe identity Validate approved. When it is
     given and the parsed recipe hashes to anything else, this raises instead of
@@ -345,7 +356,10 @@ def build_shape_runner(
     if contract:
         raise ShapeError(contract)
     recipe = ShapeRecipe.parse(
-        payload, source_columns=source_columns, source_types=source_types
+        payload,
+        source_columns=source_columns,
+        source_types=source_types,
+        column_lineage=column_lineage,
     )
     _runner_typed = typed_values
     blocked = block_message(recipe.set_graph)

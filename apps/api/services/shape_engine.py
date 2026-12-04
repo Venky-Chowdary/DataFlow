@@ -1067,6 +1067,9 @@ class ShapeEngine:
 
         if op == "drop_column":
             row.pop(step.column, None)
+            # The columns a document reader flattened out of it go too (D443).
+            for name in (self.recipe.dropped_descendants or {}).get(step.column, ()):
+                row.pop(name, None)
             return row
 
         if op == "keep_columns":
@@ -1077,9 +1080,14 @@ class ShapeEngine:
             target = str(options.get("to") or "")
             if step.column not in row or not target:
                 return row
+            # The renamed value wins over a key already named ``target``: a
+            # document reader pads the run's known columns onto every page as
+            # absent cells, and that pad (after ``note`` in key order) replaced
+            # every renamed ``memo`` on the proof's re-read (D443).
             return {
                 (target if key == step.column else key): value
                 for key, value in row.items()
+                if key != target or key == step.column
             }
 
         if op == "constant_column":

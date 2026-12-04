@@ -86,6 +86,7 @@ def open_execute_shape(
     *,
     job_id: str,
     schema: dict | None = None,
+    rows: list | None = None,
 ) -> ExecuteShapePlan:
     """Partition a multi-table recipe. A refusal is a failed transfer, not a write."""
     from services.multi_stream_plan import (
@@ -178,7 +179,7 @@ def open_execute_shape(
                 )
     elif not shape_refusal:
         try:
-            plan.shape_runner = _open_shape_runner(request, columns, schema)
+            plan.shape_runner = _open_shape_runner(request, columns, schema, rows)
         except ShapeError as exc:
             message = str(exc)
             if not _set_graph_refusal(message):

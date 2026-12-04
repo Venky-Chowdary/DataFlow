@@ -601,6 +601,11 @@ class ShapeRecipe:
     # Source column -> declared logical type, carried alongside the recipe so
     # ordering steps compare under the real type, never wire text (DD-1).
     source_types: Mapping[str, str] | None = None
+    # Dropped column -> the columns a document reader flattened out of it
+    # (payload -> payload_k, payload_nested, payload_nested_a). A dropped
+    # field is dropped at every depth (D443). Not part of the recipe hash:
+    # the program is the same, only the source's column set differs.
+    dropped_descendants: Mapping[str, tuple[str, ...]] | None = None
 
     def __bool__(self) -> bool:
         return bool(self.enabled_steps)
@@ -800,8 +805,14 @@ class ShapeRecipe:
         *,
         source_columns: Sequence[str] | None = None,
         source_types: Mapping[str, str] | None = None,
+        column_lineage: Mapping[str, str] | None = None,
     ) -> "ShapeRecipe":
         """Build a recipe from an API payload, refusing anything unrunnable.
+
+        ``column_lineage`` (``{child: parent}``) names the columns a document
+        source's reader flattened out of a field: ``drop_column`` on the field
+        drops them too (D443). Only a flattening source passes it — elsewhere
+        a ``payload_k`` column is a column of its own.
 
         ``source_columns`` is what the source actually has. When given, every
         step is checked against the column set *as it stands at that point in
@@ -819,9 +830,16 @@ class ShapeRecipe:
         columns: list[str] | None = list(source_columns) if source_columns is not None else None
         original = tuple(columns) if columns is not None else ()
         steps: list[ShapeStep] = []
+        dropped: dict[str, tuple[str, ...]] = {}
         for index, raw in enumerate(raw_steps):
             step = _parse_step(raw, index=index, columns=columns)
             steps.append(step)
+            if step.enabled and step.op == "drop_column" and column_lineage:
+                below = flatten_descendants(step.column, column_lineage, columns)
+                if below:
+                    dropped[step.column] = tuple(dict.fromkeys((*dropped.get(step.column, ()), *below)))
+                    if columns is not None:
+                        columns[:] = [c for c in columns if c not in below]
             if columns is not None and step.enabled:
                 _apply_column_effect(step, columns)
 
@@ -844,7 +862,16 @@ class ShapeRecipe:
             output_columns=tuple(columns) if columns is not None else (),
             set_graph=attach_set_graph(payload),
             source_types=dict(source_types or {}),
+            dropped_descendants=dropped or None,
         )
+
+    def descendant_lineage(self) -> dict[str, str]:
+        """``{child: dropped parent}`` this recipe resolved — re-parse input for the proof."""
+        return {
+            child: parent
+            for parent, children in (self.dropped_descendants or {}).items()
+            for child in children
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -1648,6 +1675,35 @@ def _normalize_options(
         _assert_columns_exist(sources, columns, "fields", where=where)
 
     return out
+
+
+def flatten_descendants(
+    column: str,
+    lineage: Mapping[str, str],
+    columns: Sequence[str] | None = None,
+) -> tuple[str, ...]:
+    """Every column flattened out of ``column``, at any depth (``{child: parent}``).
+
+    With ``columns`` only the ones the source still has at this step. A
+    descendant is a name the flattener derived — never a column that merely
+    shares the prefix.
+    """
+    children: dict[str, list[str]] = {}
+    for child, parent in (lineage or {}).items():
+        if child and parent and child != parent:
+            children.setdefault(str(parent), []).append(str(child))
+    found: list[str] = []
+    stack = list(children.get(column, ()))
+    while stack:
+        name = stack.pop(0)
+        if name in found or name == column:
+            continue
+        found.append(name)
+        stack.extend(children.get(name, ()))
+    if columns is not None:
+        present = set(columns)
+        found = [c for c in found if c in present]
+    return tuple(found)
 
 
 def _apply_column_effect(step: ShapeStep, columns: list[str]) -> None:

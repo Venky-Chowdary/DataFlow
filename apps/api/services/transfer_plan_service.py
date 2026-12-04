@@ -438,6 +438,7 @@ def run_plan_preflight(
         columns=plan.source_columns,
         column_types=source_column_types,
         sample_rows=sample_rows,
+        source_format=source_format,
     )
     plan_mappings = restamp_mapping_source_types(
         list(rev.mappings or []),
