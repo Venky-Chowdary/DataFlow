@@ -384,7 +384,7 @@ def close_quietly(conn: Any) -> None:
         logger.warning("Exception suppressed: %s", exc, exc_info=exc)
 
 
-def apply_postgres_session_guards(conn: Any) -> None:
+def apply_postgres_session_guards(conn: Any, *, reset_first: bool = False) -> bool:
     """Disable aggressive statement/idle kills that abort long Railway transfers.
 
     ``statement_timeout`` and ``idle_in_transaction_session_timeout`` stay at 0
@@ -393,6 +393,11 @@ def apply_postgres_session_guards(conn: Any) -> None:
     a contended table lock, e.g. a concurrent DDL or an open transaction held by
     the operator.  DDL paths that need a shorter fail-fast window can ``SET LOCAL``
     a lower value and ``RESET`` afterwards.
+
+    The settings go in one round trip (a multi-statement simple query is one
+    implicit transaction: all of them apply or none). Four round trips per
+    login, and five per reuse with ``RESET ALL`` (``reset_first``), were most
+    of what a tunnelled PostgreSQL source plan spent on setup (D423).
     """
     from src.ai.copilot.tool_deadline import (
         register_connection,
@@ -408,25 +413,32 @@ def apply_postgres_session_guards(conn: Any) -> None:
         # A silent socket has no server to cancel on: the abandoned call shuts
         # it from the caller's side instead (D281).
         register_connection(conn)
+    from services.brand import session_application_name
+
+    statements = [
+        *(["RESET ALL"] if reset_first else []),
+        f"SET statement_timeout = {statement_ms}",
+        # Likewise a transaction a tool left open (a scan it stopped at its
+        # budget) is ended by the server at the call's deadline, so it cannot
+        # hold locks on the customer's table afterwards.
+        f"SET idle_in_transaction_session_timeout = {statement_ms}",
+        f"SET lock_timeout = {destination_lock_wait_seconds() * 1000}",
+        # A constant from services.brand ("dataflow" / "datawrap"), never input.
+        f"SET application_name = '{session_application_name()}'",
+    ]
     try:
         conn.autocommit = True
         with conn.cursor() as cur:
-            cur.execute(f"SET statement_timeout = {statement_ms}")
-            # Likewise a transaction a tool left open (a scan it stopped at
-            # its budget) is ended by the server at the call's deadline, so it
-            # cannot hold locks on the customer's table afterwards.
-            cur.execute(f"SET idle_in_transaction_session_timeout = {statement_ms}")
-            cur.execute(f"SET lock_timeout = {destination_lock_wait_seconds() * 1000}")
-            from services.brand import session_application_name
-
-            # A constant from services.brand ("dataflow" / "datawrap"), never input.
-            cur.execute(f"SET application_name = '{session_application_name()}'")
+            # Integers and a brand constant only: no input reaches this text.
+            cur.execute("; ".join(statements))
         conn.autocommit = False
+        return True
     except Exception:
         try:
             conn.autocommit = False
         except Exception as exc:
             logger.warning("Exception suppressed: %s", exc, exc_info=exc)
+        return False
 
 
 def apply_mysql_session_guards(
@@ -455,13 +467,19 @@ def apply_mysql_session_guards(
     # Inside a tool call the abandoned call can end this session's blocked
     # I/O (D281); outside one this is a no-op.
     register_connection(conn)
+    net = max(600, int(io_timeout or 0))
+    from connectors.mysql_session_batch import apply_session_guards_batched
+
+    # Two round trips instead of fifteen (D308); any surprise falls through to
+    # the statement-by-statement path below, which owns every error rule.
+    if apply_session_guards_batched(conn, lock_s=lock_s, net=net):
+        return
     try:
         with conn.cursor() as cur:
             cur.execute("SET SESSION wait_timeout = 28800")
             cur.execute("SET SESSION interactive_timeout = 28800")
             # Server-side waits on the client: never below the 600s bulk
             # floor, raised for a purpose whose client waits longer (reconcile).
-            net = max(600, int(io_timeout or 0))
             cur.execute("SET SESSION net_read_timeout = %s", (net,))
             cur.execute("SET SESSION net_write_timeout = %s", (net,))
             # TIMESTAMP conversion is session-relative. The same pin is used by
@@ -510,21 +528,24 @@ _MYSQL_STRICT_MODES = (
 )
 
 
-def _fractional_rounding_modes(cur: Any) -> tuple[str, ...]:
-    """``TIME_ROUND_FRACTIONAL`` on MariaDB 10.4+, else nothing.
+def _server_version_text(cur: Any) -> str:
+    try:
+        cur.execute("SELECT VERSION()")
+        row = cur.fetchone()
+    except Exception as exc:  # noqa: BLE001 — a version probe never blocks a write
+        logger.info("Could not read the server version: %s", exc)
+        return ""
+    return str((row or [""])[0] or "")
+
+
+def fractional_rounding_modes_for(version: str) -> tuple[str, ...]:
+    """``TIME_ROUND_FRACTIONAL`` on MariaDB 10.4+ (``version`` is ``VERSION()``), else nothing.
 
     MariaDB truncates the fractional seconds a narrower ``DATETIME(n)`` /
     ``TIME(n)`` cannot hold; MySQL rounds them. Rounding on both makes what
     lands equal the instant Gate-8 models (``services.carrier_instant``), so a
     faithful narrowing is not reported as a difference and a real one is.
     """
-    try:
-        cur.execute("SELECT VERSION()")
-        row = cur.fetchone()
-    except Exception as exc:  # noqa: BLE001 — a version probe never blocks a write
-        logger.info("Could not read the server version: %s", exc)
-        return ()
-    version = str((row or [""])[0] or "")
     if "mariadb" not in version.lower():
         return ()
     try:
@@ -532,6 +553,25 @@ def _fractional_rounding_modes(cur: Any) -> tuple[str, ...]:
     except ValueError:
         return ()
     return ("TIME_ROUND_FRACTIONAL",) if (major, minor) >= (10, 4) else ()
+
+
+def strict_sql_mode_for(current: str, version: str) -> str | None:
+    """The session ``sql_mode`` with the fail-closed flags added, or ``None`` if unchanged.
+
+    Pure: ``current`` is ``@@SESSION.sql_mode`` and ``version`` is ``VERSION()``.
+    """
+    parts = [p.strip().upper() for p in str(current or "").split(",") if p.strip()]
+    changed = False
+    for mode in (*_MYSQL_STRICT_MODES, *fractional_rounding_modes_for(version)):
+        if mode not in parts:
+            parts.append(mode)
+            changed = True
+    if "TIME_TRUNCATE_FRACTIONAL" in parts:
+        # MySQL's opt-in truncation: what lands must be the rounded instant
+        # Gate-8 models (services.carrier_instant), never a silently cut one.
+        parts.remove("TIME_TRUNCATE_FRACTIONAL")
+        changed = True
+    return ",".join(parts) if changed else None
 
 
 def _ensure_mysql_strict_sql_mode(cur: Any, *, require: bool = True) -> None:
@@ -547,21 +587,10 @@ def _ensure_mysql_strict_sql_mode(cur: Any, *, require: bool = True) -> None:
             ) from exc
         logger.warning("Could not read MySQL sql_mode: %s", exc, exc_info=exc)
         return
-    parts = [p.strip().upper() for p in str(current).split(",") if p.strip()]
-    changed = False
-    for mode in (*_MYSQL_STRICT_MODES, *_fractional_rounding_modes(cur)):
-        if mode not in parts:
-            parts.append(mode)
-            changed = True
-    if "TIME_TRUNCATE_FRACTIONAL" in parts:
-        # MySQL's opt-in truncation: what lands must be the rounded instant
-        # Gate-8 models (services.carrier_instant), never a silently cut one.
-        parts.remove("TIME_TRUNCATE_FRACTIONAL")
-        changed = True
-    if not changed:
+    new_mode = strict_sql_mode_for(str(current), _server_version_text(cur))
+    if new_mode is None:
         return
     # Modes are fixed constants / server-returned tokens — not user input.
-    new_mode = ",".join(parts)
     try:
         cur.execute("SET SESSION sql_mode = %s", (new_mode,))
     except Exception as exc:

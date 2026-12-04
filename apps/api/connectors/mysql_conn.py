@@ -284,8 +284,9 @@ def get_connection(
     from services.endpoint_session import borrow, in_scope
 
     # Preflight used to open a fresh TLS session for every catalog read (D308).
-    # Inside a tool-call scope, introspect and probe share one login.
-    if in_scope("mysql") and purpose_l in {"introspect", "probe", "reconcile", "ddl"}:
+    # Inside a tool-call scope every read shares one login per endpoint: a
+    # plan's sample and its population walk opened two more (D308 round 79).
+    if in_scope("mysql") and purpose_l in SCOPE_SHARED_PURPOSES:
         # Purpose is not part of the identity. Probe, introspect, reconcile
         # and DDL on one endpoint are one login (D308).
         key = (
@@ -295,13 +296,10 @@ def get_connection(
             kwargs["database"] or "",
             bool(ssl),
         )
-        shared, release = borrow(
-            "mysql",
-            key,
-            _open,
-            alive=_mysql_session_alive,
-            reset=_mysql_session_reset,
-        )
+        # No ``reset`` on the way out of the scope: every release goes through
+        # ``_MysqlHandback.close``, which already ended the read's transaction,
+        # so a second ROLLBACK here was one more round trip per borrow.
+        shared, release = borrow("mysql", key, _open, alive=_mysql_session_alive)
         # A login opened for a schema read has a 40s client timeout and may
         # not have STRICT. Reconcile and DDL re-apply their own limits and
         # check that they stuck; a mismatch opens a new login (D308). The
@@ -312,6 +310,7 @@ def get_connection(
                 io_timeout=kwargs["read_timeout"],
                 lock_wait_s=lock_wait_s,
                 require_strict=purpose_l in {"write", "bulk", "ddl", "setup", "drop"},
+                reuse=True,
             )
         except Exception:
             logger.debug("mysql session could not be retuned for %s", purpose_l, exc_info=True)
@@ -344,6 +343,14 @@ def get_connection(
     return opened
 
 
+#: Purposes that share the scope's one login per endpoint (D308). Writes and
+#: bulk loads keep their own sessions: LOCAL INFILE and long write timeouts
+#: are per-connection, and a tool call never writes customer rows.
+SCOPE_SHARED_PURPOSES = frozenset({"introspect", "probe", "reconcile", "ddl", "read"})
+#: ``(io_timeout, lock_wait)`` the session was last tuned and read back with.
+_TUNED_ATTR = "_df_scope_tuning"
+
+
 class _MysqlHandback:
     """A borrowed introspect session. ``close`` returns it to the scope."""
 
@@ -374,7 +381,7 @@ class _MysqlHandback:
 
 
 def _retune_mysql_session(
-    conn: Any, *, io_timeout: int, lock_wait_s: int, require_strict: bool
+    conn: Any, *, io_timeout: int, lock_wait_s: int, require_strict: bool, reuse: bool = False
 ) -> None:
     """Apply this purpose's client and session limits, then read them back.
 
@@ -382,12 +389,22 @@ def _retune_mysql_session(
     an introspect login kept the 40s client timeout, so ``SELECT SLEEP(45)``
     died with 2013. A probe that reused a reconcile login kept 1800s and
     undid the fail-fast budget. STRICT is checked the same way for DDL.
+
+    ``reuse``: a session this scope already tuned and read back with the same
+    limits keeps them (nothing in a read changes them), so a read that borrows
+    it sends no statement for its setup (D308). STRICT is always re-proven.
     """
     from connectors.write_resilience import apply_mysql_session_guards
 
     seconds = int(io_timeout)
     conn._read_timeout = seconds
     conn._write_timeout = seconds
+    # What the session itself holds after the guards: the server-side waits
+    # are never below the 600 s floor, so a deadline-bounded client wait that
+    # shrank since the last borrow does not change them.
+    tuning = (max(600, seconds), int(lock_wait_s))
+    if reuse and not require_strict and getattr(conn, _TUNED_ATTR, None) == tuning:
+        return
     apply_mysql_session_guards(
         conn,
         lock_wait_seconds=lock_wait_s,
@@ -407,6 +424,10 @@ def _retune_mysql_session(
         flags = str(mode or "").upper()
         if "STRICT_TRANS_TABLES" not in flags and "STRICT_ALL_TABLES" not in flags:
             raise RuntimeError(f"MySQL STRICT sql_mode did not stick ({mode})")
+    try:
+        setattr(conn, _TUNED_ATTR, tuning)
+    except (AttributeError, TypeError):
+        pass  # a driver object without attributes: retuned on every borrow
 
 
 def _mysql_session_alive(conn: Any) -> bool:

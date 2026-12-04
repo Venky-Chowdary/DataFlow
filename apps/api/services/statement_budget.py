@@ -41,6 +41,18 @@ def _family(dbapi_connection: Any) -> str:
     return ""
 
 
+def _is_mariadb(dbapi_connection: Any) -> bool:
+    """From the handshake PyMySQL kept (``5.5.5-10.11.14-MariaDB-...``): no round trip.
+
+    MariaDB behind a proxy that announces a MySQL version is taken for MySQL,
+    as before this check: its ``MAX_EXECUTION_TIME`` fails and is logged.
+    """
+    version = getattr(dbapi_connection, "server_version", "") or ""
+    if isinstance(version, (bytes, bytearray)):
+        version = bytes(version).decode("utf-8", "replace")
+    return "mariadb" in str(version).lower()
+
+
 def _execute(dbapi_connection: Any, statement: str, *, outside_transaction: bool = False) -> None:
     """Run one session statement; PostgreSQL runs it outside any transaction so
     the consumer's first statement (``SET TRANSACTION READ ONLY``) still opens it."""
@@ -86,6 +98,12 @@ def _on_checkout(dbapi_connection: Any, record: Any, _proxy: Any) -> None:
                 f"SET statement_timeout = {millis}",
                 outside_transaction=True,
             )
+        elif family == "mysql" and _is_mariadb(dbapi_connection):
+            # MariaDB has no MAX_EXECUTION_TIME: the statement was sent, it
+            # failed, and every MariaDB statement of a tool call ran unbounded
+            # (D423: a NULL-cursor COUNT outlived the plan that asked for it).
+            _execute(dbapi_connection, f"SET SESSION max_statement_time = {seconds:.3f}")
+            family = "mariadb"
         elif family == "mysql":
             _execute(dbapi_connection, f"SET SESSION MAX_EXECUTION_TIME = {millis}")
         elif family == "pyodbc":
@@ -126,6 +144,8 @@ def _on_checkin(dbapi_connection: Any, record: Any) -> None:
             if getattr(dbapi_connection, "closed", 0):
                 return
             _execute(dbapi_connection, "RESET statement_timeout", outside_transaction=True)
+        elif family == "mariadb":
+            _execute(dbapi_connection, "SET SESSION max_statement_time = 0")
         elif family == "mysql":
             _execute(dbapi_connection, "SET SESSION MAX_EXECUTION_TIME = 0")
         elif family == "pyodbc":

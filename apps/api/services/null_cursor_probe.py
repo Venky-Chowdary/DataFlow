@@ -17,6 +17,16 @@ from services.source_duplicate_probe import is_sqlish_source
 logger = logging.getLogger(__name__)
 
 
+#: Longest a plan spends proving the NULL-cursor count, both statements
+#: together (D423): the uniqueness scan's step budget
+#: (``source_duplicate_probe.DUPLICATE_SCAN_STEP_SECONDS``). Outside a tool
+#: call or Validate deadline the probe runs unbounded, as before.
+NULL_CURSOR_STEP_SECONDS = 10.0
+
+#: Status of a probe that did not finish within its step budget: unmeasured.
+TIMED_OUT = "timed_out"
+
+
 @dataclass
 class NullCursorProbeResult:
     status: str = "skipped_no_source"
@@ -25,6 +35,20 @@ class NullCursorProbeResult:
     message: str = ""
     cursor_column: str = ""
     db_type: str = ""
+    #: False when ``null_count`` is a lower bound: a NULL row was found and the
+    #: exact count did not finish within the step budget.
+    exact: bool = True
+
+
+class _NullProbeUnmeasured(RuntimeError):
+    """The existence probe did not finish within its step budget."""
+
+
+@dataclass
+class _NullCount:
+    count: int
+    exact: bool = True
+    how: str = ""
 
 
 def _resolve_source_cfg(
@@ -60,7 +84,23 @@ def _resolve_source_cfg(
 
 def _sql_null_count(
     cfg: dict[str, Any], table: str, cursor_column: str
-) -> int:
+) -> _NullCount:
+    """NULL-cursor rows of ``table``: bounded and index-friendly (D423).
+
+    The probe was one ``COUNT(*) ... WHERE cursor IS NULL``: a full scan of a
+    big table without an index on the cursor, with no budget of its own, so it
+    spent what was left of the plan's 45 s and the plan died naming it. Now:
+
+    * a base-table column the catalog declares NOT NULL holds no NULL: proven
+      without reading a row;
+    * ``SELECT 1 ... WHERE cursor IS NULL LIMIT 1`` answers "none" from the
+      cursor's index (B-tree indexes hold NULLs) or stops at the first NULL;
+    * only when a NULL exists is it counted, and a count that does not finish
+      in the step budget reports "at least one" (``exact=False``), still a
+      true refusal; an existence probe that does not finish is unmeasured.
+    """
+    import time
+
     import sqlalchemy as sa
 
     from connectors.generic_sql import _engine
@@ -91,15 +131,56 @@ def _sql_null_count(
             "treat an unknown quoted identifier as a string literal and would "
             "report a false-clean 0)"
         )
+    stored = ident.columns[cursor_column]
+    if ident.declared_not_null(stored):
+        return _NullCount(0, how="the column is declared NOT NULL")
     table = sa.sql.quoted_name(ident.table, True)
     schema = sa.sql.quoted_name(ident.schema, True) if ident.schema else None
-    cursor_column = ident.columns[cursor_column]
 
     tbl = sa.table(table, schema=schema)
-    col = sa.column(sa.sql.quoted_name(str(cursor_column), True))
-    stmt = sa.select(sa.func.count()).select_from(tbl).where(col.is_(None))
-    with engine.connect() as conn:
-        return int(conn.execute(stmt).scalar() or 0)
+    col = sa.column(sa.sql.quoted_name(str(stored), True))
+    first = sa.select(sa.literal(1)).select_from(tbl).where(col.is_(None)).limit(1)
+    counted = sa.select(sa.func.count()).select_from(tbl).where(col.is_(None))
+
+    def scalar(stmt: Any) -> Any:
+        with engine.connect() as conn:
+            return conn.execute(stmt).scalar()
+
+    ends = time.monotonic() + NULL_CURSOR_STEP_SECONDS
+    found = _bounded(f"looking for a NULL in cursor column {cursor_column} on source table {table}",
+                     lambda: scalar(first), ends, cfg)
+    if found is None:
+        raise _NullProbeUnmeasured(
+            f"the NULL-cursor probe on {table}.({cursor_column}) did not finish within "
+            f"its step budget ({NULL_CURSOR_STEP_SECONDS:g}s at most), so NULL-cursor rows "
+            "are unmeasured, not zero. An index on the cursor column answers it at once"
+        )
+    if found.error is not None:
+        raise found.error
+    if found.value is None:
+        return _NullCount(0, how="no row has a NULL cursor value")
+    total = _bounded(f"counting NULL values in cursor column {cursor_column} on source table {table}",
+                     lambda: scalar(counted), ends, cfg)
+    if total is None or total.error is not None:
+        # A NULL row exists: refusing is true even though the count is open.
+        return _NullCount(1, exact=False, how="the exact count did not finish within its step budget")
+    return _NullCount(int(total.value or 0))
+
+
+def _bounded(label: str, fn: Any, ends: float, cfg: dict[str, Any]) -> Any:
+    """``fn`` under what is left of the probe's budget; ``None`` = it ran out.
+
+    A statement the server cancelled at that budget is the budget running out.
+    """
+    import time
+
+    from services.catalog_statement_cap import budget_exceeded
+    from src.ai.copilot.tool_deadline import bounded_step
+
+    run = bounded_step(label, fn, seconds=max(0.0, ends - time.monotonic()), conn=cfg, role="source")
+    if run.timed_out or (run.error is not None and budget_exceeded(run.error)):
+        return None
+    return run
 
 
 def _mongo_null_count(
@@ -177,12 +258,22 @@ def probe_null_cursor_count(
                 db_type=db_type,
             )
         if is_sqlish_source(db_type):
-            n = _sql_null_count(cfg, source_table, col)
+            try:
+                measured = _sql_null_count(cfg, source_table, col)
+            except _NullProbeUnmeasured as exc:
+                return NullCursorProbeResult(
+                    status=TIMED_OUT, message=str(exc), cursor_column=col, db_type=db_type,
+                )
+            amount = f"{measured.count}" if measured.exact else f"at least {measured.count}"
             return NullCursorProbeResult(
                 status="ran",
                 ran=True,
-                null_count=n,
-                message=f"NULL-cursor probe on {source_table}.({col}): {n} row(s)",
+                null_count=measured.count,
+                exact=measured.exact,
+                message=(
+                    f"NULL-cursor probe on {source_table}.({col}): {amount} row(s)"
+                    + (f" ({measured.how})" if measured.how else "")
+                ),
                 cursor_column=col,
                 db_type=db_type,
             )
@@ -283,11 +374,14 @@ def build_cursor_value_gates(
             "probe_status": probe.status,
             "null_count": probe.null_count,
             "column_nullable": nullable,
+            "null_count_exact": probe.exact,
         }
+        amount = str(probe.null_count) if probe.exact else f"At least {probe.null_count}"
         skipped = (
-            f"{probe.null_count} source row(s) carry a NULL value in the incremental "
+            f"{amount} source row(s) carry a NULL value in the incremental "
             f"cursor column '{cursor}' — an incremental read can never see them: they "
             "are absent from every delta and only arrive via a full refresh."
+            + ("" if probe.exact else f" ({probe.message})")
         )
         if probe.ran and probe.null_count:
             if strict:
@@ -325,6 +419,19 @@ def build_cursor_value_gates(
                         if nullable
                         else ""
                     )
+                ),
+                "duration_ms": 0,
+                "details": details,
+            }
+        elif probe.status == TIMED_OUT:
+            # Unmeasured within the plan's step budget: neither a pass nor a
+            # refusal, and said so (D423).
+            gate = {
+                "id": "g_nullable_cursor",
+                "status": "warn",
+                "message": (
+                    f"NULL values in cursor column '{cursor}' are unmeasured: {probe.message}. "
+                    "Rows with a NULL cursor would be absent from every incremental delta."
                 ),
                 "duration_ms": 0,
                 "details": details,

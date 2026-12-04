@@ -51,11 +51,38 @@ def introspection_request_key(db_type: str, kwargs: dict[str, Any]) -> str:
             db_type,
             sorted(
                 (str(k), repr(v))
-                for k, v in kwargs.items()
+                for k, v in _answer_shaping_kwargs(db_type, kwargs).items()
                 if v is not None and v != "" and v != {}
             ),
         )
     )
+
+
+#: SQL catalogs answer from the database's own dictionary: they never read
+#: ``reader_cfg`` (the reader config a document store, object store or SFTP
+#: file is profiled with), so it cannot change their answer.
+_READER_CFG_UNREAD = frozenset(
+    {"postgresql", "redshift", "mysql", "oracle", "sqlserver", "snowflake", "bigquery"}
+)
+
+
+def _answer_shaping_kwargs(db_type: str, kwargs: dict[str, Any]) -> dict[str, Any]:
+    """The arguments that can change the introspector's answer (D308).
+
+    A MySQL-source plan read the same table three times, once per spelling:
+    the plan passed ``introspect_purpose='source'`` and its reader config,
+    the sample passed neither, the row count only the purpose. Every
+    introspector tests the purpose only for ``'destination'``, so ``'source'``
+    and no purpose are one request; a SQL catalog never reads ``reader_cfg``.
+    """
+    from src.transfer.engine_family import family_or_kind
+
+    shaped = dict(kwargs)
+    if str(shaped.get("introspect_purpose") or "") == "source":
+        shaped.pop("introspect_purpose")
+    if family_or_kind(str(db_type or "").strip().lower()) in _READER_CFG_UNREAD:
+        shaped.pop("reader_cfg", None)
+    return shaped
 
 
 def memoized_introspection(

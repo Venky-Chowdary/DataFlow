@@ -3726,7 +3726,7 @@ def _null_cursor_rows_skipped(src_cfg: Any, table: str, cursor_column: str) -> i
         )
     except Exception:  # noqa: BLE001 — unmeasured is stamped as unmeasured
         return None
-    return int(probe.null_count or 0) if probe.ran else None
+    return int(probe.null_count or 0) if probe.ran and probe.exact else None
 
 
 def _typed_value_source(fmt: str) -> bool:
