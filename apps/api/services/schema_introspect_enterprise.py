@@ -270,6 +270,19 @@ def _sqlserver_to_logical(dtype: str) -> str:
 #: Re-reading inside the same spent budget only repeats the wait.
 _ORACLE_CANCELLED = ("ora-01013", "dpi-1067", "dpy-4024", "dpy-4011", "timed out", "timeout")
 
+#: Sign-in, account and listener refusals. The catalog was never asked: the
+#: credential or the network is the finding (``credential_finding``), and a
+#: re-read only knocks again (an account lock counts failed sign-ins).
+_ORACLE_CONNECT_REFUSED = (
+    "ora-01017", "ora-28000", "ora-28001", "ora-01045", "ora-01005", "ora-28009",
+    "ora-12505", "ora-12514", "ora-12541", "ora-12543", "ora-12545", "ora-12170",
+    "dpy-4027", "dpy-6000", "dpy-6001", "dpy-6005",
+)
+
+#: A first read that failed after this long is a slow catalog, not a blip
+#: (ORA-03113 / ORA-03135 after a long wait): a second read waits as long again.
+_ORACLE_SLOW_FAILURE_SECONDS = 10.0
+
 
 def oracle_native_types_unavailable(exc: BaseException, table: str) -> dict[str, Any]:
     """The refusal for an Oracle catalog read that did not complete (D440).
@@ -278,8 +291,9 @@ def oracle_native_types_unavailable(exc: BaseException, table: str) -> dict[str,
     read as ``FLOAT``, TIMESTAMP WITH TIME ZONE as ``timestamptz``, and the
     same lossless column was graded "needs approval" on a slow read and
     lossless on the next. A route has one classification, so a column whose
-    native type was not read is not classified at all: the read says so and
-    names the remedy.
+    native type was not read is not classified at all. The text states the
+    fact; each caller names its own remedy (the plan: retry the plan; a run:
+    run again), so a scheduled run is never told to retry a plan it has not got.
     """
     cause = f"{type(exc).__name__}: {exc}".strip()
     return {
@@ -287,7 +301,7 @@ def oracle_native_types_unavailable(exc: BaseException, table: str) -> dict[str,
         "error": (
             f"Oracle column types for {table or 'the table'} could not be read "
             f"natively ({cause[:300]}). No column was classified from generic "
-            "fallback types; retry the plan."
+            "fallback types."
         ),
         "columns": [],
         "tables": [],
@@ -296,12 +310,30 @@ def oracle_native_types_unavailable(exc: BaseException, table: str) -> dict[str,
     }
 
 
+def _oracle_reread_allowed(error: str, elapsed: float) -> bool:
+    """Whether a failed native read earns one re-read inside the caller's budget."""
+    text = (error or "").lower()
+    if any(signal in text for signal in _ORACLE_CANCELLED):
+        return False
+    if elapsed >= _ORACLE_SLOW_FAILURE_SECONDS:
+        return False
+    from src.ai.copilot.tool_deadline import remaining_seconds
+
+    left = remaining_seconds()
+    # Outside a tool call (Execute, a scheduled run) there is no deadline; in
+    # one, the re-read needs as long as the first read took, plus the answer.
+    return left is None or left > elapsed + 4.0
+
+
 def _introspect_oracle(**kwargs) -> dict[str, Any]:
     """Oracle catalog read; a failed native read is re-read once or refused (D440)."""
+    import time
+
+    started = time.monotonic()
     info = _introspect_oracle_once(**kwargs)
     if not info.get("native_types_unavailable"):
         return info
-    if any(signal in str(info.get("error") or "").lower() for signal in _ORACLE_CANCELLED):
+    if not _oracle_reread_allowed(str(info.get("error") or ""), time.monotonic() - started):
         return info
     logger.info("oracle native column read failed once; re-reading: %s", info.get("error"))
     return _introspect_oracle_once(**kwargs)
@@ -341,8 +373,10 @@ def _introspect_oracle_once(**kwargs) -> dict[str, Any]:
     except Exception as exc:
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "columns": [], "tables": []}
 
+    connected = False
     try:
         with engine.connect() as conn:
+            connected = True
             tables: list[str] = []
             if not table:
                 if schema:
@@ -430,13 +464,14 @@ def _introspect_oracle_once(**kwargs) -> dict[str, Any]:
                 found = conn.execute(
                     sa.text(
                         """
-                        SELECT owner, table_name FROM all_tables
-                        WHERE UPPER(table_name) = UPPER(:table)
-                        ORDER BY CASE
-                          WHEN owner = :owner THEN 0
-                          ELSE 1
-                        END
-                        FETCH FIRST 5 ROWS ONLY
+                        SELECT owner, table_name FROM (
+                          SELECT owner, table_name FROM all_tables
+                          WHERE UPPER(table_name) = UPPER(:table)
+                          ORDER BY CASE
+                            WHEN owner = :owner THEN 0
+                            ELSE 1
+                          END
+                        ) WHERE ROWNUM <= 5
                         """
                     ),
                     {"table": table, "owner": owner},
@@ -556,8 +591,13 @@ def _introspect_oracle_once(**kwargs) -> dict[str, Any]:
             }
     except Exception as exc:
         logger.warning("oracle introspect failed", exc_info=True)
-        if not table:
-            return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "columns": [], "tables": []}
+        cause = f"{type(exc).__name__}: {exc}"
+        if not table or not connected or any(
+            code in cause.lower() for code in _ORACLE_CONNECT_REFUSED
+        ):
+            # A refused sign-in or an unreachable listener is that finding
+            # (credential_finding names the credential); no re-read.
+            return {"ok": False, "error": cause, "columns": [], "tables": []}
         # Never reflect generic types in its place (D440): see
         # oracle_native_types_unavailable.
         return oracle_native_types_unavailable(exc, table)

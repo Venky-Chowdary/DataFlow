@@ -11,10 +11,12 @@ Root cause: ``_introspect_oracle`` answered any failure of its catalog read
 whose types are generic: BINARY_DOUBLE -> FLOAT, TIMESTAMP WITH TIME ZONE ->
 timestamptz. The plan then classified columns from those, silently.
 
-Now a failed native read is re-read once (not after a cancel / timeout: the
-budget is spent) and otherwise refused with its cause and the remedy
-("could not be read natively ... retry the plan"); no column is ever
-classified from generic fallback types (AC-1). Unit tests use the repo's
+Now a failed native read is re-read once (not after a cancel / timeout or a
+slow failure, and only inside the caller's remaining budget) and otherwise
+refused with its cause ("could not be read natively"); the plan adds "retry
+the plan", a run its own remedy. A refused sign-in is never re-read and names
+the credential. No column is ever classified from generic fallback types
+(AC-1). Unit tests use the repo's
 Oracle catalog fakes; the live leg runs in the CI Oracle job.
 """
 
@@ -146,7 +148,7 @@ def test_a_read_cancelled_at_the_budget_is_refused_by_name(failure: str) -> None
     assert info["columns"] == []
     assert info["native_types_unavailable"] is True and info["retriable"] is True
     assert "could not be read natively" in info["error"]
-    assert "retry the plan" in info["error"]
+    assert "retry the plan" not in info["error"].lower(), "the remedy is the caller's"
     assert failure.split(":")[0] in info["error"]
 
 
@@ -154,6 +156,69 @@ def test_a_read_failing_twice_is_refused_not_reflected() -> None:
     info, reflected, connects = _introspect(["ORA-03113: eof", "ORA-03113: eof"])
     assert reflected == [] and connects == 2
     assert info["ok"] is False and info["native_types_unavailable"] is True
+
+
+def test_a_slow_first_failure_is_not_re_read(monkeypatch) -> None:
+    """An ORA-03113 after a long wait: a second read would wait as long again."""
+    import services.schema_introspect_enterprise as ent
+
+    monkeypatch.setattr(ent, "_ORACLE_SLOW_FAILURE_SECONDS", 0.0)
+    info, reflected, connects = _introspect(["ORA-03113: end-of-file on communication channel"])
+    assert reflected == [] and connects == 1
+    assert info["ok"] is False and info["native_types_unavailable"] is True
+
+
+def test_the_re_read_waits_for_the_tool_budget(monkeypatch) -> None:
+    """Inside a plan the re-read runs only when the remaining budget holds it."""
+    import src.ai.copilot.tool_deadline as tool_deadline
+
+    monkeypatch.setattr(tool_deadline, "remaining_seconds", lambda: 2.0)
+    info, reflected, connects = _introspect(["ORA-03113: eof"])
+    assert reflected == [] and connects == 1
+    assert info["native_types_unavailable"] is True
+    monkeypatch.setattr(tool_deadline, "remaining_seconds", lambda: 40.0)
+    info, _reflected, connects = _introspect(["ORA-03113: eof"])
+    assert connects == 2 and info["ok"] is True
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "ORA-01017: invalid username/password; logon denied",
+        "ORA-28000: The account is locked.",
+        "ORA-12541: TNS:no listener",
+        "DPY-6005: cannot connect to database",
+    ],
+)
+def test_a_refused_sign_in_is_not_re_read_or_called_types_unread(failure: str) -> None:
+    """Base's finding: the credential (or listener), never "retry the plan"."""
+    from src.ai.copilot.transfer_tools import _source_read_error
+
+    for engine_side in ("connect", "catalog"):
+        if engine_side == "connect":
+            from services.schema_introspect_enterprise import _introspect_oracle
+
+            engine = MagicMock()
+            engine.connect.side_effect = RuntimeError(failure)
+            with patch("connectors.generic_sql._engine", return_value=engine):
+                info = _introspect_oracle(
+                    host="h", port=1521, database="ORCL", username="qa", password="p",
+                    schema="QA", connection_string="", table="R78_ORA",
+                )
+            connects = engine.connect.call_count
+        else:
+            info, _reflected, connects = _introspect([failure])
+        assert connects == 1, (engine_side, failure)
+        assert info["ok"] is False and not info.get("native_types_unavailable"), info
+        assert info["error"] == f"RuntimeError: {failure}"
+        message = _source_read_error(
+            {"name": "QAR78-ORA", "type": "oracle"}, "R78_ORA", info["error"],
+            types_unread=bool(info.get("native_types_unavailable")),
+        )
+        assert "retry the plan" not in message.lower()
+        if "ORA-01017" in failure:
+            assert "Oracle rejected the sign-in" in message
+            assert "Update the username and password" in message
 
 
 def test_the_plan_refusal_names_the_cause_and_the_retry() -> None:
@@ -165,7 +230,7 @@ def test_the_plan_refusal_names_the_cause_and_the_retry() -> None:
         RuntimeError("ORA-01013: user requested cancel of current operation"), "R78_ORA"
     )["error"]
     message = _source_read_error({"name": "QAR78-ORA", "type": "oracle"}, "R78_ORA", detail, types_unread=True)
-    assert "could not be read natively" in message and "retry the plan" in message
+    assert "could not be read natively" in message and "retry the plan" in message.lower()
     assert "list tables" not in message
     assert "Nothing was staged" in message
 
@@ -193,6 +258,112 @@ def test_native_binary_double_is_lossless_every_plan_and_narrowing_still_reviews
     assert verdicts == {("lossless", False)}, verdicts
     narrowing = plan("NUMBER(12,4)", "DECIMAL(6,2)")
     assert narrowing.get("requires_review") is True, narrowing
+
+
+def test_cross_owner_lookup_runs_on_oracle_11g() -> None:
+    """11g has no FETCH FIRST (ORA-00933): that refusal is now a native-types refusal."""
+    from services.schema_introspect_enterprise import _introspect_oracle
+
+    seen: list[str] = []
+
+    def execute(stmt, params=None):
+        sql = " ".join(str(stmt).upper().split())
+        seen.append(sql)
+        if "FROM ALL_TAB_COL" in sql:
+            return _Result(list(_CATALOG) if (params or {}).get("owner") == "OTHER" else [])
+        if "FROM ALL_TABLES" in sql:
+            if "FETCH FIRST" in sql:
+                raise RuntimeError("ORA-00933: SQL command not properly ended")
+            return _Result([("OTHER", "R78_ORA")])
+        return _Result([])
+
+    conn = MagicMock()
+    conn.execute.side_effect = execute
+    cm = MagicMock()
+    cm.__enter__.return_value = conn
+    cm.__exit__.return_value = False
+    engine = MagicMock()
+    engine.connect.return_value = cm
+    with patch("connectors.generic_sql._engine", return_value=engine), patch(
+        "services.sql_object_identity.resolve_object_identity",
+        return_value=SimpleNamespace(exists=False, table="R78_ORA", schema=""),
+    ):
+        info = _introspect_oracle(
+            host="h", port=1521, database="ORCL", username="qa", password="p",
+            schema="QA", connection_string="", table="R78_ORA",
+        )
+    assert info["ok"] is True, info
+    assert _types(info)["RATIO"] == "BINARY_DOUBLE"
+    lookup = [q for q in seen if "UPPER(TABLE_NAME) = UPPER(:TABLE)" in q]
+    assert lookup and all("ROWNUM <= 5" in q for q in lookup)
+
+
+# --- Execute: a run never types an Oracle column from its values ---
+
+
+_RUN_CFG = {"type": "oracle", "host": "h", "port": 1521, "database": "ORCL",
+            "username": "qa", "password": "p", "schema": "QA"}
+_RUN_RECORDS = [{"ID": 1, "RATIO": 0.14285714285714285}, {"ID": 2, "RATIO": 0.5}]
+
+
+def _run_schema(failures: list[str], *, rich: bool = True):
+    from src.transfer.adapters_introspect import (
+        _introspect_table_schema,
+        _introspect_table_schema_rich,
+    )
+
+    engine = _engine(failures)
+    reflected: list[str] = []
+    with patch("connectors.generic_sql._engine", return_value=engine), patch(
+        "connectors.generic_sql.introspect_table_schema", _generic_reflection(reflected)
+    ), patch(
+        "services.sql_object_identity.resolve_object_identity",
+        return_value=SimpleNamespace(exists=True, table="R78_ORA", schema="QA"),
+    ):
+        if rich:
+            out = _introspect_table_schema_rich(
+                "oracle", dict(_RUN_CFG), "R78_ORA", ["ID", "RATIO"], records=list(_RUN_RECORDS)
+            )
+        else:
+            out = _introspect_table_schema(
+                "oracle", dict(_RUN_CFG), "R78_ORA", ["ID", "RATIO"], records=list(_RUN_RECORDS)
+            )
+    return out, reflected, engine.state["connects"]
+
+
+def test_execute_re_reads_then_types_natively() -> None:
+    (types, _nulls, keys), reflected, connects = _run_schema(["ORA-03113: eof"])
+    assert reflected == [] and connects == 2
+    assert types["RATIO"] == "BINARY_DOUBLE" and not keys.get("probe_error")
+
+
+def test_execute_refuses_rather_than_infer_from_sample_values() -> None:
+    """Review of D440: Execute typed BINARY_DOUBLE as DECIMAL(17,17) from two values."""
+    (types, _nulls, keys), reflected, connects = _run_schema(["ORA-03113: eof", "ORA-03113: eof"])
+    assert reflected == [] and connects == 2
+    assert types == {}, "no column is typed from sample values or reflection"
+    assert keys["native_types_unavailable"] is True
+    detail = keys["probe_error"]
+    assert "could not be read natively" in detail and "ORA-03113" in detail
+    assert "retry the plan" not in detail.lower(), "a run has no plan to retry"
+    assert "run the transfer again" in detail and "scheduled run" in detail
+
+
+def test_execute_reader_refuses_the_run() -> None:
+    """The reader's schema call raises, so the run stops before any write."""
+    with pytest.raises(RuntimeError) as refused:
+        _run_schema(["DPY-4024: call timeout of 45000 ms exceeded"], rich=False)
+    text = str(refused.value)
+    assert "DPY-4024" in text and "retry the plan" not in text.lower()
+
+
+def test_execute_refuses_on_a_refused_sign_in_too() -> None:
+    """A failed sign-in during the run's schema read is not value-inferred either."""
+    (types, _nulls, keys), reflected, connects = _run_schema(
+        ["ORA-01017: invalid username/password; logon denied"]
+    )
+    assert types == {} and reflected == [] and connects == 1
+    assert "ORA-01017" in keys["probe_error"]
 
 
 # --- live (CI Oracle job): the QA route, planned repeatedly and with a slow read ---

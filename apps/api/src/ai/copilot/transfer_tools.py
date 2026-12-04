@@ -1973,14 +1973,14 @@ def _source_read_error(
 
     A source that never answered read "Could not read `orders` ... Ask me to
     list tables": the advice for a missing table, for a host that is down.
-    ``types_unread``: the catalog answered too late to read native column
-    types; the remedy is a retry, and nothing was classified (D440).
+    ``types_unread``: the signed-in catalog read did not finish, so native
+    column types are unknown; nothing was classified and the remedy is a
+    retry of the plan (D440). A rejected sign-in is never that: it names the
+    credential first.
     """
     target = describe_target(src_conn)
     name = src_conn.get("name") or "the source"
     where = f"{name} ({target})" if target else str(name)
-    if types_unread:
-        return f"Source {where}, `{src_table}`: {detail.strip()} Nothing was staged."
     from services.credential_finding import credential_finding
 
     finding = credential_finding(
@@ -1989,6 +1989,8 @@ def _source_read_error(
     if finding:
         # D436: a rejected sign-in names the credential, not "list tables".
         return f"Source connection {name}: {finding} Nothing was staged."
+    if types_unread:
+        return f"Source {where}, `{src_table}`: {detail.strip()} Retry the plan. Nothing was staged."
     from services.error_taxonomy import (
         SQLSERVER_OBJECT_OR_AUTH,
         sqlserver_error_numbers,
