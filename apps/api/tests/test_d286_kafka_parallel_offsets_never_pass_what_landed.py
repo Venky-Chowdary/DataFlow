@@ -68,6 +68,7 @@ def table():
     yield name
     with _conn() as conn, conn.cursor() as cur:
         cur.execute(f"DROP TABLE IF EXISTS `{name}`")
+        cur.execute(f"DROP TABLE IF EXISTS `{name}_df_quarantine`")  # a lenient rerun's quarantine
 
 
 @pytest.fixture
