@@ -132,3 +132,26 @@ def test_engines_with_a_fixed_point_column_keep_the_text_collapse() -> None:
     assert not is_lossy_coercion("DECIMAL(18,17)", "VARCHAR", dest_db="kafka", dest_table_exists=True)
     for db in ("postgresql", "mysql", "sqlserver", "oracle"):
         assert is_lossy_coercion("DECIMAL(18,17)", "VARCHAR(100)", dest_db=db, dest_table_exists=True), db
+
+
+def test_every_kafka_family_spelling_is_the_exact_text_wire() -> None:
+    """Delta review: confluent / redpanda / msk normalise to themselves, not kafka."""
+    from services.copy_kafka_common import _KAFKA_FAMILY
+    from services.numeric_fit import _EXACT_TEXT_DECIMAL_WIRES
+    from services.type_system import _normalize_dest_db
+
+    assert {_normalize_dest_db(n) for n in _KAFKA_FAMILY} <= _EXACT_TEXT_DECIMAL_WIRES
+
+
+@pytest.mark.parametrize("db", ["confluent", "redpanda", "msk"])
+def test_kafka_family_existing_text_field_takes_the_decimal_without_review(db) -> None:
+    from services.mapping_pipeline import run_mapping_pipeline
+
+    out = run_mapping_pipeline(
+        ["amount"], ["amount"],
+        source_schemas=[{"name": "amount", "inferred_type": "DECIMAL(12,2)"}],
+        target_schemas=[{"name": "amount", "inferred_type": "VARCHAR"}],
+        use_llm=False, source_samples={"amount": ["1.10", "22.05"]},
+        destination_db_type=db, sync_mode="full_refresh_append", destination_table_exists=True,
+    )
+    assert not out["mappings"][0].get("requires_review"), out["mappings"][0]
