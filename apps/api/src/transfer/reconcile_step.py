@@ -7376,6 +7376,20 @@ def _readback_reason(failure: str) -> str:
     return text.splitlines()[0][:300] if text else "the read failed"
 
 
+_NOOP_HEADLINE = "No new source rows since the last watermark"
+
+
+def _name_filter_matched_none(report: dict[str, Any], dest_summary: Any) -> dict[str, Any]:
+    """D442 r8: a pass whose row filter kept none of the rows it read is not
+    a quiet poll — say what happened instead of "no new source rows"."""
+    note = dest_summary.get("source_filter_matched_no_rows") if isinstance(dest_summary, dict) else None
+    msg = str(report.get("message") or "")
+    if not note or not msg.startswith(_NOOP_HEADLINE):
+        return report
+    _head, sep, rest = msg.partition("destination unchanged")
+    return {**report, "message": f"{note} Destination unchanged{rest}" if sep else str(note)}
+
+
 def _run_reconciliation_impl(
     *,
     endpoint: EndpointConfig,
@@ -7706,6 +7720,7 @@ def _run_reconciliation_impl(
         stamped = _name_row_on_checksum_only_failure(stamped, full_compare_ctx)
         stamped = _localize_checksum_mismatch(stamped, dest_summary)
         stamped = qualify_multi_stream_reconciliation(stamped, dest_summary)
+        stamped = _name_filter_matched_none(stamped, dest_summary)
         stamped = _attach_match_summary(stamped, dest_summary)
         if (
             stamped.get("passed")

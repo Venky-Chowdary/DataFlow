@@ -37,6 +37,7 @@ from connectors.writer_common import (  # noqa: E402
 from services.keyset_pagination import header_column_index  # noqa: E402
 from services.column_digest import stamp_source as stamp_source_columns  # noqa: E402
 from services.keyed_write_witness import begin_keyed_write_witness  # noqa: E402
+from services.filter_column_presence import filter_matched_no_rows as _filter_matched_none, refuse_stream_filter_columns as _no_unread_filter  # noqa: E402,E501
 
 # Keep resilient batch/quarantine path importable for streaming callers.
 from services.bounded_collections import BoundedStrings
@@ -1462,6 +1463,7 @@ def _stream_database_transfer_impl(
         run.cfg.columns = list(run.cfg.schema.keys())
     if not run.cfg.columns:
         raise ValueError(f"Source table `{run.cfg.table}` has no columns or is empty")
+    _no_unread_filter(run.cfg.source, run.cfg.source_filter, run.cfg.columns, run.cfg.table)  # D442 r8
 
     # Schemaless sources — absorb sparse attrs discovered mid-transfer so they
     # are never silently dropped from destination writes (Dynamo/Mongo/ES/Redis).
@@ -2881,7 +2883,7 @@ def _stream_database_transfer_impl(
                     )
                 state["conn"] = None
 
-    if run.cfg.incremental and incremental_pass_empty(run.tally):
+    if run.cfg.incremental and incremental_pass_empty(run.tally) and not (filtered_on_read_total and not job_start_watermark):  # D442 r8: first pass, filter kept none
         run.cfg.ddl_log.append("INCREMENTAL — no new rows since last watermark")
         run.tally.dest_summary["sync_mode"] = run.cfg.effective_sync
         # No batch ran, so no writer summary named the table; the job record
@@ -2950,7 +2952,7 @@ def _stream_database_transfer_impl(
             )
         if run.cfg.columns and (run.cfg.total_rows == 0 or (getattr(run.cfg.destination, "extra", None) or {}).get(
             "create_empty_source"
-        )):  # measured empty: one stream of several has no engine peek of its own (review 6)
+        ) or _filter_matched_none(run, filtered_on_read_total)):  # measured empty, or D442 r8 filter kept none
             written_n, checksum, empty_summary = _stream._write_batch(
                 run.cfg.dest_type,
                 run.cfg.destination,
@@ -2976,7 +2978,7 @@ def _stream_database_transfer_impl(
             )
             run.tally.dest_summary.update(empty_summary or {})
             run.tally.dest_summary["source_row_count"] = 0
-            run.tally.dest_summary["empty_source_table"] = True
+            run.tally.dest_summary["empty_source_table"] = not run.tally.dest_summary.get("source_filter_matched_no_rows")
             run.tally.dest_summary["checksum"] = checksum
             run.cfg.ddl_log.append(f"CREATE TABLE {run.cfg.dest_table} — source has columns and 0 rows")
             return int(written_n or 0), run.cfg.ddl_log, run.tally.dest_summary, run.cfg.columns

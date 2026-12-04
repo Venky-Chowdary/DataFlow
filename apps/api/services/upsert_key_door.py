@@ -56,11 +56,13 @@ def declared_upsert_keys(
     return keys
 
 
-def read_source_catalog(connector_id: str, table: str, schema: str = "", database: str = "") -> dict | None:
+def read_source_catalog(connector_id: str, table: str, schema: str = "", database: str = "", *,
+                        seconds: float | None = None) -> dict | None:
     """The saved source's catalog of ``table`` (``columns``, ``primary_key_columns``).
 
-    ``None`` when it was not read within ``PROBE_SECONDS``, the connector is
-    unknown, or the source is a query / procedure extract (no catalog).
+    ``None`` when it was not read within ``seconds`` (default ``PROBE_SECONDS``;
+    a caller sharing one deadline across probes passes what is left), the
+    connector is unknown, or the source is a query / procedure extract (no catalog).
     """
     from services.source_schema_authority import _saved_source_endpoint
 
@@ -92,7 +94,7 @@ def read_source_catalog(connector_id: str, table: str, schema: str = "", databas
     worker = threading.Thread(target=contextvars.copy_context().run, args=(_run,), name="upsert-key-door",
                               daemon=True)
     worker.start()
-    worker.join(PROBE_SECONDS)
+    worker.join(PROBE_SECONDS if seconds is None else max(0.0, float(seconds)))
     return None if worker.is_alive() else box.get("info")
 
 

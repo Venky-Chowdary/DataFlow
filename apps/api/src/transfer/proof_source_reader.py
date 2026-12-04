@@ -208,12 +208,19 @@ def filter_columns_to_read(columns: list[str] | None, dest_summary: Any) -> tupl
     spec = _declared_filter(dest_summary)
     if not spec or not columns:
         return columns, []
+    # DW-D442 r8: the source column the write read for each filter column
+    # (``source_filter_columns``: exact, else the unique case fold). ``REGION``
+    # on a table that has ``region`` is read as ``region``; a SQLite read of a
+    # name that is not the column's own spelling came back NULL and kept every row.
+    read_as = dest_summary.get("source_filter_columns") if isinstance(dest_summary, dict) else None
+    read_as = read_as if isinstance(read_as, dict) else {}
     have = {str(c) for c in columns}
     extra: list[str] = []
     for c in filter_columns(spec):
-        if c and c not in have:
-            have.add(c)
-            extra.append(c)
+        name = str(read_as.get(c) or c) if c else ""
+        if name and name not in have:
+            have.add(name)
+            extra.append(name)
     return [*columns, *extra], extra
 
 

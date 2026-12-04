@@ -24,14 +24,38 @@ A multi-stream schedule's one filter applies to every selected stream
 a stream without the column is refused by name. Whether a catalog lists every
 column is the run's own rule (:func:`columns_are_complete`): a JSON / JSONL /
 XML object's keys are a sample, as a document source's are.
+
+Save latency is bounded (round 8): every catalog probe of one save shares one
+deadline, :func:`save_probe_seconds` (one key-door ``PROBE_SECONDS``), so a
+save waits no longer than a single probe did, however many streams it
+selects, and leaves at most one abandoned probe behind (the one in flight at
+the deadline; D447 caps those per workspace). Probes run one after another
+and stop when the source table's own catalog did not answer or the budget is
+spent; query / procedure streams have no catalog and are not probed. What a
+save leaves unchecked the run checks fail-closed, by name, before any stream
+writes and again at each stream's own read
+(:mod:`services.filter_column_presence`).
 """
 
 from __future__ import annotations
 
+import time
 from typing import Any, Mapping
 
 from services.schedule_mapping_contract import SchedulePlanBlocked
 from services.schedule_request_fields import SOURCE_FILTER_REFUSED_CODE
+
+
+def save_probe_seconds() -> float:
+    """One deadline for every catalog probe of one save: one key-door
+    ``PROBE_SECONDS`` (round 8; see the module doc)."""
+    from services import upsert_key_door
+
+    return float(upsert_key_door.PROBE_SECONDS)
+
+
+def _left(deadline: float) -> float:
+    return max(0.0, deadline - time.monotonic())
 
 
 def _refuse(message: str) -> SchedulePlanBlocked:
@@ -57,7 +81,8 @@ def _known_columns(payload: Mapping[str, Any]) -> list[str]:
     return [n for n in dict.fromkeys(names) if n]
 
 
-def _catalog_columns(payload: Mapping[str, Any], table: str = "") -> tuple[list[str], bool] | None:
+def _catalog_columns(payload: Mapping[str, Any], table: str = "", *,
+                     seconds: float | None = None) -> tuple[list[str], bool] | None:
     """``(columns, sampled)`` of the source table (or of stream ``table``), or None when it did not answer.
 
     ``sampled`` when the names are not every column the object has: a page of
@@ -74,7 +99,7 @@ def _catalog_columns(payload: Mapping[str, Any], table: str = "") -> tuple[list[
         return None
     from services.upsert_key_door import read_source_catalog
 
-    info = read_source_catalog(connector_id, table)
+    info = read_source_catalog(connector_id, table, seconds=seconds)
     if not isinstance(info, Mapping):
         return None
     out = []
@@ -140,17 +165,21 @@ def bind_schedule_filter(payload: Mapping[str, Any]) -> dict[str, Any] | None:
     wanted = [c for c in dict.fromkeys(filter_columns(canonical)) if c]
     if not wanted:
         return canonical
+    deadline = time.monotonic() + save_probe_seconds()
     known = _known_columns(payload)
     # A name that is exactly a mapped or recorded source column is that column.
     # Any other name is judged against the catalog, never folded onto a mapped
     # column alone: on PostgreSQL the mapped ``code`` and an unmapped ``"CODE"``
     # are different columns.
     pending = [name for name in wanted if name not in known]
-    found = _catalog_columns(payload) if pending else None
+    found = _catalog_columns(payload, seconds=_left(deadline)) if pending else None
     if found is None:
         # The source did not answer (or every name is exact): names keep their
         # spelling, and the run matches them as it reads (exact, else a unique fold).
-        _refuse_stream_without_columns(payload, wanted)
+        # When the source table itself did not answer, the other streams are
+        # not probed either: the run checks them (round 8, save latency).
+        if not pending:
+            _refuse_stream_without_columns(payload, wanted, deadline)
         return _normalised(canonical)
     catalog, sampled = found
     resolved: dict[str, str] = {name: name for name in wanted if name in known}
@@ -186,7 +215,7 @@ def bind_schedule_filter(payload: Mapping[str, Any]) -> dict[str, Any] | None:
             f"{payload.get('source_table')!r} does not have, so no run could apply it. "
             f"Nothing was saved. Columns it has: {listed}."
         )
-    _refuse_stream_without_columns(payload, list(resolved.values()))
+    _refuse_stream_without_columns(payload, list(resolved.values()), deadline)
     bound, _ = rename_filter_columns(canonical, resolved)
     return _normalised(bound if bound is not None else canonical)
 
@@ -203,11 +232,16 @@ def _other_selected_streams(payload: Mapping[str, Any]) -> list[str]:
         selected = resolve_selected_sync_contracts([c for c in contracts if isinstance(c, Mapping)])
     except Exception:  # noqa: BLE001 - a malformed contract is refused by its own check
         return []
+    from services.multi_stream_plan import contract_for_stream, patches_for_stream
+
     names = [str(c.name or "").strip() for c in selected]
-    return [n for n in dict.fromkeys(names) if n and n != primary]
+    # A query / procedure stream has no catalog: its own SELECT's header is
+    # judged at the run (round 8), not probed here.
+    return [n for n in dict.fromkeys(names) if n and n != primary
+            and patches_for_stream(contract_for_stream(contracts, n))[0] is None]
 
 
-def _refuse_stream_without_columns(payload: Mapping[str, Any], columns: list[str]) -> None:
+def _refuse_stream_without_columns(payload: Mapping[str, Any], columns: list[str], deadline: float) -> None:
     """422 naming each selected stream whose catalog lacks a filter column (round 7).
 
     A schedule's one ``source_filter`` applies to every selected stream, so
@@ -217,6 +251,8 @@ def _refuse_stream_without_columns(payload: Mapping[str, Any], columns: list[str
     unique case fold; two columns that differ only in case are ambiguous; a
     sampled catalog keeps a name it did not list; a stream that does not answer
     is left to the run, which refuses it by name before any stream writes.
+    The probes share the save's ``deadline``: once it is spent the rest are
+    left to the run (round 8).
     """
     from services.row_filter import filter_read_column
 
@@ -225,7 +261,9 @@ def _refuse_stream_without_columns(payload: Mapping[str, Any], columns: list[str
         return
     problems: list[str] = []
     for stream in _other_selected_streams(payload):
-        found = _catalog_columns(payload, stream)
+        if _left(deadline) <= 0:
+            break
+        found = _catalog_columns(payload, stream, seconds=_left(deadline))
         if found is None:
             continue
         catalog, sampled = found

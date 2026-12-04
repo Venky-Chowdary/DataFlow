@@ -1074,6 +1074,28 @@ def _bind_filter_to_source(payload: dict[str, Any]) -> None:
         payload["source_filter"] = bound
 
 
+def _rebind_kept_filter(saved: dict[str, Any], data: dict[str, Any], *, store: bool = False) -> None:
+    """Bind a PATCH's filter, or re-bind a kept one when the streams or the source change (D442 r8).
+
+    A new ``source_table`` / ``source_connector_id`` is judged by its own
+    catalog: the saved mappings and recorded ``source_schema`` describe the
+    old table, so they do not vouch for a name unless the PATCH sends them.
+    A sent filter (``store``) is stored as bound; a kept one is re-stored only
+    when the new source spells it differently.
+    """
+    payload = {**saved, **data}
+    moved = any(k in data and str(data[k] or "") != str(saved.get(k) or "")
+                for k in ("source_table", "source_connector_id"))
+    if moved:
+        for key in ("source_schema", "mappings"):
+            if key not in data:
+                payload.pop(key, None)
+    _bind_filter_to_source(payload)
+    if store or (moved and payload.get("source_filter")
+                 and payload["source_filter"] != dict(saved.get("source_filter") or {})):
+        data["source_filter"] = payload["source_filter"]
+
+
 @router.post("/", response_model=ScheduleResponse, status_code=201)
 async def create_pipeline_schedule(
     body: ScheduleCreate,
@@ -1194,12 +1216,13 @@ async def patch_pipeline_schedule(
     if "approved_decision_artifact_hash" in data:
         await asyncio.to_thread(_refuse_stamp_for_other_filter, {**existing.to_dict(), **data})
     if data.get("source_filter") and data["source_filter"] != dict(existing.source_filter or {}):
-        bound = {**existing.to_dict(), **data}
-        await asyncio.to_thread(_bind_filter_to_source, bound)
-        data["source_filter"] = bound["source_filter"]
-    elif "stream_contracts" in data and (data.get("source_filter") or existing.source_filter):
-        # Round 7: the kept filter applies to every stream now selected (422 names one without it).
-        await asyncio.to_thread(_bind_filter_to_source, {**existing.to_dict(), **data})
+        await asyncio.to_thread(_rebind_kept_filter, existing.to_dict(), data, store=True)
+    elif {"stream_contracts", "source_table", "source_connector_id"} & set(data) and (
+        data.get("source_filter") or existing.source_filter
+    ):
+        # Rounds 7-8: the kept filter applies to every stream now selected and to a
+        # new source table, bound to its spelling (422 names one without it).
+        await asyncio.to_thread(_rebind_kept_filter, existing.to_dict(), data)
     # SEC-APPROVAL-1 P3: a stamp is kept only when a real Validate approved these rows.
     dropped = await asyncio.to_thread(drop_unrecorded_stamp, data, existing.to_dict())
     if dropped:

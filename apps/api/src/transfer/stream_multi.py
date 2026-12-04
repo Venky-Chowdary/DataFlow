@@ -657,6 +657,8 @@ def run_non_cdc_multi_stream_sequential(
                     # Which source columns this table added, left out or carried.
                     "schema_propagation": summary.get("schema_propagation"),
                     "columns_added_during_run": summary.get("columns_added_during_run"),
+                    # D442 r8: 0 rows because the row filter kept none, said so.
+                    "source_filter_matched_no_rows": summary.get("source_filter_matched_no_rows"),
                 },
                 sync_mode=sync_mode,
                 source=source,
