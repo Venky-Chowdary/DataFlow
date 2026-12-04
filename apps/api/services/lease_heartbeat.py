@@ -150,8 +150,18 @@ class _Lease:
         self.last_ok = time.monotonic()
         self.in_flight = False
         self.ended = False  # lost or superseded: never beaten again
+        #: ``stopped`` (the caller's stop ran) and ``reported`` (its loss was
+        #: reported) change only under ``state_lock``: never ``lock``, which a
+        #: hung store call can hold for as long as the call hangs.
         self.stopped = False
+        self.reported = False
+        self.state_lock = threading.Lock()
         self.lock = threading.Lock()
+
+
+#: How long a stop waits for a beat in progress (a hung store call must not
+#: hold the job's completion hostage).
+STOP_WAIT_SECONDS = 2.0
 
 
 class _SharedBeater:
@@ -162,8 +172,14 @@ class _SharedBeater:
     (stop quietly) or a lost lease (``on_lost``). A store error is not a beat:
     it is retried soon, and a lease with no beat landed for its whole TTL
     (store errors, or a store call that hangs) is treated as lost, since
-    another worker may already have reclaimed it. ``stop`` waits for a beat
-    in progress, so no beat lands after the caller released the lease.
+    another worker may already have reclaimed it. ``stop`` waits (at most
+    ``STOP_WAIT_SECONDS``) for a beat in progress, so normally no beat lands
+    after the caller released the lease, and ``on_lost`` never starts once
+    ``stop`` has returned.
+
+    ``on_lost`` (a store write or two, possibly slow) runs on its own small
+    pool, never on the beater thread: one slow ``on_lost`` used to hold every
+    other lease's beat until they all expired (D447 round 3).
     """
 
     def __init__(self) -> None:
@@ -171,6 +187,7 @@ class _SharedBeater:
         self._cond = threading.Condition()
         self._thread: threading.Thread | None = None
         self._pool = None
+        self._lost_pool = None
 
     def register(self, lease: _Lease) -> Callable[[], None]:
         import time
@@ -179,6 +196,7 @@ class _SharedBeater:
         with self._cond:
             if self._pool is None:
                 self._pool = ThreadPoolExecutor(max_workers=BEAT_WORKERS, thread_name_prefix="df-lease-beat")
+                self._lost_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="df-lease-lost")
             if self._thread is None or not self._thread.is_alive():
                 thread = threading.Thread(target=self._run, name="df-lease-beater", daemon=True)
                 thread.start()  # RuntimeError: no thread; the caller refuses the job
@@ -188,10 +206,13 @@ class _SharedBeater:
             self._cond.notify_all()
 
         def _stop() -> None:
-            with lease.lock:
-                lease.stopped = True
+            with lease.state_lock:
+                lease.stopped = True  # from here on_lost never starts
             with self._cond:
                 self._leases.pop(id(lease), None)
+            # Wait for a beat in progress, but not for a store call that hangs.
+            if lease.lock.acquire(timeout=STOP_WAIT_SECONDS):
+                lease.lock.release()
 
         return _stop
 
@@ -219,10 +240,8 @@ class _SharedBeater:
                     self._cond.wait(max(0.05, nxt - now))
                     continue
             for lease in expired:
-                # Not under ``lease.lock``: a hung store call holds it.
-                if not lease.stopped:
-                    _logger.warning("No lease heartbeat landed for job %s within its TTL", lease.job_id)
-                    self._lost(lease)
+                _logger.warning("No lease heartbeat landed for job %s within its TTL", lease.job_id)
+                self._report_lost(lease)
             for lease in due:
                 try:
                     self._pool.submit(self._beat, lease)  # type: ignore[union-attr]
@@ -256,16 +275,27 @@ class _SharedBeater:
                         return  # already reported lost at its expiry
                     lease.ended = refused = True
                     self._leases.pop(id(lease), None)
-                lease.stopped = True
         finally:
             with self._cond:
                 lease.in_flight = False
                 self._cond.notify_all()
         if refused:
+            self._report_lost(lease)
+
+    def _report_lost(self, lease: _Lease) -> None:
+        """Run :meth:`_lost` off the beater thread (inline only with no thread at all)."""
+        try:
+            self._lost_pool.submit(self._lost, lease)  # type: ignore[union-attr]
+        except RuntimeError:
             self._lost(lease)
 
     def _lost(self, lease: _Lease) -> None:
         from services.worker_leases import active_fence
+
+        with lease.state_lock:
+            if lease.stopped or lease.reported:
+                return  # the caller already stopped (released) it, or it was reported
+            lease.reported = True
 
         current = active_fence(lease.job_id)
         if lease.fence is not None and current is not None and current > lease.fence:
