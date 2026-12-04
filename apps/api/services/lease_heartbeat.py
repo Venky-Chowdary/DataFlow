@@ -61,6 +61,10 @@ def start_lease_heartbeat(
     if shared:
         return _SHARED.register(_Lease(store, job_id, ttl, interval, own_fence, on_lost))
     stop_event = threading.Event()
+    #: ``stop_event`` is set under it, and ``on_lost`` starts only after a
+    #: check under it: never once ``_stop`` has run (D447 round 4: a beat still
+    #: in the store when the job finished cancel-requested the finished job).
+    stop_lock = threading.Lock()
 
     def _beat() -> None:
         import time
@@ -85,6 +89,9 @@ def start_lease_heartbeat(
                 if stop_event.wait(interval):
                     break
                 continue
+            with stop_lock:
+                if stop_event.is_set():
+                    break  # the job ended and released its lease: a refusal now is expected
             current = active_fence(job_id)
             if own_fence is not None and current is not None and current > own_fence:
                 emit_event(
@@ -115,7 +122,8 @@ def start_lease_heartbeat(
     thread.start()
 
     def _stop() -> None:
-        stop_event.set()
+        with stop_lock:
+            stop_event.set()
         thread.join(timeout=max(1.0, interval))
 
     return _stop
