@@ -28,13 +28,39 @@ _LATEST: dict[tuple[str, str], dict[str, Any]] = {}
 _BY_RUN: dict[str, dict[str, Any]] = {}
 #: Validate runs work on a small shared pool: a thread per POST grew without
 #: bound when Studio re-posted while a slow source was being walked (D447
-#: review). A run replaced by a newer one of the same plan before it started
-#: never starts; past ``QUEUE_MAX`` waiting runs a new one is refused.
+#: review). The dispatcher below starts a run only when
+#:
+#: * no other run of the same plan is running: a re-post while the source
+#:   hangs waits behind it instead of taking a second worker (and the hung
+#:   one is asked to stop, see :class:`ValidateSuperseded`);
+#: * its workspace runs fewer than ``WORKSPACE_MAX``: one tenant's hung plans
+#:   never hold every worker, so other tenants' Validate still answers
+#:   (D447 re-review);
+#: * fewer than ``WORKERS`` run in all.
+#:
+#: A waiting run replaced by a newer one of its plan never starts; past
+#: ``QUEUE_MAX`` waiting runs a new one is refused with the reason.
 WORKERS = 4
+WORKSPACE_MAX = 2
 QUEUE_MAX = 64
 _POOL: Any = None
-_WAITING = 0
+_PENDING: list[tuple[dict[str, Any], contextvars.Context, Any]] = []
+_RUNNING: dict[tuple[str, str], dict[str, Any]] = {}
 SUPERSEDED = "Replaced by a newer Validate run of this plan."
+#: The run this worker thread is validating (progress lands on it, and it is
+#: the one told to stop when a newer run replaces it).
+_CURRENT: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
+    "plan_preflight_current", default=None
+)
+
+
+class ValidateSuperseded(BaseException):
+    """Raised at a progress heartbeat of a run that a newer one replaced.
+
+    A ``BaseException`` (like a cancellation) so the walk's own
+    ``except Exception`` handlers do not swallow it: the replaced run stops at
+    its next heartbeat and frees its worker for the newer run.
+    """
 
 
 def _pool() -> Any:
@@ -84,83 +110,114 @@ def start_plan_preflight_job(
         "result": None,
     }
     with _LOCK:
+        previous = _LATEST.get(key)
         _LATEST[key] = job
         _BY_RUN[run_id] = job
-    # 202 is the accept snapshot. The worker may finish before the handler
-    # returns — GET /preflight is the live view; do not race status here.
-    accepted = job_public_view(job)
-
-    def _run() -> None:
-        global _WAITING
-        with _LOCK:
-            if job.get("refused"):
-                return  # its submit failed; the pool may still have queued it
-            _WAITING -= 1
-            if _LATEST.get(key) is not job:
-                _replaced(job)  # never started: a newer run of this plan is queued
-                return
-            job["phase"] = "running"
-        try:
-            result = run_plan_preflight(
-                plan_id,
-                acknowledgments=acknowledgments,
-                shape_recipe=shape_recipe,
-            )
-            with _LOCK:
-                if _LATEST.get(key) is not job:
-                    _replaced(job)  # its poller sees an end, not "running" forever
-                    return
-                job["status"] = "complete"
-                job["result"] = result
-                job["finished_at"] = time.time()
-        except Exception as exc:
-            with _LOCK:
-                if _LATEST.get(key) is not job:
-                    _replaced(job)
-                    return
-                job["status"] = "failed"
-                job["error"] = public_job_error(exc)
-                job["finished_at"] = time.time()
-
-    _submit(job, contextvars.copy_context(), _run)
+        if previous is not None and previous.get("status") == "running":
+            _supersede_locked(previous, job)
+        refused = len(_PENDING) >= QUEUE_MAX
+        if refused:
+            _end_locked(job, "failed", error=(
+                f"Datawrap is already waiting to validate {QUEUE_MAX} plans on this server, "
+                "so this Validate run was not started. Try again in a minute."
+            ))
+        else:
+            _PENDING.append((job, contextvars.copy_context(), lambda: run_plan_preflight(
+                plan_id, acknowledgments=acknowledgments, shape_recipe=shape_recipe,
+            )))
+        # 202 is the accept snapshot. The worker may finish before the handler
+        # returns — GET /preflight is the live view; do not race status here.
+        accepted = job_public_view(job)
+    _dispatch()
     return accepted
 
 
-def _replaced(job: dict[str, Any]) -> None:
-    job["status"] = "failed"
-    job["error"] = SUPERSEDED
+def _end_locked(job: dict[str, Any], status: str, *, error: str = "", result: Any = None) -> None:
+    job["status"] = status
+    job["error"] = error
+    job["result"] = result
     job["finished_at"] = time.time()
 
 
-def _submit(job: dict[str, Any], ctx: contextvars.Context, run: Any) -> None:
-    """Queue ``run`` on the shared pool, or fail the job now with the reason."""
-    global _WAITING
-    from services.platform_capacity import capacity_message, note_spawn_failure
+def _supersede_locked(old: dict[str, Any], new: dict[str, Any]) -> None:
+    """``old`` is replaced by ``new``: its poller follows ``superseded_by``.
 
-    with _LOCK:
-        busy = _WAITING >= QUEUE_MAX
-        if not busy:
-            _WAITING += 1
-    reason = ""
-    if busy:
-        reason = (
-            f"Datawrap is already validating {QUEUE_MAX} plans on this server, so this Validate "
-            "run was not started. Try again in a minute."
-        )
-    else:
-        try:
-            _pool().submit(ctx.run, run)
-        except RuntimeError as exc:
-            note_spawn_failure(exc)
-            with _LOCK:
-                job["refused"] = True
-                _WAITING -= 1
-            reason = capacity_message("this Validate run")
-    if reason:
+    A waiting run leaves the queue now; a running one keeps its worker until
+    its next progress heartbeat raises :class:`ValidateSuperseded` (or it
+    returns), and the newer run waits for that worker to come back.
+    """
+    old["superseded_by"] = new["run_id"]
+    _PENDING[:] = [entry for entry in _PENDING if entry[0] is not old]
+    _end_locked(old, "superseded", error=SUPERSEDED)
+
+
+def _next_startable_locked() -> list[tuple[dict[str, Any], contextvars.Context, Any]]:
+    starts = []
+    for entry in list(_PENDING):
+        if len(_RUNNING) >= WORKERS:
+            break
+        job = entry[0]
+        key = (job["workspace_id"], job["plan_id"])
+        in_workspace = sum(1 for (ws, _pid) in _RUNNING if ws == key[0])
+        if key in _RUNNING or in_workspace >= WORKSPACE_MAX:
+            continue  # waits: its plan's previous run, or its workspace's share
+        _PENDING.remove(entry)
+        _RUNNING[key] = job
+        job["phase"] = "running"
+        starts.append(entry)
+    return starts
+
+
+def _dispatch() -> None:
+    """Start every waiting run the limits allow."""
+    from services.platform_capacity import StartGate, capacity_message, note_spawn_failure
+
+    while True:
         with _LOCK:
-            job["status"] = "failed"
-            job["error"] = reason
-            job["finished_at"] = time.time()
+            starts = _next_startable_locked()
+        if not starts:
+            return
+        refused = False
+        for job, ctx, work in starts:
+            gate = StartGate()
+            try:
+                _pool().submit(ctx.run, gate.wrap(_worker), job, work)
+            except RuntimeError as exc:
+                note_spawn_failure(exc)
+                # The pool queued the item before it tried to start a thread:
+                # end the run only if it never started (it then never will).
+                if gate.refuse():
+                    refused = True
+                    with _LOCK:
+                        _RUNNING.pop((job["workspace_id"], job["plan_id"]), None)
+                        if job["status"] == "running":
+                            _end_locked(job, "failed", error=capacity_message("this Validate run"))
+        if refused:
+            with _LOCK:
+                if not _RUNNING:  # no finish will dispatch them: end them with the reason
+                    for job, _ctx, _work in _PENDING:
+                        _end_locked(job, "failed", error=capacity_message("this Validate run"))
+                    _PENDING.clear()
+            return
+
+
+def _worker(job: dict[str, Any], work: Any) -> None:
+    token = _CURRENT.set(job)
+    outcome: tuple[str, Any, str] = ("failed", None, "The Validate run stopped unexpectedly.")
+    try:
+        try:
+            outcome = ("complete", work(), "")
+        except ValidateSuperseded:
+            outcome = ("superseded", None, SUPERSEDED)  # stopped at a heartbeat, as asked
+        except Exception as exc:  # noqa: BLE001 - reported to its poller
+            outcome = ("failed", None, public_job_error(exc))
+    finally:
+        _CURRENT.reset(token)
+        with _LOCK:
+            _RUNNING.pop((job["workspace_id"], job["plan_id"]), None)
+            if job["status"] == "running":  # a replaced run's end is already set
+                _end_locked(job, outcome[0], error=outcome[2], result=outcome[1])
+        _dispatch()
 
 
 def public_job_error(exc: BaseException) -> str:
@@ -223,6 +280,8 @@ def job_public_view(job: dict[str, Any]) -> dict[str, Any]:
         "elapsed_ms": int(max(0.0, time.time() - started) * 1000),
         "error": str(job.get("error") or ""),
     }
+    if job.get("superseded_by"):
+        view["superseded_by"] = job["superseded_by"]
     result = job.get("result")
     if job.get("status") == "complete" and isinstance(result, dict):
         merged = {**result, **view}
@@ -242,22 +301,28 @@ def report_plan_preflight_progress(
     rows_estimate: int | None = None,
     phase: str = "",
 ) -> None:
-    """Heartbeat for Studio polling — never invents a verdict."""
+    """Heartbeat for Studio polling — never invents a verdict.
+
+    Raises :class:`ValidateSuperseded` in a run a newer one replaced, so the
+    replaced run stops here and gives its worker back.
+    """
     with _LOCK:
-        # The worker thread carries the starter's tenant scope (copied
-        # context), so the heartbeat lands on that caller's run of this plan.
-        job = next(
-            (
-                j
-                for (_ws, pid), j in _LATEST.items()
-                if pid == plan_id
-                and j.get("status") == "running"
-                and bound_allows(j.get("workspace_id"))
-            ),
-            None,
-        )
+        # The worker thread carries its run; a helper thread without it lands
+        # on the running run of this plan in the starter's tenant scope.
+        job = _CURRENT.get()
+        if job is None or job.get("plan_id") != plan_id:
+            job = next(
+                (
+                    j
+                    for (_ws, pid), j in _RUNNING.items()
+                    if pid == plan_id and bound_allows(j.get("workspace_id"))
+                ),
+                None,
+            )
         if job is None:
             return
+        if job.get("superseded_by"):
+            raise ValidateSuperseded(job["run_id"])
         if rows_scanned is not None:
             job["rows_scanned"] = int(rows_scanned)
         if rows_estimate is not None:
@@ -271,3 +336,5 @@ def reset_plan_preflight_jobs() -> None:
     with _LOCK:
         _LATEST.clear()
         _BY_RUN.clear()
+        _PENDING.clear()
+        _RUNNING.clear()

@@ -173,9 +173,12 @@ def submit(job_id: str, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> co
         _raise_no_thread(exc, job_id)
         raise
     mark_local_run(job_id)
-    #: Set when no worker thread could take the job: its queued item stays in
-    #: the pool's queue and must not run it later, unleased (D447).
-    refused = threading.Event()
+    from services.platform_capacity import StartGate, note_spawn_failure
+
+    #: Started or refused, never both: when no worker thread could take the
+    #: job, its item may still be queued in the pool, and a worker that frees
+    #: up must not run it after its lease was released (D447).
+    gate = StartGate()
 
     def _done() -> None:
         # Release only the lease THIS run took. After a same-process takeover
@@ -185,8 +188,6 @@ def submit(job_id: str, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> co
         unmark_local_run(job_id)
 
     def _leased_fn(*a: Any, **kw: Any) -> Any:
-        if refused.is_set():
-            return None
         detach_token = None
         try:
             from services.tracing import attach_context, detach_context
@@ -226,15 +227,20 @@ def submit(job_id: str, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> co
                     pass
 
     try:
-        future = executor.submit(_leased_fn, *args, **kwargs)
+        future = executor.submit(gate.wrap(_leased_fn), *args, **kwargs)
     except RuntimeError as exc:
-        refused.set()
-        _done()
-        _raise_no_thread(exc, job_id)
-        raise
+        if gate.refuse():
+            _done()
+            _raise_no_thread(exc, job_id)
+            raise
+        # A worker that freed up already took it: it runs (and releases) as usual.
+        note_spawn_failure(exc)
+        future = gate.mirror
     except Exception:
-        _done()
-        raise
+        if gate.refuse():
+            _done()
+            raise
+        future = gate.mirror
     with _futures_lock:
         _futures[future] = job_id
 

@@ -349,36 +349,57 @@ def capacity_response(
         return None
     from starlette.responses import JSONResponse
 
-    if reached_route:
+    # One reference for the body, its envelope and the header: the error
+    # reference layer leaves a body whose envelope names one as it is, and
+    # used to add a second, generic "platform.internal, try again" envelope
+    # under another reference (D447 re-review).
+    try:
+        from services.tracing import get_correlation_id
+
+        reference = get_correlation_id() or uuid.uuid4().hex[:12]
+    except Exception:  # noqa: BLE001 - a fresh reference is as good
         reference = uuid.uuid4().hex[:12]
+    if reached_route:
         logger.error(
             "Datawrap ran out of %s while handling a request, reference %s",
             resource, reference, exc_info=exc,
         )
-        return JSONResponse(
-            {
-                "detail": (
-                    f"Datawrap ran out of {resource} on this server while handling {what}. "
-                    "This is a Datawrap platform problem. The request may already have taken "
-                    "effect: check its result before you repeat it. If it keeps happening, "
-                    f"contact support with the reference {reference}."
-                ),
-                "reason": "platform_capacity",
-                "outcome": "unknown",
-                "retriable": False,
-                "reference": reference,
-            },
-            status_code=503,
+        message = (
+            f"Datawrap ran out of {resource} on this server while handling {what}. "
+            "This is a Datawrap platform problem. The request may already have taken "
+            "effect: check its result before you repeat it. If it keeps happening, "
+            f"contact support with the reference {reference}."
         )
-    return JSONResponse(
-        {
-            "detail": capacity_message(what, resource),
+        body: dict[str, Any] = {
+            "detail": message,
             "reason": "platform_capacity",
-            "retriable": True,
-        },
-        status_code=503,
-        headers={"Retry-After": "30"},
-    )
+            "outcome": "unknown",
+            "retriable": False,
+            "reference": reference,
+        }
+        action = {
+            "label": "Check whether the request took effect (reload it) before you repeat it. "
+                     "If it keeps happening, contact support with the reference.",
+            "ui": "reload", "api": "",
+        }
+        headers: dict[str, str] = {}
+    else:
+        message = capacity_message(what, resource)
+        body = {"detail": message, "reason": "platform_capacity", "retriable": True,
+                "reference": reference}
+        action = {"label": "Try again in a minute: nothing was started.", "ui": "retry", "api": ""}
+        headers = {"Retry-After": "30"}
+    body["error"] = {
+        "code": "platform.resource_exhausted",
+        "title": "Datawrap out of capacity",
+        "message": message,
+        "action": action,
+        "object": {},
+        "retriable": body["retriable"],
+        "reference": reference,
+    }
+    headers["X-Correlation-ID"] = reference
+    return JSONResponse(body, status_code=503, headers=headers)
 
 
 def ensure_thread_capacity(what: str) -> None:
@@ -393,12 +414,66 @@ def ensure_thread_capacity(what: str) -> None:
         )
 
 
+class StartGate:
+    """One work item that is either started or refused, never both (D447 re-review).
+
+    ``ThreadPoolExecutor.submit`` queues the work item *before* it tries to
+    start a thread, so a ``RuntimeError("can't start new thread")`` does not
+    mean the item will not run: a worker that frees up a moment later takes
+    it. A caller that hands the work back (requeue, another worker) when
+    submit raises must ask :meth:`refuse` first. It returns ``True`` only when
+    the item never started, and from then on the item will not start;
+    ``False`` means it is running or ran here, and :attr:`mirror` is its
+    future.
+    """
+
+    def __init__(self) -> None:
+        import concurrent.futures
+
+        self._lock = threading.Lock()
+        self._state = ""
+        self.mirror: Any = concurrent.futures.Future()
+
+    def begin(self) -> bool:
+        with self._lock:
+            if self._state:
+                return False
+            self._state = "started"
+            # Running before anyone can see it: a cancel of the mirror is a no-op now.
+            return self.mirror.set_running_or_notify_cancel()
+
+    def refuse(self) -> bool:
+        with self._lock:
+            if self._state == "started":
+                return False
+            self._state = "refused"
+        self.mirror.cancel()
+        return True
+
+    def wrap(self, fn: Callable[..., Any]) -> Callable[..., Any]:
+        """``fn`` for the pool: it runs only if not refused, and reports to :attr:`mirror`."""
+
+        def run(*args: Any, **kwargs: Any) -> Any:
+            if not self.begin():
+                return None
+            try:
+                value = fn(*args, **kwargs)
+            except BaseException as exc:
+                self.mirror.set_exception(exc)
+                raise
+            self.mirror.set_result(value)
+            return value
+
+        return run
+
+
 class Bounded(tuple):
     """``(finished, value)`` plus why an unfinished helper has no answer.
 
     ``why`` is ``""`` (finished), ``"timeout"`` (the work did not answer in
-    time), ``"busy"`` (earlier abandoned helpers hold every slot) or
-    ``"no_thread"`` (no thread could start).
+    time), ``"busy"`` (this workspace's earlier abandoned helpers hold its
+    slots), ``"server_busy"`` (abandoned helpers of every workspace fill the
+    server's ceiling) or ``"no_thread"`` (no thread could start).
     """
 
     def __new__(cls, finished: bool, value: Any = None, why: str = "") -> Bounded:
@@ -415,6 +490,23 @@ def abandoned_helper_max() -> int:
 
 def _total_abandoned() -> int:
     return sum(_ABANDONED.values())
+
+
+#: Abandoned helpers a workspace may hold before the global ceiling applies to
+#: it: a quiet workspace always gets its check, however many other tenants'
+#: checks are hanging (D447 re-review).
+WORKSPACE_FLOOR = 2
+
+
+def _no_slot_locked(key: tuple[str, str], cap: int) -> str:
+    """``""`` when ``key`` may start a helper; else ``busy`` (its own workspace's
+    abandoned helpers) or ``server_busy`` (every workspace's, past the ceiling)."""
+    if _ABANDONED.get(key, 0) >= cap:
+        return "busy"
+    own = sum(n for (_name, scope), n in _ABANDONED.items() if scope == key[1])
+    if own >= WORKSPACE_FLOOR and _total_abandoned() >= abandoned_helper_max():
+        return "server_busy"
+    return ""
 
 
 def run_bounded(
@@ -440,17 +532,20 @@ def run_bounded(
     key = (name, scope or "")
     cap = max(1, int(limit))
     with _SLOTS:
-        while _ABANDONED.get(key, 0) >= cap or _total_abandoned() >= abandoned_helper_max():
+        while True:
+            why = _no_slot_locked(key, cap)
+            if not why:
+                break
             left = deadline - time.monotonic()
             if left <= 0:
                 _BOUNDED_REFUSED[name] = _BOUNDED_REFUSED.get(name, 0) + 1
-                held, total = _ABANDONED.get(key, 0), _total_abandoned()
                 logger.warning(
-                    "%s not run: %d earlier %s check(s) of this workspace and %d of all "
+                    "%s not run (%s): %d earlier %s check(s) of this workspace and %d of all "
                     "workspaces are still waiting on slow systems (limits %d and %d)",
-                    name, held, name, total, cap, abandoned_helper_max(),
+                    name, why, _ABANDONED.get(key, 0), name, _total_abandoned(), cap,
+                    abandoned_helper_max(),
                 )
-                return Bounded(False, None, "busy")
+                return Bounded(False, None, why)
             _SLOTS.wait(left)
     box: dict[str, Any] = {}
     state = {"done": False, "abandoned": False}
@@ -494,12 +589,22 @@ def raise_unless_finished(result: Bounded, *, what: str, slow: str) -> Any:
         return result[1]
     if result.why == "no_thread":
         raise PlatformCapacityExhausted(capacity_message(what))
-    if result.why == "busy":
-        raise TimeoutError(
-            f"Datawrap is still waiting on earlier checks of slow systems in this workspace, "
-            f"so {what} was not started. Try again in a minute."
-        )
+    if result.why in BUSY:
+        raise TimeoutError(busy_reason(result.why, what))
     raise TimeoutError(slow)
+
+
+#: ``Bounded.why`` values meaning "no slot", as opposed to slow or no thread.
+BUSY = ("busy", "server_busy")
+
+
+def busy_reason(why: str, what: str) -> str:
+    """The true sentence for a helper that got no slot."""
+    where = "on this server" if why == "server_busy" else "in this workspace"
+    return (
+        f"Datawrap is still waiting on earlier checks of slow systems {where}, "
+        f"so {what} was not started. Try again in a minute."
+    )
 
 
 def bounded_scope() -> str:

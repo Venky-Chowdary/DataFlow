@@ -97,14 +97,18 @@ def resolve_export_target(connector_id: str, workspace_id: str, prefix: Any = ""
 PROBE_TIMEOUT_SECONDS = 15.0
 
 
-def probe_bucket(target: ExportTarget, *, timeout: float = PROBE_TIMEOUT_SECONDS) -> None:
+def probe_bucket(target: ExportTarget, *, timeout: float = PROBE_TIMEOUT_SECONDS) -> str:
     """Check the picked bucket answers before any row is read; ``ValueError`` in plain words.
 
     One ``HeadBucket``, bounded in time: a deleted bucket, revoked credentials
     or an endpoint that does not answer refuse the rehearsal up front instead
     of failing every table after its source was read.
+
+    Returns ``""`` when the bucket was checked, or a warning when Datawrap had
+    no slot to check it (earlier checks of slow systems still running, possibly
+    other tenants'): the rehearsal is not refused for that, it is unchecked.
     """
-    from services.platform_capacity import raise_unless_finished, run_bounded
+    from services.platform_capacity import BUSY, busy_reason, raise_unless_finished, run_bounded
 
     name = target.connector_name or target.connector_id
     try:
@@ -114,6 +118,12 @@ def probe_bucket(target: ExportTarget, *, timeout: float = PROBE_TIMEOUT_SECONDS
             "export-target-probe", lambda: target_client(target).head_bucket(Bucket=target.bucket),
             seconds=timeout, limit=2, scope=str(target.workspace_id or ""),
         )
+        if result.why in BUSY:
+            return (
+                busy_reason(result.why, f"the check of bucket {target.bucket}")
+                .replace(" Try again in a minute.", "")
+                + " The rehearsal started without it; a bucket that does not answer fails its first table."
+            )
         raise_unless_finished(
             result,
             what=f"the check of bucket {target.bucket}",
@@ -146,6 +156,7 @@ def probe_bucket(target: ExportTarget, *, timeout: float = PROBE_TIMEOUT_SECONDS
             f"The bucket {target.bucket} of {name} could not be reached ({type(exc).__name__}). "
             "Check the connection, or pick another extract destination."
         ) from exc
+    return ""
 
 
 def destination_target_fields(destination: Any) -> tuple[str, str]:

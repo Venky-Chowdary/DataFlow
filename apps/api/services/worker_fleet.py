@@ -19,6 +19,7 @@ from typing import Any, Callable
 from services.brand_env import getenv_brand
 from services.ops_events import emit_event
 from services.scheduler_mode import api_claim_loop_enabled, claim_queue_enabled
+from services.platform_capacity import StartGate
 from services.tracing import submit_in_context
 from services.worker_leases import WorkerLeaseStore, requires_distributed_backend, worker_id
 
@@ -457,19 +458,6 @@ def _run_with_lease_heartbeat(
         stop()
 
 
-def _unless_refused(
-    refused: threading.Event,
-    store: WorkerLeaseStore,
-    job_id: str,
-    handler: Callable[[str], None],
-    ttl_seconds: int | None = None,
-) -> None:
-    """Run the claimed job unless its submit was refused (it was requeued then)."""
-    if refused.is_set():
-        return
-    _run_with_lease_heartbeat(store, job_id, handler, ttl_seconds)
-
-
 def _finish_queue_row(job_id: str, *, status: str) -> None:
     coll = _queue_coll()
     if coll is None:
@@ -698,17 +686,20 @@ def run_fleet_loop(
         # Heartbeat here — submit's heartbeat does not run on this path.
         if pool is None:
             raise RuntimeError("Fleet pool was not opened for a concurrent claim loop")
-        refused = threading.Event()
+        gate = StartGate()
         try:
             inflight[job_id] = submit_in_context(
-                pool, _unless_refused, refused, store, job_id, handler, lease_ttl
+                pool, gate.wrap(_run_with_lease_heartbeat), store, job_id, handler, lease_ttl
             )
         except RuntimeError as exc:
-            # No worker thread could start (D447). The pool may still have
-            # queued the work item: ``refused`` keeps it from running later,
-            # behind a requeued row another worker may already have claimed.
-            refused.set()
-            _give_back(job_id, exc)
+            # No worker thread could start (D447). The pool queued the work
+            # item before it tried, so a worker that frees up may already have
+            # taken it: give the job back only if it never started, and from
+            # then on it will not start here.
+            if gate.refuse():
+                _give_back(job_id, exc)
+            else:
+                inflight[job_id] = gate.mirror  # it runs here; settled like any other
             raise
         time.sleep(0.05)
         return True

@@ -150,9 +150,10 @@ def _bounded_exists(driver: str, cfg: dict[str, Any], schema: str, table: str) -
 def _unknown_reason(label: str) -> str:
     """The true reason a probe has no answer (D447 review: not always "slow")."""
     why = getattr(_WHY, "value", "")
-    if why == "busy":
+    if why in ("busy", "server_busy"):
+        where = "on this server" if why == "server_busy" else "in this workspace"
         return (
-            f"Datawrap is still waiting on earlier checks of slow sources in this workspace, "
+            f"Datawrap is still waiting on earlier checks of slow sources {where}, "
             f"so connector '{label}' was not asked"
         )
     if why == "no_thread":

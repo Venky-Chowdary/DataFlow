@@ -236,13 +236,17 @@ def resolve_extract_target(target: dict[str, Any] | None, workspace_id: str, *,
         return None
     from services.export_target import probe_bucket, resolve_export_target
 
+    warning = ""
     try:
         found = resolve_export_target(target["connector_id"], workspace_id, target.get("prefix"))
         if probe:
-            probe_bucket(found)
+            warning = probe_bucket(found)
     except ValueError as exc:
         raise ExitInvalid(str(exc)) from exc
-    return found.describe()
+    described = found.describe()
+    if warning:
+        described["probe_warning"] = warning  # not measured, never a refusal (D447)
+    return described
 
 
 def resolve_source(source: dict[str, Any], workspace_id: str) -> dict[str, Any]:

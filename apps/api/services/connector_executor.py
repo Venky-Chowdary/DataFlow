@@ -127,7 +127,6 @@ class _Call:
         "child",
         "label",
         "interrupt",
-        "dropped",
     )
 
     def __init__(
@@ -152,9 +151,6 @@ class _Call:
         self.label = label
         #: Ends the worker's blocking I/O once the call is abandoned.
         self.interrupt = interrupt
-        #: Never handed to a worker (no thread could start): its queued work
-        #: item must not run the call later, after its caller has gone (D447).
-        self.dropped = False
 
     def describe(self, now: float) -> str:
         text = ""
@@ -358,20 +354,28 @@ class ConnectorExecutor:
         The call used to stay counted as in flight for its workspace, so six
         of them refused every later call of that workspace until a restart
         (D447). The error names Datawrap's capacity, not the source.
-        """
-        try:
-            return self._pool.submit(work)
-        except RuntimeError as exc:
-            from services.platform_capacity import (
-                PlatformCapacityExhausted,
-                capacity_message,
-                note_spawn_failure,
-            )
 
-            with self._lock:
-                call.dropped = True
-                self._calls.discard(call)
+        The pool queues the item before it tries to start a thread, so a
+        worker that frees up may take it anyway: the call is refused only when
+        it never started (it then never will); otherwise it runs, and the
+        caller waits on it as usual.
+        """
+        from services.platform_capacity import (
+            PlatformCapacityExhausted,
+            StartGate,
+            capacity_message,
+            note_spawn_failure,
+        )
+
+        gate = StartGate()
+        try:
+            return self._pool.submit(gate.wrap(work))
+        except RuntimeError as exc:
             resource = note_spawn_failure(exc)
+            if not gate.refuse():
+                return gate.mirror
+            with self._lock:
+                self._calls.discard(call)
             if not resource:
                 raise
             raise PlatformCapacityExhausted(
@@ -381,8 +385,6 @@ class ConnectorExecutor:
     def _work(self, call: _Call, ctx: contextvars.Context, fn: Callable[[], Any]):
         def work() -> Any:
             with self._lock:
-                if call.dropped:
-                    return None
                 call.started = time.monotonic()
             try:
                 return ctx.run(fn)
