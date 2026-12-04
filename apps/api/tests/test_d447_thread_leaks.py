@@ -122,6 +122,7 @@ def quick_mongo(monkeypatch):
     def quick(conn_str, **kwargs):
         kwargs["serverSelectionTimeoutMS"] = 300
         kwargs["connectTimeoutMS"] = 300
+        kwargs["heartbeatFrequencyMS"] = 500
         return real(conn_str, **kwargs)
 
     monkeypatch.setattr(common, "guarded_mongo_client", quick)
@@ -153,19 +154,29 @@ def test_mongo_connector_test_releases_its_client(quick_mongo):
 def test_mongo_client_cache_is_bounded_and_closes_what_it_drops(quick_mongo, monkeypatch):
     """Pre-fix the pooled cache never dropped a client: one per connection
     string ever used (every connector, password and authSource), each with its
-    own monitor threads, for the life of the process."""
+    own monitor threads, for the life of the process. A client only ever
+    leased is closed when it leaves the cache; one handed out plainly is
+    dropped, not closed (a caller may still iterate it), and its threads end
+    with its last reference (review round)."""
+    import gc
+
     monkeypatch.setenv("DATAFLOW_MONGO_CLIENT_CACHE_MAX", "4")
     monkeypatch.setenv("DATAFLOW_MONGO_CLIENT_IDLE_SECONDS", "0")
     port = _refused_port()
     before = _pymongo_threads()
-    clients = [
-        quick_mongo._mongo_client(f"mongodb://127.0.0.1:{port}/d447_cache_{i}") for i in range(12)
-    ]
+    leased = []
+    for i in range(12):
+        with quick_mongo.mongo_client_lease(f"mongodb://127.0.0.1:{port}/d447_cache_{i}") as c:
+            leased.append(c)
     mine = [k for k in quick_mongo._mongo_client_cache if f":{port}/d447_cache_" in k]
     assert len(mine) <= 4, f"{len(mine)} cached clients (limit 4)"
-    dropped = [c for c in clients if not any(quick_mongo._mongo_client_cache.get(k) is c for k in mine)]
+    dropped = [c for c in leased if not any(quick_mongo._mongo_client_cache.get(k) is c for k in mine)]
     assert dropped and all(quick_mongo._client_is_closed(c) for c in dropped)
-    assert _settle(before + 4 * 2) <= before + 4 * 2
+    plain = [quick_mongo._mongo_client(f"mongodb://127.0.0.1:{port}/d447_plain_{i}") for i in range(8)]
+    assert not any(quick_mongo._client_is_closed(c) for c in plain)
+    del plain, leased, dropped
+    gc.collect()
+    assert _settle(before + 4 * 2, seconds=30) <= before + 4 * 2
 
 
 def test_mongo_client_cache_never_closes_a_client_still_in_use(quick_mongo, monkeypatch):
@@ -328,21 +339,19 @@ def test_health_is_degraded_while_no_thread_can_start(health_client, monkeypatch
     job failed "can't start new thread"."""
     from services import platform_capacity
 
-    real_start = threading.Thread.start
+    real_start = platform_capacity._start_probe
 
-    def no_probe_thread(self, *a, **k):
-        if self.name == "df-capacity-probe":
-            raise RuntimeError("can't start new thread")
-        return real_start(self, *a, **k)
+    def no_probe_thread():
+        raise RuntimeError("can't start new thread")
 
-    monkeypatch.setattr(threading.Thread, "start", no_probe_thread)
+    monkeypatch.setattr(platform_capacity, "_start_probe", no_probe_thread)
     body = health_client.get("/api/v1/health").json()
     assert body["status"] == "degraded", body
     assert body["ready"] is False
     assert "worker threads" in body["platform_capacity"]["exhausted"]
     assert "worker thread" in body["detail"] and "Datawrap" in body["detail"]
 
-    monkeypatch.setattr(threading.Thread, "start", real_start)
+    monkeypatch.setattr(platform_capacity, "_start_probe", real_start)
     monkeypatch.setenv("DATAFLOW_RESOURCE_FAILURE_WINDOW_SECONDS", "0.2")
     time.sleep(0.3)
     platform_capacity._SPAWN_CHECK["at"] = 0.0  # the cached probe answer has aged out
