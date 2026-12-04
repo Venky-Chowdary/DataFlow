@@ -4373,6 +4373,7 @@ def _maybe_attach_verification_ladder(
             try:
                 source_reread = True
                 from .proof_source_reader import filtered_source_reread
+                from .stream_boundary_read import catalog_column_names
 
                 # D439 / D442: the rows the write's source_filter kept, never the
                 # raw table. F1: a SQL source decides them in its own WHERE.
@@ -4386,6 +4387,7 @@ def _maybe_attach_verification_ladder(
                         src_type, src_cfg, table=_src_table, columns=cols, where=where
                     ),
                     report=report,
+                    catalog=lambda: catalog_column_names(dialect=src_type, cfg=src_cfg, table=_src_table),
                 )
             except PopulationTooLarge as exc:
                 return _return(

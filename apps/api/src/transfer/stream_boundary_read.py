@@ -385,6 +385,12 @@ def _sample_rows(*, dialect, dest_cfg, table, cursor_col, watermark, key_cols, k
 
 def live_columns(*, dialect: str, dest_cfg: dict, table: str) -> set[str] | None:
     """Lower-cased columns the destination table holds now (None: not a SQL table)."""
+    names = catalog_column_names(dialect=dialect, cfg=dest_cfg, table=table)
+    return None if names is None else {c.lower() for c in names}
+
+
+def catalog_column_names(*, dialect: str, cfg: dict, table: str) -> list[str] | None:
+    """The table's column names as the catalog spells them ([]: no table; None: not SQL)."""
     from .engine_family import family_or_kind
 
     if family_or_kind(dialect) not in _SQL_FAMILIES:
@@ -394,14 +400,14 @@ def live_columns(*, dialect: str, dest_cfg: dict, table: str) -> set[str] | None
     from connectors.generic_sql import _engine, _reflect_table, _schema_name
     from services.engine_pool import release_engine
 
-    cfg = dict(dest_cfg)
+    cfg = dict(cfg)
     cfg.setdefault("type", dialect)
     engine = _engine(cfg)
     try:
         try:
             table_obj = _reflect_table(engine, table, _schema_name(cfg))
         except sa.exc.NoSuchTableError:
-            return set()
-        return {str(c.name).lower() for c in table_obj.c}
+            return []
+        return [str(c.name) for c in table_obj.c]
     finally:
         release_engine(engine)

@@ -208,12 +208,19 @@ def filter_columns_to_read(columns: list[str] | None, dest_summary: Any) -> tupl
     spec = _declared_filter(dest_summary)
     if not spec or not columns:
         return columns, []
+    # DW-D442 r8: the source column the write read for each filter column
+    # (``source_filter_columns``: exact, else the unique case fold). ``REGION``
+    # on a table that has ``region`` is read as ``region``; a SQLite read of a
+    # name that is not the column's own spelling came back NULL and kept every row.
+    read_as = dest_summary.get("source_filter_columns") if isinstance(dest_summary, dict) else None
+    read_as = read_as if isinstance(read_as, dict) else {}
     have = {str(c) for c in columns}
     extra: list[str] = []
     for c in filter_columns(spec):
-        if c and c not in have:
-            have.add(c)
-            extra.append(c)
+        name = str(read_as.get(c) or c) if c else ""
+        if name and name not in have:
+            have.add(name)
+            extra.append(name)
     return [*columns, *extra], extra
 
 
@@ -337,6 +344,7 @@ def filtered_source_reread(
     read_where: Any = None,
     column_types: dict[str, str] | None = None,
     report: dict[str, Any] | None = None,
+    catalog: Callable[[], list[str] | None] | None = None,
 ) -> list[dict[str, Any]]:
     """The verification ladder's source re-read, narrowed to the rows the filter kept.
 
@@ -346,6 +354,8 @@ def filtered_source_reread(
     too, keeps the rows the typed evaluator keeps and projects the extra
     columns away (D439 / D442). ``report["source_filter_reread"]`` says which
     ran: ``"source_where"`` or ``"evaluator"``. No filter: a plain read.
+    ``catalog()`` names the source's columns when the run recorded no
+    ``source_filter_columns`` (:func:`_with_read_columns`).
     """
     if not _declared_filter(dest_summary):
         return read(columns)
@@ -363,7 +373,7 @@ def filtered_source_reread(
             if report is not None:
                 report["source_filter_reread"] = "source_where"
             return rows
-    cols, extra = filter_columns_to_read(columns, dest_summary)
+    cols, extra = filter_columns_to_read(columns, _with_read_columns(dest_summary, catalog))
     try:
         rows = read(cols)
     except Exception:
@@ -381,6 +391,35 @@ def filtered_source_reread(
     if report is not None:
         report["source_filter_reread"] = "evaluator"
     return kept
+
+
+def _with_read_columns(dest_summary: dict[str, Any], catalog: Any) -> dict[str, Any]:
+    """``dest_summary`` with ``source_filter_columns`` resolved from ``catalog()``
+    when the run recorded none: each filter column read as the catalog's exact
+    name, else its one case-insensitive match; never an ambiguous twin.
+
+    A SQLite re-read of ``REGION`` over a column ``region`` came back NULL on
+    every row: ``REGION is_null`` kept rows the write had dropped and a
+    re-run upsert failed "row id='1' is among the source rows this run
+    compared but not on the destination" (INTEG-1).
+    """
+    if catalog is None or "source_filter_columns" in dest_summary:
+        return dest_summary
+    try:
+        names = [str(n) for n in catalog() or []]
+    except Exception as exc:  # exact names, then the reader-error fallback
+        import logging
+
+        logging.getLogger(__name__).info("source catalog unavailable (%s)", type(exc).__name__)
+        return dest_summary
+    from services.row_filter import filter_columns
+
+    read_as = {}
+    for c in filter_columns(_declared_filter(dest_summary) or {}):
+        hits = [c] if c in names else [n for n in names if n.lower() == str(c).lower()]
+        if c and len(hits) == 1:
+            read_as[c] = hits[0]
+    return {**dest_summary, "source_filter_columns": read_as}
 
 
 def filter_leak_keys(
