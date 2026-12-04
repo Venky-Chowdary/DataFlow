@@ -404,6 +404,11 @@ def evidence_text(value: Any) -> str:
             return json_dumps_exact_numbers(value)
         except (TypeError, ValueError):
             pass
+    if isinstance(value, datetime):
+        # ``str()`` keeps six digits; a datetime2(7) cell's seventh is evidence (D372).
+        from connectors.sqlserver_tick import temporal_iso_text
+
+        return temporal_iso_text(value, sep=" ")
     return str(value).strip()
 
 
@@ -1285,7 +1290,10 @@ def sanitize_json_value(value: Any, *, refuse_nonfinite: bool = True) -> Any:
             return None
         return _decimal_to_json(value)
     if isinstance(value, datetime):
-        return value.isoformat()
+        # SQL Server datetime2(7): the seventh digit the reader carries (D372).
+        from connectors.sqlserver_tick import temporal_iso_text
+
+        return temporal_iso_text(value)
     if isinstance(value, date):
         return value.isoformat()
     if isinstance(value, time):

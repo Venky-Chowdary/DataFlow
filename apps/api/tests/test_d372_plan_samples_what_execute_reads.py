@@ -1,0 +1,122 @@
+"""D372: a green plan predicts Execute for SQL Server datetime2(7).
+
+QA R78-R81 (SQL Server ``datetime2(7)`` holding ``.1234567`` into MySQL
+``DATETIME(6)`` / PostgreSQL ``TIMESTAMP(6)``): plan_transfer said
+safe_to_start, Execute blocked "Lossy / fidelity collapse ... TIMESTAMP_NTZ(7)".
+
+Both call the same predicate; they judged different rows. Execute's reader
+keeps the seventh digit (``connectors.sqlserver_tick``). The plan sampled SQL
+Server through the query preview, whose ``SELECT *`` under pymssql reads six
+digits and whose JSON cells (``isoformat``) dropped the digit pyodbc carried.
+So the plan measured ``.123456`` and Execute ``.1234567``.
+
+Now the plan samples SQL Server through the Execute reader, and the preview's
+cells and Map's evidence text keep the digit.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from connectors.sqlserver_tick import with_tick
+
+_CARRIERS = (("postgresql", "TIMESTAMP(6)"), ("mysql", "DATETIME(6)"))
+
+
+def _reader_rows() -> list[dict]:
+    """What Execute's reader yields for .1234567 and .0000001 (AC-1)."""
+    return [
+        {"id": 1, "dt": with_tick(datetime(2026, 1, 1, 0, 0, 0, 123456), 7)},
+        {"id": 2, "dt": with_tick(datetime(2026, 1, 1, 0, 0, 0, 0), 1)},
+    ]
+
+
+def _fidelity_blockers(rows: list[dict], dest: str, carrier: str) -> list[str]:
+    from services.preflight_service import run_file_preflight
+
+    result = run_file_preflight(
+        columns=["id", "dt"],
+        column_types={"id": "int", "dt": "datetime2(7)"},
+        mappings=[
+            {"source": "id", "target": "id", "confidence": 1.0, "target_type": "INTEGER"},
+            {"source": "dt", "target": "dt", "confidence": 1.0, "target_type": carrier},
+        ],
+        destination_connected=True,
+        destination_column_types={"id": "INTEGER", "dt": carrier},
+        destination_db_type=dest,
+        estimated_bytes=4096,
+        sample_rows=rows,
+        row_count=len(rows),
+        rows_are_population=True,
+        source_kind="database",
+    )
+    return [
+        str(b.get("id") or "")
+        for b in result.get("blockers") or []
+        if "fidelity" in str(b.get("id") or "")
+    ]
+
+
+@pytest.mark.parametrize(("dest", "carrier"), _CARRIERS)
+def test_the_preview_rows_a_plan_judges_block_as_execute_does(dest: str, carrier: str) -> None:
+    """The same preflight over Execute's rows and over the preview's JSON cells."""
+    from src.routers.query_router import _jsonify_value
+
+    reader = _reader_rows()
+    preview = [{k: _jsonify_value(v) for k, v in row.items()} for row in reader]
+    assert preview[0]["dt"] == "2026-01-01T00:00:00.1234567"
+    assert preview[1]["dt"] == "2026-01-01T00:00:00.0000001"
+    execute_verdict = _fidelity_blockers(reader, dest, carrier)
+    assert execute_verdict, "Execute's rows carry a used 7th digit: a Risk Contract item"
+    assert _fidelity_blockers(preview, dest, carrier) == execute_verdict
+
+
+def test_a_seventh_digit_of_zero_is_not_a_loss_on_either_side() -> None:
+    """AC-2: .1234560 loses nothing at plan or Execute."""
+    from src.routers.query_router import _jsonify_value
+
+    rows = [{"id": 1, "dt": datetime(2026, 1, 1, 0, 0, 0, 123456)}]
+    preview = [{k: _jsonify_value(v) for k, v in row.items()} for row in rows]
+    for dest, carrier in _CARRIERS:
+        assert _fidelity_blockers(rows, dest, carrier) == []
+        assert _fidelity_blockers(preview, dest, carrier) == []
+
+
+def test_map_evidence_text_keeps_the_seventh_digit() -> None:
+    """Map's per-column samples are evidence_text; str() dropped the digit."""
+    from services.value_serializer import evidence_text
+
+    assert evidence_text(_reader_rows()[0]["dt"]) == "2026-01-01 00:00:00.1234567"
+    aware = with_tick(datetime(2026, 1, 1, 10, 0, 0, 1, tzinfo=timezone(timedelta(hours=2))), 3)
+    assert evidence_text(aware) == "2026-01-01 10:00:00.0000013+02:00"
+    # A value without the digit reads exactly as before.
+    plain = datetime(2026, 1, 1, 0, 0, 0, 123456)
+    assert evidence_text(plain) == str(plain)
+
+
+def test_plan_samples_sql_server_through_the_execute_reader(monkeypatch) -> None:
+    """The plan's SQL Server sample is the Execute reader's, not the preview's."""
+    import services.preflight_sample as preflight_sample
+    import src.ai.copilot.query_tools as query_tools
+    from src.ai.copilot.transfer_tools import _sample_rows
+
+    reader = _reader_rows()
+    calls: list[str] = []
+
+    def _engine(**kw):
+        calls.append(f"reader:{kw.get('source_format')}:{kw.get('source_table')}")
+        return preflight_sample.EngineSample(rows=reader, attempted=True)
+
+    def _preview(**_kw):
+        calls.append("preview")
+        raise AssertionError("the preview query drops the 7th digit; the plan must not judge it")
+
+    monkeypatch.setattr(preflight_sample, "engine_sample_rows", _engine)
+    monkeypatch.setattr(query_tools, "sample_connector_object", _preview)
+    for ctype in ("sqlserver", "mssql", "azure_sql"):
+        calls.clear()
+        rows = _sample_rows({"id": "c1", "type": ctype}, "dbo.q3_tiny")
+        assert rows == reader
+        assert calls == [f"reader:{ctype}:dbo.q3_tiny"]
