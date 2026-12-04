@@ -15,6 +15,7 @@ from services.acknowledgment_contract import (
 from services.audit_log import append_audit_event
 from services.file_parser import iter_stored_upload_rows
 from services.population_fit_scan import STUDIO_FIT_SCAN_SECONDS
+from services.preflight_sample import source_flatten_record
 from services.shape_preflight import shaped_population_rows, shaped_preflight_image
 from services.transfer_plan_store import (
     TransferPlanRecord,
@@ -438,7 +439,13 @@ def run_plan_preflight(
         columns=plan.source_columns,
         column_types=source_column_types,
         sample_rows=sample_rows,
-        source_format=source_format,
+        flatten_record=source_flatten_record(
+            shape_recipe,
+            source_format=source_format,
+            source_connector_id=str(source.get("connector_id") or ""),
+            source_config=source,
+            source_table=str(source.get("table") or source.get("collection") or ""),
+        ),
     )
     plan_mappings = restamp_mapping_source_types(
         list(rev.mappings or []),

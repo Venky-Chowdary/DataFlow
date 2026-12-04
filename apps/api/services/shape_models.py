@@ -606,6 +606,9 @@ class ShapeRecipe:
     # field is dropped at every depth (D443). Not part of the recipe hash:
     # the program is the same, only the source's column set differs.
     dropped_descendants: Mapping[str, tuple[str, ...]] | None = None
+    # Dropped column -> the source field it was read as (``rename payload → p``
+    # then ``drop p`` drops what was flattened out of ``payload``). Not hashed.
+    drop_origins: Mapping[str, str] | None = None
 
     def __bool__(self) -> bool:
         return bool(self.enabled_steps)
@@ -806,13 +809,17 @@ class ShapeRecipe:
         source_columns: Sequence[str] | None = None,
         source_types: Mapping[str, str] | None = None,
         column_lineage: Mapping[str, str] | None = None,
+        document_fields: Sequence[str] | None = None,
     ) -> "ShapeRecipe":
         """Build a recipe from an API payload, refusing anything unrunnable.
 
         ``column_lineage`` (``{child: parent}``) names the columns a document
-        source's reader flattened out of a field: ``drop_column`` on the field
-        drops them too (D443). Only a flattening source passes it — elsewhere
-        a ``payload_k`` column is a column of its own.
+        source's reader flattened out of a real sub-document (its own flatten
+        record — never a re-parse of a JSON-looking string): ``drop_column``
+        on the field drops them too (D443). ``document_fields`` are the
+        documents' own top-level fields; a child that is also one of them is a
+        collision, and the drop is refused rather than guessed. Only a
+        flattening source passes them — elsewhere ``payload_k`` is a column.
 
         ``source_columns`` is what the source actually has. When given, every
         step is checked against the column set *as it stands at that point in
@@ -831,17 +838,25 @@ class ShapeRecipe:
         original = tuple(columns) if columns is not None else ()
         steps: list[ShapeStep] = []
         dropped: dict[str, tuple[str, ...]] = {}
+        origin: dict[str, str] = {}
+        drop_origins: dict[str, str] = {}
         for index, raw in enumerate(raw_steps):
             step = _parse_step(raw, index=index, columns=columns)
+            if step.enabled and step.op == "rename_column" and columns is not None:
+                _refuse_rename_onto_a_column(step, index, columns)
             steps.append(step)
-            if step.enabled and step.op == "drop_column" and column_lineage:
-                below = flatten_descendants(step.column, column_lineage, columns)
+            if step.enabled and step.op == "rename_column" and step.options.get("to"):
+                origin[str(step.options["to"])] = origin.pop(step.column, step.column)
+            if step.enabled and step.op == "drop_column":
+                drop_origins[step.column] = origin.pop(step.column, step.column)
+                below = flatten_descendants(drop_origins[step.column], column_lineage or {}, columns)
                 if below:
-                    dropped[step.column] = tuple(dict.fromkeys((*dropped.get(step.column, ()), *below)))
+                    dropped[step.column] = below
                     if columns is not None:
                         columns[:] = [c for c in columns if c not in below]
             if columns is not None and step.enabled:
                 _apply_column_effect(step, columns)
+        refuse_flatten_collisions(steps, drop_origins, dropped, document_fields)
 
         scd2_count = sum(1 for s in steps if s.op == "scd2" and s.enabled)
         if scd2_count > 1:
@@ -863,20 +878,30 @@ class ShapeRecipe:
             set_graph=attach_set_graph(payload),
             source_types=dict(source_types or {}),
             dropped_descendants=dropped or None,
+            drop_origins=drop_origins or None,
         )
 
     def descendant_lineage(self) -> dict[str, str]:
-        """``{child: dropped parent}`` this recipe resolved — re-parse input for the proof."""
-        return {
-            child: parent
-            for parent, children in (self.dropped_descendants or {}).items()
-            for child in children
-        }
+        """``{child: dropped field}`` this recipe resolved — re-parse input for the proof."""
+        return descendant_lineage(self.drop_origins, self.dropped_descendants)
 
 
 # ---------------------------------------------------------------------------
 # Parsing helpers
 # ---------------------------------------------------------------------------
+
+
+def _refuse_rename_onto_a_column(step: ShapeStep, index: int, columns: Sequence[str]) -> None:
+    """A rename onto a column the rows already carry would discard one value."""
+    target = str(step.options.get("to") or "")
+    if not target or target == step.column or target not in columns:
+        return
+    raise ShapeError(
+        f"step {index + 1}: rename_column cannot rename '{step.column}' to "
+        f"'{target}' — a column named '{target}' already exists at this point, and "
+        "renaming onto it would discard one of the two values. Drop or rename "
+        f"'{target}' first, or choose another name."
+    )
 
 
 def _payload_steps(payload: Any) -> list[Mapping[str, Any]]:
@@ -1675,6 +1700,66 @@ def _normalize_options(
         _assert_columns_exist(sources, columns, "fields", where=where)
 
     return out
+
+
+def descendant_lineage(
+    drop_origins: Mapping[str, str] | None,
+    dropped: Mapping[str, Sequence[str]] | None,
+) -> dict[str, str]:
+    """``{child: the source field it was flattened from}`` for every implicit drop."""
+    origins = dict(drop_origins or {})
+    return {
+        str(child): origins.get(column, column)
+        for column, children in (dropped or {}).items()
+        for child in children
+    }
+
+
+def resolve_dropped_descendants(
+    steps: Sequence[ShapeStep],
+    drop_origins: Mapping[str, str] | None,
+    lineage: Mapping[str, str],
+    document_fields: Sequence[str] | set[str] | None,
+) -> dict[str, tuple[str, ...]]:
+    """Each dropped column's flattened children over a reader's record (D443)."""
+    dropped: dict[str, tuple[str, ...]] = {}
+    for column, source in (drop_origins or {}).items():
+        below = flatten_descendants(source, lineage)
+        if below:
+            dropped[column] = below
+    refuse_flatten_collisions(steps, drop_origins, dropped, document_fields)
+    return dropped
+
+
+def refuse_flatten_collisions(
+    steps: Sequence[ShapeStep],
+    drop_origins: Mapping[str, str] | None,
+    dropped: Mapping[str, Sequence[str]],
+    document_fields: Sequence[str] | set[str] | None,
+) -> None:
+    """A child that is also a literal field cannot be dropped by its parent.
+
+    ``payload_k`` flattened out of ``payload: {k}`` in one document and a
+    literal ``payload_k`` field in another are one column: dropping
+    ``payload`` would delete the real field (review M1). Refused by name,
+    unless the recipe drops that column explicitly too.
+    """
+    fields = {str(f) for f in document_fields or ()}
+    if not fields or not dropped:
+        return
+    explicit = {s.column for s in steps if s.enabled and s.op == "drop_column"}
+    for column, children in dropped.items():
+        clash = sorted(c for c in children if c in fields and c not in explicit)
+        if clash:
+            source = (drop_origins or {}).get(column, column)
+            names = ", ".join(clash[:5]) + (" …" if len(clash) > 5 else "")
+            raise ShapeError(
+                f"drop_column {column} cannot drop the columns flattened out of "
+                f"the document field {source} — {names} is also a field of its own "
+                "in some documents, so the drop cannot tell a flattened value from "
+                "a real one. Add a drop_column for it to drop both, or drop the "
+                "sub-document's columns one by one."
+            )
 
 
 def flatten_descendants(

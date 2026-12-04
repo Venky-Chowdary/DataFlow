@@ -554,6 +554,8 @@ def _run_preflight_blocking(body: PreflightRequest, http_request: Request):
         body.source_type,
         source_connector_id=body.source_connector_id,
     )
+    from services.preflight_sample import source_flatten_record
+
     try:
         shaped_image = shaped_preflight_image(
             body.shape_recipe,
@@ -561,6 +563,15 @@ def _run_preflight_blocking(body: PreflightRequest, http_request: Request):
             column_types=source_column_types,
             sample_rows=body.sample_rows,
             typed_values=shape_typed,
+            # A dropped document field drops its flattened columns, from the
+            # source's own reader and connector config, as Execute does (D443).
+            flatten_record=source_flatten_record(
+                body.shape_recipe,
+                source_format=body.source_type or "",
+                source_connector_id=body.source_connector_id or "",
+                source_config=body.source_config if isinstance(body.source_config, dict) else None,
+                source_table=body.source_table or body.source_collection or "",
+            ),
         )
     except ShapePreflightRefused as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1111,6 +1122,10 @@ class CellPreviewRequest(BaseModel):
     # canonically (WIRE) when the operator declared no locale.
     source_kind: str = "file"
     source_type: str | None = None
+    # The source a document recipe's drop lineage is read from (D443), when sent.
+    source_connector_id: str | None = None
+    source_table: str | None = None
+    source_config: dict[str, Any] | None = None
     # Destination engine, so a VARCHAR(n) width counts units the way its writer does.
     dest_db: str = ""
 
@@ -1145,12 +1160,21 @@ async def preview_quarantine_cells(body: CellPreviewRequest):
             rows = [[("" if c is None else str(c)) for c in row] for row in body.sample_rows]
             headers = list(body.headers)
             column_types = dict(body.column_types)
+            from services.preflight_sample import source_flatten_record
+
             try:
                 image = shaped_preflight_image(
                     body.shape_recipe,
                     columns=headers,
                     column_types=column_types,
                     sample_rows=[dict(zip(headers, row)) for row in rows],
+                    flatten_record=source_flatten_record(
+                        body.shape_recipe,
+                        source_format=body.source_type or "",
+                        source_connector_id=body.source_connector_id or "",
+                        source_config=body.source_config,
+                        source_table=body.source_table or "",
+                    ),
                 )
             except ShapePreflightRefused as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc

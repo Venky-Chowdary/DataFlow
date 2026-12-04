@@ -8,7 +8,7 @@ of reading them as loss.
 
 from __future__ import annotations
 
-from typing import Any, Iterator, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 
 try:
     from services.shape_apply import (
@@ -30,34 +30,17 @@ except (
 from .models import TransferRequest
 
 
-def recipe_column_lineage(
-    request: TransferRequest, rows: Sequence[Any] | None = None
-) -> dict[str, str]:
-    """``{child: parent}`` a flattening document source's reader produced.
-
-    MongoDB / DynamoDB read ``payload: {k, nested: {a}}`` as ``payload`` plus
-    ``payload_k``, ``payload_nested`` and ``payload_nested_a``; a recipe that
-    drops ``payload`` drops those too (D443). Empty for every other source.
-    """
-    from services.flatten_protection import coverage_lineage
-
-    source = getattr(request, "source", None)
-    cfg = dict(getattr(source, "extra", None) or {})
-    return coverage_lineage(
-        str(getattr(source, "format", "") or ""),
-        cfg,
-        list(rows or [])[:500],
-        getattr(request, "mappings", None),
-    )
-
-
 def _open_shape_runner(
     request: TransferRequest,
     columns: list[str] | None,
     schema: dict[str, str] | None = None,
-    rows: Sequence[Any] | None = None,
+    flatten_record: Mapping[str, Any] | None = None,
 ) -> "ShapeRunner | None":
     """The declared shaping recipe, refused unless it is the approved one.
+
+    ``flatten_record`` is a document reader's own record of the read it took
+    ``columns`` from (D443): a dropped field drops what was flattened out of a
+    real sub-document. Later pages fold in their own records as they are read.
 
     Shaping runs before mapping on purpose: Map decides carriers, narrowing risk
     contracts and the DDL identity from the columns and values it is shown, so a
@@ -68,14 +51,13 @@ def _open_shape_runner(
     from services.shape_apply import is_typed_value_source
 
     note_recipe_inputs(request, columns)
-    return build_shape_runner(
+    runner = build_shape_runner(
         getattr(request, "shape_recipe", None),
         source_columns=list(columns or []),
         source_types=dict(schema or getattr(request, "column_types", None) or {}),
         approved_hash=str(getattr(request, "approved_shape_recipe_hash", "") or ""),
         approved_set_hash=str(getattr(request, "approved_set_hash", "") or ""),
         workspace_id=str(getattr(request, "workspace_id", "") or ""),
-        column_lineage=recipe_column_lineage(request, rows),
         # X-1 live: the materialized-read path ran the recipe untyped, so
         # database-sourced '' / '   ' collapsed to NULL at write while the
         # proof's expected side (typed re-read) still held them — every
@@ -84,6 +66,9 @@ def _open_shape_runner(
             str(getattr(getattr(request, "source", None), "format", "") or "")
         ),
     )
+    if runner is not None:
+        runner.observe_flatten_record(flatten_record)
+    return runner
 
 
 def _stamp_shape_evidence(

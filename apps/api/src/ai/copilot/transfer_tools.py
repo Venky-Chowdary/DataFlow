@@ -833,7 +833,6 @@ def _apply_compiled_shape(
             column_types={r["name"]: r["inferred_type"] for r in src_rows},
             sample_rows=sample_rows,
             typed_values=is_typed_value_source(source_format),
-            source_format=source_format,
         )
     except ShapePreflightRefused as exc:
         return str(exc)

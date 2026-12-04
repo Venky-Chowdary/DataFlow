@@ -191,3 +191,77 @@ def engine_sample_rows(
                 attempted=True,
             )
     return EngineSample(rows=rows, attempted=True)
+
+
+#: Documents Validate reads for the drop lineage of a document source (D443).
+FLATTEN_RECORD_SAMPLE = 1000
+
+
+def _recipe_drops_a_column(recipe: Any) -> bool:
+    steps = recipe.get("steps") if isinstance(recipe, Mapping) else recipe
+    return any(
+        isinstance(s, Mapping)
+        and str(s.get("op") or s.get("type") or "").strip().casefold() == "drop_column"
+        and s.get("enabled", True)
+        for s in (steps if isinstance(steps, (list, tuple)) else ())
+    )
+
+
+def source_flatten_record(
+    recipe: Any,
+    *,
+    source_format: str = "",
+    source_connector_id: str = "",
+    source_config: Mapping[str, Any] | None = None,
+    source_table: str = "",
+) -> dict[str, Any] | None:
+    """The document reader's own flatten record, for Validate's recipe image.
+
+    Execute drops what a real sub-document was flattened into (D443). Validate
+    shows the same columns by reading through the same reader — with the
+    connector's own config, so ``flatten_nested=false`` records nothing — never
+    by re-parsing JSON-looking sample strings. ``None`` when the recipe drops
+    no column, the source does not flatten, or the read failed (the image then
+    keeps every column; Execute's own record decides at run time).
+    """
+    from services.flatten_protection import FLATTENING_SOURCES
+
+    try:
+        from src.transfer.connector_capabilities import resolve_driver_type
+    except ImportError:  # pragma: no cover - api root on PYTHONPATH
+        from transfer.connector_capabilities import resolve_driver_type
+
+    table = str(source_table or "").strip()
+    if not table or not _recipe_drops_a_column(recipe):
+        return None
+    if resolve_driver_type(str(source_format or "")) not in FLATTENING_SOURCES:
+        return None
+    if not (source_connector_id or source_config):
+        return None
+    try:
+        from src.transfer.adapters import read_source_database
+        from src.transfer.models import EndpointConfig
+    except ImportError:  # pragma: no cover - api root on PYTHONPATH
+        from transfer.adapters import read_source_database
+        from transfer.models import EndpointConfig
+
+    data = dict(source_config or {})
+    if source_connector_id:
+        data["connector_id"] = source_connector_id
+    data.setdefault("table", table)
+    data.setdefault("collection", table)
+    data.setdefault("format", source_format)
+    data.setdefault("type", source_format)
+    stamp: dict[str, Any] = {}
+    try:
+        read_source_database(
+            EndpointConfig.from_dict("database", data),
+            limit=FLATTEN_RECORD_SAMPLE,
+            raise_on_truncate=False,
+            stamp_total=stamp,
+        )
+    except Exception as exc:  # noqa: BLE001 — Execute's reader decides at run time
+        logger.info("Validate flatten-record read failed for %s: %s", table, exc)
+        return None
+    record = stamp.get("flatten_record")
+    return dict(record) if isinstance(record, dict) else None

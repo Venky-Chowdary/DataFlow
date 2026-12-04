@@ -355,6 +355,7 @@ def expand_dynamo_documents(
     docs: list[dict[str, Any]],
     *,
     cfg: dict[str, Any] | None = None,
+    lineage: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """Flatten DynamoDB map leaves like Mongo — parent kept; arrays not exploded."""
     if not docs or not mongo_flatten_enabled(cfg):
@@ -372,7 +373,7 @@ def expand_dynamo_documents(
                 clean[k] = v.get("v", [])
             else:
                 clean[k] = v
-        out.append(flatten_document(clean))
+        out.append(flatten_document(clean, lineage=lineage))
     return out
 
 
@@ -502,6 +503,36 @@ def mongo_flatten_enabled(cfg: dict[str, Any] | None = None) -> bool:
         return bool(cfg.get("flatten_nested"))
     env = (getenv_brand("MONGO_FLATTEN_NESTED") or "1").strip().lower()
     return env not in {"0", "false", "no", "off"}
+
+
+FLATTEN_RECORD_KEY = "flatten_record"
+
+
+def document_flatten_record(fields: Any, lineage: dict[str, str] | None) -> dict[str, Any]:
+    """A document reader's own record of what it flattened on one read.
+
+    ``lineage`` is ``{column: the field it was flattened from}`` for real
+    sub-documents only (a JSON-looking *string* is never walked); ``fields`` are
+    the documents' own top-level field names. A name in both is a collision —
+    a literal field in one document, a flattened child in another — and no
+    drop may treat it as a child (D443).
+    """
+    return {"lineage": dict(lineage or {}), "fields": sorted({str(f) for f in fields or ()})}
+
+
+def merge_flatten_records(*records: Any) -> dict[str, Any] | None:
+    """One record over several reads (pages); ``None`` when none was given."""
+    lineage: dict[str, str] = {}
+    fields: set[str] = set()
+    seen = False
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        seen = True
+        for child, parent in dict(record.get("lineage") or {}).items():
+            lineage.setdefault(str(child), str(parent))
+        fields.update(str(f) for f in record.get("fields") or ())
+    return document_flatten_record(fields, lineage) if seen else None
 
 
 def expand_mongo_documents(

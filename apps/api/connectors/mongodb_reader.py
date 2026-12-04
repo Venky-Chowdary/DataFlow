@@ -15,7 +15,11 @@ _api_root = Path(__file__).resolve().parents[1]
 if str(_api_root) not in sys.path:
     sys.path.insert(0, str(_api_root))
 
-from services.json_intelligence import expand_mongo_documents
+from services.json_intelligence import (
+    FLATTEN_RECORD_KEY,
+    document_flatten_record,
+    expand_mongo_documents,
+)
 from services.value_serializer import cell_to_string
 
 from .mongodb_common import _mongo_client, _new_mongo_client
@@ -295,7 +299,9 @@ def _page_docs_to_batch(
     for doc in docs:
         if "_id" in doc:
             doc["_id"] = str(doc["_id"])
-    docs = expand_mongo_documents(docs, cfg=cfg)
+    fields = {k for doc in docs for k in doc}
+    lineage: dict[str, str] = {}
+    docs = expand_mongo_documents(docs, cfg=cfg, lineage=lineage)
     page_keys: list[str] = []
     seen: set[str] = set()
     for doc in docs:
@@ -308,7 +314,10 @@ def _page_docs_to_batch(
 
     flattened = mongo_flatten_enabled(cfg)
     rows = [_project_doc_row(doc, headers, flattened=flattened) for doc in docs]
-    return ReadBatch(headers=headers, rows=rows, offset=offset, total_rows=total)
+    # The reader's own flatten record: a recipe dropping a field drops the
+    # columns flattened out of a real sub-document, never a look-alike (D443).
+    meta = {FLATTEN_RECORD_KEY: document_flatten_record(fields, lineage)} if flattened else None
+    return ReadBatch(headers=headers, rows=rows, offset=offset, total_rows=total, meta=meta)
 
 
 def read_collection_batch(

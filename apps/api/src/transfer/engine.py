@@ -1767,7 +1767,9 @@ class UniversalTransferEngine:
                     schema,
                 )
             _settle_locales(request, records, columns)
-            shape_runner = _open_shape_runner(request, columns, schema, records)
+            shape_runner = _open_shape_runner(
+                request, columns, schema, source_stamp.get("flatten_record")
+            )
             if shape_runner is not None:
                 records, columns, schema = _shape_materialized_read(
                     shape_runner, records, columns, schema
@@ -3202,11 +3204,13 @@ class UniversalTransferEngine:
             sdk_state = (
                 getattr(checkpoint, "cursor_value", None) if sdk_source else None
             )
+            flatten_record: dict = {}
             peeked = peek_declared_source(
                 request.source,
                 request.stream_contracts,
                 sdk_state=sdk_state,
                 include_batch=sdk_source,
+                flatten_record=flatten_record,
             )
             if sdk_source:
                 columns, schema, total_rows, sample_rows, initial_batch = peeked
@@ -3255,7 +3259,7 @@ class UniversalTransferEngine:
             from services.execute_shape_route import open_execute_shape
 
             shape_plan = open_execute_shape(
-                request, columns, job_id=job_id, schema=schema, rows=sample_rows
+                request, columns, job_id=job_id, schema=schema, flatten_record=flatten_record
             )
             if shape_plan.failure is not None:
                 return shape_plan.failure
@@ -4456,7 +4460,7 @@ class UniversalTransferEngine:
             # the sample's effects are design-time and must not be added to the
             # population accounting the ledger publishes.
             _settle_locales(request, sample_rows, columns)
-            shape_runner = _open_shape_runner(request, columns, schema, sample_rows)
+            shape_runner = _open_shape_runner(request, columns, schema)
             if shape_runner is not None:
                 sample_probe = shape_runner.fork()
                 sample_rows = sample_probe.records(sample_rows)
