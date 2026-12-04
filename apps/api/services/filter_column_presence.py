@@ -220,24 +220,7 @@ def multi_stream_filter_refusal(source: Any, source_filter: Any, streams: Iterab
     problems: list[str] = []
     for name, patch in streams:
         endpoint = _stream_endpoint(source, name, patch)
-        if not _complete_for(endpoint, name):
-            continue
-        try:
-            header = _stream_header(endpoint, name)
-        except StreamHeaderUnknown:
-            continue  # judged at its own read, before it writes
-        except Exception as exc:  # noqa: BLE001 - fail closed: named, never skipped
-            detail = " ".join(str(exc).split())[:200] or type(exc).__name__
-            problems.append(
-                f"The columns of stream {name!r} could not be read ({detail}), so the row filter "
-                "cannot be confirmed to apply to it."
-            )
-            continue
-        if header is None:
-            problems.append(f"The columns of stream {name!r} could not be read, so the row filter "
-                            "cannot be confirmed to apply to it.")
-            continue
-        problem = _filter_column_problem(source_filter, header, f"stream {name!r}") if header else ""
+        problem = _stream_filter_problem(source_filter, endpoint, name) if _complete_for(endpoint, name) else ""
         if problem:
             problems.append(problem)
     if not problems:
@@ -248,6 +231,27 @@ def multi_stream_filter_refusal(source: Any, source_filter: Any, streams: Iterab
         "stream must have the filter's column. Nothing was written to any stream. Fix the filter's "
         "column name, or deselect the stream that lacks it, and run again."
     )
+
+
+def _stream_filter_problem(source_filter: Any, endpoint: Any, name: str) -> str:
+    """Why stream ``name`` cannot take the filter, or ``""`` (round 8: fail closed).
+
+    A header that could not be read is a refusal by name, never a skip. Only a
+    procedure whose columns cannot be learnt without a second CALL, or an
+    empty header, is left to the stream's own read (the backstop).
+    """
+    try:
+        header = _stream_header(endpoint, name)
+    except StreamHeaderUnknown:
+        return ""  # judged at its own read, before it writes
+    except Exception as exc:  # noqa: BLE001 - fail closed: the refusal names it
+        detail = " ".join(str(exc).split())[:200] or type(exc).__name__
+        return (f"The columns of stream {name!r} could not be read ({detail}), so the row filter "
+                "cannot be confirmed to apply to it.")
+    if header is None:
+        return (f"The columns of stream {name!r} could not be read, so the row filter "
+                "cannot be confirmed to apply to it.")
+    return _filter_column_problem(source_filter, header, f"stream {name!r}") if header else ""
 
 
 def _complete_for(endpoint: Any, name: str) -> bool:
