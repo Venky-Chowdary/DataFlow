@@ -105,6 +105,35 @@ def test_f1_failed_capture_writes_nothing_and_deletes_nothing(monkeypatch, tmp_p
     assert wv.objects[CLS] == before, "a failed capture changed or deleted existing objects"
     assert "This batch was not written" in str(res.error)
     assert "rolled back" not in str(res.error)
+    # The failed-batch undo agrees: nothing of the batch remains to leave in place.
+    assert "nothing of it to undo" in str(res.error)
+    assert "partial key list" not in str(res.error) and "left in place" not in str(res.error)
+
+
+@pytest.mark.parametrize("flag", ["failed_batch_rolled_back", "failed_batch_not_written"])
+def test_f1_earlier_batches_are_not_described_as_a_failed_batch_left_in_place(monkeypatch, flag):
+    """Rows committed by the batches before an undone (or never written) call stay,
+    and the note says they are the earlier batches', not the failing one's."""
+    import services.append_continuity as append_continuity
+    import services.batch_undo as batch_undo
+    import src.transfer.adapters as adapters
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(adapters, "resolve_connector_config", lambda d: {"type": "postgresql"})
+    monkeypatch.setattr(adapters, "resolve_dest_table", lambda *a, **k: "t")
+    monkeypatch.setattr(batch_undo, "precount_table", lambda *a, **k: 8)
+    monkeypatch.setattr(append_continuity, "record_unfinished_append", lambda *a, **k: False)
+    dest = SimpleNamespace(kind="database", extra={})
+    summary = {batch_undo.PRECOUNT_KEY: 5, flag: True}
+    note = batch_undo.undo_failed_batch_if_dest_was_empty(
+        destination=dest, dest_summary=summary, sync_mode="full_refresh_append")
+    assert "committed 3 row(s)" in note and "batches before the failing one" in note
+    assert "partial key list" not in note
+    # Without either flag the failing batch itself may be among them: the old wording stays.
+    summary = {batch_undo.PRECOUNT_KEY: 5}
+    note = batch_undo.undo_failed_batch_if_dest_was_empty(
+        destination=dest, dest_summary=summary, sync_mode="full_refresh_append")
+    assert "partial key list would not be a rollback" in note
 
 
 def test_f1_transient_capture_failure_leaves_no_reader_visible_gap(monkeypatch, tmp_path):
@@ -266,6 +295,7 @@ def test_f4_weaviate_backup_without_its_live_class_is_never_restored(monkeypatch
     assert not res.success
     err = str(res.error)
     assert "is gone" in err and "not put back automatically" in err
+    assert "died after dropping it" not in err  # a Weaviate overwrite never drops the live class
     assert f"delete the class {BAK}" in err and "restored" not in err
     assert CLS not in wv.classes or not wv.objects.get(CLS)  # nothing resurrected
     assert (wv.classes[BAK], wv.objects[BAK]) == kept
@@ -279,8 +309,9 @@ def test_f4_qdrant_backup_without_its_live_collection_is_never_restored(monkeypa
     held = qd.state(backup)
     from connectors.table_manager import OverwriteRefused
 
-    with pytest.raises(OverwriteRefused, match="is gone"):
+    with pytest.raises(OverwriteRefused, match="is gone") as refused:
         h.retire(_qcfg(), QD, None)
+    assert "or an earlier overwrite died after dropping it" in str(refused.value)
     assert QD not in qd.collections and qd.state(backup) == held
 
 

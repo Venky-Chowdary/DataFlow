@@ -150,7 +150,8 @@ _AMBIGUOUS_HELP = {
         "ALTER TABLE {table} DISABLE TRIGGER USER; DELETE FROM {table}; INSERT INTO {table} "
         "(<columns>) OVERRIDING SYSTEM VALUE SELECT <columns> FROM {backup}, listing every "
         "column except generated ones; enable each trigger again in its mode (ALTER TABLE "
-        "{table} ENABLE [ALWAYS | REPLICA] TRIGGER <name>); for each entry under \"sequences\" "
+        "{table} ENABLE [ALWAYS | REPLICA] TRIGGER <name>), and leave a trigger whose noted "
+        "mode was D disabled; for each entry under \"sequences\" "
         "in the record (SELECT obj_description('{backup}'::regclass)) run SELECT "
         "setval('<sequence>', <value>, <is_called>); DROP TABLE {backup}; COMMIT. Then run again."
     ),

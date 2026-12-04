@@ -2722,8 +2722,9 @@ def stream_file_to_database(
                 replay_safety=replay_safety,
             )
         except WriteBatchBlocked as blocked:
-            if (blocked.dest_summary or {}).get("failed_batch_rolled_back"):
-                dest_summary["failed_batch_rolled_back"] = True  # D285: the writer undid the call
+            for key in ("failed_batch_rolled_back", "failed_batch_not_written"):  # D285
+                if (blocked.dest_summary or {}).get(key):
+                    dest_summary[key] = True  # the writer undid the call, or never wrote it
             details = list(blocked.rejected_details or [])
             if details and job_id:
                 from services.quarantine_dlq import persist_rejected_rows

@@ -474,10 +474,12 @@ def test_pgvector_manual_recovery_steps_put_an_identity_table_back_exactly(monke
        "$$BEGIN INSERT INTO d285_audit VALUES (NEW.content); RETURN NEW; END$$")
     _q(f'CREATE TRIGGER d285_audit_trg AFTER INSERT ON "{T}" FOR EACH ROW EXECUTE FUNCTION d285_audit_fn()')
     _q(f'ALTER TABLE "{T}" ENABLE ALWAYS TRIGGER d285_audit_trg')
+    _q(f'CREATE TRIGGER d285_off_trg AFTER INSERT ON "{T}" FOR EACH ROW EXECUTE FUNCTION d285_audit_fn()')
+    _q(f'ALTER TABLE "{T}" DISABLE TRIGGER d285_off_trg')  # mode D: must stay off
     before = _state()
     seq = _q(f"SELECT pg_get_serial_sequence('public.{T}', 'n')")[0][0]
     seq_before = _q(f"SELECT last_value, is_called FROM {seq}")[0]
-    from connectors.pgvector_overwrite_set_aside import _Pgvector
+    from connectors.pgvector_overwrite_set_aside import _ENABLE_MODE, _Pgvector
 
     cols = ", ".join(f'"{c[0]}"' for c in _q(
         "SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' "
@@ -489,8 +491,12 @@ def test_pgvector_manual_recovery_steps_put_an_identity_table_back_exactly(monke
     _source(src, [30])
     refused = _run(monkeypatch, src)
     err = str(refused.error)
-    for step in ("DISABLE TRIGGER USER", "OVERRIDING SYSTEM VALUE", "setval(", "ENABLE [ALWAYS | REPLICA] TRIGGER"):
+    for step in ("DISABLE TRIGGER USER", "OVERRIDING SYSTEM VALUE", "setval(",
+                 "ENABLE [ALWAYS | REPLICA] TRIGGER", "leave a trigger whose noted mode was D disabled"):
         assert step in err, step
+    modes = dict(_q("SELECT tgname, tgenabled FROM pg_trigger WHERE tgrelid = %s::regclass "
+                    "AND NOT tgisinternal", (f"public.{T}",)))
+    assert modes == {"d285_audit_trg": "A", "d285_off_trg": "D"}
     import json as _json
 
     record = _json.loads(_q("SELECT obj_description(%s::regclass)", (f"public.{BAK}",))[0][0]
@@ -501,7 +507,9 @@ def test_pgvector_manual_recovery_steps_put_an_identity_table_back_exactly(monke
         cur.execute(f'ALTER TABLE "{T}" DISABLE TRIGGER USER')
         cur.execute(f'DELETE FROM "{T}"')
         cur.execute(f'INSERT INTO "{T}" ({cols}) OVERRIDING SYSTEM VALUE SELECT {cols} FROM "{BAK}"')
-        cur.execute(f'ALTER TABLE "{T}" ENABLE ALWAYS TRIGGER d285_audit_trg')
+        for name, mode in modes.items():  # in its mode; a D trigger stays disabled
+            if mode != "D":
+                cur.execute(f'ALTER TABLE "{T}" ENABLE {_ENABLE_MODE[mode]}TRIGGER {name}')
         for name, (value, called) in record["sequences"].items():
             cur.execute("SELECT setval(%s, %s, %s)", (name, value, called))
         cur.execute(f'DROP TABLE "{BAK}"')
@@ -511,7 +519,9 @@ def test_pgvector_manual_recovery_steps_put_an_identity_table_back_exactly(monke
         assert _state()["rows"] == before["rows"]
         assert _q(f"SELECT last_value, is_called FROM {seq}")[0] == seq_before
         assert _q("SELECT tgenabled FROM pg_trigger WHERE tgname = 'd285_audit_trg'") == [("A",)]
+        assert _q("SELECT tgenabled FROM pg_trigger WHERE tgname = 'd285_off_trg'") == [("D",)]
         assert _q("SELECT count(*) FROM d285_audit") == [(0,)]
     finally:
         _q(f'DROP TRIGGER IF EXISTS d285_audit_trg ON "{T}"')
+        _q(f'DROP TRIGGER IF EXISTS d285_off_trg ON "{T}"')
         _q("DROP TABLE IF EXISTS d285_audit")

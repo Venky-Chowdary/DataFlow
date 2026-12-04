@@ -65,6 +65,7 @@ def _writer_diagnostics(result: Any) -> dict[str, Any]:
             "ms_truncated_values",
             # D285: the failing call was undone; the identity census of a committed one.
             "failed_batch_rolled_back",
+            "failed_batch_not_written",
             "vector_identities_added",
             "vector_identities_present",
         ):

@@ -94,10 +94,13 @@ is still writing is refused, and so is one whose owning run cannot be
 confirmed finished because the job store cannot be read. A complete backup
 left by an earlier run is never settled automatically — not next to the live
 object, and not when the live object is gone either (it may have been removed
-on purpose, so its old content is never brought back unasked). The error says
-what to run to keep things as they are or to go back, as for the warehouse
-engines above. A pgvector restore enables each suspended trigger again in the
-firing mode it had (`ENABLE`, `ENABLE ALWAYS`, `ENABLE REPLICA`).
+on purpose — or, for Qdrant, an earlier overwrite died after dropping it — so
+its old content is never brought back unasked). The error says what to run to
+keep things as they are or to go back, as for the warehouse engines above. A
+pgvector restore enables each suspended trigger again in the firing mode it
+had (`ENABLE`, `ENABLE ALWAYS`, `ENABLE REPLICA`); a trigger that was disabled
+stays disabled. A Weaviate batch whose pre-images could not be read is not
+written at all, and the error says the class was left as it was.
 
 An append or upsert into these destinations takes no copy. The batches
 committed before a failure stay, and an incremental route's watermark only

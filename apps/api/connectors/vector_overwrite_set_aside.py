@@ -253,7 +253,8 @@ def _orphaned(engine: str, live: str, backup: str) -> OverwriteRefused:
     return OverwriteRefused(live, (
         f"Overwrite of {live!r} refused before anything was changed: the backup {backup!r} "
         f"from an earlier overwrite is still present, but {live!r} itself is gone. It was "
-        "not put back automatically, because it may have been removed on purpose. "
+        "not put back automatically, because it may have been removed on purpose"
+        + (", or an earlier overwrite died after dropping it. " if engine == "qdrant" else ". ")
         + _ORPHAN_HELP[engine].format(table=live, backup=backup) + " Then run again."
     ))
 

@@ -47,6 +47,7 @@ _BATCH = 100
 
 #: Writer meta / destination summary: the failing call was undone exactly.
 ROLLED_BACK_KEY = "failed_batch_rolled_back"
+NOT_WRITTEN_KEY = "failed_batch_not_written"
 #: Destination summary: documents of this run the class did not hold before.
 IDENTITIES_ADDED_KEY = "vector_identities_added"
 #: Destination summary: documents of this run the class already held (replaced or unchanged).
@@ -206,6 +207,7 @@ def rolled_back_result(journal: WeaviateWriteJournal | None, error: str, **field
         # The capture runs before the call's first write: it failed, so this
         # call wrote nothing and there is nothing to undo.
         fields.update(rows_written=0, chunks_completed=0)
+        meta[NOT_WRITTEN_KEY] = True
         return {
             "error": f"{error} This batch was not written: the objects it would replace could "
             "not be read first, so the class was left exactly as it was.",
