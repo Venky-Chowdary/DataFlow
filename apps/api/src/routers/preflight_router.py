@@ -1131,15 +1131,31 @@ class CellPreviewRequest(BaseModel):
 
 
 @router.post("/preview-cells")
-async def preview_quarantine_cells(body: CellPreviewRequest):
+async def preview_quarantine_cells(body: CellPreviewRequest, http_request: Request):
     """Cell-level quarantine/coerce preview before transfer run.
 
     The recipe travels with the request for the same reason it travels with
     ``/preflight/run``: Execute transforms on the read, so a cell preview that
     scans raw values reports findings on values no writer will ever bind —
     ``Invalid integer: '22.43'`` on a column the approved recipe rounds to 22.
+    A saved source connector is read with its stored credentials (the drop
+    lineage, D443): authorized against its own workspace first, as Validate.
     """
+    from fastapi.concurrency import run_in_threadpool
+
+    from services.preflight_sample import source_flatten_record
     from services.transform_engine import preview_quarantine_cells as _preview
+    from services.workspace_access import assert_connector_accessible
+
+    assert_connector_accessible(http_request, body.source_connector_id)
+    flatten_record = await run_in_threadpool(
+        source_flatten_record,
+        body.shape_recipe,
+        source_format=body.source_type or "",
+        source_connector_id=body.source_connector_id or "",
+        source_config=body.source_config,
+        source_table=body.source_table or "",
+    )
 
     try:
         from services.transform_engine import (
@@ -1160,21 +1176,13 @@ async def preview_quarantine_cells(body: CellPreviewRequest):
             rows = [[("" if c is None else str(c)) for c in row] for row in body.sample_rows]
             headers = list(body.headers)
             column_types = dict(body.column_types)
-            from services.preflight_sample import source_flatten_record
-
             try:
                 image = shaped_preflight_image(
                     body.shape_recipe,
                     columns=headers,
                     column_types=column_types,
                     sample_rows=[dict(zip(headers, row)) for row in rows],
-                    flatten_record=source_flatten_record(
-                        body.shape_recipe,
-                        source_format=body.source_type or "",
-                        source_connector_id=body.source_connector_id or "",
-                        source_config=body.source_config,
-                        source_table=body.source_table or "",
-                    ),
+                    flatten_record=flatten_record,
                 )
             except ShapePreflightRefused as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc

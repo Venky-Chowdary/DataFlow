@@ -1356,6 +1356,14 @@ export function TransferPage({
       number_locale: numberLocale,
       source_kind: sourceKind,
       source_type: resolveDriverType(sourceConnector?.type || "") || undefined,
+      // A document source's drop_column also drops what the reader flattened
+      // out of that sub-document (D443): the server reads the same source.
+      source_connector_id: sourceKind === "database" ? sourceConnectorId || undefined : undefined,
+      source_table: sourceKind !== "database"
+        ? undefined
+        : sourceConnector?.type === "mongodb"
+          ? sourceCollection || undefined
+          : sourceReadMode === "table" ? sourceTable || undefined : undefined,
       dest_db: destDriverType || undefined,
     })
       .then((res) => {
@@ -1367,7 +1375,7 @@ export function TransferPage({
     return () => {
       cancelled = true;
     };
-  }, [step, currentSourceColumnsKey, columnMappings, samplePreviewRows, currentSourceSchema, currentSourceColumns, shapeSteps, dateLocale, numberLocale, sourceKind, sourceConnector?.type, destDriverType]);
+  }, [step, currentSourceColumnsKey, columnMappings, samplePreviewRows, currentSourceSchema, currentSourceColumns, shapeSteps, dateLocale, numberLocale, sourceKind, sourceConnector?.type, destDriverType, sourceConnectorId, sourceCollection, sourceTable, sourceReadMode]);
 
   // A name-matched column is a starting point for the operator, never a claim
   // about the column's behaviour — the declaration beside it carries that.

@@ -701,6 +701,9 @@ export async function previewQuarantineCells(payload: {
   /** Typed sources read their own numbers canonically — same owner as Validate/Execute. */
   source_kind?: string;
   source_type?: string;
+  /** The saved source a document recipe's drop lineage is read from (D443). */
+  source_connector_id?: string;
+  source_table?: string;
   /** Destination engine: VARCHAR(n) overflow is counted the way its writer counts. */
   dest_db?: string;
 }): Promise<CellPreviewResult> {
