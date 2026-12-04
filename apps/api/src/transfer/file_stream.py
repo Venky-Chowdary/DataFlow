@@ -1884,10 +1884,6 @@ def stream_file_to_database(
         rows_before = int(pinned_before)
     elif not resumed:
         rows_before = precount_table(dest_type, dest_cfg, dest_table)
-        if rows_before:  # D285: a failed append into an occupied class is put back
-            from connectors.vector_overwrite_set_aside import keep_append_snapshot
-
-            keep_append_snapshot(dest_type, dest_cfg, destination, dest_table)
     else:
         rows_before = None
     if rows_before is not None:
@@ -2726,6 +2722,8 @@ def stream_file_to_database(
                 replay_safety=replay_safety,
             )
         except WriteBatchBlocked as blocked:
+            if (blocked.dest_summary or {}).get("failed_batch_rolled_back"):
+                dest_summary["failed_batch_rolled_back"] = True  # D285: the writer undid the call
             details = list(blocked.rejected_details or [])
             if details and job_id:
                 from services.quarantine_dlq import persist_rejected_rows
@@ -2936,10 +2934,11 @@ def stream_file_to_database(
             prior_precount = dest_summary.get(PRECOUNT_KEY)
             prior_key_addressed = dest_summary.get(KEY_ADDRESSED_KEY)
             prior_skipped = int(dest_summary.get("rows_skipped") or 0)
-            from services.millisecond_fit import merge_truncations
+            from services.batch_tallies import merge_batch_tallies
 
-            # Values a millisecond carrier truncated under the ack, run total (D148).
-            ms_truncated = merge_truncations(dest_summary, batch_summary)
+            # Run totals: values a millisecond carrier truncated under the ack
+            # (D148), the vector identity census (D285).
+            ms_truncated = merge_batch_tallies(dest_summary, batch_summary)
             dest_summary = dict(batch_summary)
             dest_summary.update(ms_truncated)
             # A SQL/document writer stamps the rows it *wrote* (target-named,

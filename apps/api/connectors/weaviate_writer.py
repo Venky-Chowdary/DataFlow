@@ -1263,6 +1263,7 @@ def write_mapped_rows(
                 rejected_rows=len(map_rejected),
                 meta={
                     "embedding_usage": usage.to_dict(),
+                    **_census_meta(None, sync_context["unchanged_source_ids"], wrote=False),
                     "vector_docs_unchanged_skipped": sync_context["unchanged_skipped"],
                     "vector_docs_embedded": 0,
                     "stale_chunks_deleted": 0,
@@ -1381,7 +1382,19 @@ def write_mapped_rows(
     fingerprint_status = "unknown"
     stale_chunks_deleted = 0
     stale_cleanup_skipped = 0
+    rejected_source_ids: set[str] = set()
+    from connectors.weaviate_write_journal import (
+        WeaviateWriteJournal,
+        fingerprint_object_id,
+        rolled_back_result,
+    )
+
+    # D285: this call is all or nothing; batches committed before it stay (D134).
+    journal: WeaviateWriteJournal | None = None
     try:
+        if class_existed:
+            journal = WeaviateWriteJournal(session, base_url, hdrs, class_name, sync_cfg)
+            journal.capture(objects, fingerprint_object_id(class_name))
         if not class_existed:
             _ensure_class(
                 session,
@@ -1460,16 +1473,17 @@ def write_mapped_rows(
         if _final_abort:
             return WriteResult(
                 ok=False,
-                rows_written=inserted,
                 table_name=class_name,
                 target_schema=schema or "",
                 checksum="",
-                chunks_completed=(inserted + 99) // 100,
-                error=_final_abort,
                 rejected_details=rejected,
                 rejected_rows=len(rejected),
                 warnings=[r.get("reason") or "" for r in rejected[:10] if r.get("reason")],
-                meta={"embedding_usage": usage.to_dict()},
+                **rolled_back_result(
+                    journal, _final_abort, rows_written=inserted,
+                    chunks_completed=(inserted + 99) // 100,
+                    meta={"embedding_usage": usage.to_dict()},
+                ),
             )
         keep: dict[str, set[str]] = {}
         for obj in objects:
@@ -1496,15 +1510,16 @@ def write_mapped_rows(
     except Exception as exc:
         return WriteResult(
             ok=False,
-            rows_written=inserted,
             table_name=class_name,
             target_schema=schema or "",
             checksum="",
-            chunks_completed=(inserted + 99) // 100,
-            error=str(exc),
             rejected_details=rejected,
             rejected_rows=len(rejected),
-            meta={"embedding_usage": usage.to_dict()},
+            **rolled_back_result(
+                journal, str(exc), rows_written=inserted,
+                chunks_completed=(inserted + 99) // 100,
+                meta={"embedding_usage": usage.to_dict()},
+            ),
         )
 
     return WriteResult(
@@ -1520,6 +1535,7 @@ def write_mapped_rows(
         meta={
             **_weaviate_gate8_meta(objects),
             "embedding_usage": usage.to_dict(),
+            **_census_meta(journal, sync_context["unchanged_source_ids"], rejected_source_ids),
             "vector_docs_unchanged_skipped": sync_context["unchanged_skipped"],
             "vector_docs_embedded": sync_context["embedded_docs"],
             "vector_fingerprint_status": fingerprint_status,
@@ -1527,6 +1543,24 @@ def write_mapped_rows(
             "vector_stale_cleanup_skipped_docs": stale_cleanup_skipped,
         },
     )
+
+
+def _census_meta(journal: Any, unchanged: Any, rejected: Any = (), *, wrote: bool = True) -> dict[str, int]:
+    """The call's identity census for the row ledger (D285).
+
+    ``wrote=False``: the call wrote nothing, every document was unchanged.
+    A call into a class this run created has no journal and no census: the
+    ledger counts that class from zero.
+    """
+    from connectors.weaviate_write_journal import (
+        IDENTITIES_ADDED_KEY,
+        IDENTITIES_PRESENT_KEY,
+        identity_census,
+    )
+
+    if not wrote:
+        return {IDENTITIES_ADDED_KEY: 0, IDENTITIES_PRESENT_KEY: len(set(unchanged or ()))}
+    return identity_census(journal, unchanged or (), rejected or ())
 
 
 def _weaviate_gate8_meta(objects: list[dict[str, Any]]) -> dict[str, Any]:

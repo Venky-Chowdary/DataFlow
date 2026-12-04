@@ -27,42 +27,59 @@ Elasticsearch index: copied into a backup class / collection named
 
 Weaviate keeps the live class (its schema, vectorizer and module settings stay
 bound to the name) and empties it; the writer loads into it, as it did before.
+Readers of the class see it empty, then partly loaded, until the run ends.
 Qdrant keeps its earlier overwrite rule: the live collection is dropped and the
 writer creates it for this run's vectors. The backup collection is created
 with the live collection's configuration and payload indexes, so a restore can
 rebuild the live collection exactly; aliases that named the live collection
-are moved onto the backup for the run (readers keep the previous points) and
-moved back on restore, or onto the new collection on discard.
+are moved onto the backup for the run (readers through an alias keep the
+previous points, readers of the real name see it missing, then partly loaded)
+and moved back on restore, or onto the new collection on discard, which also
+gives the new collection the previous HNSW / optimizer / quantization settings
+and payload indexes.
+
+An append never takes a copy: each writer call is all or nothing on its own
+(:mod:`connectors.weaviate_write_journal`) and the calls a run committed stay.
 
 The copy goes through the client, so it is bounded: a destination holding more
-than ``DATAFLOW_VECTOR_OVERWRITE_BACKUP_MAX_OBJECTS`` (default 250,000) is
-refused before anything is changed, with the count and the limit in the
-message. A multi-tenant Weaviate class is refused the same way.
+objects than the copy limit (250,000 unless the operator sets
+``DATAFLOW_VECTOR_OVERWRITE_BACKUP_MAX_OBJECTS``) is refused before anything is
+changed, at Validate (``g_overwrite_governance``) and again at the clear. A
+multi-tenant Weaviate class is refused the same way.
 
-A backup is only trusted once it is complete. Weaviate: a marker object with a
-fixed id in the backup class carries the record (the live class schema and its
-embedding fingerprint object). Qdrant: an alias ``<backup>_df_ready`` names the
-backup, and the live collection's fingerprint point is copied under the
-backup's own fingerprint id. On the next overwrite, a backup left by a run that
-died is settled first: a complete one is restored (that run never committed),
-an incomplete one (the crash came before the live object was touched, or after
-the discard began) is dropped.
+Which objects are ours, and when a backup can be trusted:
 
-An append into an occupied Weaviate class takes the same copy without emptying
-the class (:func:`keep_append_snapshot`): the writer upserts by a deterministic
-id and replaces a re-sent row's chunks, so a failed append changed objects the
-class already held. The copy is settled like an overwrite's.
+* Weaviate: the backup class is created with the reserved property
+  ``_df_overwrite_record``, whose description names the run that owns it. A
+  marker object with a fixed id, written after the copy, carries the record
+  (live class schema, count, content digest, embedding fingerprint object).
+* Qdrant: the alias ``<backup>_df_job_<job>`` names the owner as soon as the
+  collection exists; the alias ``<backup>_df_ready`` marks the copy complete,
+  and the live collection's fingerprint point is copied under the backup's own
+  fingerprint id. The record's digest travels on the backup's fingerprint point.
+
+A class / collection under the backup name without that ownership is the
+user's: the overwrite is refused and it is left alone. One whose owning job is
+still running is another run's: refused. A backup of a run that died before it
+was complete (the live object was not touched yet) is dropped. A complete one
+next to the live object is not settled automatically (nothing tells a failed
+restore from a failed discard): the overwrite is refused with what to run, as
+for the SQL set-aside engines. A complete one whose live object is gone becomes
+this run's backup. A backup whose content no longer matches its digest is
+never restored.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import re
 import uuid
 from typing import Any, Iterator
 
 from connectors.pgvector_overwrite_set_aside import _Pgvector
-from connectors.table_manager import TableDropError
+from connectors.table_manager import OverwriteRefused, TableDropError
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +87,8 @@ VECTOR_SET_ASIDE_ENGINES = frozenset({"weaviate", "qdrant", "pgvector"})
 
 _SUFFIX = "__df_bak"
 _DEFAULT_MAX_OBJECTS = 250_000
+#: Operator setting for the copy limit; named in docs and logs, never to the end user.
+MAX_OBJECTS_SETTING = "DATAFLOW_VECTOR_OVERWRITE_BACKUP_MAX_OBJECTS"
 _PAGE = 200
 _BATCH = 100
 
@@ -95,55 +114,100 @@ def backup_max_objects() -> int:
         return _DEFAULT_MAX_OBJECTS
 
 
-def overwrite_emptied(endpoint: Any, db_type: str) -> bool:
-    """True when this run's overwrite set the index's objects aside and emptied it."""
+def _live_names(engine: str, table: str) -> set[str]:
+    names = {str(table or "")}
+    if engine == "weaviate" and table:
+        from connectors.weaviate_writer import _class_name
+
+        names.add(_class_name(str(table)))
+    return {n.casefold() for n in names if n}
+
+
+def overwrite_emptied(endpoint: Any, db_type: str, table_name: str = "") -> bool:
+    """True when this run's overwrite set ``table_name``'s objects aside and emptied it."""
     extra = getattr(endpoint, "extra", None) or {}
     engine = str(extra.get("overwrite_backup_engine") or "")
-    if not extra.get("overwrite_backup") or extra.get(APPEND_SNAPSHOT_KEY) == extra["overwrite_backup"]:
-        return False  # an append's copy left the live index as it was
-    return engine == db_type and engine in VECTOR_SET_ASIDE_ENGINES
+    backup = str(extra.get("overwrite_backup") or "")
+    if not backup or engine != db_type or engine not in VECTOR_SET_ASIDE_ENGINES:
+        return False
+    if not table_name:
+        return True
+    if engine == "pgvector":
+        from connectors.pgvector_overwrite_set_aside import pgvector_backup_name
+
+        return backup == pgvector_backup_name(str(table_name))
+    return _live_from_backup(backup, "").casefold() in _live_names(engine, str(table_name))
 
 
-#: ``destination.extra``: the ``overwrite_backup`` is an append's copy, not an overwrite's.
-APPEND_SNAPSHOT_KEY = "vector_append_snapshot"
+def overwrite_refusal_before_change(engine: str, name: str, count: int, limit: int) -> str:
+    """The plain words for a destination above the copy limit (Validate and Execute)."""
+    what = {"weaviate": "Weaviate class", "qdrant": "Qdrant collection"}.get(engine, "table")
+    unit = "row(s)" if engine == "pgvector" else "object(s)"
+    return (
+        f"Overwrite of {what} {name!r} refused before anything was changed: it holds "
+        f"{count:,} {unit}, and an overwrite keeps a copy of at most {limit:,} so that a "
+        "failed run can put them back. Empty or delete it yourself and run again, or ask "
+        "your administrator to raise the overwrite copy limit."
+    )
 
 
-def keep_append_snapshot(dest_type: str, cfg: dict[str, Any], destination: Any, table_name: str) -> None:
-    """D285: copy an occupied Weaviate class aside before an append writes into it.
+def _refuse_too_large(engine: str, name: str, count: int, limit: int) -> OverwriteRefused:
+    logger.warning("overwrite of %s refused: %d object(s) > copy limit %d (%s)",
+                   name, count, limit, MAX_OBJECTS_SETTING)
+    return OverwriteRefused(name, overwrite_refusal_before_change(engine, name, count, limit))
 
-    The writer upserts by a deterministic object id and replaces a re-sent
-    row's stale chunks, so a failed append changed objects the class held
-    before. The copy is settled like an overwrite's: put back on failure or
-    cancel, dropped on success. Above the copy limit the append is refused
-    before anything is written.
+
+def _not_ours(kind: str, live: str, backup: str) -> OverwriteRefused:
+    return OverwriteRefused(live, (
+        f"Overwrite of {live!r} refused before anything was changed: a {kind} named "
+        f"{backup!r} already exists and was not made by Datawrap. An overwrite keeps the "
+        f"previous {kind} under that name while it runs. Rename or delete {backup!r} "
+        "(after checking it holds nothing you need), then run again."
+    ))
+
+
+def _ambiguous(engine: str, live: str, backup: str, known: str = "") -> OverwriteRefused:
+    from connectors.overwrite_set_aside import _refuse_ambiguous
+
+    exc = _refuse_ambiguous(live, backup, engine, known)
+    return OverwriteRefused(live, f"Overwrite refused before anything was changed: {exc.cause}")
+
+
+def _current_job() -> tuple[Any, str]:
+    from services.cancel_check import active_job_store
+
+    bound = active_job_store()
+    return (bound[0], str(bound[1] or "")) if bound else (None, "")
+
+
+def owner_still_running(owner: str) -> bool:
+    """Whether job ``owner`` (a backup's lease holder) is another run still writing.
+
+    Unknown counts as running: two runs must never settle each other's backup.
     """
-    extra = dict(getattr(destination, "extra", None) or {})
-    if str(dest_type or "").lower() != "weaviate" or extra.get("overwrite_backup"):
-        return
-    backup = VECTOR_HANDLERS["weaviate"].retire(cfg, table_name, cfg.get("schema"), empty=False)
-    if backup:
-        extra.update(overwrite_backup=backup, overwrite_backup_engine="weaviate")
-        extra[APPEND_SNAPSHOT_KEY] = backup
-        destination.extra = extra
+    store, me = _current_job()
+    if not owner or owner == me:
+        return False
+    from services.job_idempotency import claim_still_blocks
+
+    try:
+        if store is None:
+            from services.mongodb_service import get_mongodb_service
+
+            store = get_mongodb_service()
+        job = store.get_job(owner) or {}
+    except Exception:  # noqa: BLE001 - unknown is treated as live
+        logger.warning("overwrite lease holder %s could not be read", owner, exc_info=True)
+        return True
+    return claim_still_blocks(holder_id=owner, holder_status=str(job.get("status") or ""), expired=False)
 
 
-def _refuse_too_large(
-    kind: str, name: str, count: int, limit: int, *, verb: str = "overwrite"
-) -> TableDropError:
-    remedy = (
-        "Raise that limit, or empty or delete it yourself and run again."
-        if verb == "overwrite"
-        else "Raise that limit, or write into a new or empty one."
-    )
-    return TableDropError(
-        name,
-        RuntimeError(
-            f"{verb} refused before anything was changed: {kind} {name!r} holds "
-            f"{count:,} object(s), more than the {limit:,} an {verb} copies aside so a "
-            "failed run can put them back (DATAFLOW_VECTOR_OVERWRITE_BACKUP_MAX_OBJECTS). "
-            + remedy
-        ),
-    )
+def _leased(live: str, backup: str, owner: str) -> OverwriteRefused:
+    return OverwriteRefused(live, (
+        f"Overwrite of {live!r} refused before anything was changed: job {owner} is "
+        f"overwriting it right now and holds its backup {backup!r}. Wait for that run to "
+        "finish, then run again."
+    ))
 
 
 def _dumps(value: Any) -> str:
@@ -163,11 +227,34 @@ def _ok(resp: Any, what: str, codes: tuple[int, ...] = (200, 201)) -> None:
         raise RuntimeError(f"{what} failed: {resp.status_code} {str(getattr(resp, 'text', ''))[:300]}")
 
 
+class _Digest:
+    """Order-independent content digest: the sum of each item's SHA-256, mod 2**256."""
+
+    def __init__(self) -> None:
+        self.total, self.count = 0, 0
+
+    def add(self, item: dict[str, Any]) -> None:
+        text = json.dumps(item, sort_keys=True, separators=(",", ":"), default=str)
+        self.total = (self.total + int(hashlib.sha256(text.encode()).hexdigest(), 16)) % (1 << 256)
+        self.count += 1
+
+    @property
+    def hexdigest(self) -> str:
+        return f"{self.count}:{self.total:064x}"
+
+
+def _tampered(live: str, backup: str) -> TableDropError:
+    return TableDropError(live, RuntimeError(
+        f"the backup {backup} no longer matches the content recorded when it was taken; "
+        "it was not restored and was left in place for inspection"))
+
+
 # ------------------------------------------------------------------ Weaviate
 
 
 _MARKER_PROPERTY = "_df_overwrite_record"
 _FP_CLASS = "DfVectorCollections"
+_OWNER_PREFIX = "dataflow overwrite backup; owner="
 
 
 def _marker_id(backup: str) -> str:
@@ -176,6 +263,15 @@ def _marker_id(backup: str) -> str:
 
 def _weaviate_fp_id(live: str) -> str:
     return str(uuid.uuid5(uuid.NAMESPACE_URL, f"dataflow-vector:{live}"))
+
+
+def _weaviate_item(obj: dict[str, Any]) -> dict[str, Any]:
+    item = {"id": obj.get("id"), "properties": dict(obj.get("properties") or {})}
+    if obj.get("vector") is not None:
+        item["vector"] = obj["vector"]
+    if isinstance(obj.get("vectors"), dict) and obj["vectors"]:
+        item["vectors"] = obj["vectors"]
+    return item
 
 
 class _Weaviate:
@@ -202,6 +298,12 @@ class _Weaviate:
         body = _loads(resp)
         return body if isinstance(body, dict) else {}
 
+    def count(self, cfg: dict[str, Any], table_name: str) -> int | None:
+        """Objects in the live class (``None``: no such class). Validate's cap check."""
+        rest = self._rest(cfg)
+        live = self._name(table_name, cfg)
+        return None if self._schema(rest, live) is None else self._count(rest, live)
+
     def _count(self, rest: tuple, cls: str) -> int:
         from connectors.weaviate_writer import _weaviate_aggregate_count
 
@@ -210,34 +312,37 @@ class _Weaviate:
             raise RuntimeError(f"Weaviate object count of {cls} could not be read")
         return int(n)
 
-    def _objects(self, rest: tuple, cls: str) -> Iterator[list[dict[str, Any]]]:
+    def _objects(self, rest: tuple, cls: str, include: str = "vector") -> Iterator[list[dict[str, Any]]]:
         from connectors.weaviate_writer import iter_weaviate_objects_after
 
         session, base, headers = rest
         yield from iter_weaviate_objects_after(
             session=session, base_url=base, headers=headers, class_name=cls,
-            page_size=_PAGE, include="vector",
+            page_size=_PAGE, include=include,
         )
 
-    def _copy(self, rest: tuple, src: str, dst: str, *, skip: str = "") -> int:
+    def _digest(self, rest: tuple, cls: str, *, skip: str = "") -> str:
+        digest = _Digest()
+        for page in self._objects(rest, cls):
+            for obj in page:
+                if not (skip and str(obj.get("id")) == skip):
+                    digest.add(_weaviate_item(obj))
+        return digest.hexdigest
+
+    def _copy(self, rest: tuple, src: str, dst: str, *, skip: str = "") -> tuple[int, str]:
+        """Stream ``src``'s objects into ``dst``; ``(count, digest of what was read)``."""
         from services.copy_weaviate_common import _weaviate_assert_batch_ok
 
         session, base, headers = rest
-        copied = 0
+        digest = _Digest()
         for page in self._objects(rest, src):
             batch = []
             for obj in page:
                 if skip and str(obj.get("id")) == skip:
                     continue
-                item: dict[str, Any] = {
-                    "class": dst, "id": obj.get("id"),
-                    "properties": dict(obj.get("properties") or {}),
-                }
-                if obj.get("vector") is not None:
-                    item["vector"] = obj["vector"]
-                if isinstance(obj.get("vectors"), dict) and obj["vectors"]:
-                    item["vectors"] = obj["vectors"]
-                batch.append(item)
+                item = _weaviate_item(obj)
+                digest.add(item)
+                batch.append({"class": dst, **item})
             for i in range(0, len(batch), _BATCH):
                 part = batch[i : i + _BATCH]
                 resp = session.post(
@@ -246,8 +351,7 @@ class _Weaviate:
                 )
                 _ok(resp, f"Weaviate copy {src} -> {dst}")
                 _weaviate_assert_batch_ok(part, resp.json() if resp.content else [])
-                copied += len(part)
-        return copied
+        return digest.count, digest.hexdigest
 
     def _empty(self, rest: tuple, cls: str) -> None:
         """Delete every object of ``cls``; the class and its schema stay."""
@@ -263,9 +367,14 @@ class _Weaviate:
             results = (_loads(resp) or {}).get("results") if resp.status_code == 200 else None
             if not isinstance(results, dict) or not int(results.get("successful") or 0):
                 break  # not served (older server) or nothing left: verify below
-        if self._count(rest, cls) == 0:
-            return
-        for page in list(self._objects(rest, cls)):
+        left = self._count(rest, cls)
+        # One object at a time, one page of ids in memory (no vectors): an
+        # older server without batch delete. The first page is read again
+        # after each page is deleted, so no cursor names a deleted id.
+        for _ in range(left // _PAGE + 2 if left else 0):
+            page = next(self._objects(rest, cls, include=""), [])
+            if not page:
+                break
             for obj in page:
                 resp = session.delete(
                     f"{base}/v1/objects/{cls}/{obj['id']}", headers=headers, timeout=30
@@ -299,6 +408,15 @@ class _Weaviate:
         )
         _ok(resp, f"Weaviate fingerprint restore of {live}")
 
+    @staticmethod
+    def _owner(backup_schema: dict[str, Any]) -> str | None:
+        """The owning job of a backup class, ``""`` when unnamed; ``None``: not ours."""
+        for prop in backup_schema.get("properties") or []:
+            if isinstance(prop, dict) and prop.get("name") == _MARKER_PROPERTY:
+                text = str(prop.get("description") or "")
+                return text[len(_OWNER_PREFIX):] if text.startswith(_OWNER_PREFIX) else ""
+        return None
+
     def _record(self, rest: tuple, backup: str) -> dict[str, Any] | None:
         session, base, headers = rest
         resp = session.get(
@@ -314,7 +432,7 @@ class _Weaviate:
             return None
         return record if isinstance(record, dict) else None
 
-    def _create_backup(self, rest: tuple, backup: str, live_schema: dict[str, Any]) -> None:
+    def _create_backup(self, rest: tuple, backup: str, live_schema: dict[str, Any], owner: str) -> None:
         session, base, headers = rest
         props = [
             {k: v for k, v in p.items() if k != "moduleConfig"}
@@ -322,7 +440,8 @@ class _Weaviate:
         ]
         if any(p.get("name") == _MARKER_PROPERTY for p in props):
             raise RuntimeError(f"the class declares the reserved property {_MARKER_PROPERTY}")
-        props.append({"name": _MARKER_PROPERTY, "dataType": ["text"]})
+        props.append({"name": _MARKER_PROPERTY, "dataType": ["text"],
+                      "description": f"{_OWNER_PREFIX}{owner}"})
         doc: dict[str, Any] = {
             "class": backup,
             "description": f"Datawrap overwrite backup of {live_schema.get('class')}; do not write",
@@ -332,11 +451,16 @@ class _Weaviate:
         if isinstance(named, dict) and named:
             doc["vectorConfig"] = {
                 name: {"vectorizer": {"none": {}},
-                       "vectorIndexType": (spec or {}).get("vectorIndexType") or "hnsw"}
+                       "vectorIndexType": (spec or {}).get("vectorIndexType") or "hnsw",
+                       **({"vectorIndexConfig": spec["vectorIndexConfig"]}
+                          if isinstance((spec or {}).get("vectorIndexConfig"), dict) else {})}
                 for name, spec in named.items()
             }
         else:
             doc["vectorizer"] = "none"
+            for key in ("vectorIndexType", "vectorIndexConfig"):  # the distance travels with it
+                if live_schema.get(key):
+                    doc[key] = live_schema[key]
         resp = session.post(f"{base}/v1/schema", data=_dumps(doc), headers=headers, timeout=30)
         _ok(resp, f"Weaviate backup class create {backup}")
 
@@ -345,47 +469,52 @@ class _Weaviate:
         resp = session.delete(f"{base}/v1/schema/{cls}", headers=headers, timeout=60)
         _ok(resp, f"Weaviate class delete {cls}", (200, 204, 404))
 
-    def _settle_leftover(self, cfg: dict[str, Any], rest: tuple, live: str, backup: str) -> None:
-        if self._schema(rest, backup) is None:
-            return
+    def _settle_leftover(self, rest: tuple, live: str, backup: str, live_exists: bool) -> str | None:
+        """A backup already under the name: refuse, drop it, or adopt it (returned)."""
+        found = self._schema(rest, backup)
+        if found is None:
+            return None
+        owner = self._owner(found)
+        if owner is None:
+            raise _not_ours("class", live, backup)
+        if owner_still_running(owner):
+            raise _leased(live, backup, owner)
         if self._record(rest, backup) is None:
-            # Incomplete: the run died before it touched the live class, or
-            # after its discard began. The live class is the truth.
+            # Ours and incomplete: the run died while copying, before it
+            # touched the live class. The live class is the truth.
             self._drop(rest, backup)
-            return
-        # Complete: the run that took it never committed. Put it back first.
-        self.restore(cfg, live, backup, None)
+            return None
+        if live_exists:
+            raise _ambiguous("weaviate", live, backup, f" (record object id {_marker_id(backup)})")
+        return backup  # the only copy of the pre-run objects: this run's backup
 
     def retire(
-        self, cfg: dict[str, Any], table_name: str, schema: str | None, *,
-        approved: bool = False, empty: bool = True,
+        self, cfg: dict[str, Any], table_name: str, schema: str | None, *, approved: bool = False,
     ) -> str | None:
-        """Copy the class aside; ``empty=False`` (append) leaves the live class as it is."""
-        verb = "overwrite" if empty else "append"
         rest = self._rest(cfg)
         live = self._name(table_name, cfg)
         backup = vector_backup_name(live)
-        self._settle_leftover(cfg, rest, live, backup)
         live_schema = self._schema(rest, live)
-        if live_schema is None:
-            return None  # create-new: the failed-batch undo drops what the run created
+        adopted = self._settle_leftover(rest, live, backup, live_schema is not None)
+        if adopted or live_schema is None:
+            return adopted  # None: create-new; the failed-batch undo drops what the run created
         if (live_schema.get("multiTenancyConfig") or {}).get("enabled"):
-            raise TableDropError(live, RuntimeError(
-                f"{verb} refused before anything was changed: the class is multi-tenant "
-                "and its tenants cannot be kept aside for a restore"))
+            raise OverwriteRefused(live, (
+                f"Overwrite of {live!r} refused before anything was changed: the class is "
+                "multi-tenant and its tenants cannot be kept aside for a restore."))
         count = self._count(rest, live)
-        if not count and not empty:
-            return None  # an empty class: the failed-batch undo removes what the run wrote
         limit = backup_max_objects()
         if count > limit:
-            raise _refuse_too_large("Weaviate class", live, count, limit, verb=verb)
-        self._create_backup(rest, backup, live_schema)
+            raise _refuse_too_large("weaviate", live, count, limit)
+        self._create_backup(rest, backup, live_schema, _current_job()[1])
         try:
-            copied = self._copy(rest, live, backup)
+            copied, digest = self._copy(rest, live, backup)
             if copied != count or self._count(rest, backup) != count:
                 raise RuntimeError(
                     f"the backup holds {self._count(rest, backup)} of {count} object(s)")
-            record = {"live": live, "schema": live_schema, "count": count,
+            if self._digest(rest, backup) != digest:
+                raise RuntimeError("the backup does not read back as the live class did")
+            record = {"live": live, "schema": live_schema, "count": count, "digest": digest,
                       "fingerprint": self._fingerprint(rest, live)}
             session, base, headers = rest
             resp = session.post(
@@ -399,8 +528,7 @@ class _Weaviate:
             self._drop(rest, backup)  # the live class is untouched
             raise
         try:
-            if empty:
-                self._empty(rest, live)
+            self._empty(rest, live)
         except Exception:
             self.restore(cfg, live, backup, schema)
             raise
@@ -415,6 +543,8 @@ class _Weaviate:
         if record is None:
             raise TableDropError(live, RuntimeError(
                 f"backup class {backup} has no completion record; it was left in place"))
+        if record.get("digest") and self._digest(rest, backup, skip=_marker_id(backup)) != record["digest"]:
+            raise _tampered(live, backup)
         if self._schema(rest, live) is None:
             session, base, headers = rest
             resp = session.post(
@@ -447,6 +577,14 @@ def _ready_alias(backup: str) -> str:
     return f"{backup}_df_ready"
 
 
+def _owner_alias_prefix(backup: str) -> str:
+    return f"{backup}_df_job_"
+
+
+def _owner_alias(backup: str, owner: str) -> str:
+    return _owner_alias_prefix(backup) + re.sub(r"[^A-Za-z0-9_-]", "_", owner or "unknown")
+
+
 #: ``GET /collections/{name}`` config keys a create request takes back.
 _QD_CREATE_KEYS = (
     ("hnsw_config", "hnsw_config"),
@@ -454,10 +592,16 @@ _QD_CREATE_KEYS = (
     ("wal_config", "wal_config"),
     ("quantization_config", "quantization_config"),
 )
+#: Of those, what ``PATCH /collections/{name}`` changes on an existing collection.
+_QD_PATCH_KEYS = ("hnsw_config", "optimizers_config", "quantization_config")
 _QD_PARAM_KEYS = (
     "vectors", "sparse_vectors", "shard_number", "replication_factor",
     "write_consistency_factor", "on_disk_payload",
 )
+
+
+def _qdrant_item(point: dict[str, Any]) -> dict[str, Any]:
+    return {k: point[k] for k in ("id", "vector", "payload") if k in point}
 
 
 class _Qdrant:
@@ -484,6 +628,12 @@ class _Qdrant:
         result = (_loads(resp) or {}).get("result")
         return result if isinstance(result, dict) else {}
 
+    def count(self, cfg: dict[str, Any], table_name: str) -> int | None:
+        """Points in the live collection (``None``: no such collection). Validate's cap check."""
+        rest = self._rest(cfg)
+        live = self._name(table_name)
+        return None if self._info(rest, live) is None else self._count(rest, live)
+
     def _count(self, rest: tuple, name: str) -> int:
         session, base, headers = rest
         resp = session.post(
@@ -505,9 +655,13 @@ class _Qdrant:
                 body[dst] = config[src]
         resp = session.put(f"{base}/collections/{name}", data=_dumps(body), headers=headers, timeout=60)
         _ok(resp, f"Qdrant collection create {name}")
+        self._indexes(rest, name, info)
+
+    def _indexes(self, rest: tuple, name: str, info: dict[str, Any], *, skip: Any = ()) -> None:
+        session, base, headers = rest
         for field, spec in dict(info.get("payload_schema") or {}).items():
             schema = (spec or {}).get("params") or (spec or {}).get("data_type")
-            if not schema:
+            if not schema or field in skip:
                 continue
             resp = session.put(
                 f"{base}/collections/{name}/index?wait=true",
@@ -516,11 +670,9 @@ class _Qdrant:
             )
             _ok(resp, f"Qdrant payload index {field} on {name}")
 
-    def _copy(self, rest: tuple, src: str, dst: str) -> int:
-        from services.copy_qdrant_common import _qdrant_assert_upsert_ok
-
+    def _scroll(self, rest: tuple, src: str) -> Iterator[list[dict[str, Any]]]:
         session, base, headers = rest
-        copied, offset = 0, None
+        offset = None
         while True:
             body: dict[str, Any] = {"limit": _PAGE, "with_payload": True, "with_vector": True}
             if offset is not None:
@@ -531,10 +683,26 @@ class _Qdrant:
             )
             _ok(resp, f"Qdrant scroll of {src}", (200,))
             result = (_loads(resp) or {}).get("result") or {}
-            points = [
-                {k: p[k] for k in ("id", "vector", "payload") if k in p}
-                for p in result.get("points") or [] if isinstance(p, dict)
-            ]
+            yield [_qdrant_item(p) for p in result.get("points") or [] if isinstance(p, dict)]
+            offset = result.get("next_page_offset")
+            if offset is None:
+                return
+
+    def _digest(self, rest: tuple, name: str) -> str:
+        digest = _Digest()
+        for page in self._scroll(rest, name):
+            for point in page:
+                digest.add(point)
+        return digest.hexdigest
+
+    def _copy(self, rest: tuple, src: str, dst: str) -> tuple[int, str]:
+        from services.copy_qdrant_common import _qdrant_assert_upsert_ok
+
+        session, base, headers = rest
+        digest = _Digest()
+        for points in self._scroll(rest, src):
+            for point in points:
+                digest.add(point)
             for i in range(0, len(points), _BATCH):
                 part = points[i : i + _BATCH]
                 up = session.put(
@@ -542,10 +710,7 @@ class _Qdrant:
                     headers=headers, timeout=60,
                 )
                 _qdrant_assert_upsert_ok(up)
-                copied += len(part)
-            offset = result.get("next_page_offset")
-            if offset is None:
-                return copied
+        return digest.count, digest.hexdigest
 
     def _drop(self, rest: tuple, name: str) -> None:
         from services.vector_fingerprint import delete_qdrant_fingerprint
@@ -555,26 +720,38 @@ class _Qdrant:
         _ok(resp, f"Qdrant collection delete {name}", (200, 404))
         delete_qdrant_fingerprint(session, base, headers, name)
 
-    def _copy_fingerprint(self, rest: tuple, src: str, dst: str) -> None:
-        from services.vector_fingerprint import _qdrant_point_id, delete_qdrant_fingerprint
+    def _fingerprint_payload(self, rest: tuple, name: str) -> dict[str, Any] | None:
+        from services.vector_fingerprint import _qdrant_point_id
 
         session, base, headers = rest
-        delete_qdrant_fingerprint(session, base, headers, dst)
         sidecar = f"{base}/collections/{_QD_FP_COLLECTION}"
         if session.get(sidecar, headers=headers, timeout=15).status_code != 200:
-            return
+            return None
         resp = session.post(
-            f"{sidecar}/points", data=json.dumps({"ids": [_qdrant_point_id(src)], "with_payload": True}),
+            f"{sidecar}/points", data=json.dumps({"ids": [_qdrant_point_id(name)], "with_payload": True}),
             headers=headers, timeout=30,
         )
-        _ok(resp, f"Qdrant fingerprint read of {src}", (200,))
+        _ok(resp, f"Qdrant fingerprint read of {name}", (200,))
         found = [p for p in (_loads(resp) or {}).get("result") or [] if isinstance(p, dict)]
-        if not found:
+        return dict(found[0].get("payload") or {}) if found else None
+
+    def _put_fingerprint(self, rest: tuple, name: str, payload: dict[str, Any] | None) -> None:
+        from services.vector_fingerprint import (
+            _qdrant_ensure_sidecar,
+            _qdrant_point_id,
+            delete_qdrant_fingerprint,
+        )
+
+        session, base, headers = rest
+        delete_qdrant_fingerprint(session, base, headers, name)
+        if not payload:
             return
-        point = {"id": _qdrant_point_id(dst), "vector": [0.0], "payload": found[0].get("payload") or {}}
+        sidecar = f"{base}/collections/{_QD_FP_COLLECTION}"
+        _qdrant_ensure_sidecar(session, base, headers)
+        point = {"id": _qdrant_point_id(name), "vector": [0.0], "payload": payload}
         resp = session.put(f"{sidecar}/points?wait=true", data=_dumps({"points": [point]}),
                            headers=headers, timeout=30)
-        _ok(resp, f"Qdrant fingerprint copy {src} -> {dst}")
+        _ok(resp, f"Qdrant fingerprint write of {name}")
 
     def _aliases(self, rest: tuple, name: str) -> list[str]:
         session, base, headers = rest
@@ -593,11 +770,15 @@ class _Qdrant:
                             headers=headers, timeout=30)
         _ok(resp, "Qdrant alias update")
 
-    def _move_aliases(self, rest: tuple, src: str, dst: str, *, skip: str = "") -> None:
-        """Point every alias of ``src`` (but ``skip``) at ``dst`` in one request."""
+    def _own_aliases(self, backup: str) -> tuple[str, str]:
+        return _ready_alias(backup), _owner_alias_prefix(backup)
+
+    def _move_aliases(self, rest: tuple, src: str, dst: str, *, backup: str = "") -> None:
+        """Point every alias of ``src`` (but the backup's own) at ``dst`` in one request."""
+        ready, owned = self._own_aliases(backup) if backup else ("", "")
         actions: list[dict[str, Any]] = []
         for alias in self._aliases(rest, src):
-            if alias == skip:
+            if backup and (alias == ready or alias.startswith(owned)):
                 continue
             actions.append({"delete_alias": {"alias_name": alias}})
             actions.append({"create_alias": {"alias_name": alias, "collection_name": dst}})
@@ -607,9 +788,36 @@ class _Qdrant:
         return _ready_alias(backup) in self._aliases(rest, backup)
 
     def _drop_backup(self, rest: tuple, backup: str) -> None:
-        self._alias_actions(rest, [{"delete_alias": {"alias_name": _ready_alias(backup)}}]
-                            if self._complete(rest, backup) else [])
+        """Drop the backup; its own aliases go with it (Qdrant drops a collection's aliases)."""
+        own = [a for a in self._aliases(rest, backup)
+               if a == _ready_alias(backup) or a.startswith(_owner_alias_prefix(backup))]
+        self._alias_actions(rest, [{"delete_alias": {"alias_name": a}} for a in own])
         self._drop(rest, backup)
+
+    def _record(self, rest: tuple, backup: str) -> dict[str, Any]:
+        payload = self._fingerprint_payload(rest, backup) or {}
+        record = payload.get("_df_overwrite_record")
+        return dict(record) if isinstance(record, dict) else {}
+
+    def _settle_leftover(self, rest: tuple, live: str, backup: str, live_exists: bool) -> str | None:
+        if self._info(rest, backup) is None:
+            return None
+        aliases = self._aliases(rest, backup)
+        owners = [a[len(_owner_alias_prefix(backup)):] for a in aliases
+                  if a.startswith(_owner_alias_prefix(backup))]
+        if not owners and _ready_alias(backup) not in aliases:
+            raise _not_ours("collection", live, backup)
+        live_owner = next((o for o in owners if owner_still_running(o)), "")
+        if live_owner:
+            raise _leased(live, backup, live_owner)
+        if _ready_alias(backup) not in aliases:
+            # Ours and incomplete: the copy never finished, so the live
+            # collection was not touched (or a discard had begun). It is the truth.
+            self._drop_backup(rest, backup)
+            return None
+        if live_exists:
+            raise _ambiguous("qdrant", live, backup)
+        return backup  # the only copy of the pre-run points: this run's backup
 
     def retire(
         self, cfg: dict[str, Any], table_name: str, schema: str | None, *, approved: bool = False
@@ -617,27 +825,33 @@ class _Qdrant:
         rest = self._rest(cfg)
         live = self._name(table_name)
         backup = vector_backup_name(live)
-        if self._info(rest, backup) is not None:
-            if self._complete(rest, backup):
-                self.restore(cfg, live, backup, schema)  # that run never committed
-            else:
-                self._drop(rest, backup)  # incomplete: the live collection is the truth
         info = self._info(rest, live)
-        if info is None:
-            return None
+        adopted = self._settle_leftover(rest, live, backup, info is not None)
+        if adopted or info is None:
+            return adopted
         count = self._count(rest, live)
         limit = backup_max_objects()
         if count > limit:
-            raise _refuse_too_large("Qdrant collection", live, count, limit)
+            raise _refuse_too_large("qdrant", live, count, limit)
         try:
             self._create_like(rest, backup, info)
-            if self._copy(rest, live, backup) != count or self._count(rest, backup) != count:
+            self._alias_actions(rest, [{"create_alias": {
+                "alias_name": _owner_alias(backup, _current_job()[1]), "collection_name": backup}}])
+            copied, digest = self._copy(rest, live, backup)
+            if copied != count or self._count(rest, backup) != count:
                 raise RuntimeError(f"the backup holds {self._count(rest, backup)} of {count} point(s)")
-            self._copy_fingerprint(rest, live, backup)
+            if self._digest(rest, backup) != digest:
+                raise RuntimeError("the backup does not read back as the live collection did")
+            fingerprint = self._fingerprint_payload(rest, live)
+            self._put_fingerprint(rest, backup, {
+                **(fingerprint or {}),
+                "_df_overwrite_record": {"live": live, "count": count, "digest": digest,
+                                         "fingerprint": fingerprint},
+            })
             self._alias_actions(rest, [{"create_alias": {
                 "alias_name": _ready_alias(backup), "collection_name": backup}}])
         except Exception:
-            self._drop(rest, backup)  # the live collection is untouched
+            self._drop_backup(rest, backup)  # the live collection is untouched
             raise
         try:
             self._move_aliases(rest, live, backup)
@@ -656,6 +870,9 @@ class _Qdrant:
         if not self._complete(rest, backup):
             raise TableDropError(live, RuntimeError(
                 f"backup collection {backup} is not marked complete; it was left in place"))
+        record = self._record(rest, backup)
+        if record.get("digest") and self._digest(rest, backup) != record["digest"]:
+            raise _tampered(live, backup)
         if self._info(rest, live) is not None:
             self._drop(rest, live)
         self._create_like(rest, live, info)
@@ -665,16 +882,32 @@ class _Qdrant:
         if got != want:
             raise TableDropError(live, RuntimeError(
                 f"restore put back {got} of {want} point(s); the backup {backup} was kept"))
-        self._copy_fingerprint(rest, backup, live)
-        self._move_aliases(rest, backup, live, skip=_ready_alias(backup))
+        self._put_fingerprint(rest, live, record.get("fingerprint") if record else
+                              self._fingerprint_payload(rest, backup))
+        self._move_aliases(rest, backup, live, backup=backup)
         self._drop_backup(rest, backup)
 
     def discard(self, cfg: dict[str, Any], table_name: str, backup: str, schema: str | None) -> None:
+        """The run committed: the new collection takes the previous settings and aliases."""
         rest = self._rest(cfg)
         live = _live_from_backup(backup, self._name(table_name))
-        if self._info(rest, live) is not None:
-            self._move_aliases(rest, backup, live, skip=_ready_alias(backup))
+        kept = self._info(rest, backup)
+        now = self._info(rest, live)
+        if now is not None and kept is not None:
+            self._carry_settings(rest, live, kept, now)
+            self._move_aliases(rest, backup, live, backup=backup)
         self._drop_backup(rest, backup)
+
+    def _carry_settings(self, rest: tuple, live: str, kept: dict[str, Any], now: dict[str, Any]) -> None:
+        """M5: the operator's HNSW / optimizer / quantization settings and payload indexes."""
+        session, base, headers = rest
+        config = kept.get("config") if isinstance(kept.get("config"), dict) else {}
+        body = {dst: config[src] for src, dst in _QD_CREATE_KEYS
+                if dst in _QD_PATCH_KEYS and isinstance(config.get(src), dict) and config[src]}
+        if body:
+            resp = session.patch(f"{base}/collections/{live}", data=_dumps(body), headers=headers, timeout=60)
+            _ok(resp, f"Qdrant collection settings of {live}")
+        self._indexes(rest, live, kept, skip=set(dict(now.get("payload_schema") or {})))
 
 
 VECTOR_HANDLERS: dict[str, Any] = {

@@ -3,9 +3,11 @@
 The pgvector overwrite dropped the live table on an autocommit connection
 before the first row was judged, and the writer commits once per call: a run
 that failed on its second call left the first call's rows in a new table and
-the previous table was gone. The overwrite now renames the table aside in one
-transaction (``connectors.pgvector_overwrite_set_aside``) and puts it back on
-failure, or drops it once the run committed.
+the previous table was gone. The overwrite now copies the rows into
+``<table>__df_bak`` and empties the live table in one transaction
+(``connectors.pgvector_overwrite_set_aside``); the live table itself stays.
+A failed run puts the rows back in one transaction, a committed one drops the
+copy.
 
 Real engine in process (SQLite source, ``execute_tracked``) against a real
 PostgreSQL with the pgvector extension (``PGHOST``/``PGPORT``/``PGUSER``/
@@ -71,7 +73,7 @@ def _pgvector(monkeypatch, request):
             conn.close()
             pytest.skip("pgvector extension is not installed on this PostgreSQL")
         cur.execute("CREATE EXTENSION IF NOT EXISTS vector")
-        for name in (T, BAK):
+        for name in (T, BAK, f"{T}__keep"):
             cur.execute(f'DROP TABLE IF EXISTS "{name}" CASCADE')
     conn.close()
     monkeypatch.setenv("DATAFLOW_JOB_STORE", "memory")
@@ -84,7 +86,7 @@ def _pgvector(monkeypatch, request):
 
     monkeypatch.setattr(stream_mod, "CHUNK_SIZE", 40)  # several writer calls, each commits
     yield
-    for name in (T, BAK):
+    for name in (T, BAK, f"{T}__keep"):
         _q(f'DROP TABLE IF EXISTS "{name}" CASCADE')
 
 
@@ -199,7 +201,13 @@ def _document_layout_only():
         pytest.skip("the typed layout empties and loads in one PostgreSQL transaction: no backup")
 
 
-def test_pgvector_crash_leftover_backup_is_restored_then_the_next_overwrite_runs(monkeypatch, tmp_path):
+def _cfg() -> dict:
+    return {"host": PG["host"], "port": PG["port"], "database": PG["dbname"],
+            "username": PG["user"], "password": PG["password"]}
+
+
+def test_pgvector_crash_leftover_is_refused_with_both_kept_then_put_back_by_the_operator(monkeypatch, tmp_path):
+    """M2: a complete backup next to the live table is never settled automatically (as SQL)."""
     _document_layout_only()
     src, before = _seed(monkeypatch, tmp_path)
     _source(src, range(1, 151))
@@ -211,18 +219,35 @@ def test_pgvector_crash_leftover_backup_is_restored_then_the_next_overwrite_runs
         crashed = _run(monkeypatch, src)
     assert not crashed.success
     assert _q("SELECT to_regclass(%s)", (f"public.{BAK}",))[0][0]  # left behind by the "crash"
+    torn = _state()
+    _source(src, [30, 31])
+    again = _run(monkeypatch, src)
+    assert not again.success
+    assert f"backup {BAK} from an earlier overwrite is still present next to {T}" in str(again.error)
+    assert f"DROP TABLE {BAK}" in str(again.error)
+    assert _state() == torn  # refused before anything was changed
     from connectors.pgvector_overwrite_set_aside import _Pgvector
 
-    cfg = {"host": PG["host"], "port": PG["port"], "database": PG["dbname"],
-           "username": PG["user"], "password": PG["password"]}
-    assert _Pgvector().retire(cfg, T, "public") == BAK  # settles the leftover first
-    _Pgvector().restore(cfg, T, BAK, "public")
+    _Pgvector().restore(_cfg(), T, BAK, "public")  # the message's "go back" path
     assert _state() == before
-    _source(src, [30, 31])
     ok = _run(monkeypatch, src)
     assert ok.success, ok.error
     assert _ids() == [30, 31]
     assert not _q("SELECT to_regclass(%s)", (f"public.{BAK}",))[0][0]
+
+
+def test_pgvector_backup_whose_live_table_is_gone_is_adopted_and_put_back(monkeypatch, tmp_path):
+    _document_layout_only()
+    src, before = _seed(monkeypatch, tmp_path)
+    from connectors.pgvector_overwrite_set_aside import _Pgvector
+
+    assert _Pgvector().retire(_cfg(), T, "public") == BAK
+    _q(f'CREATE TABLE "{T}__keep" (LIKE "{T}" INCLUDING ALL)')
+    _q(f'DROP TABLE "{T}"')
+    assert _Pgvector().retire(_cfg(), T, "public") == BAK  # live missing: the backup is this run's
+    _q(f'ALTER TABLE "{T}__keep" RENAME TO "{T}"')
+    _Pgvector().restore(_cfg(), T, BAK, "public")
+    assert _state()["rows"] == before["rows"]
 
 
 def test_pgvector_table_with_the_backup_name_that_is_not_ours_refuses_the_overwrite(monkeypatch, tmp_path):
@@ -244,8 +269,9 @@ def test_pgvector_table_above_the_backup_limit_is_refused_before_anything_change
     _source(src, [10])
     res = _run(monkeypatch, src)
     assert not res.success
-    assert "overwrite refused before anything was changed" in str(res.error)
-    assert "holds 5 object(s), more than the 4" in str(res.error)
+    assert "refused before anything was changed" in str(res.error)
+    assert "holds 5 row(s), and an overwrite keeps a copy of at most 4" in str(res.error)
+    assert "DATAFLOW_" not in str(res.error)
     assert _state() == before and not _q("SELECT to_regclass(%s)", (f"public.{BAK}",))[0][0]
 
 
@@ -258,3 +284,142 @@ def test_pgvector_append_is_unaffected(monkeypatch, tmp_path):
     assert _ids() == [1, 2, 3, 4, 5, 6, 7]
     assert after["oid"] == before["oid"] and set(before["rows"]) <= set(after["rows"])
     assert not _q("SELECT to_regclass(%s)", (f"public.{BAK}",))[0][0]
+
+
+# ------------------------------------------------- round-2 review (M3, M2, H3)
+
+
+def _role(prefix: str, *grants: str) -> dict:
+    """A throwaway login role (its password is random per test)."""
+    name, secret = f"{prefix}_{uuid.uuid4().hex[:6]}", uuid.uuid4().hex
+    try:
+        _q(f"CREATE ROLE {name} LOGIN PASSWORD %s", (secret,))
+    except Exception as exc:  # noqa: BLE001 - needs a login that may create roles
+        pytest.skip(f"cannot create a test role: {exc}")
+    _q(f'GRANT CONNECT ON DATABASE "{PG["dbname"]}" TO {name}')
+    _q(f"GRANT USAGE ON SCHEMA public TO {name}")
+    _q(f'GRANT SELECT, INSERT, DELETE, TRUNCATE ON "{T}" TO {name}')
+    for grant in grants:
+        _q(grant.format(role=name))
+    return {**_cfg(), "username": name, "password": secret, "_role": name}
+
+
+def _drop_role(cfg: dict) -> None:
+    _q(f"DROP OWNED BY {cfg['_role']}")
+    _q(f"DROP ROLE {cfg['_role']}")
+
+
+def test_pgvector_failed_overwrite_keeps_sequences_and_does_not_refire_triggers(monkeypatch, tmp_path):
+    _document_layout_only()
+    src, _ = _seed(monkeypatch, tmp_path)
+    _q(f'ALTER TABLE "{T}" ADD COLUMN n bigserial')
+    _q(f'ALTER TABLE "{T}" ADD CONSTRAINT d285_chk CHECK (chunk_index >= 0)')
+    _q("CREATE TABLE IF NOT EXISTS d285_audit (label text)")
+    _q("TRUNCATE d285_audit")
+    _q("CREATE OR REPLACE FUNCTION d285_audit_fn() RETURNS trigger LANGUAGE plpgsql AS "
+       "$$BEGIN INSERT INTO d285_audit VALUES (NEW.content); RETURN NEW; END$$")
+    _q(f'CREATE TRIGGER d285_audit_trg AFTER INSERT ON "{T}" FOR EACH ROW EXECUTE FUNCTION d285_audit_fn()')
+    before = _state()
+    _source(src, range(1, 151))
+    _fail_second_writer_call(monkeypatch)
+    try:
+        res = _run(monkeypatch, src)
+        assert not res.success
+        assert _state() == before
+        # the restored rows are put back, not inserted anew: the audit trigger saw none of them
+        assert _q("SELECT count(*) FROM d285_audit WHERE label LIKE 'old%%'")[0][0] == 0
+        assert _q("SELECT tgenabled FROM pg_trigger WHERE tgname = 'd285_audit_trg'") == [("O",)]
+        # no RESTART IDENTITY: the sequence continues past the restored rows
+        assert _q(f"SELECT nextval(pg_get_serial_sequence('public.{T}', 'n'))")[0][0] == 6
+    finally:
+        _q(f'DROP TRIGGER IF EXISTS d285_audit_trg ON "{T}"')
+        _q("DROP TABLE IF EXISTS d285_audit")
+
+
+def test_pgvector_login_without_create_on_the_schema_is_refused_before_anything_changes(monkeypatch, tmp_path):
+    _document_layout_only()
+    _seed(monkeypatch, tmp_path)
+    before = _state()
+    cfg = _role("d285_nocreate", "REVOKE CREATE ON SCHEMA public FROM {role}")
+    from connectors.pgvector_overwrite_set_aside import _Pgvector
+    from connectors.table_manager import OverwriteRefused
+
+    try:
+        with pytest.raises(OverwriteRefused, match="no CREATE privilege on schema 'public'"):
+            _Pgvector().retire(cfg, T, "public")
+        assert _state() == before
+    finally:
+        _drop_role(cfg)
+
+
+def test_pgvector_row_level_security_hiding_rows_is_refused_before_anything_changes(monkeypatch, tmp_path):
+    _document_layout_only()
+    _seed(monkeypatch, tmp_path)
+    cfg = _role("d285_rls", "GRANT CREATE ON SCHEMA public TO {role}")
+    _q(f'ALTER TABLE "{T}" ENABLE ROW LEVEL SECURITY')
+    _q(f"CREATE POLICY d285_some ON \"{T}\" FOR ALL TO {cfg['_role']} USING (source_id::text < '3')")
+    before = _state()
+    from connectors.pgvector_overwrite_set_aside import _Pgvector
+    from connectors.table_manager import OverwriteRefused
+
+    try:
+        with pytest.raises(OverwriteRefused, match="row-level security"):
+            _Pgvector().retire(cfg, T, "public")
+        assert _state() == before
+        assert not _q("SELECT to_regclass(%s)", (f"public.{BAK}",))[0][0]
+    finally:
+        _drop_role(cfg)
+
+
+def test_pgvector_triggers_the_login_cannot_suspend_are_refused_before_anything_changes(monkeypatch, tmp_path):
+    _document_layout_only()
+    _seed(monkeypatch, tmp_path)
+    _q("CREATE OR REPLACE FUNCTION d285_noop() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN NEW; END$$")
+    _q(f'CREATE TRIGGER d285_noop_trg BEFORE INSERT ON "{T}" FOR EACH ROW EXECUTE FUNCTION d285_noop()')
+    cfg = _role("d285_trg", "GRANT CREATE ON SCHEMA public TO {role}")
+    before = _state()
+    from connectors.pgvector_overwrite_set_aside import _Pgvector
+    from connectors.table_manager import OverwriteRefused
+
+    try:
+        with pytest.raises(OverwriteRefused, match="triggers this login cannot suspend"):
+            _Pgvector().retire(cfg, T, "public")
+        assert _state() == before
+    finally:
+        _drop_role(cfg)
+
+
+def test_pgvector_backup_changed_after_it_was_taken_is_never_restored(monkeypatch, tmp_path):
+    _document_layout_only()
+    _seed(monkeypatch, tmp_path)
+    from connectors.pgvector_overwrite_set_aside import _Pgvector
+    from connectors.table_manager import TableDropError
+
+    assert _Pgvector().retire(_cfg(), T, "public") == BAK
+    _q(f"UPDATE \"{BAK}\" SET content = 'TAMPERED' WHERE source_id::text = '1'")
+    held = _q(f'SELECT t::text FROM "{BAK}" t ORDER BY 1')
+    with pytest.raises(TableDropError, match="no longer matches the rows recorded"):
+        _Pgvector().restore(_cfg(), T, BAK, "public")
+    assert _q(f'SELECT t::text FROM "{BAK}" t ORDER BY 1') == held
+    assert _q(f'SELECT count(*) FROM "{T}"') == [(0,)]
+
+
+def test_pgvector_second_overwrite_refuses_while_the_backup_owner_runs(monkeypatch, tmp_path):
+    _document_layout_only()
+    _, before = _seed(monkeypatch, tmp_path)
+    import services.cancel_check as cancel_check
+    from connectors.pgvector_overwrite_set_aside import _Pgvector
+    from connectors.table_manager import OverwriteRefused
+
+    class _Jobs:
+        def get_job(self, job_id):
+            return {"status": "running"} if job_id == "job_a" else None
+
+    monkeypatch.setattr(cancel_check, "active_job_store", lambda: (_Jobs(), "job_a"))
+    assert _Pgvector().retire(_cfg(), T, "public") == BAK
+    monkeypatch.setattr(cancel_check, "active_job_store", lambda: (_Jobs(), "job_b"))
+    with pytest.raises(OverwriteRefused, match="job job_a is overwriting it right now"):
+        _Pgvector().retire(_cfg(), T, "public")
+    monkeypatch.setattr(cancel_check, "active_job_store", lambda: (_Jobs(), "job_a"))
+    _Pgvector().restore(_cfg(), T, BAK, "public")
+    assert _state()["rows"] == before["rows"]

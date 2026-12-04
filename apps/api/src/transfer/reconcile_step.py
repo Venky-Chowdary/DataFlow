@@ -7594,7 +7594,7 @@ def _run_reconciliation_impl(
         )
         from connectors.vector_overwrite_set_aside import overwrite_emptied
 
-        if overwrite_emptied(endpoint, db_type):
+        if overwrite_emptied(endpoint, db_type, str(table_name or "")):
             from services.row_conservation import VECTOR_EMPTIED_KEY
 
             dest_summary[VECTOR_EMPTIED_KEY] = True

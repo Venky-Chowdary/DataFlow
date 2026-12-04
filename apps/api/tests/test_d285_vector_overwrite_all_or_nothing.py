@@ -174,6 +174,17 @@ class VecQdrant(QdrantFake):
             self._upserts[c] = done + 1
         return super().put(url, data=data, headers=headers, timeout=timeout, json=json)
 
+    def patch(self, url, data=None, headers=None, timeout=None, json=None):
+        """``PATCH /collections/{name}``: update settings of an existing collection."""
+        body, c = _body(data, json), self._coll(url)
+        if c not in self.configs:
+            return _Resp(404, {"status": {"error": "not found"}})
+        for src, dst in (("hnsw_config", "hnsw_config"), ("optimizers_config", "optimizer_config"),
+                         ("quantization_config", "quantization_config")):
+            if src in body:
+                self.configs[c][dst] = {**(self.configs[c].get(dst) or {}), **body[src]}
+        return _Resp(200, {"result": True, "status": "ok"})
+
     def post(self, url, data=None, headers=None, timeout=None, json=None):
         body = _body(data, json)
         c = self._coll(url)
@@ -323,7 +334,14 @@ def _crash_before_settle(monkeypatch):
     monkeypatch.setattr(engine_mod, "_settle_overwrite_backup", lambda *a, **k: True)
 
 
-def test_weaviate_crash_leftover_backup_is_restored_then_the_next_overwrite_runs(monkeypatch):
+def _wv_cfg():
+    return {"type": "weaviate", "host": "127.0.0.1", "port": 8080}
+
+
+def test_weaviate_crash_leftover_is_refused_with_both_kept_then_put_back_by_the_operator(monkeypatch):
+    """M2: a complete backup next to the live class is never settled automatically (as SQL)."""
+    from connectors.vector_overwrite_set_aside import VECTOR_HANDLERS
+
     wv = VecWeaviate()
     before = _seed_weaviate(monkeypatch, wv)
     with monkeypatch.context() as m:
@@ -331,23 +349,37 @@ def test_weaviate_crash_leftover_backup_is_restored_then_the_next_overwrite_runs
         wv.refuse = frozenset({"120"})
         crashed = _run(monkeypatch, QdrantSource({i: f"{i}.25" for i in range(1, 151)}), wv)
     assert not crashed.success
-    assert BAK in wv.classes and _wv_state(wv) != before  # torn, backup left behind
-    # The next overwrite fails too: the pre-crash data is what comes back.
-    wv.refuse_amount_suffix = ".9"
+    assert BAK in wv.classes and _wv_state(wv) != before  # emptied, backup left behind
+    torn = copy.deepcopy((wv.classes, wv.objects))
+    wv.refuse = frozenset()
     again = _run(monkeypatch, QdrantSource({i: f"{i}.9" for i in range(1, 4)}), wv)
     assert not again.success
+    err = str(again.error)
+    assert f"backup {BAK} from an earlier overwrite is still present next to {CLS}" in err
+    assert "delete the class" in err and "Grant DROP" not in err
+    assert (wv.classes, wv.objects) == torn  # refused before anything was changed
+    # The operator takes the message's "go back" path (the handler's own restore).
+    VECTOR_HANDLERS["weaviate"].restore(_wv_cfg(), CLS, BAK, None)
     assert _wv_state(wv) == before and BAK not in wv.classes
-    wv.refuse_amount_suffix, wv.refuse = "", frozenset()
     ok = _run(monkeypatch, QdrantSource({i: f"{i}.9" for i in range(20, 23)}), wv)
     assert ok.success, ok.error
     assert _sids(wv.objects[CLS]) == [20, 21, 22] and BAK not in wv.classes
 
 
-def test_weaviate_incomplete_leftover_backup_is_dropped_and_ignored(monkeypatch):
+def _own_backup_class(owner=""):
+    from connectors.vector_overwrite_set_aside import _MARKER_PROPERTY, _OWNER_PREFIX
+
+    return {"class": BAK, "properties": [
+        {"name": "source_id", "dataType": ["text"]},
+        {"name": _MARKER_PROPERTY, "dataType": ["text"], "description": f"{_OWNER_PREFIX}{owner}"}]}
+
+
+def test_weaviate_incomplete_leftover_backup_of_ours_is_dropped_and_ignored(monkeypatch):
     wv = VecWeaviate()
     before = _seed_weaviate(monkeypatch, wv)
-    # A run died while copying: the backup class exists without its record.
-    wv.classes[BAK] = {"class": BAK, "properties": [{"name": "source_id", "dataType": ["text"]}]}
+    # A run died while copying: the backup class (ours: it declares the
+    # reserved property) exists without its record; the live class was untouched.
+    wv.classes[BAK] = _own_backup_class("a-dead-job")
     wv.objects[BAK] = {k: copy.deepcopy(v) for k, v in list(before["objects"].items())[:2]}
     wv.refuse_amount_suffix = ".9"
     res = _run(monkeypatch, QdrantSource({i: f"{i}.9" for i in range(1, 4)}), wv)
@@ -367,7 +399,9 @@ def test_weaviate_class_above_the_backup_limit_is_refused_before_anything_change
     res = _run(monkeypatch, QdrantSource({i: f"{i}.9" for i in range(1, 4)}), wv)
     assert not res.success
     err = str(res.error)
-    assert "holds 5 object(s), more than the 4" in err and "DATAFLOW_VECTOR_OVERWRITE_BACKUP_MAX_OBJECTS" in err
+    assert "holds 5 object(s), and an overwrite keeps a copy of at most 4" in err
+    # H2: plain words; the setting is for operators (docs and logs), never the job message.
+    assert "DATAFLOW_" not in err and "Could not drop" not in err and "Grant DROP" not in err
     assert wv.batch_bodies == [] and _wv_state(wv) == before and BAK not in wv.classes
 
 
@@ -381,7 +415,7 @@ def test_weaviate_append_into_an_existing_class_is_planned_and_keeps_prior_objec
     assert _sids(wv.objects[CLS]) == [1, 2, 3, 4, 5, 6, 7, 8]
     for oid, obj in before["objects"].items():
         assert wv.objects[CLS][oid] == obj  # untouched
-    assert BAK not in wv.classes  # the append's copy was dropped on success
+    assert BAK not in wv.classes  # an append takes no copy
 
 
 @pytest.mark.parametrize("fake", [VecWeaviate, TypedWeaviate], ids=["batch-delete", "per-object-delete"])
@@ -397,13 +431,13 @@ def test_weaviate_append_failing_mid_run_leaves_the_existing_class_byte_identica
                sync_mode="full_refresh_append")
     assert not res.success
     assert "rejected 1 batch object" in str(res.error)
-    assert "restored" in str(res.error).lower()
+    assert "failing batch was rolled back" in str(res.error)
     assert _wv_state(wv) == before
-    assert BAK not in wv.classes
+    assert BAK not in wv.classes  # no copy: the writer's journal undid the failing batch
 
 
 def test_weaviate_append_from_a_file_failing_mid_run_leaves_the_existing_class_byte_identical(monkeypatch):
-    """A file source writes through the file stream, which keeps its own copy aside."""
+    """A file source writes through the file stream; the same writer journal undoes the batch."""
     from src.transfer.engine import UniversalTransferEngine
     from src.transfer.models import EndpointConfig, TransferRequest
 
@@ -420,27 +454,27 @@ def test_weaviate_append_from_a_file_failing_mid_run_leaves_the_existing_class_b
     )
     res = UniversalTransferEngine().execute_tracked(req, "job" + uuid.uuid4().hex[:8])
     assert not res.success
-    assert "rejected 1 batch object" in str(res.error) and "restored" in str(res.error).lower()
+    assert "rejected 1 batch object" in str(res.error)
+    assert (res.destination_summary or {}).get("failed_batch_rolled_back") is True
+    assert res.records_transferred == 0  # nothing of the failing batch remains
     assert _wv_state(wv) == before and BAK not in wv.classes
 
 
-def test_weaviate_append_above_the_backup_limit_is_refused_before_anything_changes(monkeypatch):
+def test_weaviate_append_takes_no_copy_so_the_copy_limit_does_not_apply(monkeypatch):
+    """C1: the journal's cost is the batch's delta; an append is never capped or copied."""
     wv = VecWeaviate()
-    before = _seed_weaviate(monkeypatch, wv)
-    monkeypatch.setenv("DATAFLOW_VECTOR_OVERWRITE_BACKUP_MAX_OBJECTS", "4")
-    wv.batch_bodies.clear()
+    _seed_weaviate(monkeypatch, wv)
+    monkeypatch.setenv("DATAFLOW_VECTOR_OVERWRITE_BACKUP_MAX_OBJECTS", "1")
     res = _run(monkeypatch, QdrantSource({i: f"{i}.9" for i in range(6, 9)}), wv,
                sync_mode="full_refresh_append")
-    assert not res.success
-    err = str(res.error)
-    assert "append refused before anything was changed" in err and "holds 5 object(s)" in err
-    assert wv.batch_bodies == [] and _wv_state(wv) == before and BAK not in wv.classes
+    assert res.success, res.error
+    assert _sids(wv.objects[CLS]) == [1, 2, 3, 4, 5, 6, 7, 8] and BAK not in wv.classes
 
 
-def test_identity_ledger_counts_from_zero_only_after_an_overwrite_emptied_the_index():
+def test_identity_ledger_counts_from_zero_only_after_an_overwrite_emptied_this_table():
     from types import SimpleNamespace
 
-    from connectors.vector_overwrite_set_aside import APPEND_SNAPSHOT_KEY, overwrite_emptied
+    from connectors.vector_overwrite_set_aside import overwrite_emptied
     from services.row_conservation import (
         DEST_IDENTITY_READBACK, VECTOR_EMPTIED_KEY, account_population,
     )
@@ -454,10 +488,29 @@ def test_identity_ledger_counts_from_zero_only_after_an_overwrite_emptied_the_in
     assert not ledger({"identity_rows": 3}).balanced  # 5 identities may still be there
     closed = ledger({"identity_rows": 3, VECTOR_EMPTIED_KEY: True})
     assert closed.balanced and closed.unaccounted == 0
-    over = SimpleNamespace(extra={"overwrite_backup": "C__df_bak", "overwrite_backup_engine": "weaviate"})
+    over = SimpleNamespace(extra={"overwrite_backup": f"{CLS}__df_bak", "overwrite_backup_engine": "weaviate"})
     assert overwrite_emptied(over, "weaviate") and not overwrite_emptied(over, "qdrant")
-    appended = SimpleNamespace(extra={**over.extra, APPEND_SNAPSHOT_KEY: "C__df_bak"})
-    assert not overwrite_emptied(appended, "weaviate")
+    # LOW: the flag belongs to the table whose backup it is, not to every table of the run.
+    assert overwrite_emptied(over, "weaviate", CLS)
+    assert not overwrite_emptied(over, "weaviate", "SomeOtherClass")
+
+
+def test_identity_ledger_closes_an_append_into_an_occupied_index_with_the_census():
+    """C1: the false "Vector identity keyed conservation is unproven" on every append."""
+    from services.row_conservation import DEST_IDENTITY_READBACK, account_population
+
+    def ledger(identity, added, present, read=4):
+        return account_population(
+            rows_read=read, dest_count=identity, dest_count_source=DEST_IDENTITY_READBACK,
+            dest_count_before=5, rejected_rows=0, coerced_null_rows=0, rows_skipped=0,
+            writer_ack=read, sync_mode="incremental_append",
+            vector={"identity_rows": identity, "vector_identities_added": added,
+                    "vector_identities_present": present})
+
+    assert ledger(8, 3, 1).balanced  # 3 new documents, 1 re-sent: 5 + 3 = 8
+    assert not ledger(7, 3, 1).balanced  # one added document is not in the index
+    assert ledger(7, 3, 1).unaccounted == 1
+    assert not ledger(8, 3, 0).balanced  # a row read is neither added nor held
 
 
 def test_weaviate_decimal_into_an_existing_number_property_is_still_a_collapse(monkeypatch):
@@ -522,7 +575,9 @@ def test_qdrant_overwrite_success_is_exactly_the_new_data(monkeypatch, tmp_path)
     assert qd.aliases == {"d285_reader": QD}  # the operator's alias follows the new collection
 
 
-def test_qdrant_crash_leftover_backup_is_restored_then_the_next_overwrite_runs(monkeypatch, tmp_path):
+def test_qdrant_crash_leftover_is_refused_with_both_kept_then_put_back_by_the_operator(monkeypatch, tmp_path):
+    from connectors.vector_overwrite_set_aside import VECTOR_HANDLERS
+
     qd = VecQdrant()
     src = _seed_qdrant(monkeypatch, tmp_path, qd)
     fp = "_df_vector_collections"
@@ -535,12 +590,20 @@ def test_qdrant_crash_leftover_backup_is_restored_then_the_next_overwrite_runs(m
     assert not crashed.success
     assert f"{QD}__df_bak" in qd.collections and qd.state(QD, fp) != before
     qd.fail_upsert = None
+    torn = qd.state(QD, f"{QD}__df_bak", fp)
     _sqlite_source(src, [30, 31])
+    again = _run_qdrant(monkeypatch, src, qd)
+    assert not again.success
+    assert f"backup {QD}__df_bak from an earlier overwrite is still present next to {QD}" in str(again.error)
+    assert qd.state(QD, f"{QD}__df_bak", fp) == torn  # refused before anything was changed
+    VECTOR_HANDLERS["qdrant"].restore({"type": "qdrant", "host": "127.0.0.1", "port": 6333},
+                                      QD, f"{QD}__df_bak", None)
+    assert qd.state(QD, fp) == before and f"{QD}__df_bak" not in qd.collections
     ok = _run_qdrant(monkeypatch, src, qd)
     assert ok.success, ok.error
     assert sorted(p["payload"]["source_id"] for p in qd.points[QD].values()) == ["30", "31"]
     assert f"{QD}__df_bak" not in qd.collections
-    assert not [a for a in qd.aliases if a.endswith("_df_ready")]
+    assert not [a for a in qd.aliases if "_df_" in a]
 
 
 def test_qdrant_collection_above_the_backup_limit_is_refused_before_anything_changes(monkeypatch, tmp_path):
@@ -550,7 +613,8 @@ def test_qdrant_collection_above_the_backup_limit_is_refused_before_anything_cha
     monkeypatch.setenv("DATAFLOW_VECTOR_OVERWRITE_BACKUP_MAX_OBJECTS", "4")
     res = _run_qdrant(monkeypatch, src, qd)
     assert not res.success
-    assert "holds 5 object(s), more than the 4" in str(res.error)
+    assert "holds 5 object(s), and an overwrite keeps a copy of at most 4" in str(res.error)
+    assert "DATAFLOW_" not in str(res.error)
     assert qd.state(QD, "_df_vector_collections") == before
     assert f"{QD}__df_bak" not in qd.collections
 

@@ -980,6 +980,9 @@ def _process_db_chunk_inner(run, idx: int, batch: Any) -> dict[str, Any]:
     except WriteBatchBlocked as blocked:
         if tally.keyed_census_acc is not None:
             tally.keyed_census_acc.reverse_last_live_batch()
+        if (blocked.dest_summary or {}).get("failed_batch_rolled_back"):
+            # D285: the writer undid the failing call; the failed-batch undo says so.
+            tally.dest_summary["failed_batch_rolled_back"] = True
         # Persist this batch's quarantine before aborting the stream —
         # bare RuntimeError would drop mid-write FAIL_JOB details.
         details = list(blocked.rejected_details or [])

@@ -124,6 +124,30 @@ _AMBIGUOUS_HELP = {
         "{backup} holds the export objects from before an earlier overwrite; {table} holds "
         "that run's export. Copy the objects back or delete the prefix, then run again."
     ),
+    # D285: a vector backup next to its live object is never settled automatically.
+    "weaviate": (
+        "{backup} is the copy of class {table} an earlier overwrite took before it emptied "
+        "{table}{known}; that run did not finish settling it, so {table} may hold a partial "
+        "load. To keep {table} as it is: delete the class {backup}. To go back to the objects "
+        "from before that run: delete {table}'s objects, copy every object of {backup} except "
+        "the record object back into {table} with its id and vector, then delete {backup}. "
+        "Then run again."
+    ),
+    "qdrant": (
+        "{backup} is the copy of collection {table} an earlier overwrite took before it "
+        "replaced {table}; that run did not finish settling it, so {table} may hold a partial "
+        "load, and aliases that named {table} may still point at {backup}. To keep {table}: "
+        "move those aliases to {table}, then delete collection {backup}. To go back to the "
+        "points from before that run: delete collection {table}, create it with {backup}'s "
+        "configuration and payload indexes, copy {backup}'s points into it, move the aliases "
+        "back to {table}, then delete {backup}. Then run again."
+    ),
+    "pgvector": (
+        "{backup} holds the rows {table} had before an earlier overwrite; {table} holds what "
+        "that run left. To keep {table}: DROP TABLE {backup};  to go back to the rows from "
+        "before it: in one transaction DELETE FROM {table}, INSERT INTO {table} the rows of "
+        "{backup} (same columns), DROP TABLE {backup}. Then run again."
+    ),
 }
 
 

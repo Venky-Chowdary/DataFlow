@@ -868,7 +868,10 @@ def _clear_destination_table(
             )
         except TableDropError as exc:
             logger.error("full_refresh set-aside failed for %s: %s", table_name, exc)
-            raise FullRefreshDropFailed(table_name, str(exc.cause)) from exc
+            from connectors.table_manager import OverwriteRefused
+
+            refused = isinstance(exc, OverwriteRefused)
+            raise FullRefreshDropFailed(table_name, str(exc) if refused else str(exc.cause), refused=refused) from exc
         if backup:
             extra = dict(destination.extra or {})
             extra["overwrite_backup"] = backup

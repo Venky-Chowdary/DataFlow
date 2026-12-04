@@ -87,9 +87,14 @@ class FullRefreshDropFailed(Exception):
     operator can reason about.
     """
 
-    def __init__(self, table_name: str, reason: str) -> None:
+    def __init__(self, table_name: str, reason: str, *, refused: bool = False) -> None:
         self.table_name = table_name
         self.reason = reason
+        if refused:
+            # The overwrite was refused before anything changed, for a reason
+            # the message states in full (D285): no "grant DROP" advice.
+            super().__init__(reason)
+            return
         super().__init__(
             f"full_refresh could not clear destination table '{table_name}': {reason}. "
             "Refusing to append onto rows that should have been replaced. "

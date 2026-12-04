@@ -469,6 +469,8 @@ def settle_single_overwrite_backup(destination: EndpointConfig, *, restore: bool
 
             discard_mysql_overwrite(cfg, str(backup))
         ok = True
+        if restore:
+            _void_checkpoint_after_restore()
     except Exception as exc:  # noqa: BLE001 - backup settle must not hide the transfer result
         logger.error(
             "Overwrite backup %s failed for %s: %s",
@@ -487,6 +489,25 @@ def settle_single_overwrite_backup(destination: EndpointConfig, *, restore: bool
         extra.pop("overwrite_backup_engine", None)
         destination.extra = extra
     return ok
+
+
+def _void_checkpoint_after_restore() -> None:
+    """D285 M1: the restored backup removed every row this run wrote, so its checkpoint goes.
+
+    A resume reads the checkpoint's row count as committed and skips that many
+    source rows; after a restore none of them is in the destination.
+    """
+    from services.cancel_check import active_job_store
+
+    bound = active_job_store()
+    if bound is None:
+        return
+    try:
+        from services.checkpoint_service import Checkpoint, CheckpointService
+
+        CheckpointService(bound[0]).record_cancelled_progress(Checkpoint(job_id=str(bound[1])))
+    except Exception:  # noqa: BLE001 - the restore stands; a resume of an overwrite restarts anyway
+        logger.warning("checkpoint of job %s not voided after a restore", bound[1], exc_info=True)
 
 
 #: ``destination.extra`` key: ``{table: {overwrite_backup, overwrite_backup_engine}}``

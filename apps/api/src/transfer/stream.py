@@ -57,7 +57,7 @@ from services.source_reread import (
 )
 from services.primary_key import dest_is_key_addressed
 from services.duplicate_policy import copy_cannot_keep_stored_rows, merge_skipped_identity_keys, rows_without_kept_keys
-from services.millisecond_fit import merge_truncations as ms_totals
+from services.batch_tallies import merge_batch_tallies as ms_totals
 from services.row_conservation import (
     CENSUS_KEY,
     census_for_duplicate_policy,
@@ -659,9 +659,6 @@ def _stream_database_transfer_impl(
             run.cfg.dest_cfg,
             resolve_dest_table(run.cfg.dest_type, run.cfg.destination, _source_name(run.cfg.source)),
         )
-    if pre_write_rows_before and not isinstance(pinned_before, int):  # D285: a failed append is put back
-        from connectors.vector_overwrite_set_aside import keep_append_snapshot as _keep
-        _keep(run.cfg.dest_type, run.cfg.dest_cfg, run.cfg.destination, resolve_dest_table(run.cfg.dest_type, run.cfg.destination, _source_name(run.cfg.source)))
     if pre_write_rows_before is not None and isinstance(getattr(run.cfg.destination, "extra", None), dict):
         # C16: a cancel is measured against this from the job record, per stream object.
         from services.multi_stream_cancel import pin_rows_before

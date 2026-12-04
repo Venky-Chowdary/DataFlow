@@ -7,27 +7,37 @@ call. A run that failed on a later call left the earlier calls' documents in
 the table and every previous one was gone. (The typed layout is driven as
 PostgreSQL and already empties and loads in one transaction.)
 
-The pgvector writer cannot hold one transaction across calls, so the previous
-rows are kept aside in the same transaction that empties the table: one
-transaction copies the rows server-side into ``<live>__df_bak``
-(``CREATE TABLE ... AS TABLE``), records the table's embedding fingerprint row
-(``_df_vector_collections``) and the row count in the backup table's comment,
-and empties the live table. The live table itself stays — its indexes,
-constraints, grants, comment and owner are untouched, as the in-place
-overwrite always kept them.
+The document-layout writer cannot share one transaction across calls: each
+call creates its indexes on a connection of its own and verifies what it wrote
+from another session, which only sees committed rows. So the previous rows are
+kept aside in the same transaction that empties the table: one transaction
+copies the rows server-side into ``<live>__df_bak`` (``CREATE TABLE ... AS
+TABLE``), records in the backup table's comment the row count, a digest of the
+rows, the owning job, the table's sequence positions and its embedding
+fingerprint row (``_df_vector_collections``), and empties the live table with
+``TRUNCATE`` (sequences continue: no ``RESTART IDENTITY``). The live table
+itself stays — its indexes, constraints, grants, policies, triggers, comment
+and owner are untouched, as the in-place overwrite always kept them. Readers
+see the table empty, then filling call by call, until the run ends.
 
 * restore (any failure, a failed verification included), in one transaction:
-  the live table is emptied, the backup's rows are inserted back (identity
-  values kept, generated columns recomputed), the count is checked, the
-  fingerprint row is put back and the backup is dropped.
+  the backup's rows are checked against the digest, the table's user triggers
+  are suspended (the rows are put back, not inserted anew), the live table is
+  emptied, the backup's rows are inserted back (identity values kept,
+  generated columns recomputed), the count is checked, the sequences are set
+  back to where they were, the fingerprint row is put back, the triggers are
+  enabled again and the backup is dropped.
 * discard (the run committed): the backup is dropped.
 
-The copy doubles the table on disk while the run lasts, so it is bounded like
-the Weaviate / Qdrant copies (``DATAFLOW_VECTOR_OVERWRITE_BACKUP_MAX_OBJECTS``):
-a larger table is refused before anything changes. A backup left by a run that
-died before settling is restored before a new overwrite starts; a table that
-already has the backup name but carries no record is not ours, and the
-overwrite is refused before anything changes.
+Refused before anything changes: a table larger than the copy limit (the
+Weaviate / Qdrant limit), a login without CREATE on the schema (the copy is a
+new table), a table whose row-level security hides rows from this login (the
+copy would hold only the visible rows while TRUNCATE removes them all), and a
+table with enabled user triggers this login cannot suspend (it does not own
+it). A table under the backup name without a record is not ours and is left
+alone; one whose owning job still runs is another run's; one next to the live
+table is not settled automatically (the error says what to run), and one whose
+live table is gone becomes this run's backup.
 """
 
 from __future__ import annotations
@@ -118,16 +128,66 @@ class _Pgvector:
 
     @staticmethod
     def _empty(cur: Any, schema: str, name: str) -> None:
-        """TRUNCATE, or DELETE where a foreign key refuses it (as the in-place overwrite does)."""
+        """TRUNCATE, or DELETE where a foreign key refuses it; sequences continue."""
         from psycopg2 import sql
 
         cur.execute("SAVEPOINT df_overwrite_empty")
         try:
-            cur.execute(sql.SQL("TRUNCATE TABLE {} RESTART IDENTITY").format(_ref(schema, name)))
+            cur.execute(sql.SQL("TRUNCATE TABLE {}").format(_ref(schema, name)))
         except Exception:  # noqa: BLE001 - a referencing foreign key: delete instead
             cur.execute("ROLLBACK TO SAVEPOINT df_overwrite_empty")
             cur.execute(sql.SQL("DELETE FROM {}").format(_ref(schema, name)))
         cur.execute("RELEASE SAVEPOINT df_overwrite_empty")
+
+    @staticmethod
+    def _digest(cur: Any, schema: str, name: str) -> str:
+        """Row count and an order-independent digest of every row's text."""
+        from psycopg2 import sql
+
+        cur.execute(sql.SQL(
+            "SELECT count(*), md5(coalesce(string_agg(h, '' ORDER BY h), '')) "
+            "FROM (SELECT md5(t::text) AS h FROM {} t) d").format(_ref(schema, name)))
+        count, digest = cur.fetchone()
+        return f"{int(count)}:{digest}"
+
+    @staticmethod
+    def _sequences(cur: Any, schema: str, live: str) -> dict[str, list[Any]]:
+        """``{sequence: [value, is_called]}`` for the table's serial / identity columns."""
+        cur.execute(
+            "SELECT q.seq, pg_sequence_last_value(q.seq::regclass), s.seqstart FROM ("
+            "SELECT DISTINCT pg_get_serial_sequence(format('%%I.%%I', %s::text, %s::text), attname) AS seq "
+            "FROM pg_attribute WHERE attrelid = format('%%I.%%I', %s::text, %s::text)::regclass "
+            "AND attnum > 0 AND NOT attisdropped) q "
+            "JOIN pg_sequence s ON s.seqrelid = q.seq::regclass WHERE q.seq IS NOT NULL",
+            (schema, live, schema, live))
+        return {str(seq): [int(start if last is None else last), last is not None]
+                for seq, last, start in cur.fetchall()}
+
+    @staticmethod
+    def _user_triggers(cur: Any, schema: str, live: str) -> list[str]:
+        cur.execute(
+            "SELECT tgname FROM pg_trigger WHERE tgrelid = format('%%I.%%I', %s::text, %s::text)::regclass "
+            "AND NOT tgisinternal AND tgenabled <> 'D' ORDER BY tgname", (schema, live))
+        return [str(r[0]) for r in cur.fetchall()]
+
+    def _refusal(self, cur: Any, schema: str, live: str) -> str:
+        """Why this login cannot keep an exact copy of ``live`` aside ('' when it can)."""
+        cur.execute(
+            "SELECT has_schema_privilege(%s, 'CREATE'), c.relrowsecurity, c.relforcerowsecurity, "
+            "pg_has_role(c.relowner, 'USAGE'), r.rolsuper OR r.rolbypassrls "
+            "FROM pg_class c, pg_roles r WHERE c.oid = format('%%I.%%I', %s::text, %s::text)::regclass "
+            "AND r.rolname = current_user", (schema, schema, live))
+        can_create, rls, forced, owner, exempt = cur.fetchone()
+        if not can_create:
+            return (f"this login has no CREATE privilege on schema {schema!r}, and the overwrite "
+                    "keeps the previous rows in a new table there until the run ends")
+        if rls and not exempt and (forced or not owner):
+            return ("row-level security on the table hides rows from this login, so a copy kept "
+                    "aside would hold only the rows it can see while the overwrite removes them all")
+        if self._user_triggers(cur, schema, live) and not (owner or exempt):
+            return ("the table has triggers this login cannot suspend (it does not own the table), "
+                    "so a failed run could not put the previous rows back without firing them")
+        return ""
 
     def _fingerprint(self, cur: Any, schema: str, live: str) -> list[Any] | None:
         from psycopg2 import sql
@@ -157,6 +217,10 @@ class _Pgvector:
         if not self._exists(cur, schema, live):
             raise TableDropError(live, RuntimeError(
                 f"the live table is missing; the backup {backup} was left in place"))
+        if record.get("digest") and self._digest(cur, schema, backup) != record["digest"]:
+            raise TableDropError(live, RuntimeError(
+                f"the backup {backup} no longer matches the rows recorded when it was taken; "
+                "it was not restored and was left in place for inspection"))
         cur.execute(
             "SELECT a.attname, a.attidentity <> '' FROM pg_attribute a "
             "WHERE a.attrelid = format('%%I.%%I', %s::text, %s::text)::regclass "
@@ -167,13 +231,24 @@ class _Pgvector:
         found = cur.fetchall()
         columns = sql.SQL(", ").join(sql.Identifier(str(r[0])) for r in found)
         override = sql.SQL(" OVERRIDING SYSTEM VALUE") if any(r[1] for r in found) else sql.SQL("")
+        # The rows go back as they were: the table's own triggers do not fire
+        # on them (an audit trigger would log the restore as new inserts).
+        triggers = self._user_triggers(cur, schema, live)
+        for name in triggers:
+            cur.execute(sql.SQL("ALTER TABLE {} DISABLE TRIGGER {}").format(
+                _ref(schema, live), sql.Identifier(name)))
         self._empty(cur, schema, live)  # this run's partial replacement
         cur.execute(sql.SQL("INSERT INTO {} ({}){} SELECT {} FROM {}").format(
             _ref(schema, live), columns, override, columns, _ref(schema, backup)))
+        for name in triggers:
+            cur.execute(sql.SQL("ALTER TABLE {} ENABLE TRIGGER {}").format(
+                _ref(schema, live), sql.Identifier(name)))
         want, got = int(record.get("count") or 0), self._count(cur, schema, live)
         if got != want:
             raise TableDropError(live, RuntimeError(
                 f"restore put back {got} of {want} row(s); the backup {backup} was kept"))
+        for seq, (last, called) in dict(record.get("sequences") or {}).items():
+            cur.execute("SELECT setval(%s::regclass, %s, %s)", (seq, int(last), bool(called)))
         self._put_fingerprint(cur, schema, live, record.get("fingerprint"))
         cur.execute(sql.SQL("DROP TABLE {}").format(_ref(schema, backup)))
 
@@ -196,32 +271,64 @@ class _Pgvector:
     ) -> str | None:
         from psycopg2 import sql
 
-        from connectors.vector_overwrite_set_aside import _refuse_too_large, backup_max_objects
+        from connectors.table_manager import OverwriteRefused
+        from connectors.vector_overwrite_set_aside import (
+            _ambiguous,
+            _current_job,
+            _leased,
+            _refuse_too_large,
+            backup_max_objects,
+            owner_still_running,
+        )
 
         schema_name = self._schema(cfg, schema)
         backup = pgvector_backup_name(table_name)
 
         def work(cur: Any) -> str | None:
+            live_exists = self._exists(cur, schema_name, table_name)
             if self._exists(cur, schema_name, backup):
                 record = self._record(cur, schema_name, backup)
                 if record is None:
-                    raise TableDropError(table_name, RuntimeError(
-                        f"overwrite refused before anything was changed: a table named "
-                        f"{backup!r} already exists and is not an overwrite backup"))
-                self._put_back(cur, schema_name, backup, record)  # that run never committed
-            if not self._exists(cur, schema_name, table_name):
+                    raise OverwriteRefused(table_name, (
+                        f"Overwrite of {table_name!r} refused before anything was changed: a "
+                        f"table named {backup!r} already exists and is not an overwrite backup. "
+                        "Rename or drop it (after checking it holds nothing you need), then run again."))
+                owner = str(record.get("owner") or "")
+                if owner_still_running(owner):
+                    raise _leased(table_name, backup, owner)
+                if live_exists:
+                    raise _ambiguous("pgvector", table_name, backup)
+                return backup  # the only copy of the pre-run rows: this run's backup
+            if not live_exists:
                 return None
+            why = self._refusal(cur, schema_name, table_name)
+            if why:
+                raise OverwriteRefused(table_name, (
+                    f"Overwrite of {table_name!r} refused before anything was changed: {why}."))
             count, limit = self._count(cur, schema_name, table_name), backup_max_objects()
             if count > limit:
-                raise _refuse_too_large("pgvector table", table_name, count, limit)
+                raise _refuse_too_large("pgvector", table_name, count, limit)
             cur.execute(sql.SQL("CREATE TABLE {} AS TABLE {}").format(
                 _ref(schema_name, backup), _ref(schema_name, table_name)))
-            record = {"live": table_name, "count": count,
+            record = {"live": table_name, "count": count, "owner": _current_job()[1],
+                      "digest": self._digest(cur, schema_name, backup),
+                      "sequences": self._sequences(cur, schema_name, table_name),
                       "fingerprint": self._fingerprint(cur, schema_name, table_name)}
             cur.execute(sql.SQL("COMMENT ON TABLE {} IS %s").format(_ref(schema_name, backup)),
                         (_RECORD_PREFIX + json.dumps(record),))
             self._empty(cur, schema_name, table_name)
             return backup
+
+        return self._transaction(cfg, work)
+
+    def count(self, cfg: dict[str, Any], table_name: str) -> int | None:
+        """Rows in the live table (``None``: no such table). Validate's cap check."""
+        schema_name = self._schema(cfg, None)
+
+        def work(cur: Any) -> int | None:
+            if not self._exists(cur, schema_name, table_name):
+                return None
+            return self._count(cur, schema_name, table_name)
 
         return self._transaction(cfg, work)
 

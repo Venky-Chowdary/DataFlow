@@ -325,7 +325,13 @@ def _account_retained_append(
             " The next append to this table is refused until that is settled, "
             "so those rows are not written a second time."
         )
-    return out
+    return f"{note} {out}" if dest_summary.get("failed_batch_rolled_back") else out
+
+
+_ROLLED_BACK_NOTE = (
+    "The failing batch was rolled back: the objects it replaced were put back "
+    "and the ones it added were removed."
+)
 
 
 def _decide(
@@ -396,6 +402,10 @@ def _decide(
             f"No row of this run was written; the destination still holds the "
             f"{before} row(s) it held before.",
         )
+    if before != 0 and dest_summary.get("failed_batch_rolled_back"):
+        # D285: the writer put back what its failing call replaced and removed
+        # what it added; the batches committed before it stay (D134).
+        return ("retained", _ROLLED_BACK_NOTE)
     if before != 0:
         if store and _mode_merges_append(mode):
             # An occupied object-store append rewrote the live object with

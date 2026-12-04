@@ -63,6 +63,10 @@ def _writer_diagnostics(result: Any) -> dict[str, Any]:
             "collapsed_duplicate_rows",
             # Values a millisecond carrier truncated under the ack (D148).
             "ms_truncated_values",
+            # D285: the failing call was undone; the identity census of a committed one.
+            "failed_batch_rolled_back",
+            "vector_identities_added",
+            "vector_identities_present",
         ):
             if key in meta and meta[key] is not None:
                 out[key] = meta[key]
