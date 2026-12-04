@@ -965,7 +965,12 @@ def _native_exact_decimal_carrier(target_type: str, dest_db: str) -> int | None:
         return 0 if is_unlimited_string_carrier(target_type) or "(" not in target_type else None
     if "(" in carrier:
         return None  # a sized DECIMAL(p,s): the bounded check above decides
-    return _NATIVE_DECIMAL_DIGITS.get(db)
+    digits = _NATIVE_DECIMAL_DIGITS.get(db)
+    if digits == 0 and "(" in target_type:
+        # Kafka's bare ``decimal`` is unbounded text; a declared DECIMAL(5,2)
+        # field is held to its declaration by the bounded check.
+        return None
+    return digits
 
 
 def _binary64_carrier(target_type: str, dest_db: str) -> bool:
