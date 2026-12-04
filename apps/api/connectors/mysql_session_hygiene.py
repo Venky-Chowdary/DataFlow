@@ -10,11 +10,14 @@ borrower must never inherit any of it.
   (``release``). A session that rolled back cleanly then sits idle; nothing
   can run on it until the next borrow, so that borrow does not roll back
   again. A session whose release rollback failed is rolled back on borrow.
-* Every statement a borrower sends is watched (``track``). A session that ran
-  only plain reads (``SELECT`` / ``SHOW`` / ``DESCRIBE`` / ``EXPLAIN`` /
-  ``WITH``, no ``INTO`` and no ``:=``), kept its autocommit mode, database and
-  character set, is untouched and is handed on as it is. Anything else is a
-  touched session: ``COM_RESET_CONNECTION`` (transaction, session and user
+* Every statement a borrower sends is watched (``track``), and so is
+  ``select_db``. A session that ran only plain reads (``SELECT`` / ``SHOW`` /
+  ``DESCRIBE`` / ``EXPLAIN`` / ``WITH`` with no ``INTO``, no ``:=``, no
+  executable ``/*! */`` comment and no call to anything but a known stateless
+  built-in, so no stored function and no ``LAST_INSERT_ID(n)``) or a bare
+  transaction verb (``BEGIN NOT ATOMIC`` is not one), and kept its autocommit
+  mode, database and character set, is untouched and is handed on as it is.
+  Anything else is a touched session: ``COM_RESET_CONNECTION`` (transaction, session and user
   variables, temporary tables, named locks, prepared statements), then the
   client's autocommit mode, character set and database again, and the
   caller's session guards are re-applied from scratch.
@@ -32,21 +35,71 @@ _TOUCHED = "_df_session_touched"
 _CLEAN_RELEASE = "_df_released_clean"
 _HOME = "_df_session_home"
 
-_COMMENT = re.compile(r"^\s*(?:/\*.*?\*/\s*|--[^\n]*\n\s*|#[^\n]*\n\s*)*", re.S)
+_COMMENT = re.compile(r"^\s*(?:/\*(?![!M]).*?\*/\s*|--[^\n]*\n\s*|#[^\n]*\n\s*)*", re.S)
+#: ``/*! ... */`` and ``/*M! ... */`` are executed by the server, not ignored.
+_EXECUTABLE_COMMENT = re.compile(r"/\*M?!")
 _READ_VERBS = ("select", "show", "describe", "desc", "explain", "with")
-_TX_VERBS = ("rollback", "commit", "begin", "start transaction")
-_SIDE_EFFECT = re.compile(r":=|\binto\b|\bget_lock\s*\(|\bset_config\s*\(", re.I)
+#: Only the bare transaction verbs: ``BEGIN NOT ATOMIC ... END`` is a compound
+#: statement that can set anything.
+_TX = re.compile(
+    r"(?:begin(?:\s+work)?|commit(?:\s+work)?|rollback(?:\s+work)?"
+    r"|start\s+transaction(?:\s+(?:read\s+only|read\s+write|with\s+consistent\s+snapshot)"
+    r"(?:\s*,\s*(?:read\s+only|read\s+write|with\s+consistent\s+snapshot))*)?)\s*;?\s*",
+    re.I,
+)
+_SIDE_EFFECT = re.compile(r":=|\binto\b", re.I)
+_STRING = re.compile(r"'(?:[^'\\]|\\.|'')*'|\"(?:[^\"\\]|\\.|\"\")*\"", re.S)
+#: A call: a name (bare, qualified or back-quoted) followed by ``(``.
+_CALL = re.compile(r"(\.\s*)?(`[^`]*`|[a-z_][a-z0-9_$]*)\s*\(", re.I)
+#: Built-in functions (and keywords that precede ``(``) that leave no session
+#: state behind. Any other call may be a stored function, which can set user
+#: variables or write; ``LAST_INSERT_ID(n)`` sets the session's insert id.
+#: Unknown means touched: the cost of a wrong guess is one reset.
+_STATELESS_CALLS = frozenset("""
+    select distinct row lateral abs acos adddate addtime aes_decrypt all and any as ascii asin atan atan2 avg between bin
+    binary bit_and bit_count bit_length bit_or bit_xor by case cast ceil ceiling char
+    char_length character_length charset coalesce coercibility collation concat concat_ws
+    connection_id conv convert convert_tz cos cot count crc32 curdate current_date current_role
+    current_time current_timestamp current_user curtime database date date_add date_format
+    date_sub datediff datetime day dayname dayofmonth dayofweek dayofyear decimal default
+    degrees double elt else exists exp export_set extract field find_in_set float floor format
+    from from_days from_unixtime greatest group_concat hex hour if ifnull in index inet6_aton
+    inet6_ntoa inet_aton inet_ntoa instr int integer interval is isnull join json_array
+    json_arrayagg json_contains json_contains_path json_depth json_extract json_keys json_length
+    json_object json_objectagg json_quote json_type json_unquote json_valid json_value key
+    last_day lcase least left length like ln localtime localtimestamp locate log log10 log2
+    lower lpad ltrim make_set makedate maketime max md5 microsecond mid min minute mod month
+    monthname not now nullif numeric oct octet_length on or ord over partition period_add
+    period_diff pi position pow power quarter quote radians rand regexp regexp_instr
+    regexp_replace regexp_substr repeat replace reverse right round row_number rpad rtrim
+    schema sec_to_time second sha sha1 sha2 sign signed sin sleep soundex space sqrt std stddev
+    stddev_pop stddev_samp str_to_date strcmp subdate substr substring substring_index subtime
+    sum sysdate tan then time time_format time_to_sec timediff timestamp timestampadd
+    timestampdiff to_days to_seconds trim truncate ucase unhex union unix_timestamp unsigned
+    upper user using utc_date utc_time utc_timestamp uuid values var_pop var_samp varchar
+    variance version week weekday weekofyear when where year yearweek
+""".split())
+
+
+def _stateless_calls(body: str) -> bool:
+    for match in _CALL.finditer(_STRING.sub("''", body)):
+        qualified, name = match.group(1), match.group(2)
+        if qualified or name.startswith("`") or name.lower() not in _STATELESS_CALLS:
+            return False
+    return True
 
 
 def is_plain_read(sql: Any) -> bool:
     """A statement that leaves no session state behind once its transaction ends."""
     text = sql.decode("utf-8", "replace") if isinstance(sql, (bytes, bytearray)) else str(sql or "")
+    if _EXECUTABLE_COMMENT.search(text):
+        return False
     body = _COMMENT.sub("", text, count=1).lstrip().lower()
-    if body.startswith(_TX_VERBS):
+    if _TX.fullmatch(body):
         return True
     if not body.startswith(_READ_VERBS):
         return False
-    return not _SIDE_EFFECT.search(body)
+    return not _SIDE_EFFECT.search(body) and _stateless_calls(body)
 
 
 def track(conn: Any) -> None:
@@ -62,8 +115,17 @@ def track(conn: Any) -> None:
             setattr(conn, _TOUCHED, True)
         return query(sql, unbuffered=unbuffered)
 
+    select_db = getattr(conn, "select_db", None)
+
+    def switched_db(db: Any) -> Any:
+        # COM_INIT_DB leaves ``conn.db`` as it was: the switch is only seen here.
+        setattr(conn, _TOUCHED, True)
+        return select_db(db)
+
     try:
         conn.query = watched
+        if callable(select_db):
+            conn.select_db = switched_db
         conn._df_tracked = True
         setattr(conn, _HOME, (
             getattr(conn, "db", None), getattr(conn, "charset", None),

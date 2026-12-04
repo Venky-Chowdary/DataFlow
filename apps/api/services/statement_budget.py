@@ -118,7 +118,29 @@ def _on_checkout(dbapi_connection: Any, record: Any, _proxy: Any) -> None:
 
 
 _READ = re.compile(r"^\s*(?:/\*.*?\*/\s*|--[^\n]*\n\s*)*(select|with)\b", re.I | re.S)
-_NOT_A_PLAIN_READ = re.compile(r"\binto\b|\bfor\s+update\b|:=", re.I)
+_NOT_A_PLAIN_READ = re.compile(r"\binto\b|\bfor\s+update\b|:=|/\*M?!", re.I)
+_WITH_WRITE = re.compile(r"^\s*(?:/\*.*?\*/\s*|--[^\n]*\n\s*)*with\b.*\b(?:delete|update|insert|replace)\b",
+                         re.I | re.S)
+_SERVER_STATUS_IN_TRANS = 1
+_WROTE = "_df_transaction_wrote"
+
+
+def _read_only_variable(dbapi_connection: Any) -> str:
+    """MariaDB 11.1 renamed ``tx_read_only`` to ``transaction_read_only``."""
+    version = getattr(dbapi_connection, "server_version", "") or ""
+    if isinstance(version, (bytes, bytearray)):
+        version = bytes(version).decode("utf-8", "replace")
+    found = re.search(r"(\d+)\.(\d+)\.\d+-MariaDB", str(version), re.I)
+    major_minor = (int(found.group(1)), int(found.group(2))) if found else (0, 0)
+    return "transaction_read_only" if major_minor >= (11, 1) else "tx_read_only"
+
+
+def _transaction_wrote(dbapi_connection: Any) -> bool:
+    """Whether the open transaction ran anything but plain reads (a new one has not)."""
+    status = getattr(dbapi_connection, "server_status", None)
+    if isinstance(status, int) and not status & _SERVER_STATUS_IN_TRANS:
+        setattr(dbapi_connection, _WROTE, False)  # no transaction open
+    return bool(getattr(dbapi_connection, _WROTE, False))
 
 
 def _bound_mariadb_read(
@@ -131,16 +153,44 @@ def _bound_mariadb_read(
     MariaDB) without leaving anything on the session, so a write, DDL or bulk
     statement on the same or a later checkout never runs under a limit that
     would cut it part-way.
+
+    A ``SELECT`` can still write: a stored function it calls, directly or
+    through a view, or a write hidden in an executable ``/*! */`` comment. Cut
+    by the bound, such a write on a non-transactional (MyISAM, Aria) table
+    would stop part-way. So the bounded read also runs read-only
+    (``tx_read_only=1`` for that statement): MariaDB refuses any write in it
+    (ERROR 1792) before a row changes. That holds only while the transaction
+    has not written yet; after a write MariaDB no longer refuses, so a read
+    in a transaction that already ran anything but plain reads is not bounded.
+    A statement with an executable comment, and a ``WITH ... DELETE/UPDATE``,
+    is never bounded.
     """
-    if executemany or not _READ.match(statement or "") or _NOT_A_PLAIN_READ.search(statement):
+    dbapi_connection = getattr(cursor, "connection", None)
+    if _family(dbapi_connection) != "mysql" or not _is_mariadb(dbapi_connection):
+        return statement, parameters
+    from connectors.mysql_session_hygiene import is_plain_read
+
+    wrote = _transaction_wrote(dbapi_connection)
+    if executemany or not is_plain_read(statement):
+        try:
+            setattr(dbapi_connection, _WROTE, True)
+        except (AttributeError, TypeError):
+            pass
+    if (
+        wrote
+        or executemany
+        or not _READ.match(statement or "")
+        or _NOT_A_PLAIN_READ.search(statement)
+        or _WITH_WRITE.match(statement)
+    ):
         return statement, parameters
     from src.ai.copilot.tool_deadline import statement_timeout_seconds
 
     seconds = statement_timeout_seconds()
-    dbapi_connection = getattr(cursor, "connection", None)
-    if seconds is None or _family(dbapi_connection) != "mysql" or not _is_mariadb(dbapi_connection):
+    if seconds is None:
         return statement, parameters
-    return f"SET STATEMENT max_statement_time={seconds:.3f} FOR {statement}", parameters
+    read_only = _read_only_variable(dbapi_connection)
+    return f"SET STATEMENT {read_only}=1, max_statement_time={seconds:.3f} FOR {statement}", parameters
 
 
 def _on_connect(dbapi_connection: Any, _record: Any) -> None:

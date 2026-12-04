@@ -401,6 +401,69 @@ def test_state_left_by_one_borrower_never_reaches_the_next(monkeypatch, first, s
     assert tmp == "temp table gone"
 
 
+_BYPASSES = {
+    # A compound statement, not a transaction verb: it can set anything.
+    "begin_not_atomic": ["BEGIN NOT ATOMIC SET @@SESSION.sql_mode = 'ANSI_QUOTES'; "
+                         "SET @d308_uservar = 'bna'; END"],
+    # Executable comments run on the server; they are not comments.
+    "executable_comment_ctas": ["/*! CREATE TEMPORARY TABLE d308_tmp AS */ SELECT 1 AS x"],
+    "executable_comment_set": ["/*M!100000 SET @d308_uservar = 'ec' */"],
+    # A stored function may set user variables; LAST_INSERT_ID(n) sets the insert id.
+    "stored_function": ["SELECT {fn}()"],
+    "last_insert_id": ["SELECT LAST_INSERT_ID(4242)"],
+    # COM_INIT_DB: PyMySQL leaves conn.db as it was.
+    "select_db": "select_db",
+}
+
+
+@pytest.mark.parametrize("name", list(_BYPASSES))
+def test_a_read_that_is_not_plain_never_hands_its_state_on(monkeypatch, name):
+    """Review 3: five ways a "read" left state on the shared session."""
+    from connectors.mysql_conn import get_connection
+    from services.endpoint_session import endpoint_session_scope
+
+    c = _maria()
+    fn = f"d308fn_{uuid.uuid4().hex[:8]}"
+    raw = _raw(c)
+    try:
+        with raw.cursor() as cur:
+            cur.execute(f"CREATE FUNCTION {fn}() RETURNS INT NOT DETERMINISTIC NO SQL "
+                        "BEGIN SET @d308_uservar = 'from-fn'; RETURN 1; END")
+        wire = _Wire(monkeypatch)
+        with endpoint_session_scope():
+            a = get_connection(purpose="introspect", **_kw(c))
+            if _BYPASSES[name] == "select_db":
+                a.select_db("information_schema")
+            else:
+                with a.cursor() as cur:
+                    for stmt in _BYPASSES[name]:
+                        cur.execute(stmt.format(fn=fn))
+                        cur.fetchall()
+            a.close()
+            b = get_connection(purpose="probe", **_kw(c))
+            with b.cursor() as cur:
+                cur.execute(_STATE)
+                state = cur.fetchone()
+                cur.execute("SELECT LAST_INSERT_ID()")
+                last_insert_id = cur.fetchone()[0]
+                try:
+                    cur.execute("SELECT COUNT(*) FROM d308_tmp")
+                    tmp = "temp table visible"
+                except Exception:  # noqa: BLE001 - the expected outcome
+                    tmp = "temp table gone"
+            b.close()
+    finally:
+        with raw.cursor() as cur:
+            cur.execute(f"DROP FUNCTION IF EXISTS {fn}")
+        raw.close()
+    assert wire.logins == 1, wire.logins
+    assert state[8] is None, state  # no user variable
+    assert "ANSI_QUOTES" not in str(state[1]), state
+    assert state[6] == c["database"], state  # the database the session was opened on
+    assert int(last_insert_id) == 0, last_insert_id
+    assert tmp == "temp table gone"
+
+
 def test_an_untouched_read_session_is_handed_on_without_setup(monkeypatch):
     """The D308 saving stays: plain reads leave nothing, so nothing is redone."""
     from connectors.mysql_conn import get_connection
@@ -487,6 +550,10 @@ def test_write_ddl_and_bulk_statements_never_run_under_the_mariadb_read_budget()
             with engine.begin() as conn:
                 conn.execute(sa.text(f"CREATE TABLE {table} ENGINE=Aria AS SELECT SLEEP(2.2) AS s"))
                 conn.execute(sa.text(f"INSERT INTO {table} SELECT SLEEP(2.2)"))
+                # This transaction wrote: MariaDB would no longer refuse a write
+                # in a read-only statement, so its reads are not bounded either.
+                assert float(conn.execute(sa.text("SELECT @@SESSION.max_statement_time")).scalar()) == 0.0
+            with engine.connect() as conn:  # a fresh transaction: its reads are bounded
                 assert float(conn.execute(sa.text("SELECT @@SESSION.max_statement_time")).scalar()) > 0
             for purpose in ("write", "bulk", "ddl"):
                 raw = get_connection(purpose=purpose, **_kw(c))
@@ -501,3 +568,87 @@ def test_write_ddl_and_bulk_statements_never_run_under_the_mariadb_read_budget()
     finally:
         with engine.begin() as conn:
             conn.execute(sa.text(f"DROP TABLE IF EXISTS {table}"))
+
+
+def _maria_engine(c: dict[str, Any]):
+    from connectors.generic_sql import _engine
+
+    return _engine({"type": "mysql", "host": c["host"], "port": int(c["port"]), "database": c["database"],
+                    "username": c["username"], "password": c["password"], "ssl": False})
+
+
+@pytest.mark.parametrize("through", ["direct", "view"])
+def test_a_read_whose_function_writes_is_refused_whole_not_cut_part_way(through):
+    """Review 3: a bounded SELECT calling a stored function that writes MyISAM rows
+    was cut after 30 of 200 writes. The bounded read runs read-only: refused whole."""
+    c = _maria()
+    import sqlalchemy as sa
+
+    from src.ai.copilot.tool_deadline import deadline_scope
+
+    tag = uuid.uuid4().hex[:8]
+    audit, fn, view = f"d308a_{tag}", f"d308wfn_{tag}", f"d308v_{tag}"
+    raw = _raw(c)
+    try:
+        with raw.cursor() as cur:
+            cur.execute(f"CREATE TABLE {audit} (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=MyISAM")
+            cur.execute(f"CREATE FUNCTION {fn}(x INT) RETURNS INT NOT DETERMINISTIC MODIFIES SQL DATA "
+                        f"BEGIN INSERT INTO {audit} (v) VALUES (x); DO SLEEP(0.05); RETURN x; END")
+            cur.execute(f"CREATE VIEW {view} AS SELECT {fn}(seq) AS x FROM seq_1_to_200")
+        read = (f"SELECT SUM({fn}(seq)) FROM seq_1_to_200" if through == "direct"
+                else f"SELECT SUM(x) FROM {view}")
+        engine = _maria_engine(c)
+        outcome: Any = None
+        with deadline_scope(1.5):
+            with engine.connect() as conn:
+                try:
+                    outcome = conn.execute(sa.text(read)).scalar()
+                except Exception as exc:  # noqa: BLE001 - the refusal is the point
+                    outcome = exc
+        with raw.cursor() as cur:
+            cur.execute(f"SELECT COUNT(*) FROM {audit}")
+            written = int(cur.fetchone()[0])
+    finally:
+        with raw.cursor() as cur:
+            cur.execute(f"DROP VIEW IF EXISTS {view}")
+            cur.execute(f"DROP FUNCTION IF EXISTS {fn}")
+            cur.execute(f"DROP TABLE IF EXISTS {audit}")
+        raw.close()
+    assert written == 0, f"{written}/200 rows written before the cut ({outcome!r})"
+    assert "1792" in str(outcome), outcome  # Cannot execute statement in a READ ONLY transaction
+
+
+def test_an_executable_comment_is_never_bounded():
+    """Review 3: ``/*! ... */`` is executed; a write hidden in it is not a read."""
+    c = _maria()
+    import sqlalchemy as sa
+
+    from src.ai.copilot.tool_deadline import deadline_scope
+
+    table = f"d308e_{uuid.uuid4().hex[:8]}"
+    raw = _raw(c)
+    engine = _maria_engine(c)
+    sent: list[str] = []
+
+    def _seen(_conn, _cursor, statement, *_a) -> None:
+        sent.append(str(statement))
+
+    try:
+        with raw.cursor() as cur:
+            cur.execute(f"CREATE TABLE {table} (id INT PRIMARY KEY, note VARCHAR(10)) ENGINE=Aria")
+            cur.execute(f"INSERT INTO {table} VALUES (99, 'a')")
+        sa.event.listen(engine, "after_cursor_execute", _seen)
+        with deadline_scope(5.0):
+            with engine.begin() as conn:
+                conn.execute(sa.text(f"/*!UPDATE {table} SET note='x' WHERE id = (*/ SELECT 99 /*!)*/"))
+        with raw.cursor() as cur:
+            cur.execute(f"SELECT note FROM {table} WHERE id = 99")
+            note = cur.fetchone()[0]
+    finally:
+        sa.event.remove(engine, "after_cursor_execute", _seen)
+        with raw.cursor() as cur:
+            cur.execute(f"DROP TABLE IF EXISTS {table}")
+        raw.close()
+    hidden = [s for s in sent if "UPDATE" in s]
+    assert hidden and not any(s.lstrip().upper().startswith("SET STATEMENT") for s in hidden), hidden
+    assert note == "x"

@@ -272,8 +272,9 @@ def bind_staged_preflight(
 ) -> Iterator[None]:
     """Bind the staged run only when it is the same check and still fresh.
 
-    A different fingerprint, a result older than ten minutes, or a destination
-    schema that no longer matches the one staging read all skip reuse. Skipping
+    A different fingerprint, a result older than ten minutes, a destination
+    schema that no longer matches the one staging read, or a NULL-cursor probe
+    that ran out of the plan's step budget all skip reuse. Skipping
     runs the gates. It does not reuse a check of different inputs.
 
     A staged run belongs to the first job that reuses it (``job_id``): the
@@ -296,6 +297,13 @@ def bind_staged_preflight(
         row = dict(live) if live is not None else None
     if row is not None and job_id and row.get("bound_job") not in (None, job_id):
         row = None  # another job already reused it: no schema read either
+    if row is not None:
+        from services.null_cursor_probe import null_cursor_gate_unmeasured
+
+        if null_cursor_gate_unmeasured(row.get("result")):
+            # The plan's NULL-cursor probe ran out of its step budget: Execute
+            # measures again with its own, larger one (D423).
+            row = None
     if row is not None and row.get("fingerprint") != fingerprint:
         row = None
     if row is not None and time.time() - float(row.get("saved_at") or 0) > _TTL_SECONDS:

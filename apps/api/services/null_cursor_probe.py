@@ -373,6 +373,23 @@ def probe_null_cursor_count(
         )
 
 
+def null_cursor_gate_unmeasured(result: Any) -> bool:
+    """A preflight result whose NULL-cursor gate ran out of its step budget.
+
+    That gate was judged on a plan's short budget (timed out, or a NULL found
+    whose count did not finish); Execute gives the probe more (D423), so a
+    staged result carrying it must not stand in for Execute's own check.
+    """
+    gates = result.get("gates") if isinstance(result, dict) else None
+    for gate in gates or []:
+        if not isinstance(gate, dict) or gate.get("id") != "g_nullable_cursor":
+            continue
+        details = gate.get("details") if isinstance(gate.get("details"), dict) else {}
+        if details.get("probe_status") == TIMED_OUT or details.get("null_count_exact") is False:
+            return True
+    return False
+
+
 def build_cursor_value_gates(
     *,
     read_scope: Any,
