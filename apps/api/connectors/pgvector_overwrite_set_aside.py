@@ -34,10 +34,12 @@ Weaviate / Qdrant limit), a login without CREATE on the schema (the copy is a
 new table), a table whose row-level security hides rows from this login (the
 copy would hold only the visible rows while TRUNCATE removes them all), and a
 table with enabled user triggers this login cannot suspend (it does not own
-it). A table under the backup name without a record is not ours and is left
-alone; one whose owning job still runs is another run's; one next to the live
-table is not settled automatically (the error says what to run), and one whose
-live table is gone becomes this run's backup.
+it). Each suspended trigger is enabled again in the firing mode it had
+(``ENABLE``, ``ENABLE ALWAYS``, ``ENABLE REPLICA``). A table under the backup
+name without a record is not ours and is left alone; one whose owning job
+still runs (or cannot be confirmed finished) is another run's; a complete one
+is never settled automatically, whether next to the live table or without it
+(the user may have dropped it on purpose): the error says what to run.
 """
 
 from __future__ import annotations
@@ -55,6 +57,8 @@ _SUFFIX = "__df_bak"
 _RECORD_PREFIX = "dataflow:overwrite-backup:"
 _SIDECAR = "_df_vector_collections"
 _PG_IDENT_MAX = 63
+#: ``pg_trigger.tgenabled`` -> the ENABLE clause that sets it back.
+_ENABLE_MODE = {"O": "", "A": "ALWAYS ", "R": "REPLICA "}
 
 
 def pgvector_backup_name(live: str) -> str:
@@ -164,11 +168,12 @@ class _Pgvector:
                 for seq, last, start in cur.fetchall()}
 
     @staticmethod
-    def _user_triggers(cur: Any, schema: str, live: str) -> list[str]:
+    def _user_triggers(cur: Any, schema: str, live: str) -> dict[str, str]:
+        """``{trigger: firing mode}`` of the enabled user triggers (``O`` / ``A`` / ``R``)."""
         cur.execute(
-            "SELECT tgname FROM pg_trigger WHERE tgrelid = format('%%I.%%I', %s::text, %s::text)::regclass "
+            "SELECT tgname, tgenabled FROM pg_trigger WHERE tgrelid = format('%%I.%%I', %s::text, %s::text)::regclass "
             "AND NOT tgisinternal AND tgenabled <> 'D' ORDER BY tgname", (schema, live))
-        return [str(r[0]) for r in cur.fetchall()]
+        return {str(r[0]): str(r[1]) for r in cur.fetchall()}
 
     def _refusal(self, cur: Any, schema: str, live: str) -> str:
         """Why this login cannot keep an exact copy of ``live`` aside ('' when it can)."""
@@ -240,9 +245,9 @@ class _Pgvector:
         self._empty(cur, schema, live)  # this run's partial replacement
         cur.execute(sql.SQL("INSERT INTO {} ({}){} SELECT {} FROM {}").format(
             _ref(schema, live), columns, override, columns, _ref(schema, backup)))
-        for name in triggers:
-            cur.execute(sql.SQL("ALTER TABLE {} ENABLE TRIGGER {}").format(
-                _ref(schema, live), sql.Identifier(name)))
+        for name, mode in triggers.items():  # each in the firing mode it had (F3)
+            cur.execute(sql.SQL("ALTER TABLE {} ENABLE {}TRIGGER {}").format(
+                _ref(schema, live), sql.SQL(_ENABLE_MODE.get(mode, "")), sql.Identifier(name)))
         want, got = int(record.get("count") or 0), self._count(cur, schema, live)
         if got != want:
             raise TableDropError(live, RuntimeError(
@@ -275,10 +280,10 @@ class _Pgvector:
         from connectors.vector_overwrite_set_aside import (
             _ambiguous,
             _current_job,
-            _leased,
+            _orphaned,
+            _refuse_if_leased,
             _refuse_too_large,
             backup_max_objects,
-            owner_still_running,
         )
 
         schema_name = self._schema(cfg, schema)
@@ -293,12 +298,10 @@ class _Pgvector:
                         f"Overwrite of {table_name!r} refused before anything was changed: a "
                         f"table named {backup!r} already exists and is not an overwrite backup. "
                         "Rename or drop it (after checking it holds nothing you need), then run again."))
-                owner = str(record.get("owner") or "")
-                if owner_still_running(owner):
-                    raise _leased(table_name, backup, owner)
-                if live_exists:
-                    raise _ambiguous("pgvector", table_name, backup)
-                return backup  # the only copy of the pre-run rows: this run's backup
+                _refuse_if_leased(table_name, backup, [str(record.get("owner") or "")])
+                if not live_exists:
+                    raise _orphaned("pgvector", table_name, backup)
+                raise _ambiguous("pgvector", table_name, backup)
             if not live_exists:
                 return None
             why = self._refusal(cur, schema_name, table_name)

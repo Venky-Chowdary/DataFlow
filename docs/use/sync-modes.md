@@ -90,9 +90,14 @@ before anything changes. The limit is 250,000 objects; an administrator sets
 another with `DATAFLOW_VECTOR_OVERWRITE_BACKUP_MAX_OBJECTS` (`0` refuses every
 occupied destination). A backup name that is already taken by an object
 Datawrap did not make is refused, never dropped; a backup held by a run that
-is still writing is refused; a backup left by an earlier run next to the live
-object is never settled automatically — the error says what to run, as for the
-warehouse engines above.
+is still writing is refused, and so is one whose owning run cannot be
+confirmed finished because the job store cannot be read. A complete backup
+left by an earlier run is never settled automatically — not next to the live
+object, and not when the live object is gone either (it may have been removed
+on purpose, so its old content is never brought back unasked). The error says
+what to run to keep things as they are or to go back, as for the warehouse
+engines above. A pgvector restore enables each suspended trigger again in the
+firing mode it had (`ENABLE`, `ENABLE ALWAYS`, `ENABLE REPLICA`).
 
 An append or upsert into these destinations takes no copy. The batches
 committed before a failure stay, and an incremental route's watermark only

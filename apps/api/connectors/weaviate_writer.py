@@ -1188,7 +1188,7 @@ def write_mapped_rows(
             sync_cfg,
             class_name,
             records,
-            identity_columns=vector_identity_columns(pk_cols, mappings, records),
+            identity_columns=(identity_cols := vector_identity_columns(pk_cols, mappings, records)),
             model=embedding_model,
             content_column=content_column,
             embedding_column=embedding_column,
@@ -1263,7 +1263,8 @@ def write_mapped_rows(
                 rejected_rows=len(map_rejected),
                 meta={
                     "embedding_usage": usage.to_dict(),
-                    **_census_meta(None, sync_context["unchanged_source_ids"], wrote=False),
+                    **_census_meta(None, sync_context["unchanged_source_ids"], wrote=False,
+                                   row_keys=_row_keys(records, identity_cols)),
                     "vector_docs_unchanged_skipped": sync_context["unchanged_skipped"],
                     "vector_docs_embedded": 0,
                     "stale_chunks_deleted": 0,
@@ -1394,7 +1395,7 @@ def write_mapped_rows(
     try:
         if class_existed:
             journal = WeaviateWriteJournal(session, base_url, hdrs, class_name, sync_cfg)
-            journal.capture(objects, fingerprint_object_id(class_name))
+            journal.capture(objects, fingerprint_object_id(class_name), _row_keys(records, identity_cols))
         if not class_existed:
             _ensure_class(
                 session,
@@ -1535,7 +1536,8 @@ def write_mapped_rows(
         meta={
             **_weaviate_gate8_meta(objects),
             "embedding_usage": usage.to_dict(),
-            **_census_meta(journal, sync_context["unchanged_source_ids"], rejected_source_ids),
+            **_census_meta(journal, sync_context["unchanged_source_ids"], rejected_source_ids,
+                           row_keys=_row_keys(records, identity_cols)),
             "vector_docs_unchanged_skipped": sync_context["unchanged_skipped"],
             "vector_docs_embedded": sync_context["embedded_docs"],
             "vector_fingerprint_status": fingerprint_status,
@@ -1545,10 +1547,19 @@ def write_mapped_rows(
     )
 
 
-def _census_meta(journal: Any, unchanged: Any, rejected: Any = (), *, wrote: bool = True) -> dict[str, int]:
+def _row_keys(records: Any, identity_cols: Any) -> list[str]:
+    """The document key of every row the call read (as the vectorizer derives it)."""
+    from services.vector_sync import vector_record_key
+
+    return [vector_record_key(r, identity_cols) for r in records or ()]
+
+
+def _census_meta(journal: Any, unchanged: Any, rejected: Any = (), *, wrote: bool = True,
+                 row_keys: Any = ()) -> dict[str, int]:
     """The call's identity census for the row ledger (D285).
 
-    ``wrote=False``: the call wrote nothing, every document was unchanged.
+    ``wrote=False``: the call wrote nothing, every document was unchanged
+    (a row whose document is not among them stays unaccounted).
     A call into a class this run created has no journal and no census: the
     ledger counts that class from zero.
     """
@@ -1559,8 +1570,10 @@ def _census_meta(journal: Any, unchanged: Any, rejected: Any = (), *, wrote: boo
     )
 
     if not wrote:
-        return {IDENTITIES_ADDED_KEY: 0, IDENTITIES_PRESENT_KEY: len(set(unchanged or ()))}
-    return identity_census(journal, unchanged or (), rejected or ())
+        same = {str(s) for s in unchanged or ()}
+        keys = [str(k) for k in row_keys or ()] or sorted(same)
+        return {IDENTITIES_ADDED_KEY: 0, IDENTITIES_PRESENT_KEY: sum(1 for k in keys if k in same)}
+    return identity_census(journal, unchanged or (), rejected or (), row_keys or ())
 
 
 def _weaviate_gate8_meta(objects: list[dict[str, Any]]) -> dict[str, Any]:

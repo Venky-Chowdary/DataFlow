@@ -60,12 +60,13 @@ Which objects are ours, and when a backup can be trusted:
 
 A class / collection under the backup name without that ownership is the
 user's: the overwrite is refused and it is left alone. One whose owning job is
-still running is another run's: refused. A backup of a run that died before it
-was complete (the live object was not touched yet) is dropped. A complete one
-next to the live object is not settled automatically (nothing tells a failed
-restore from a failed discard): the overwrite is refused with what to run, as
-for the SQL set-aside engines. A complete one whose live object is gone becomes
-this run's backup. A backup whose content no longer matches its digest is
+still running, or whose owner cannot be confirmed finished (job store
+unreadable), is refused. A backup of a run that died before it was complete
+(the live object was not touched yet) is dropped. A complete one is never
+settled automatically: next to the live object nothing tells a failed restore
+from a failed discard, and without it the user may have removed the live
+object on purpose. The overwrite is refused with what to run, as for the SQL
+set-aside engines. A backup whose content no longer matches its digest is
 never restored.
 """
 
@@ -180,14 +181,11 @@ def _current_job() -> tuple[Any, str]:
     return (bound[0], str(bound[1] or "")) if bound else (None, "")
 
 
-def owner_still_running(owner: str) -> bool:
-    """Whether job ``owner`` (a backup's lease holder) is another run still writing.
-
-    Unknown counts as running: two runs must never settle each other's backup.
-    """
+def _owner_state(owner: str) -> str:
+    """``"gone"`` (no other run holds it), ``"running"``, or ``"unknown"`` (store unreadable)."""
     store, me = _current_job()
     if not owner or owner == me:
-        return False
+        return "gone"
     from services.job_idempotency import claim_still_blocks
 
     try:
@@ -198,15 +196,65 @@ def owner_still_running(owner: str) -> bool:
         job = store.get_job(owner) or {}
     except Exception:  # noqa: BLE001 - unknown is treated as live
         logger.warning("overwrite lease holder %s could not be read", owner, exc_info=True)
-        return True
-    return claim_still_blocks(holder_id=owner, holder_status=str(job.get("status") or ""), expired=False)
+        return "unknown"
+    running = claim_still_blocks(holder_id=owner, holder_status=str(job.get("status") or ""), expired=False)
+    return "running" if running else "gone"
 
 
-def _leased(live: str, backup: str, owner: str) -> OverwriteRefused:
+def owner_still_running(owner: str) -> bool:
+    """Whether job ``owner`` (a backup's lease holder) may be another run still writing.
+
+    Unknown counts as running: two runs must never settle each other's backup.
+    """
+    return _owner_state(owner) != "gone"
+
+
+def _refuse_if_leased(live: str, backup: str, owners: Any) -> None:
+    """Refuse while a backup's owning job runs, or while that cannot be confirmed (F5)."""
+    for owner in [o for o in owners if o]:
+        state = _owner_state(owner)
+        if state == "running":
+            raise OverwriteRefused(live, (
+                f"Overwrite of {live!r} refused before anything was changed: job {owner} is "
+                f"overwriting it right now and holds its backup {backup!r}. Wait for that run "
+                "to finish, then run again."))
+        if state == "unknown":
+            raise OverwriteRefused(live, (
+                f"Overwrite of {live!r} refused before anything was changed: its backup "
+                f"{backup!r} belongs to job {owner}, and the job store could not be read to "
+                f"confirm whether job {owner} is still running. Retry when the job store is "
+                "reachable."))
+
+
+#: A complete backup whose live object is gone: never restored over a drop (F4).
+_ORPHAN_HELP = {
+    "weaviate": (
+        "If you deleted class {table} on purpose, delete the class {backup}. To go back to "
+        "the objects from before that run: create class {table} with {backup}'s schema "
+        "(without the property " + "_df_overwrite_record" + "), copy every object of {backup} "
+        "except the record object into it with its id and vector, then delete {backup}."
+    ),
+    "qdrant": (
+        "If you deleted collection {table} on purpose, move the aliases that point at "
+        "{backup} where you want them and delete collection {backup}. To go back to the points "
+        "from before that run: create {table} with {backup}'s configuration and payload "
+        "indexes, copy {backup}'s points into it, move the aliases back to {table}, then "
+        "delete {backup}."
+    ),
+    "pgvector": (
+        "If you dropped table {table} on purpose: DROP TABLE {backup}. To go back to the rows "
+        "from before that run: create {table} again as it was, then follow the steps for a "
+        "backup next to its table (run an overwrite to see them)."
+    ),
+}
+
+
+def _orphaned(engine: str, live: str, backup: str) -> OverwriteRefused:
     return OverwriteRefused(live, (
-        f"Overwrite of {live!r} refused before anything was changed: job {owner} is "
-        f"overwriting it right now and holds its backup {backup!r}. Wait for that run to "
-        "finish, then run again."
+        f"Overwrite of {live!r} refused before anything was changed: the backup {backup!r} "
+        f"from an earlier overwrite is still present, but {live!r} itself is gone. It was "
+        "not put back automatically, because it may have been removed on purpose. "
+        + _ORPHAN_HELP[engine].format(table=live, backup=backup) + " Then run again."
     ))
 
 
@@ -469,24 +517,23 @@ class _Weaviate:
         resp = session.delete(f"{base}/v1/schema/{cls}", headers=headers, timeout=60)
         _ok(resp, f"Weaviate class delete {cls}", (200, 204, 404))
 
-    def _settle_leftover(self, rest: tuple, live: str, backup: str, live_exists: bool) -> str | None:
-        """A backup already under the name: refuse, drop it, or adopt it (returned)."""
+    def _settle_leftover(self, rest: tuple, live: str, backup: str, live_exists: bool) -> None:
+        """A backup already under the name: refuse, or drop it when ours and incomplete."""
         found = self._schema(rest, backup)
         if found is None:
             return None
         owner = self._owner(found)
         if owner is None:
             raise _not_ours("class", live, backup)
-        if owner_still_running(owner):
-            raise _leased(live, backup, owner)
+        _refuse_if_leased(live, backup, [owner])
         if self._record(rest, backup) is None:
             # Ours and incomplete: the run died while copying, before it
             # touched the live class. The live class is the truth.
             self._drop(rest, backup)
-            return None
-        if live_exists:
-            raise _ambiguous("weaviate", live, backup, f" (record object id {_marker_id(backup)})")
-        return backup  # the only copy of the pre-run objects: this run's backup
+            return
+        if not live_exists:
+            raise _orphaned("weaviate", live, backup)
+        raise _ambiguous("weaviate", live, backup, f" (record object id {_marker_id(backup)})")
 
     def retire(
         self, cfg: dict[str, Any], table_name: str, schema: str | None, *, approved: bool = False,
@@ -495,9 +542,9 @@ class _Weaviate:
         live = self._name(table_name, cfg)
         backup = vector_backup_name(live)
         live_schema = self._schema(rest, live)
-        adopted = self._settle_leftover(rest, live, backup, live_schema is not None)
-        if adopted or live_schema is None:
-            return adopted  # None: create-new; the failed-batch undo drops what the run created
+        self._settle_leftover(rest, live, backup, live_schema is not None)
+        if live_schema is None:
+            return None  # create-new; the failed-batch undo drops what the run created
         if (live_schema.get("multiTenancyConfig") or {}).get("enabled"):
             raise OverwriteRefused(live, (
                 f"Overwrite of {live!r} refused before anything was changed: the class is "
@@ -799,25 +846,23 @@ class _Qdrant:
         record = payload.get("_df_overwrite_record")
         return dict(record) if isinstance(record, dict) else {}
 
-    def _settle_leftover(self, rest: tuple, live: str, backup: str, live_exists: bool) -> str | None:
+    def _settle_leftover(self, rest: tuple, live: str, backup: str, live_exists: bool) -> None:
         if self._info(rest, backup) is None:
-            return None
+            return
         aliases = self._aliases(rest, backup)
         owners = [a[len(_owner_alias_prefix(backup)):] for a in aliases
                   if a.startswith(_owner_alias_prefix(backup))]
         if not owners and _ready_alias(backup) not in aliases:
             raise _not_ours("collection", live, backup)
-        live_owner = next((o for o in owners if owner_still_running(o)), "")
-        if live_owner:
-            raise _leased(live, backup, live_owner)
+        _refuse_if_leased(live, backup, owners)
         if _ready_alias(backup) not in aliases:
             # Ours and incomplete: the copy never finished, so the live
             # collection was not touched (or a discard had begun). It is the truth.
             self._drop_backup(rest, backup)
-            return None
-        if live_exists:
-            raise _ambiguous("qdrant", live, backup)
-        return backup  # the only copy of the pre-run points: this run's backup
+            return
+        if not live_exists:
+            raise _orphaned("qdrant", live, backup)
+        raise _ambiguous("qdrant", live, backup)
 
     def retire(
         self, cfg: dict[str, Any], table_name: str, schema: str | None, *, approved: bool = False
@@ -826,9 +871,9 @@ class _Qdrant:
         live = self._name(table_name)
         backup = vector_backup_name(live)
         info = self._info(rest, live)
-        adopted = self._settle_leftover(rest, live, backup, info is not None)
-        if adopted or info is None:
-            return adopted
+        self._settle_leftover(rest, live, backup, info is not None)
+        if info is None:
+            return None
         count = self._count(rest, live)
         limit = backup_max_objects()
         if count > limit:

@@ -23,9 +23,16 @@ delta, so an append needs no cap. The journal lives in memory: a process that
 dies inside a call leaves that call as the base code did; the watermark never
 advanced past it, so the next run re-sends those rows under the same ids.
 
+Nothing is undone on an assumption. The journal counts as captured only once
+every read above succeeded; a call whose capture failed writes nothing and is
+reported as such, and its rollback is a no-op (an id the state read did not
+list is deleted only when that read completed, so a failed read can never
+make existing objects look new).
+
 The same read gives the identity census the row ledger needs to close an
-append into an occupied class (:func:`identity_census`): which of the call's
-documents the class already held and which it added.
+append into an occupied class (:func:`identity_census`): for every row the call
+read, whether the class held its document before, the call added it, or
+neither (unaccounted).
 """
 
 from __future__ import annotations
@@ -74,6 +81,8 @@ class WeaviateWriteJournal:
         self.pre_images: dict[str, dict[str, Any]] = {}
         self.fingerprint: dict[str, Any] | None = None
         self.fp_id = ""
+        self.held: set[str] = set()  # documents of every row read that the class held
+        self.captured = False
 
     # ---------------------------------------------------------------- capture
 
@@ -97,18 +106,33 @@ class WeaviateWriteJournal:
         states = vector_engine_read_document_states("weaviate", self.sync_cfg, self.cls, list(source_ids))
         return {str(k): {str(i) for i in (v or {}).get("chunk_ids") or ()} for k, v in states.items()}
 
-    def capture(self, objects: list[dict[str, Any]], fingerprint_id: str) -> None:
-        """Record what this call will write and the pre-image of what it can change."""
-        self.write_ids = {str(o.get("id")) for o in objects if o.get("id")}
-        self.source_ids = sorted({_sid(o) for o in objects} - {""})
-        self.pre_chunks = {k: v for k, v in self._chunks(self.source_ids).items() if v}
+    def capture(self, objects: list[dict[str, Any]], fingerprint_id: str,
+                row_keys: Iterable[str] = ()) -> None:
+        """Record what this call will write and the pre-image of what it can change.
+
+        All or nothing: the journal is armed (``captured``) only after every
+        read succeeded. ``row_keys``: the document key of every row the call
+        read, sent or not, for the census.
+        """
+        self.captured = False
+        probe = self.session.get(f"{self.base}/v1/schema/{self.cls}", headers=self.headers, timeout=15)
+        if probe.status_code != 200:  # a 404 would read every document as absent
+            raise RuntimeError(f"Weaviate class {self.cls} could not be read: {probe.status_code}")
+        write_ids = {str(o.get("id")) for o in objects if o.get("id")}
+        source_ids = sorted({_sid(o) for o in objects} - {""})
+        states = self._chunks(sorted(set(source_ids) | {str(k) for k in row_keys if k}))
+        pre_chunks = {k: v for k, v in states.items() if v and k in set(source_ids)}
         orphans = {str(o.get("id")) for o in objects if o.get("id") and not _sid(o)}
-        for oid in sorted(set().union(*self.pre_chunks.values(), orphans)):
+        pre_images: dict[str, dict[str, Any]] = {}
+        for oid in sorted(set().union(*pre_chunks.values(), orphans)):
             image = self._get(self.cls, oid)
             if image is not None:
-                self.pre_images[oid] = image
-        self.fp_id = fingerprint_id
-        self.fingerprint = self._get(_FP_CLASS, fingerprint_id) if fingerprint_id else None
+                pre_images[oid] = image
+        fingerprint = self._get(_FP_CLASS, fingerprint_id) if fingerprint_id else None
+        self.write_ids, self.source_ids, self.pre_chunks = write_ids, source_ids, pre_chunks
+        self.pre_images, self.fp_id, self.fingerprint = pre_images, fingerprint_id, fingerprint
+        self.held = {k for k, v in states.items() if v}
+        self.captured = True
 
     def present(self) -> set[str]:
         """Documents of this call the class held before it wrote."""
@@ -147,8 +171,10 @@ class WeaviateWriteJournal:
 
         Returns the number of objects put back. Raises
         :class:`JournalRollbackError` when the destination does not read back
-        as it was.
+        as it was, or when the journal was never armed (nothing is assumed).
         """
+        if not self.captured:
+            raise JournalRollbackError("what this batch would replace was never read")
         try:
             for oid in sorted(self.write_ids - set(self.pre_images)):
                 self._delete(self.cls, oid)
@@ -176,6 +202,15 @@ def rolled_back_result(journal: WeaviateWriteJournal | None, error: str, **field
     meta = dict(fields.pop("meta", None) or {})
     if journal is None:
         return {"rows_written": 0, "error": error, "meta": meta, **fields}
+    if not journal.captured:
+        # The capture runs before the call's first write: it failed, so this
+        # call wrote nothing and there is nothing to undo.
+        fields.update(rows_written=0, chunks_completed=0)
+        return {
+            "error": f"{error} This batch was not written: the objects it would replace could "
+            "not be read first, so the class was left exactly as it was.",
+            "meta": meta, **fields,
+        }
     try:
         restored = journal.rollback()
     except JournalRollbackError as exc:
@@ -190,11 +225,23 @@ def rolled_back_result(journal: WeaviateWriteJournal | None, error: str, **field
 
 
 def identity_census(journal: WeaviateWriteJournal | None, unchanged: Iterable[str],
-                    rejected: Iterable[str]) -> dict[str, int]:
-    """``{added, present}`` documents of a committed call, rejected ones left out."""
+                    rejected: Iterable[str], row_keys: Iterable[str] = ()) -> dict[str, int]:
+    """``{added, present}`` over every row of a committed call, rejected ones left out.
+
+    ``added``: documents this call wrote that the class did not hold before.
+    ``present``: the other rows whose document is in the class: it was there
+    before (replaced, unchanged, or skipped by an earlier pass), or another
+    row of this call carries the same document. A row in neither is left out,
+    so the ledger reports it as unaccounted.
+    """
     if journal is None:
         return {}
     held_out = {str(s) for s in rejected}
-    present = (journal.present() | {str(s) for s in unchanged}) - held_out
-    added = set(journal.source_ids) - journal.present() - held_out
-    return {IDENTITIES_ADDED_KEY: len(added), IDENTITIES_PRESENT_KEY: len(present)}
+    keys = [str(k) for k in row_keys if k and str(k) not in held_out]
+    held = journal.held | journal.present() | {str(s) for s in unchanged}
+    written = set(journal.source_ids)
+    added = (written - held) - held_out
+    if not keys:  # no row keys: the documents the call sent or skipped
+        keys = sorted((written | {str(s) for s in unchanged}) - held_out)
+    landed = sum(1 for k in keys if k in held or k in written)
+    return {IDENTITIES_ADDED_KEY: len(added), IDENTITIES_PRESENT_KEY: max(0, landed - len(added))}

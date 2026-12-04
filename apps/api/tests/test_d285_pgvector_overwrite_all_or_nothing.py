@@ -236,18 +236,21 @@ def test_pgvector_crash_leftover_is_refused_with_both_kept_then_put_back_by_the_
     assert not _q("SELECT to_regclass(%s)", (f"public.{BAK}",))[0][0]
 
 
-def test_pgvector_backup_whose_live_table_is_gone_is_adopted_and_put_back(monkeypatch, tmp_path):
+def test_pgvector_backup_whose_live_table_is_gone_is_refused_never_restored(monkeypatch, tmp_path):
+    """F4: the user may have dropped the table on purpose; its old rows never come back unasked."""
     _document_layout_only()
     src, before = _seed(monkeypatch, tmp_path)
     from connectors.pgvector_overwrite_set_aside import _Pgvector
+    from connectors.table_manager import OverwriteRefused
 
     assert _Pgvector().retire(_cfg(), T, "public") == BAK
-    _q(f'CREATE TABLE "{T}__keep" (LIKE "{T}" INCLUDING ALL)')
+    held = _q(f'SELECT t::text FROM "{BAK}" t ORDER BY 1')
     _q(f'DROP TABLE "{T}"')
-    assert _Pgvector().retire(_cfg(), T, "public") == BAK  # live missing: the backup is this run's
-    _q(f'ALTER TABLE "{T}__keep" RENAME TO "{T}"')
-    _Pgvector().restore(_cfg(), T, BAK, "public")
-    assert _state()["rows"] == before["rows"]
+    with pytest.raises(OverwriteRefused, match="is gone") as refused:
+        _Pgvector().retire(_cfg(), T, "public")
+    assert f"DROP TABLE {BAK}" in str(refused.value)
+    assert not _q("SELECT to_regclass(%s)", (f"public.{T}",))[0][0]
+    assert _q(f'SELECT t::text FROM "{BAK}" t ORDER BY 1') == held
 
 
 def test_pgvector_table_with_the_backup_name_that_is_not_ours_refuses_the_overwrite(monkeypatch, tmp_path):
@@ -423,3 +426,92 @@ def test_pgvector_second_overwrite_refuses_while_the_backup_owner_runs(monkeypat
     monkeypatch.setattr(cancel_check, "active_job_store", lambda: (_Jobs(), "job_a"))
     _Pgvector().restore(_cfg(), T, BAK, "public")
     assert _state()["rows"] == before["rows"]
+
+
+@pytest.mark.parametrize("mode,flag", [("", "O"), ("ALWAYS", "A"), ("REPLICA", "R")])
+def test_pgvector_restore_keeps_each_trigger_firing_mode(monkeypatch, tmp_path, mode, flag):
+    """F3: ENABLE ALWAYS / ENABLE REPLICA came back as plain ENABLE ('O')."""
+    _document_layout_only()
+    _seed(monkeypatch, tmp_path)
+    _q("CREATE OR REPLACE FUNCTION d285_noop() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN NEW; END$$")
+    _q(f'CREATE TRIGGER d285_mode_trg BEFORE INSERT ON "{T}" FOR EACH ROW EXECUTE FUNCTION d285_noop()')
+    _q(f'ALTER TABLE "{T}" ENABLE {mode} TRIGGER d285_mode_trg')
+    from connectors.pgvector_overwrite_set_aside import _Pgvector
+
+    _Pgvector().retire(_cfg(), T, "public")
+    _Pgvector().restore(_cfg(), T, BAK, "public")
+    assert _q("SELECT tgenabled FROM pg_trigger WHERE tgname = 'd285_mode_trg'") == [(flag,)]
+
+
+def test_pgvector_owner_unconfirmed_when_the_job_store_is_down(monkeypatch, tmp_path):
+    """F5: an unreadable job store is said as such, not as a running owner."""
+    _document_layout_only()
+    _seed(monkeypatch, tmp_path)
+    import services.cancel_check as cancel_check
+    from connectors.pgvector_overwrite_set_aside import _Pgvector
+    from connectors.table_manager import OverwriteRefused
+
+    class _Down:
+        def get_job(self, job_id):
+            raise RuntimeError("job store down")
+
+    monkeypatch.setattr(cancel_check, "active_job_store", lambda: (_Down(), "job_a"))
+    _Pgvector().retire(_cfg(), T, "public")
+    monkeypatch.setattr(cancel_check, "active_job_store", lambda: (_Down(), "job_b"))
+    with pytest.raises(OverwriteRefused, match="could not be read to confirm whether job job_a"):
+        _Pgvector().retire(_cfg(), T, "public")
+
+
+def test_pgvector_manual_recovery_steps_put_an_identity_table_back_exactly(monkeypatch, tmp_path):
+    """The refusal's "go back" steps, run as written, restore GENERATED ALWAYS identity,
+    trigger modes and sequences without firing the triggers."""
+    _document_layout_only()
+    src, _ = _seed(monkeypatch, tmp_path)
+    _q(f'ALTER TABLE "{T}" ADD COLUMN n bigint GENERATED ALWAYS AS IDENTITY')
+    _q("CREATE TABLE IF NOT EXISTS d285_audit (label text)")
+    _q("TRUNCATE d285_audit")
+    _q("CREATE OR REPLACE FUNCTION d285_audit_fn() RETURNS trigger LANGUAGE plpgsql AS "
+       "$$BEGIN INSERT INTO d285_audit VALUES (NEW.content); RETURN NEW; END$$")
+    _q(f'CREATE TRIGGER d285_audit_trg AFTER INSERT ON "{T}" FOR EACH ROW EXECUTE FUNCTION d285_audit_fn()')
+    _q(f'ALTER TABLE "{T}" ENABLE ALWAYS TRIGGER d285_audit_trg')
+    before = _state()
+    seq = _q(f"SELECT pg_get_serial_sequence('public.{T}', 'n')")[0][0]
+    seq_before = _q(f"SELECT last_value, is_called FROM {seq}")[0]
+    from connectors.pgvector_overwrite_set_aside import _Pgvector
+
+    cols = ", ".join(f'"{c[0]}"' for c in _q(
+        "SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' "
+        "AND table_name = %s AND is_generated = 'NEVER' ORDER BY ordinal_position", (T,)))
+    loaded = ", ".join(c for c in cols.split(", ") if c != '"n"')
+    _Pgvector().retire(_cfg(), T, "public")  # the run then "crashes" after loading a row
+    _q(f'INSERT INTO "{T}" ({loaded}) SELECT {loaded} FROM "{BAK}" LIMIT 1')
+    _q("TRUNCATE d285_audit")
+    _source(src, [30])
+    refused = _run(monkeypatch, src)
+    err = str(refused.error)
+    for step in ("DISABLE TRIGGER USER", "OVERRIDING SYSTEM VALUE", "setval(", "ENABLE [ALWAYS | REPLICA] TRIGGER"):
+        assert step in err, step
+    import json as _json
+
+    record = _json.loads(_q("SELECT obj_description(%s::regclass)", (f"public.{BAK}",))[0][0]
+                         .split(":", 2)[-1])
+    conn = _connect()
+    conn.autocommit = False
+    with conn.cursor() as cur:  # the steps, in one transaction
+        cur.execute(f'ALTER TABLE "{T}" DISABLE TRIGGER USER')
+        cur.execute(f'DELETE FROM "{T}"')
+        cur.execute(f'INSERT INTO "{T}" ({cols}) OVERRIDING SYSTEM VALUE SELECT {cols} FROM "{BAK}"')
+        cur.execute(f'ALTER TABLE "{T}" ENABLE ALWAYS TRIGGER d285_audit_trg')
+        for name, (value, called) in record["sequences"].items():
+            cur.execute("SELECT setval(%s, %s, %s)", (name, value, called))
+        cur.execute(f'DROP TABLE "{BAK}"')
+    conn.commit()
+    conn.close()
+    try:
+        assert _state()["rows"] == before["rows"]
+        assert _q(f"SELECT last_value, is_called FROM {seq}")[0] == seq_before
+        assert _q("SELECT tgenabled FROM pg_trigger WHERE tgname = 'd285_audit_trg'") == [("A",)]
+        assert _q("SELECT count(*) FROM d285_audit") == [(0,)]
+    finally:
+        _q(f'DROP TRIGGER IF EXISTS d285_audit_trg ON "{T}"')
+        _q("DROP TABLE IF EXISTS d285_audit")
