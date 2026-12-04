@@ -547,6 +547,7 @@ from .job_quarantine import (  # noqa: E402,F401 — re-export
     fail_closed_on_silent_loss,
 )
 from .engine_kafka import (  # noqa: E402
+    commit_kafka_offsets_landed_on_failure,
     commit_kafka_offsets_on_accept,
     kafka_nothing_past_committed,
     stamp_kafka_source,
@@ -3090,6 +3091,7 @@ class UniversalTransferEngine:
             )
         except WriteBatchBlocked as blocked:
             blocked.destination_restored = _settle_overwrite_backup(request.destination, restore=True)
+            commit_kafka_offsets_landed_on_failure(request, blocked, restored=blocked.destination_restored)
             dest_summary = {
                 **(blocked.dest_summary or {}),
                 "rejected_details": list(blocked.rejected_details),
@@ -3141,7 +3143,8 @@ class UniversalTransferEngine:
                     dest_summary=dest_summary,
                     recon=recon,
                 )
-            _settle_backup_after_error(request.destination, e, request=request)
+            commit_kafka_offsets_landed_on_failure(  # D286 review: up to what landed
+                request, e, restored=_settle_backup_after_error(request.destination, e, request=request))
             finalize_contract(contract_id, success=False)
             from .engine_runtime_failure import runtime_failure_result
 
@@ -4299,6 +4302,7 @@ class UniversalTransferEngine:
             )
         except WriteBatchBlocked as blocked:
             blocked.destination_restored = _settle_overwrite_backup(request.destination, restore=True)
+            commit_kafka_offsets_landed_on_failure(request, blocked, restored=blocked.destination_restored)
             dest_summary = {
                 **(blocked.dest_summary or {}),
                 "rejected_details": list(blocked.rejected_details),
@@ -4361,7 +4365,8 @@ class UniversalTransferEngine:
                     dest_summary=dest_summary,
                     recon=recon,
                 )
-            _settle_backup_after_error(request.destination, e, request=request)
+            commit_kafka_offsets_landed_on_failure(  # D286 review: up to what landed
+                request, e, restored=_settle_backup_after_error(request.destination, e, request=request))
             finalize_contract(contract_id, success=False)
             from .engine_runtime_failure import runtime_failure_result
 
@@ -5136,6 +5141,7 @@ class UniversalTransferEngine:
             )
         except WriteBatchBlocked as blocked:
             blocked.destination_restored = _settle_overwrite_backup(request.destination, restore=True)
+            commit_kafka_offsets_landed_on_failure(request, blocked, restored=blocked.destination_restored)
             dest_summary = {
                 **(blocked.dest_summary or {}),
                 "rejected_details": list(blocked.rejected_details),
@@ -5188,7 +5194,8 @@ class UniversalTransferEngine:
                     dest_summary=dest_summary,
                     recon=recon,
                 )
-            _settle_backup_after_error(request.destination, e, request=request)
+            commit_kafka_offsets_landed_on_failure(  # D286 review: up to what landed
+                request, e, restored=_settle_backup_after_error(request.destination, e, request=request))
             finalize_contract(contract_id, success=False)
             from .engine_runtime_failure import runtime_failure_result
 

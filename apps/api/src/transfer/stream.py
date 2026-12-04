@@ -2775,7 +2775,9 @@ def _stream_database_transfer_impl(
             )
         if not isinstance(_row_exc, TransferCancelled):
             _undo_failed_write(run, _row_exc)
-        _kafka_failure_offset_note(run.cfg.src_type, run.tally.dest_summary, _row_exc)
+        _kafka_failure_offset_note(
+            run.cfg.src_type, run.tally.dest_summary, _row_exc,
+            sync_mode=str(run.cfg.effective_sync or ""), rows_written=int(run.tally.written or 0))
         raise
     finally:
         if run_after:

@@ -52,18 +52,32 @@ def _kafka_accumulate_offsets(
     return kafka_cursor
 
 
+#: Sync modes whose earlier pages stay in the destination when a later page
+#: fails (no overwrite, no history rewrite): their offsets may be committed.
+_KEEPS_LANDED_PAGES = frozenset({"full_refresh_append", "incremental_append", "upsert", "incremental_deduped"})
+
+
 def _kafka_failure_offset_note(
-    src_type: str, dest_summary: dict[str, Any], exc: BaseException
+    src_type: str, dest_summary: dict[str, Any], exc: BaseException, *, sync_mode: str = "",
+    rows_written: int = 0,
 ) -> None:
     """D85 — a failed Kafka run's message must state the offset position.
 
     Group offsets are never committed inside a run, so on failure the broker
     position is untouched; the exception carries the pending range so the
     operator sees exactly where consumption will resume.
+
+    ``pending_offsets`` only ever holds the end offsets of pages whose write
+    was applied (accumulated after the page's checkpoint). When the failed run
+    keeps those pages (an append or incremental mode whose undo removed
+    nothing), the range is stamped on ``exc.kafka_landed_offsets`` so the
+    engine can commit it once every rollback has run: offsets up to what landed,
+    never past it, as a SQL source's per-batch watermark does (D286 review).
     """
     if src_type != "kafka":
         return
-    pending = (dest_summary.get("kafka_offsets") or {}).get("pending_offsets") or []
+    offsets = dest_summary.get("kafka_offsets") or {}
+    pending = offsets.get("pending_offsets") or []
     if not pending:
         return
     exc.args = (
@@ -71,3 +85,21 @@ def _kafka_failure_offset_note(
         f"Kafka consumer offsets NOT committed (pending: {pending}); "
         "the next run re-reads from the last committed position.",
     )
+    from services.error_handling import TransferCancelled
+    from services.sync_cursor import normalize_sync_mode
+
+    if (
+        isinstance(exc, TransferCancelled)
+        or normalize_sync_mode(sync_mode, default="") not in _KEEPS_LANDED_PAGES
+        or dest_summary.get("partial_batch_removed")
+        or dest_summary.get("partial_batch_undo") in ("cleared", "restored", "multi_stream")
+        or getattr(exc, "destination_restored", False)
+        or getattr(exc, "rows_committed_measured", None) == 0
+    ):
+        return
+    setattr(exc, "kafka_landed_offsets", {
+        "group_id": offsets.get("group_id"), "topic": offsets.get("topic"),
+        "pending_offsets": [dict(item) for item in pending],
+        "rows_kept": measured if isinstance(measured := getattr(exc, "rows_committed_measured", None), int)
+        else int(rows_written or 0),
+    })
