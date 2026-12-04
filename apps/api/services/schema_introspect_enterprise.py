@@ -350,9 +350,15 @@ def _introspect_oracle(**kwargs) -> dict[str, Any]:
         return info
     if not _oracle_reread_allowed(str(info.get("error") or ""), time.monotonic() - started):
         return info
-    logger.info("oracle native column read failed once; re-reading: %s", info.get("error"))
     if remaining_seconds() is None:
+        # A run the user cancelled is not read again: TransferCancelled
+        # propagates to the engine like any other checkpoint.
+        from services.cancel_check import poll_cancel
+
+        poll_cancel()
         time.sleep(_ORACLE_REREAD_BACKOFF_SECONDS)
+        poll_cancel()
+    logger.info("oracle native column read failed once; re-reading: %s", info.get("error"))
     return _introspect_oracle_once(**kwargs)
 
 
