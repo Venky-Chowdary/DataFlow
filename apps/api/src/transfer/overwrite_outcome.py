@@ -41,13 +41,29 @@ def record_settle_failure(
             f"This run's backup {backup} of {table} could not be dropped ({engine}): {detail}. "
             f"Drop {backup} once you have checked {table}; the next overwrite is refused while both exist."
         )
+    uncommitted = _uncommitted(engine, restore, exc)
+    if uncommitted:
+        message += (" The run's commit record was not written either, so the job is not reported "
+                    "as a clean success; the next overwrite settles the backup by this job's status.")
     add_outcome(extra, {
         "status": "restore_failed" if restore else "discard_failed",
         "engine": engine,
         "table": table,
         "backup": backup,
         "message": message,
+        **({"uncommitted": True} if uncommitted else {}),
     })
+
+
+def _uncommitted(engine: str, restore: bool, exc: BaseException) -> bool:
+    """An S3 discard that failed before its ``committed`` marker was written (D441)."""
+    if restore or engine != "s3":
+        return False
+    for err in (exc, getattr(exc, "cause", None), exc.__cause__):
+        flag = getattr(err, "uncommitted", None)
+        if flag is not None:
+            return bool(flag)
+    return True
 
 
 def _items(outcome: dict[str, Any]) -> list[dict[str, Any]]:

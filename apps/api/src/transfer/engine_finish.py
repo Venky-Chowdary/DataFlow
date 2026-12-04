@@ -137,6 +137,7 @@ def _write_success_status(mongo: Any, job_id: str, status: str, **fields: Any) -
         fields.update(error=shortfall, message=shortfall, phase="failed")
     elif status == "completed" and (
         unmeasured or _boundary_duplicates_accepted(fields.get("destination_summary"))
+        or any((w.get("overwrite_backup") or {}).get("uncommitted") for w in warnings or [] if isinstance(w, dict))
     ):
         # D335: a route that accepted possible boundary duplicates never reads green;
         # nor does one whose added column was not measured on copied rows (D438).
