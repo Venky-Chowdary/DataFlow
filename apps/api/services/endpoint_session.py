@@ -38,6 +38,10 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 
+class EndpointScopeClosed(RuntimeError):
+    """A login finished after the endpoint scope that asked for it had closed."""
+
+
 class _Pool:
     def __init__(self, engine: str) -> None:
         self.engine = engine
@@ -171,6 +175,16 @@ def borrow(
         with scope.lock:
             pool.closers = [(c, f) for c, f in pool.closers if c is not candidate]
     conn = open_fn()
+    with scope.lock:
+        late = scope.closed
+    if late:
+        # The scope ended while this login was opening (an abandoned probe):
+        # nothing would ever close it, and an SFTP login keeps a transport
+        # thread for as long as the server holds the connection (D447).
+        _close_quietly(conn, close)
+        raise EndpointScopeClosed(
+            f"The {engine} session was opened after its tool call had ended; it was closed."
+        )
     with scope.lock:
         pool.opened += 1
         pool.closers.append((conn, close))

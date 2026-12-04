@@ -364,3 +364,50 @@ def test_health_is_degraded_near_the_thread_budget_and_new_work_is_refused(healt
     assert health_client.get("/api/v1/health").json()["status"] == "healthy"
     ready = health_client.get("/health/ready").json()
     assert ready["platform_capacity"]["ok"] is True
+
+
+# -- a login opened while its endpoint scope was closing ---------------------------------
+
+
+def test_a_session_opened_after_its_scope_closed_is_not_orphaned():
+    """A plan's probe that outlived the plan (abandoned at the deadline, still
+    logging in) finished its SFTP login after the scope had closed every
+    session it knew. Pre-fix that login was added to the dead scope's list and
+    never closed: its paramiko transport thread ran for as long as the server
+    kept the connection."""
+    import contextvars
+
+    from services import endpoint_session
+
+    closed: list[str] = []
+    opening = threading.Event()
+    finish = threading.Event()
+
+    class _Login:
+        def close(self):
+            closed.append("login")
+
+    def slow_login():
+        opening.set()
+        finish.wait(5)
+        return _Login()
+
+    got: dict = {}
+    with endpoint_session.endpoint_session_scope(["sftp"]):
+        ctx = contextvars.copy_context()
+
+        def probe():
+            try:
+                got["pair"] = ctx.run(
+                    endpoint_session.borrow, "sftp", ("h", 22), slow_login, shared=True
+                )
+            except RuntimeError as exc:  # the scope's tool call is over
+                got["error"] = exc
+
+        worker = threading.Thread(target=probe, daemon=True)
+        worker.start()
+        assert opening.wait(5)
+    finish.set()  # the scope is closed; the late login lands now
+    worker.join(5)
+    assert closed == ["login"], got
+    assert "error" in got and "pair" not in got
