@@ -16,16 +16,28 @@ A sampler on the event loop starts one no-op heartbeat per pool every
 flight per pool) and records how long the heartbeat waited for a thread.
 A sample above ``DATAFLOW_API_POOL_PROBE_SECONDS`` (default 0.5) is *slow*.
 
-Two verdicts, with hysteresis (D321 round 2):
+A heartbeat that could not start, or ended in an error, is slow too: a
+missing heartbeat is never read as a fast one (D321 round 3).
+
+Two verdicts, with hysteresis (D321 rounds 2 and 3):
 
 * ``saturated`` (the pool is slow now): ``/health`` says "degraded". A burst
   of short calls that fills the pool for a moment is not slow: the counters
   alone never decide it, only how long a heartbeat really waited;
-* ``starved`` (``/api/v1`` cannot answer): every sample for
-  ``DATAFLOW_API_POOL_NOT_READY_SECONDS`` (default 15, at least 3 samples) was
-  slow. Only this takes the pod out of rotation (``ready`` false,
-  ``/health/ready`` 503). It clears once every sample for
-  ``DATAFLOW_API_POOL_RECOVER_SECONDS`` (default 10) was fast again.
+* ``starved`` (``/api/v1`` cannot answer): a starvation episode has lasted
+  ``DATAFLOW_API_POOL_NOT_READY_SECONDS`` (default 15, at least 3 samples)
+  and at least 80% of the samples in that window were slow. An episode
+  starts at a slow sample and ends only when the slow share of the window
+  drops below half, so a pool starved 14 s out of every 15 cannot slip
+  through on one fast sample. Only this takes the pod out of rotation
+  (``ready`` false, ``/health/ready`` 503). It clears the same way: a
+  recovery episode of ``DATAFLOW_API_POOL_RECOVER_SECONDS`` (default 10)
+  with at least 80% fast samples.
+
+The verdicts live in a module-level watcher per event loop, not in the
+sampler task: a sampler that dies is restarted by the next ``/health`` with
+its window and verdicts intact, and a sample that raises is logged and
+counted slow instead of ending the sampler.
 
 A tenant cannot cause either: connector calls run on the connector lane, never
 on these pools (that lane's own state is informational). The public body
@@ -35,6 +47,7 @@ carries counts, booleans and fixed sentences only.
 from __future__ import annotations
 
 import asyncio
+import collections
 import logging
 import threading
 import time
@@ -51,8 +64,12 @@ DEFAULT_PROBE_SECONDS = 0.5
 DEFAULT_SAMPLE_SECONDS = 1.0
 DEFAULT_NOT_READY_SECONDS = 15.0
 DEFAULT_RECOVER_SECONDS = 10.0
-#: Never "starved" on fewer consecutive slow samples than this.
+#: Never "starved" on fewer slow samples in the window than this.
 MIN_SLOW_SAMPLES = 3
+#: Share of slow (or fast, to recover) samples a window needs.
+WINDOW_SHARE = 0.8
+#: An episode ends when its share in the window drops below this.
+EPISODE_END_SHARE = 0.5
 POOLS = ("threadpool", "default_executor", "middleware")
 
 #: loop -> its watcher (sampler task and per-pool state).
@@ -103,17 +120,19 @@ def _executor_numbers(loop: asyncio.AbstractEventLoop) -> dict[str, int]:
 
 
 class _Pool:
-    """One pool's heartbeat and its slow/starved run lengths."""
+    """One pool's heartbeat and its sample window."""
 
     def __init__(self, name: str) -> None:
         self.name = name
         self.since: float | None = None  # a heartbeat waits for a thread since
         self.running = False  # ... and has got one
+        self.failed = False  # the last heartbeat could not start or raised
         self.last_wait = 0.0
         self.future: Any = None  # strong reference until it ends
-        self.slow_since: float | None = None
-        self.slow_samples = 0
-        self.fast_since: float | None = None
+        #: (time, slow) per sample, oldest first, pruned to the longer window.
+        self.samples: collections.deque[tuple[float, bool]] = collections.deque()
+        self.slow_since: float | None = None  # starvation episode start
+        self.fast_since: float | None = None  # recovery episode start
         self.saturated = False
         self.starved = False
 
@@ -122,6 +141,22 @@ class _Pool:
         if self.since is not None and not self.running:
             return max(0.0, now - self.since)
         return self.last_wait
+
+    def is_slow(self, now: float, bound: float) -> bool:
+        return self.failed or self.wait(now) > bound
+
+    def share(self, now: float, window: float, slow: bool, since: float | None) -> tuple[float, int]:
+        """Share of slow (or fast) samples in the last ``window`` seconds of an episode.
+
+        Only samples since the episode began (``since``) count: the fast
+        samples before a starvation began say nothing about it.
+        """
+        start = now - window if since is None else max(now - window, since)
+        recent = [s for t, s in self.samples if t >= start]
+        if not recent:
+            return 0.0, 0
+        hits = sum(1 for s in recent if s == slow)
+        return hits / len(recent), hits
 
     def beat(self, start: Any) -> None:
         if self.since is not None:
@@ -133,15 +168,21 @@ class _Pool:
             self.running = True
             self.last_wait = max(0.0, time.monotonic() - since)
 
-        def _done(_future: Any) -> None:
+        def _done(future: Any) -> None:
             self.since = None
             self.running = False
             self.future = None
+            try:
+                self.failed = future.cancelled() or future.exception() is not None
+            except Exception:  # noqa: BLE001 - a heartbeat that cannot report is slow
+                self.failed = True
 
         try:
             future = start(_noop)
-        except RuntimeError:  # no thread could start: D447's capacity check says so
+        except Exception as exc:  # noqa: BLE001 - no thread could start: slow (D447 says why)
             self.since = None
+            self.failed = True
+            logger.debug("API %s heartbeat did not start: %s", self.name, exc)
             return
         future.add_done_callback(_done)
         self.future = future
@@ -182,45 +223,75 @@ class _Watcher:
         bound = probe_seconds()
         not_ready_after = _seconds("DATAFLOW_API_POOL_NOT_READY_SECONDS", DEFAULT_NOT_READY_SECONDS)
         recover_after = _seconds("DATAFLOW_API_POOL_RECOVER_SECONDS", DEFAULT_RECOVER_SECONDS)
+        keep = max(not_ready_after, recover_after) + 1.0
         now = time.monotonic()
         for name, pool in self.pools.items():
-            slow = pool.wait(now) > bound
-            if slow:
-                pool.fast_since = None
-                pool.slow_since = pool.slow_since if pool.slow_since is not None else now
-                pool.slow_samples += 1
-            else:
-                pool.slow_since, pool.slow_samples = None, 0
-                pool.fast_since = pool.fast_since if pool.fast_since is not None else now
-            if (
-                not pool.starved
-                and slow
-                and pool.slow_samples >= MIN_SLOW_SAMPLES
-                and now - (pool.slow_since or now) >= not_ready_after
-            ):
-                pool.starved = True
-                logger.error(
-                    "API %s starved: a request waited %.1fs for a thread over %d samples; "
-                    "/health/ready answers 503 until it recovers",
-                    name,
-                    pool.wait(now),
-                    pool.slow_samples,
-                )
-            elif pool.starved and not slow and now - (pool.fast_since or now) >= recover_after:
-                pool.starved = False
-                logger.warning("API %s answers again; this pod is ready", name)
+            slow = pool.is_slow(now, bound)
+            pool.samples.append((now, slow))
+            while pool.samples and now - pool.samples[0][0] > keep:
+                pool.samples.popleft()
+            self._judge(pool, now, slow, not_ready_after, recover_after)
             pool.saturated = slow or pool.starved
             pool.beat(self._start(name))
 
+    @staticmethod
+    def _judge(pool: _Pool, now: float, slow: bool, not_ready_after: float, recover_after: float) -> None:
+        """Move the starvation and recovery episodes on by one sample."""
+        if slow and pool.slow_since is None:
+            pool.slow_since = now
+        elif pool.slow_since is not None and (
+            pool.share(now, not_ready_after, True, pool.slow_since)[0] < EPISODE_END_SHARE
+        ):
+            pool.slow_since = None
+        if not slow and pool.fast_since is None:
+            pool.fast_since = now
+        elif pool.fast_since is not None and (
+            pool.share(now, recover_after, False, pool.fast_since)[0] < EPISODE_END_SHARE
+        ):
+            pool.fast_since = None
+        slow_share, slow_count = pool.share(now, not_ready_after, True, pool.slow_since)
+        fast_share, _ = pool.share(now, recover_after, False, pool.fast_since)
+        if (
+            not pool.starved
+            and pool.slow_since is not None
+            and now - pool.slow_since >= not_ready_after
+            and slow_share >= WINDOW_SHARE
+            and slow_count >= MIN_SLOW_SAMPLES
+        ):
+            pool.starved = True
+            pool.fast_since = None if slow else now
+            logger.error(
+                "API %s starved: %.0f%% of samples over %.0fs found no thread within the bound; "
+                "/health/ready answers 503 until it recovers",
+                pool.name, slow_share * 100, now - pool.slow_since,
+            )
+        elif (
+            pool.starved
+            and pool.fast_since is not None
+            and now - pool.fast_since >= recover_after
+            and fast_share >= WINDOW_SHARE
+        ):
+            pool.starved = False
+            pool.slow_since = None if not slow else now
+            logger.warning("API %s answers again; this pod is ready", pool.name)
+
     async def run(self) -> None:
+        while True:
+            await asyncio.sleep(_seconds("DATAFLOW_API_POOL_SAMPLE_SECONDS", DEFAULT_SAMPLE_SECONDS))
+            self.tick()
+
+    def tick(self) -> None:
+        """One sample and publish; a sample that raises counts slow, the sampler goes on."""
         try:
-            while True:
-                await asyncio.sleep(_seconds("DATAFLOW_API_POOL_SAMPLE_SECONDS", DEFAULT_SAMPLE_SECONDS))
-                self.sample()
-                self._publish()
-        finally:
-            if _WATCHERS.get(self.loop) is self:
-                _WATCHERS.pop(self.loop, None)
+            self.sample()
+        except Exception:  # noqa: BLE001 - the sampler must outlive a bad sample
+            logger.exception("API pool sample failed; counted as slow")
+            for pool in self.pools.values():
+                pool.failed = True
+        try:
+            self._publish()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("API pool verdicts not published: %s", exc)
 
     def report(self) -> dict[str, Any]:
         bound = probe_seconds()
@@ -231,7 +302,7 @@ class _Watcher:
             pool = self.pools[name]
             wait = pool.wait(now)
             # A wait that grew past the bound since the last sample counts now.
-            saturated = pool.saturated or wait > bound
+            saturated = pool.saturated or pool.is_slow(now, bound)
             pools[name] = {
                 **numbers,
                 "probe_wait_seconds": round(wait, 3) + 0.0,  # never -0.0
@@ -260,10 +331,15 @@ class _Watcher:
 def _watcher() -> _Watcher:
     loop = asyncio.get_running_loop()
     watcher = _WATCHERS.get(loop)
-    if watcher is None or watcher.task is None or watcher.task.done():
+    if watcher is None:
         watcher = _Watcher(loop)
         _WATCHERS[loop] = watcher
-        watcher.sample()  # the first heartbeats start now
+        watcher.tick()  # the first heartbeats start now
+    if watcher.task is None or watcher.task.done():
+        if watcher.task is not None:
+            # The sampler died (cancelled or crashed): restart it on the same
+            # watcher, so its window and a starved verdict survive (D321 r3).
+            logger.warning("API pool sampler stopped; restarting it")
         watcher.task = loop.create_task(watcher.run(), name="df-api-pool-watch")
     return watcher
 

@@ -1062,8 +1062,22 @@ async def health_ready():
     # middleware lane, never behind route work on the shared pool (D321).
     from services.call_lanes import middleware_lane
 
-    payload = await middleware_lane.run_sync(health_service.cached_health)
     state = _health_state()
+    if not state["serving"]:
+        # The answer is already 503 (API pool starved, or out of threads):
+        # say so at once. Waiting for the dependency checks first made a
+        # starved pod's probe as slow as its MongoDB round trip, past the
+        # probe's timeout (D321 round 3: 2.5 s under load).
+        payload = {
+            "status": "degraded",
+            "ready": False,
+            "detail": "; ".join(state["degraded"]),
+            "dependencies": "not checked: this pod cannot serve requests now",
+        }
+        for key in ("connector_pool", "connector_lane", "api_pool", "platform_capacity"):
+            payload[key] = state[key]
+        return JSONResponse(content=payload, status_code=503)
+    payload = await middleware_lane.run_sync(health_service.cached_health)
     for key in ("connector_pool", "connector_lane", "api_pool", "platform_capacity"):
         payload[key] = state[key]
     dependencies_ok = payload.get("status") == "healthy"

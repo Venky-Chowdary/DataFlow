@@ -18,19 +18,26 @@ route waits for:
 
 * a fixed number of workers (``DATAFLOW_CONNECTOR_LANE_WORKERS``, default 16),
   a share per workspace (``DATAFLOW_CONNECTOR_LANE_WORKSPACE_MAX``, default 6)
-  and per tenant (``DATAFLOW_CONNECTOR_LANE_TENANT_MAX``, default 10): the
-  tenant is the workspace's organization, or the signed-in account when the
-  workspace has none, so one person across many workspaces cannot take every
-  worker (D321 round 2);
-* stuck shares: calls past their deadline that are still running count
-  against ``DATAFLOW_CONNECTOR_LANE_WORKSPACE_STUCK_MAX`` (default 3) and
-  ``DATAFLOW_CONNECTOR_LANE_TENANT_STUCK_MAX`` (default 6, and never more
-  than workers minus the tenant share), so one tenant's dead tunnel cannot use
-  up the replacement workers every tenant shares;
+  and per tenant (``DATAFLOW_CONNECTOR_LANE_TENANT_MAX``, default 10, always
+  below the workers): the tenant is the workspace's organization, or the
+  signed-in account when the workspace has none, so one person across many
+  workspaces cannot take every worker (D321 round 2);
+* the bound (D321 round 3): a call past its deadline that is still running
+  keeps counting against both shares until it ends, so a workspace holds at
+  most 6 lane threads and a tenant at most 10, live or stuck. The lane adds
+  one replacement worker per stuck call, up to the 16 workers, so one tenant
+  can never use up the replacements. Within that,
+  ``DATAFLOW_CONNECTOR_LANE_WORKSPACE_STUCK_MAX`` (default 3) and
+  ``DATAFLOW_CONNECTOR_LANE_TENANT_STUCK_MAX`` (default 6) are admission
+  thresholds: a workspace or tenant holding that many calls past their
+  deadline starts no new call until they end. When the stuck calls plus the
+  live calls of tenants that hold stuck calls reach the worker count, those
+  tenants are refused first, so tenants without stuck calls keep the base
+  workers;
 * a deadline per call: the route's own budget (Validate's preflight deadline,
   the tool deadline for introspect and probes). At the deadline the caller
-  answers, the connections the call opened are interrupted, and the call stops
-  counting against its workspace;
+  answers and the connections the call opened are interrupted; the call
+  keeps counting against its workspace's and tenant's shares until it ends;
 * a thread Python cannot kill is *counted*: an abandoned call keeps its worker
   (it is a lane thread, so it can never take a middleware or metadata slot)
   and the lane starts at most one replacement per abandoned call, up to
@@ -208,9 +215,14 @@ def _busy(exc: ConnectorCapacityExceeded, what: str) -> ConnectorLaneBusy:
         else:  # tenant: the organization's (or account's) workspaces together
             subject, own = "your workspaces already have", "their"
         if exc.stuck:
+            past = exc.past_deadline or exc.held
+            held = (
+                f"{exc.held} calls waiting on connected systems, {past} of them past their deadline"
+                if exc.held > past
+                else f"{past} calls past their deadline that are still waiting on connected systems"
+            )
             return ConnectorLaneBusy(
-                f"{what} was not started: {subject} {exc.held} calls past their deadline "
-                "that are still waiting on connected systems. Nothing reached your system. "
+                f"{what} was not started: {subject} {held}. Nothing reached your system. "
                 "Check the systems those calls are waiting on; Datawrap frees their workers "
                 "as they end.",
                 scope=exc.scope,
@@ -263,6 +275,7 @@ async def run_connector_route(
         deadline_scope,
         deadline_timeout_message,
         interrupt_connections,
+        settle_or_abandon,
         stuck_label,
     )
 
@@ -289,6 +302,9 @@ async def run_connector_route(
             describe_timeout=lambda: deadline_timeout_message(what, seconds, progress),
             label=lambda: stuck_label(tool, progress),
             interrupt=abandoned,
+            # A worker writing its outcome at the deadline is waited for, so
+            # the answer never contradicts what it stored (D321 round 3).
+            settle=lambda: settle_or_abandon(progress),
         )
     except ConnectorCallTimeout as exc:
         answer = on_timeout(str(exc))

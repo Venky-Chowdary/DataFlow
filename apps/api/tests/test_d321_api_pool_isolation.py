@@ -346,6 +346,21 @@ def _assert_busy_503(refused: list, scope: str) -> None:
         assert seconds < CEILING, seconds
 
 
+def _many_tenants(monkeypatch) -> None:
+    """Every call its own tenant: one tenant is held below the worker count
+    (D321 round 3), so only many tenants can fill the whole lane."""
+    import itertools
+
+    from services import connector_lane
+
+    ids = itertools.count()
+
+    async def own_tenant(_workspace: str) -> str:
+        return f"account:caller-{next(ids)}"
+
+    monkeypatch.setattr(connector_lane, "_tenant_key", own_tenant)
+
+
 def test_45_hung_validates_fill_the_lane_not_the_api_pool(hole, monkeypatch):
     """45 Validates against a silent host (many tenants: no per-workspace cap).
 
@@ -356,7 +371,7 @@ def test_45_hung_validates_fill_the_lane_not_the_api_pool(hole, monkeypatch):
     (round 2; D281 AC-3).
     """
     monkeypatch.setenv("DATAFLOW_CONNECTOR_LANE_WORKSPACE_MAX", "64")
-    monkeypatch.setenv("DATAFLOW_CONNECTOR_LANE_TENANT_MAX", "64")
+    _many_tenants(monkeypatch)
     _reset_pools()
 
     async def validate(client, _i):
@@ -410,7 +425,7 @@ def test_hung_introspects_never_take_the_default_executor(hole, monkeypatch):
     """The probe's {'jobs': (17.3, 200)}: introspect held the 8 default-executor
     threads GET /jobs needs. Now 24 of them fill the lane, 8 are refused."""
     monkeypatch.setenv("DATAFLOW_CONNECTOR_LANE_WORKSPACE_MAX", "64")
-    monkeypatch.setenv("DATAFLOW_CONNECTOR_LANE_TENANT_MAX", "64")
+    _many_tenants(monkeypatch)
     _reset_pools()
 
     async def introspect(client, _i):
@@ -500,8 +515,11 @@ def test_a_saturated_api_pool_is_reported_and_middlewares_do_not_wait_for_it(mon
         assert body["status"] == "degraded" and body["ready"] is False, body
         assert body["api_pool"]["pools"]["threadpool"]["starved"] is True, body["api_pool"]
     latency, status, body = ready
-    assert status == 503 and latency < CEILING, (latency, status)
-    assert body["api_pool"]["ready"] is False
+    # A starved pod answers readiness at once, without waiting for the
+    # dependency checks (round 3: that wait was the 2.5 s flake's cause).
+    assert status == 503 and body["api_pool"]["ready"] is False, body
+    assert str(body.get("dependencies", "")).startswith("not checked"), body
+    assert latency < CEILING, (latency, status)
 
 
 def test_abandoned_lane_threads_are_counted_capped_and_refused_past_the_cap(monkeypatch):

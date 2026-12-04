@@ -353,8 +353,11 @@ def test_stuck_calls_are_capped_per_workspace_and_per_tenant(fresh_lane, monkeyp
         gate.set()
     print(f"\nD321r2[3b] one workspace stuck={one_ws} tenant stuck={snap['stuck_workers']} refusals={len(busy)}")
     lane = connector_lane.get_lane()
-    assert one_ws <= lane.workspace_stuck_max + lane.workspace_max - 1, one_ws
-    assert snap["stuck_workers"] <= lane.tenant_stuck_max + lane.tenant_max - 1 < lane.max_workers, snap
+    # The bound enforced (round 3): a workspace holds at most workspace_max
+    # lane threads and a tenant at most tenant_max (< max_workers), stuck
+    # calls included.
+    assert one_ws <= lane.workspace_max, one_ws
+    assert snap["stuck_workers"] <= lane.tenant_max < lane.max_workers, snap
     assert other == 7 and took < 1.0, (other, took)
     assert busy and {b.retry_after_sec for b in busy if b.extra.get("scope") != "server"} <= {5, 30}
     assert any(b.extra.get("scope") == "tenant" for b in busy), [b.extra for b in busy]
@@ -535,7 +538,9 @@ def test_an_abandoned_saved_test_never_marks_the_connector_afterwards(tenancy_wo
     connector_lane.reset_for_tests()
     print(f"\nD321r2[7] answered={r.json()} late marks={marks}")
     assert r.json().get("success") is False, r.text[:300]
-    assert marks == [], ("the abandoned test stored an outcome after the route answered", marks)
+    # Round 3: the deadline records the failure it answered; the late
+    # success behind it is never stored.
+    assert marks == [False], ("the stored badge disagrees with the answer", marks)
     from src.ai.copilot.tool_deadline import saved_test_deadline_seconds
 
     monkeypatch.delenv("DATAFLOW_SAVED_TEST_DEADLINE_SECONDS")

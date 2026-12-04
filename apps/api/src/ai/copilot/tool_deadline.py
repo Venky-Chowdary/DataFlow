@@ -162,6 +162,11 @@ class _Progress:
     #: answered without this call's result, so the call must not persist a
     #: result of its own afterwards (:func:`call_abandoned`, D321 round 2).
     abandoned: bool = False
+    #: The worker is persisting its outcome now (:func:`committing`): the
+    #: route waits for it at the deadline instead of answering without it, so
+    #: the answer and the stored state never disagree (D321 round 3).
+    committing: bool = False
+    commit_done: threading.Event = field(default_factory=threading.Event)
 
     # Read-only views of the call's own (first) step, kept for callers that
     # inspect a single step.
@@ -659,6 +664,67 @@ def call_abandoned() -> bool:
     return progress is not None and progress.abandoned
 
 
+#: How long a route waits, past its deadline, for a worker that is writing
+#: its outcome (a store write, never a customer system).
+COMMIT_GRACE_SECONDS = 5.0
+
+
+def begin_commit() -> bool:
+    """Start persisting the running call's outcome; False when the caller already answered.
+
+    Atomic with :func:`settle_or_abandon`: either the call is abandoned first
+    (the route answered without it, nothing may be stored that says
+    otherwise) or the commit started first (the route waits for it).
+    Outside a tool call it always succeeds.
+    """
+    progress = _progress.get()
+    if progress is None:
+        return True
+    with progress.lock:
+        if progress.abandoned:
+            return False
+        progress.committing = True
+        progress.commit_done.clear()
+    return True
+
+
+def end_commit() -> None:
+    """The outcome is stored (or the write failed): the route may answer now."""
+    progress = _progress.get()
+    if progress is None:
+        return
+    with progress.lock:
+        if not progress.committing:
+            return
+        progress.committing = False
+    progress.commit_done.set()
+
+
+@contextlib.contextmanager
+def committing():
+    """``with committing() as allowed:`` persist an outcome only while the caller waits."""
+    allowed = begin_commit()
+    try:
+        yield allowed
+    finally:
+        if allowed:
+            end_commit()
+
+
+def settle_or_abandon(progress: _Progress) -> float:
+    """At the deadline: seconds to wait for a worker writing its outcome, else abandon.
+
+    Returns :data:`COMMIT_GRACE_SECONDS` when the worker is inside
+    :func:`committing` (the route then waits for its result); otherwise marks
+    the call abandoned, so no commit can start afterwards, and returns 0.
+    """
+    with progress.lock:
+        if progress.committing:
+            return COMMIT_GRACE_SECONDS
+        progress.abandoned = True
+    return 0.0
+
+
 def interrupt_connections(progress: _Progress, thread: int | None = None) -> int:
     """Interrupt the connections a call (or one of its threads) still holds.
 
@@ -678,15 +744,18 @@ def interrupt_connections(progress: _Progress, thread: int | None = None) -> int
     for entry in entries:
         with _owners_lock:
             # Only the current owner may shut it: a pooled session checked out
-            # again by another call since then belongs to that call.
+            # again by another call since then belongs to that call. The
+            # check and the shutdown happen under one lock, so a checkin and
+            # a new checkout (which register or unregister under it) cannot
+            # slip in between and get a socket shut under them (D321 r3).
             if _owners.get(id(entry.conn)) is not progress:
                 continue
             _owners.pop(id(entry.conn), None)
-        try:
-            if _interrupt_connection(entry):
-                done += 1
-        except Exception as exc:  # noqa: BLE001 - best effort, per connection
-            logger.debug("connection interrupt skipped: %s", exc)
+            try:
+                if _interrupt_connection(entry):
+                    done += 1
+            except Exception as exc:  # noqa: BLE001 - best effort, per connection
+                logger.debug("connection interrupt skipped: %s", exc)
     return done
 
 

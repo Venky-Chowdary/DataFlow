@@ -105,15 +105,26 @@ class ConnectorCapacityExceeded(RuntimeError):
 class ConnectorShareExceeded(ConnectorCapacityExceeded):
     """A workspace or tenant already has its share of the pool (D321 round 2).
 
-    ``scope`` is ``"workspace"`` or ``"tenant"``; ``stuck`` is True when the
-    share is taken by calls past their deadline that are still running.
+    ``scope`` is ``"workspace"`` or ``"tenant"``; ``held`` is how many lane
+    calls the workspace or tenant holds, ``past_deadline`` how many of them
+    are past their deadline and still running; ``stuck`` is True when those
+    are why the call was refused.
     """
 
-    def __init__(self, message: str, *, scope: str, stuck: bool = False, held: int = 0) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        scope: str,
+        stuck: bool = False,
+        held: int = 0,
+        past_deadline: int = 0,
+    ) -> None:
         super().__init__(message)
         self.scope = scope
         self.stuck = stuck
         self.held = held
+        self.past_deadline = past_deadline
 
 
 class ConnectorPoolSaturated(ConnectorCapacityExceeded):
@@ -215,16 +226,25 @@ class ConnectorExecutor:
         self.workspace_max = workspace_max or _int_setting(
             "DATAFLOW_CONNECTOR_WORKSPACE_MAX", DEFAULT_WORKSPACE_MAX
         )
-        # Shares beyond the live per-workspace one (D321 round 2); 0 = no cap.
+        # Shares beyond the live per-workspace one (D321 rounds 2 and 3); 0 =
+        # no such share. With stuck shares configured (the connector lane) a
+        # call past its deadline that still runs keeps counting against its
+        # workspace's and tenant's share until it ends, so a tenant holds at
+        # most ``tenant_max`` threads, live or stuck. ``tenant_max`` stays
+        # below ``max_workers``: the pool adds one replacement worker per
+        # stuck call, up to ``max_workers``, so one tenant can never use up
+        # the replacements. The stuck shares are admission thresholds within
+        # those: a workspace or tenant holding that many calls past their
+        # deadline starts no new call until they end.
         self.tenant_max = max(0, int(tenant_max))
+        if self.tenant_max:
+            self.tenant_max = min(self.tenant_max, max(1, self.max_workers - 1))
         self.workspace_stuck_max = max(0, int(workspace_stuck_max))
-        # A tenant's calls past their deadline plus the live ones it may still
-        # start must stay under the replacement workers the pool may add
-        # (max_workers): one tenant's dead tunnel then never takes a worker
-        # from anyone else, whatever the settings say.
+        if self.workspace_stuck_max:
+            self.workspace_stuck_max = min(self.workspace_stuck_max, self.workspace_max)
         tenant_stuck = max(0, int(tenant_stuck_max))
         if tenant_stuck and self.tenant_max:
-            tenant_stuck = min(tenant_stuck, max(1, self.max_workers - self.tenant_max))
+            tenant_stuck = min(tenant_stuck, self.tenant_max)
         self.tenant_stuck_max = tenant_stuck
         self._was_ok = True
         self._pool = concurrent.futures.ThreadPoolExecutor(
@@ -275,8 +295,14 @@ class ConnectorExecutor:
         label: Callable[[], str] | None = None,
         interrupt: Callable[[], None] | None = None,
         tenant: str = "",
+        settle: Callable[[], float] | None = None,
     ) -> Any:
         """:meth:`run` for a coroutine: no thread waits for the worker (D321).
+
+        ``settle`` is asked once at the deadline: a positive answer is how
+        much longer to wait for a worker that is writing its outcome (the
+        caller's answer and the stored state must agree, D321 round 3); 0
+        abandons the call now.
 
         A call that finds no free worker is refused at once
         (:class:`ConnectorPoolSaturated`) instead of queuing behind calls that
@@ -295,6 +321,15 @@ class ConnectorExecutor:
         try:
             return await asyncio.wait_for(asyncio.shield(waiter), timeout=seconds)
         except asyncio.TimeoutError:
+            grace = settle() if settle is not None else 0.0
+            if grace > 0:
+                try:
+                    return await asyncio.wait_for(asyncio.shield(waiter), timeout=grace)
+                except asyncio.TimeoutError:
+                    logger.warning(
+                        "connector call %s was still writing its outcome %.0fs past its deadline",
+                        tool, grace,
+                    )
             self._give_up(call, future, tool, seconds)
             raise self._timed_out(call, tool, seconds, describe_timeout) from None
         except asyncio.CancelledError:
@@ -342,47 +377,74 @@ class ConnectorExecutor:
     ) -> ConnectorShareExceeded | None:
         """The share this call would exceed, or None.
 
-        Live calls: an abandoned call is over for its caller, so it no longer
-        holds its workspace's (or tenant's) live share; its worker is still
-        counted by the pool. Calls past their deadline that still run count
-        against a stuck share of their own (when configured), so one
-        workspace's or tenant's dead tunnel cannot use up the replacement
-        workers every tenant shares (D321 round 2).
+        Without stuck shares (the MCP connector pool, D181) an abandoned call
+        gives its workspace slot back at the deadline; its worker is still
+        counted by the pool. With stuck shares (the connector lane, D321
+        rounds 2 and 3) a call past its deadline keeps counting against its
+        workspace's and tenant's share until it really ends, so:
+
+        * a workspace holds at most ``workspace_max`` threads and a tenant at
+          most ``tenant_max`` (< ``max_workers``), live or stuck;
+        * a workspace or tenant holding its stuck share starts nothing new;
+        * when the stuck calls plus the live calls of tenants that hold stuck
+          calls reach ``max_workers`` (every replacement worker is spoken
+          for), those tenants are refused first, and tenants without stuck
+          calls keep the base workers.
         """
         own = [c for c in self._calls if not c.child]
+        counts_stuck = bool(self.workspace_stuck_max or self.tenant_stuck_max)
+
+        def is_stuck(c: _Call) -> bool:
+            return c.abandoned and c.started is not None
+
         live_ws = sum(1 for c in own if c.workspace == key and not c.abandoned)
-        stuck_ws = sum(1 for c in own if c.workspace == key and c.abandoned and c.started is not None)
+        stuck_ws = sum(1 for c in own if c.workspace == key and is_stuck(c))
         live_t = sum(1 for c in own if tenant and c.tenant == tenant and not c.abandoned)
-        stuck_t = sum(
-            1 for c in own if tenant and c.tenant == tenant and c.abandoned and c.started is not None
-        )
+        stuck_t = sum(1 for c in own if tenant and c.tenant == tenant and is_stuck(c))
+        held_ws = live_ws + (stuck_ws if counts_stuck else 0)
+        held_t = live_t + (stuck_t if counts_stuck else 0)
+
+        def refuse(
+            scope: str, held: int, past: int, stuck: bool, why: str, after: str = ""
+        ) -> ConnectorShareExceeded:
+            who = f"Workspace {key}" if scope == "workspace" else f"Tenant {tenant}"
+            return ConnectorShareExceeded(
+                f"{who} {why}; {tool} was not started.{after}",
+                scope=scope, stuck=stuck, held=held, past_deadline=past,
+            )
+
         if self.workspace_stuck_max and stuck_ws >= self.workspace_stuck_max:
-            return ConnectorShareExceeded(
-                f"Workspace {key} has {stuck_ws} connector calls past their deadline that are "
-                f"still waiting on their systems (limit {self.workspace_stuck_max}); {tool} was "
-                "not started. Check the systems they wait on; the pool frees them as they end.",
-                scope="workspace", stuck=True, held=stuck_ws,
-            )
+            return refuse("workspace", held_ws, stuck_ws, True,
+                          f"has {stuck_ws} connector calls past their deadline that are still "
+                          f"waiting on their systems (limit {self.workspace_stuck_max})")
         if tenant and self.tenant_stuck_max and stuck_t >= self.tenant_stuck_max:
-            return ConnectorShareExceeded(
-                f"Tenant {tenant} has {stuck_t} connector calls past their deadline that are "
-                f"still waiting on their systems (limit {self.tenant_stuck_max}); {tool} was "
-                "not started.",
-                scope="tenant", stuck=True, held=stuck_t,
+            return refuse("tenant", held_t, stuck_t, True,
+                          f"has {stuck_t} connector calls past their deadline that are still "
+                          f"waiting on their systems (limit {self.tenant_stuck_max})")
+        if counts_stuck and (stuck_ws or stuck_t):
+            def owner(c: _Call) -> str:
+                return f"t:{c.tenant}" if c.tenant else f"w:{c.workspace}"
+
+            stuck_owners = {owner(c) for c in own if is_stuck(c)}
+            at_risk = len(self._stuck_locked()) + sum(
+                1 for c in own if not c.abandoned and owner(c) in stuck_owners
             )
-        if live_ws >= self.workspace_max:
-            return ConnectorShareExceeded(
-                f"Workspace {key} already has {live_ws} connector calls in flight "
-                f"(limit {self.workspace_max}); {tool} was not started. "
-                "Wait for them to finish or check the sources they are waiting on.",
-                scope="workspace", held=live_ws,
-            )
-        if tenant and self.tenant_max and live_t >= self.tenant_max:
-            return ConnectorShareExceeded(
-                f"Tenant {tenant} already has {live_t} connector calls in flight "
-                f"(limit {self.tenant_max}); {tool} was not started.",
-                scope="tenant", held=live_t,
-            )
+            if at_risk >= self.max_workers:
+                scope = "tenant" if tenant and stuck_t else "workspace"
+                return refuse(scope, held_t if scope == "tenant" else held_ws,
+                              stuck_t if scope == "tenant" else stuck_ws, True,
+                              f"holds connector calls past their deadline and the pool's "
+                              f"{self.max_workers} replacement workers are spoken for")
+        if held_ws >= self.workspace_max:
+            return refuse("workspace", held_ws, stuck_ws if counts_stuck else 0,
+                          counts_stuck and stuck_ws > 0,
+                          f"already has {held_ws} connector calls in flight (limit "
+                          f"{self.workspace_max})",
+                          " Wait for them to finish or check the sources they are waiting on.")
+        if tenant and self.tenant_max and held_t >= self.tenant_max:
+            return refuse("tenant", held_t, stuck_t if counts_stuck else 0,
+                          counts_stuck and stuck_t > 0,
+                          f"already has {held_t} connector calls in flight (limit {self.tenant_max})")
         return None
 
     def _give_up(

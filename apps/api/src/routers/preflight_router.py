@@ -335,15 +335,24 @@ async def run_preflight(body: PreflightRequest, http_request: Request):
             collect_budget_findings,
         )
 
-        from ..ai.copilot.tool_deadline import call_abandoned
+        from ..ai.copilot.tool_deadline import begin_commit, end_commit
 
-        with collect_budget_findings() as found:
-            result = _with_reference(attach_budget_findings(_run_preflight_blocking(body, http_request), found))
-        # Past the deadline the route already answered a blocked run: a late
-        # pass must not record an approval Execute would honour (D321 r2).
-        if not call_abandoned():
-            _record_validate_approval(body, result)
-        return result
+        try:
+            with collect_budget_findings() as found:
+                result = _with_reference(
+                    attach_budget_findings(_run_preflight_blocking(body, http_request), found)
+                )
+            # Past the deadline the route already answered a blocked run: a
+            # late pass must not record an approval Execute would honour
+            # (D321 r2). The run save (_run_preflight_blocking) opened the
+            # commit, or it opens here; a route at its deadline waits for it
+            # to end below, so the answer, the stored run and the approval
+            # agree (D321 r3).
+            if begin_commit():
+                _record_validate_approval(body, result)
+            return result
+        finally:
+            end_commit()
 
     async def _refused(message: str) -> Any:
         # It records the refused run in the shared store: off the event loop.
@@ -923,11 +932,13 @@ def _run_preflight_blocking(body: PreflightRequest, http_request: Request):
         ),
         validation_mode=body.validation_mode,
     )
-    from ..ai.copilot.tool_deadline import call_abandoned
+    from ..ai.copilot.tool_deadline import begin_commit
 
-    if call_abandoned():
+    if not begin_commit():
         # The route already answered (a blocked run at the deadline) and saved
         # that run: this late result is nobody's, never a second run (D321 r2).
+        # Otherwise the commit stays open until the approval is recorded
+        # (run_preflight's _bounded ends it).
         return gated
     from services.preflight_run_store import save_preflight_run
 

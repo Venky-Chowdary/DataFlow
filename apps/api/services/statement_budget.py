@@ -124,9 +124,19 @@ def _on_checkin(dbapi_connection: Any, record: Any) -> None:
     # ("SSL SYSCALL error: EOF detected"). The pre-ping SQLAlchemy runs
     # before the checkout event is claimed by the pinging thread instead
     # (_claim_pings), so a ping on a silent socket stays interruptible.
+    #
+    # The reset below still runs on the call's thread, on the call's socket:
+    # the connection leaves the call only after it, so a reset that hangs on
+    # a silent socket is still ended by the call's deadline (D321 round 3).
     from src.ai.copilot.tool_deadline import unregister_connection
 
-    unregister_connection(dbapi_connection)
+    try:
+        _reset_budget(dbapi_connection, record)
+    finally:
+        unregister_connection(dbapi_connection)
+
+
+def _reset_budget(dbapi_connection: Any, record: Any) -> None:
     family = record.info.pop(_FLAG, None) if record is not None else None
     if not family or dbapi_connection is None:
         return
