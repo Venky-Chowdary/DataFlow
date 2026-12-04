@@ -269,6 +269,13 @@ def stamp_run_proof_context(dest_summary: dict[str, Any] | None, request: Any) -
     filt = getattr(request, "source_filter", None)
     if filt:
         dest_summary["source_filter"] = filt
+        # A run-level date/number locale parses text into typed cells; the
+        # destination audit does not judge a filter column it rewrote (D442).
+        if str(getattr(request, "date_locale", "") or "").strip() or (
+            str(getattr(request, "number_locale", "") or "").strip()
+            and not getattr(request, "number_locale_assumed", False)
+        ):
+            dest_summary["source_filter_run_locale"] = True
         from services.row_filter import null_dropping_warnings
 
         for warning in null_dropping_warnings(filt):
@@ -4121,6 +4128,12 @@ def _maybe_attach_verification_ladder(
         report_["ladder_declined_reason"] = reason
         if _report_is_count_proof_only(report_):
             report_["unproven"] = True
+        if reason != "source_filter_kept_rows_sql_does_not":
+            # DW-D442 round 3: a filtered run whose ladder never read the
+            # destination says its row-filter audit did not run.
+            from services.filter_destination_audit import note_not_run
+
+            report_ = note_not_run(report_, dest_summary, reason)
         return report_
 
     dest_type = resolve_driver_type(endpoint.format)
@@ -4650,6 +4663,7 @@ def _maybe_attach_verification_ladder(
             out, dest_summary=dest_summary, target_rows=full_target_rows, mappings=mappings,
             target_cols=target_cols, key_cols=key_cols, sync_mode=sync_mode,
             dest_engine=dest_type, witness=witness, records=records,
+            source_engine=resolve_driver_type(source_endpoint.format) if source_endpoint is not None else "",
         )
     if window_scoped_target:
         # Round 5 (D203 prov.) — the ladder allows the extra rows an append

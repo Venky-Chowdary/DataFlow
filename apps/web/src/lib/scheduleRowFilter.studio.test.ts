@@ -8,7 +8,12 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 
-import { studioReplayFilterConfig, studioReplayFilterLine } from "./scheduleRowFilter.js";
+import {
+  appendSourceFilterJson,
+  studioReplayExecuteFilter,
+  studioReplayFilterConfig,
+  studioReplayFilterLine,
+} from "./scheduleRowFilter.js";
 
 describe("Studio replay of a filtered schedule (DW-D442)", () => {
   it("puts the schedule's filter on the Validate source_config, and nothing when it has none", () => {
@@ -30,5 +35,29 @@ describe("Studio replay of a filtered schedule (DW-D442)", () => {
     assert.match(call, /\.\.\.studioReplayFilterConfig\(replayScheduleId \? replayRowFilter : undefined\)/);
     assert.match(page, /fetchSchedule\(replayScheduleId\)[\s\S]{0,200}setReplayRowFilter\(/);
     assert.match(page, /data-testid="studio-replay-row-filter"/);
+  });
+
+  it("sends the same filter on Execute, so a filtered Validate never approves an unfiltered copy", () => {
+    const filter = { column: "id", op: "ne", value: 7 };
+    assert.deepEqual(studioReplayExecuteFilter(filter), filter);
+    assert.equal(studioReplayExecuteFilter({}), undefined);
+    assert.equal(studioReplayExecuteFilter(undefined), undefined);
+    const form = new FormData();
+    appendSourceFilterJson(form, filter);
+    assert.deepEqual(JSON.parse(String(form.get("source_filter_json"))), filter);
+    const none = new FormData();
+    appendSourceFilterJson(none, {});
+    assert.equal(none.has("source_filter_json"), false);
+  });
+
+  it("is wired into Studio's Execute request and runUniversalTransfer's form", () => {
+    const page = readFileSync(new URL("../pages/TransferPage.tsx", import.meta.url), "utf8");
+    const start = page.indexOf("const data = await runUniversalTransfer({");
+    const call = page.slice(start, page.indexOf("sourceExtra:", start));
+    assert.match(call, /sourceFilter: studioReplayExecuteFilter\(replayScheduleId \? replayRowFilter : undefined\)/);
+    const api = readFileSync(new URL("./api.ts", import.meta.url), "utf8");
+    const at = api.indexOf("export async function runUniversalTransfer(");
+    const fn = api.slice(at, api.indexOf("formData.append(\"dest_kind\"", at));
+    assert.match(fn, /appendSourceFilterJson\(formData, options\.sourceFilter\)/);
   });
 });

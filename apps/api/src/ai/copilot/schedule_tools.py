@@ -273,7 +273,16 @@ def create_schedule(
     resolved_mode = str(plan.get("sync_mode") or "full_refresh_append")
     # The row filter every run applies, refused here exactly as POST /schedules
     # refuses it (a mirror, SCD2 or CDC route never applies one).
-    row_filter = dict(source_filter or {})
+    # DW-D442 round 3: the plan's bound filter — each column in the source's own
+    # spelling, each operator canonical — never the words as typed. A raw ``ID``
+    # saved fine and failed every run against the column ``id``.
+    row_filter = dict(plan.get("source_filter") or {}) if source_filter else {}
+    if source_filter and not row_filter:
+        return _tool_result(
+            tool, success=False,
+            error="The plan did not bind the row filter you asked for to this source's columns, so "
+                  "nothing was staged — a schedule without it would copy the rows you excluded.",
+        )
     filter_refusal = schedule_filter_refusal(row_filter, resolved_mode, plan.get("stream_contracts") or [])
     if filter_refusal:
         return _tool_result(tool, success=False, error=filter_refusal)

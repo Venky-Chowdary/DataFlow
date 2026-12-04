@@ -17,6 +17,7 @@ import { getActiveWorkspaceId } from "./workspace";
 import { permissionFromRefusal, refusalSentence } from "./permissionCopy";
 import { readErrorEnvelope, type ErrorCopy } from "./errorCopy";
 import { readOptionsPayload } from "./readOptions";
+import { appendSourceFilterJson, type ScheduleRowFilter } from "./scheduleRowFilter";
 import { neutralizeFormulaCell } from "./csvSafety";
 import type { RecipeBindingWire } from "./recipeBindingWire";
 import type { RuleCompileReport } from "./businessRules";
@@ -3624,10 +3625,13 @@ export async function runUniversalTransfer(options: {
   transformRecipeVersion?: number;
   transformRecipeVersionMode?: "pin" | "follow";
   transformRecipeParams?: Record<string, unknown>;
+  /** Row filter the read applies (a replayed schedule's); Validate approved it. */
+  sourceFilter?: ScheduleRowFilter;
 }) {
   const formData = new FormData();
   if (options.file) formData.append("file", options.file);
   formData.append("source_kind", options.sourceKind || "file");
+  appendSourceFilterJson(formData, options.sourceFilter);
   if (options.sourceFormat) formData.append("source_format", options.sourceFormat);
   formData.append("dest_kind", options.destKind || "database");
   formData.append("dest_format", options.destFormat || "mongodb");

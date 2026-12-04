@@ -244,3 +244,46 @@ def test_incremental_filter_narrowed_reports_the_rows_it_leaves(world):
     assert audit.get("rows_outside_filter") == 1 and audit.get("written_by_this_run") == 0, audit
     assert str(rec.get("message") or "").startswith("Finding: the destination holds 1 row(s)")
     assert 7 in {r[0] for r in _pg(cfg, f'SELECT id FROM "{dest_table}"')}
+
+
+@pytest.mark.parametrize("dest", ["pg", "my", "sqlite"])
+@pytest.mark.parametrize("op, expected", [("lt", 9), ("gte", 21)])
+def test_timestamp_filter_writes_what_sql_selects_and_the_audit_agrees(world, tmp_path, dest, op, expected):
+    """Review round 3 (pre-existing, F1): ``updated_at gte '2026-12-01 00:00:10'``
+    compared the timestamp as ISO text ('T' > ' ') and wrote all 30 rows on a
+    green run. Typed, it writes the 21 rows PostgreSQL's WHERE selects (9 for
+    ``lt``), and the destination audit — on PostgreSQL, MariaDB and a SQLite
+    TEXT carrier — finds none outside the filter."""
+    from services import schedule_runner
+    from services.connector_store import create_connector
+
+    if dest == "my" and not mysql_up():
+        pytest.skip("MySQL/MariaDB is not reachable")
+    cfg, tag, src_table, dropped = world
+    dest_table = f"d442_ts_{dest}_{op}_{tag}"
+    src = _connector("TS S", "pg")
+    if dest == "sqlite":
+        dst = create_connector({"name": "TS D", "type": "sqlite", "role": "destination",
+                                "connection_string": f"sqlite:///{tmp_path}/d.sqlite", "workspace_id": ""})
+        types = {"id": "INTEGER", "name": "TEXT", "updated_at": "TEXT"}
+    else:
+        dst = _connector("TS D", dest)
+        dropped.append(("pg" if dest == "pg" else "my", dest_table))
+        types = {"id": "INTEGER", "name": "TEXT", "updated_at": "TIMESTAMP"} if dest == "pg" else \
+            {"id": "INT", "name": "TEXT", "updated_at": "DATETIME"}
+    maps = [{"source": c, "target": c, "confidence": 1.0, "target_type": t,
+             "assignment_strategy": "identity_passthrough"} for c, t in types.items()]
+    spec = {"column": "updated_at", "op": op, "value": "2026-12-01 00:00:10"}
+    body = {"name": f"ts {dest_table}", "source_connector_id": src.id, "source_table": src_table,
+            "dest_connector_id": dst.id, "dest_table": dest_table, "interval": "daily",
+            "sync_mode": "full_refresh_overwrite", "primary_key": "id", "enabled": True,
+            "mappings": maps, "source_filter": spec}
+    resp = _client().post("/schedules/", json=body)
+    assert resp.status_code == 201, resp.text
+    doc = _wait(schedule_runner._run_schedule(resp.json()["id"], manual=True))
+    assert doc.get("status") == "completed", doc.get("error")
+    assert doc["row_accounting"]["rows_written"] == expected, doc["row_accounting"]
+    assert doc["row_accounting"]["rows_source_filtered"] == 30 - expected
+    audit = (doc.get("reconciliation") or {}).get("source_filter_audit") or {}
+    assert audit.get("measured") is True, audit
+    assert audit.get("rows_checked") == expected and audit.get("rows_outside_filter") == 0, audit

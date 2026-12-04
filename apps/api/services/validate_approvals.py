@@ -205,14 +205,18 @@ def assert_execute_approved(request: Any, *, plan_id: str = "") -> None:
 
     * A plan Validate ran must be executed with one of that plan's approvals;
       without stamps the run is refused, never self-stamped.
-    * A recorded approval holds only for the destination table, connector and
-      selected streams Validate checked.
+    * A recorded approval holds only for the destination table, connector,
+      selected streams and row filter Validate checked.
     A run that names no plan and carries no recorded stamp is an ordinary
     programmatic run, decided by the engine's own gates as before.
     """
     decision = _norm(_get(request, "approved_decision_artifact_hash"))
     ddl = _norm(_get(request, "approved_ddl_identity_hash"))
-    current = binding_of(_get(request, "destination"), _get(request, "stream_contracts"))
+    # DW-D442 round 3: the row filter this Execute reads with is part of what
+    # Validate approved. Studio replay validated a filtered schedule, then ran
+    # /transfer/run without the filter: an unfiltered Execute on a filtered stamp.
+    current = binding_of(_get(request, "destination"), _get(request, "stream_contracts"),
+                         source_filter=_get(request, "source_filter") or {})
     plan_id = str(plan_id or "").strip()
     plan_rows: list[dict[str, Any]] = []
     validated = False
@@ -254,6 +258,14 @@ def assert_execute_approved(request: Any, *, plan_id: str = "") -> None:
                 "The Map approval sent with this run does not match what Validate approved. Run Validate again.",
             )
     if not any(_binding_matches(r.get("binding") or {}, current) for r in candidates):
+        route = {k: v for k, v in current.items() if k != "row_filter"}
+        if any(_binding_matches(r.get("binding") or {}, route) for r in candidates):
+            raise _refuse(
+                "validate_approval_row_filter",
+                "Validate approved this run with a different row filter (source_filter) than the one "
+                "it was sent with, so it would not copy the rows Validate checked. Nothing was run. "
+                "Send the row filter Validate read with, or run Validate again with this one.",
+            )
         raise _refuse(
             "validate_approval_destination",
             "Validate approved a different destination table or set of streams. Run Validate for this "

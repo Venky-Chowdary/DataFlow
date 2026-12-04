@@ -1065,6 +1065,15 @@ def _refuse_stamp_for_other_filter(merged: dict[str, Any]) -> None:
         raise ApiError(422, SOURCE_FILTER_REFUSED_CODE, refusal, extra={"field": "source_filter"})
 
 
+def _bind_filter_to_source(payload: dict[str, Any]) -> None:
+    """Bind ``payload["source_filter"]`` to the source's own columns, or 422 by name (DW-D442)."""
+    from services.schedule_filter_binding import bind_schedule_filter
+
+    bound = bind_schedule_filter(payload)
+    if bound is not None:
+        payload["source_filter"] = bound
+
+
 @router.post("/", response_model=ScheduleResponse, status_code=201)
 async def create_pipeline_schedule(
     body: ScheduleCreate,
@@ -1091,6 +1100,7 @@ async def create_pipeline_schedule(
     from services.schedule_decision_stamp import drop_unrecorded_stamp
 
     await asyncio.to_thread(_refuse_stamp_for_other_filter, payload)
+    await asyncio.to_thread(_bind_filter_to_source, payload)
     # SEC-APPROVAL-1 P3: a stamp is kept only when a real Validate approved these rows.
     dropped = await asyncio.to_thread(drop_unrecorded_stamp, payload)
     if dropped:
@@ -1183,6 +1193,10 @@ async def patch_pipeline_schedule(
 
     if "approved_decision_artifact_hash" in data:
         await asyncio.to_thread(_refuse_stamp_for_other_filter, {**existing.to_dict(), **data})
+    if data.get("source_filter") and data["source_filter"] != dict(existing.source_filter or {}):
+        bound = {**existing.to_dict(), **data}
+        await asyncio.to_thread(_bind_filter_to_source, bound)
+        data["source_filter"] = bound["source_filter"]
     # SEC-APPROVAL-1 P3: a stamp is kept only when a real Validate approved these rows.
     dropped = await asyncio.to_thread(drop_unrecorded_stamp, data, existing.to_dict())
     if dropped:

@@ -86,6 +86,47 @@ def split_read_only_fields(data: Any, read_only: Iterable[str]) -> tuple[Any, di
     return {k: v for k, v in data.items() if str(k) not in names}, echoed
 
 
+#: Identity fields that hold a timestamp: compared as instants, not spellings.
+_IDENTITY_TIMESTAMPS = frozenset({"created_at", "acknowledgment_at"})
+
+
+def _instant_ms(value: Any) -> Any:
+    """``value`` as a UTC instant truncated to the millisecond, or None.
+
+    A client echoes ``2026-12-04T06:00:00.123456+00:00`` back as JavaScript's
+    ``2026-12-04T06:00:00.123Z`` (or drops the fraction's zeros, or writes
+    ``Z``): the same instant, a different string (DW-D442 review round 3).
+    A naive value is UTC, the zone the store writes.
+    """
+    from datetime import datetime, timezone
+
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, str) and value.strip():
+        text = value.strip()
+        if text[-1:] in {"Z", "z"}:
+            text = text[:-1] + "+00:00"
+        try:
+            parsed = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+    else:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    parsed = parsed.astimezone(timezone.utc)
+    return parsed.replace(microsecond=parsed.microsecond // 1000 * 1000)
+
+
+def _same_identity_value(key: str, sent: Any, stored: Any) -> bool:
+    if sent == stored or (_blank(sent) and _blank(stored)):
+        return True
+    if key in _IDENTITY_TIMESTAMPS:
+        a, b = _instant_ms(sent), _instant_ms(stored)
+        return a is not None and a == b
+    return False
+
+
 def read_only_change_refusal(echoed: Mapping[str, Any], current: Mapping[str, Any] | None) -> str:
     """Why this write tries to change a field the server owns, or ``""``.
 
@@ -97,7 +138,7 @@ def read_only_change_refusal(echoed: Mapping[str, Any], current: Mapping[str, An
     changed = []
     for key in sorted(IDENTITY_READ_ONLY & set(echoed)):
         sent, stored = echoed[key], current.get(key)
-        if sent == stored or (_blank(sent) and _blank(stored)):
+        if _same_identity_value(key, sent, stored):
             continue
         changed.append(f"{key} (stored {stored!r}, sent {sent!r})")
     if not changed:

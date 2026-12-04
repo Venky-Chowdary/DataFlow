@@ -20,11 +20,23 @@ renamed through the mappings to destination column names:
   carries a finding with the count, sample keys and the remedy, ahead of the
   fidelity sentence, so it is never a plain "Row fidelity verified";
 * a filter column the mappings do not copy cannot be measured, and the report
-  says so.
+  says so;
+* neither can a filter column the mapping rewrites — a transform, a code
+  crosswalk, a type coercion or a locale parse (round 3: ``upper(city)`` with
+  ``city in ('c1', ...)`` failed a correct overwrite). The filter is a source
+  predicate; judging the rewritten destination cell with it is not a proof;
+* each literal is compared as the source column's declared type the writer
+  recorded (``dest_summary["source_filter_types"]``, F1), under the source
+  engine's rules, so a timestamp carried as text is not compared as text;
+* a violating row this run's evidence places — its keyed write witness, an
+  empty destination before the run, the writer's ``written_ids`` or its
+  buffered rows — is this run's and fails it; one nothing can place is said to
+  be unattributed, never blamed on an earlier run.
 """
 
 from __future__ import annotations
 
+import re
 from typing import Any, Iterable, Mapping
 
 #: Report key carrying the measurement.
@@ -77,6 +89,99 @@ def _target_names(mappings: Iterable[Any], target_cols: Iterable[str]) -> dict[s
     return out
 
 
+_LOCALE_KEYS = ("locale", "date_locale", "number_locale", "date_format", "number_format")
+_RECIPE_KEYS = ("transform_recipe", "recipe", "expression", "formula", "code_crosswalk", "crosswalk")
+_LOCALE_PARSED = frozenset({"date", "timestamp", "timestamptz", "time", "numeric"})
+
+
+def _family(ddl: Any) -> str | None:
+    from services.row_filter_typed import column_family
+
+    return column_family(str(ddl or "")) if ddl else None
+
+
+#: Transforms that carry the value verbatim (``TRANSFORM_SEMANTICS``).
+_VERBATIM = frozenset({"string", "varchar", "text"})
+#: Type casts that keep the value when the source column already holds that
+#: type: the plan puts ``datetime`` on a TIMESTAMP column, ``decimal`` on a
+#: NUMERIC one. On any other source they parse, and may change, the value.
+_CASTS = {
+    "datetime": frozenset({"timestamp", "timestamptz"}),
+    "date": frozenset({"date"}),
+    "time": frozenset({"time"}),
+    "decimal": frozenset({"numeric"}),
+    "boolean": frozenset({"bool"}),
+    "uuid": frozenset({"uuid"}),
+}
+_INTEGER_DDL = re.compile(r"^\s*(?:U?INT\d*|INTEGER|TINYINT|SMALLINT|MEDIUMINT|BIGINT|SMALLSERIAL|SERIAL\d*|BIGSERIAL)\b", re.I)
+
+
+def _cast_keeps_value(transform: str, declared: str | None) -> bool:
+    if transform in _VERBATIM:
+        return True
+    if transform == "integer":
+        return bool(declared) and bool(_INTEGER_DDL.match(str(declared)))
+    families = _CASTS.get(transform)
+    return bool(families) and _family(declared) in families
+
+
+def _rewrite_of(mapping: Mapping[str, Any], declared: str | None, run_locale: bool) -> str:
+    """Why the destination cell of this mapping is not the source cell, or ``""``."""
+    from services.verification_ladder import _IDENTITY_TRANSFORMS
+
+    transform = str(mapping.get("transform") or "none").strip().lower()
+    if transform not in _IDENTITY_TRANSFORMS and not _cast_keeps_value(transform, declared):
+        return "transform"
+    if any(mapping.get(k) for k in _RECIPE_KEYS):
+        return "transform"
+    if any(str(mapping.get(k) or "").strip() for k in _LOCALE_KEYS):
+        return "locale"
+    source = _family(mapping.get("source_type") or mapping.get("sourceType") or declared)
+    target = _family(mapping.get("target_type") or mapping.get("inferredType"))
+    if source and target and source != target and target != "text":
+        # A text carrier keeps the value's spelling, and the typed comparison
+        # parses it back; any other change of type rewrote the value.
+        return "type_coercion"
+    if run_locale and target in _LOCALE_PARSED and source in (None, "text"):
+        return "locale"
+    return ""
+
+
+def rewritten_filter_columns(
+    spec: Any,
+    mappings: Iterable[Any],
+    column_types: Mapping[str, str] | None = None,
+    *,
+    run_locale: bool = False,
+) -> list[str]:
+    """The filter's source columns whose mapping rewrites the copied value."""
+    from services.row_filter import filter_columns
+    from services.row_filter_typed import lookup_type
+
+    wanted = {c.lower(): c for c in filter_columns(dict(spec or {})) if c}
+    out: set[str] = set()
+    for m in mappings or []:
+        if not isinstance(m, Mapping):
+            continue
+        name = str(m.get("source") or m.get("source_column") or "").strip()
+        if name.lower() not in wanted:
+            continue
+        declared = lookup_type(dict(column_types or {}), name)
+        if _rewrite_of(m, declared, run_locale):
+            out.add(wanted[name.lower()])
+    return sorted(out)
+
+
+def _target_types(column_types: Mapping[str, str] | None, to_target: Mapping[str, str]) -> dict[str, str]:
+    """The declared source types, keyed by the destination column they landed in."""
+    out: dict[str, str] = {}
+    for source, ddl in (column_types or {}).items():
+        target = to_target.get(str(source)) or to_target.get(str(source).lower())
+        if target:
+            out.setdefault(target, str(ddl))
+    return out
+
+
 def _key_of(row: Mapping[str, Any], key_cols: list[str]) -> dict[str, Any]:
     return {k: row.get(k) for k in key_cols}
 
@@ -91,24 +196,45 @@ def measure(
     overwrite: bool,
     written: Any = None,
     dest_engine: str = "",
+    column_types: Mapping[str, str] | None = None,
+    source_engine: str = "",
+    run_locale: bool = False,
 ) -> dict[str, Any]:
     """Count destination rows outside ``source_filter`` and who wrote them.
 
     ``written(row) -> bool | None`` says whether this run wrote that row (None:
-    unknown); with ``overwrite`` every row is this run's.
+    unknown); with ``overwrite`` every row is this run's. ``column_types`` are
+    the source column types the writer compared the filter by; the filter is
+    evaluated as the source evaluates it (``source_engine``).
     """
     from services.row_filter import apply_row_filter
+    from services.row_filter_typed import FilterLiteralError
 
     target_cols = list(target_cols)
-    spec, unmapped = rename_filter_columns(source_filter, _target_names(mappings, target_cols))
+    mappings = list(mappings or [])
+    to_target = _target_names(mappings, target_cols)
+    spec, unmapped = rename_filter_columns(source_filter, to_target)
     if spec is None:
         return {
             "measured": False,
             "reason": "filter_column_not_copied",
             "unmapped_columns": unmapped,
         }
+    rewritten = rewritten_filter_columns(source_filter, mappings, column_types, run_locale=run_locale)
+    if rewritten:
+        return {
+            "measured": False,
+            "reason": "filter_column_rewritten",
+            "rewritten_columns": rewritten,
+        }
     rows = [r for r in target_rows or [] if isinstance(r, dict)]
-    kept = {id(r) for r in apply_row_filter(rows, spec, engine=dest_engine or None)}
+    try:
+        kept = {id(r) for r in apply_row_filter(
+            rows, spec, engine=(source_engine or dest_engine) or None,
+            column_types=_target_types(column_types, to_target) or None,
+        )}
+    except FilterLiteralError as exc:
+        return {"measured": False, "reason": "filter_literal_not_comparable", "detail": str(exc)}
     outside = [r for r in rows if id(r) not in kept]
     by_run: list[dict] = []
     before: list[dict] = []
@@ -124,7 +250,8 @@ def measure(
         "already_at_destination": len(before),
         "not_attributed": len(unknown),
         "sample_keys_written_by_this_run": [_key_of(r, key_cols) for r in by_run[:_SAMPLE]],
-        "sample_keys_already_at_destination": [_key_of(r, key_cols) for r in (before + unknown)[:_SAMPLE]],
+        "sample_keys_already_at_destination": [_key_of(r, key_cols) for r in before[:_SAMPLE]],
+        "sample_keys_not_attributed": [_key_of(r, key_cols) for r in unknown[:_SAMPLE]],
     }
 
 
@@ -147,20 +274,28 @@ def attach(report: dict[str, Any], audit: dict[str, Any], *, filter_text: str) -
     out = dict(report or {})
     out[AUDIT_KEY] = audit
     if not audit.get("measured"):
-        cols = ", ".join(audit.get("unmapped_columns") or [])
         out["warnings"] = [*list(out.get("warnings") or []), (
             f"Destination rows were not checked against the row filter ({filter_text}): "
-            f"filter column(s) {cols} are not copied to the destination."
+            f"{_not_measured_why(audit)}."
         )]
         return out
     leaked = int(audit.get("written_by_this_run") or 0)
-    stale = int(audit.get("already_at_destination") or 0) + int(audit.get("not_attributed") or 0)
+    stale = int(audit.get("already_at_destination") or 0)
+    unplaced = int(audit.get("not_attributed") or 0)
     if leaked:
         out["passed"] = False
         out = _lead(out, (
             f"This run wrote {leaked} row(s) its row filter ({filter_text}) excludes: "
             f"{_keys_text(audit['sample_keys_written_by_this_run'], leaked)}. The filter was not "
             "applied to them, so this run is not verified."
+        ))
+    if unplaced:
+        out = _lead(out, (
+            f"Finding: the destination holds {unplaced} row(s) outside this pipeline's row filter "
+            f"({filter_text}) that could not be attributed to this run or an earlier run: "
+            f"{_keys_text(audit.get('sample_keys_not_attributed') or [], unplaced)}. This run kept no "
+            "record of the keys it wrote, so it cannot say whether it copied them. Remove them with "
+            "one full_refresh_overwrite run, or delete them by hand, and watch the next run."
         ))
     if stale:
         out = _lead(out, (
@@ -171,6 +306,36 @@ def attach(report: dict[str, Any], audit: dict[str, Any], *, filter_text: str) -
             "Remove them with one full_refresh_overwrite run, or delete them by hand."
         ))
     return out
+
+
+def _not_measured_why(audit: Mapping[str, Any]) -> str:
+    reason = str(audit.get("reason") or "")
+    if reason == "filter_column_not_copied":
+        return f"filter column(s) {', '.join(audit.get('unmapped_columns') or [])} are not copied to the destination"
+    if reason == "filter_column_rewritten":
+        return (
+            f"the mapping rewrites filter column(s) {', '.join(audit.get('rewritten_columns') or [])} "
+            "(a transform, type coercion or locale parse), so the destination value is not the "
+            "value the filter judged"
+        )
+    if reason == "ladder_did_not_read_the_destination":
+        return f"the verification ladder did not read the destination ({audit.get('ladder_exit') or 'declined'})"
+    if reason == "filter_literal_not_comparable":
+        return str(audit.get("detail") or "a literal is not a value of its column's type")
+    return reason or "not measured"
+
+
+def note_not_run(report: dict[str, Any], dest_summary: Mapping[str, Any] | None, exit_reason: str) -> dict[str, Any]:
+    """The report of a filtered run whose ladder returned before reading the destination.
+
+    The audit reads the ladder's destination population; without it nothing
+    was checked, and the report says so instead of saying nothing.
+    """
+    spec = (dest_summary or {}).get("source_filter")
+    if not isinstance(spec, Mapping) or not spec or AUDIT_KEY in (report or {}):
+        return report
+    audit = {"measured": False, "reason": "ladder_did_not_read_the_destination", "ladder_exit": exit_reason}
+    return attach(report, audit, filter_text=filter_text(spec))
 
 
 def audit_filtered_destination(
@@ -185,18 +350,23 @@ def audit_filtered_destination(
     dest_engine: str,
     witness: Any = None,
     records: list[dict] | None = None,
+    source_engine: str = "",
 ) -> dict[str, Any]:
     """The reconciliation report with this filtered run's destination audit attached."""
-    spec = (dest_summary or {}).get("source_filter")
+    summary = dest_summary or {}
+    spec = summary.get("source_filter")
     if not isinstance(spec, Mapping) or not spec:
         return report
     from services.sync_cursor import is_overwrite_sync
 
+    types = summary.get("source_filter_types")
     overwrite = is_overwrite_sync(sync_mode)
-    written = _written_by_run(witness, records, key_cols)
+    written = _written_by_run(witness, records, key_cols, mappings, summary, target_rows)
     audit = measure(
         target_rows, source_filter=spec, mappings=mappings, target_cols=target_cols,
         key_cols=key_cols, overwrite=overwrite, written=written, dest_engine=dest_engine,
+        column_types=types if isinstance(types, Mapping) else None, source_engine=source_engine,
+        run_locale=bool(summary.get("source_filter_run_locale")),
     )
     try:
         from services.schedule_request_fields import source_filter_digest
@@ -207,8 +377,39 @@ def audit_filtered_destination(
     return attach(report, audit, filter_text=filter_text(spec))
 
 
-def _written_by_run(witness: Any, records: list[dict] | None, key_cols: list[str]):
-    """``row -> True/False`` from what this run wrote, or None when unknown."""
+def _key_text(value: Any) -> str:
+    """One spelling of a key cell for set membership (``7``, ``7.0`` and ``'7'`` agree)."""
+    from decimal import Decimal, InvalidOperation
+
+    text = str(value).strip()
+    try:
+        number = Decimal(text)
+    except (InvalidOperation, ValueError):
+        return text
+    if not number.is_finite():
+        return text
+    return format(number.normalize(), "f") if number == number.to_integral_value() else str(number.normalize())
+
+
+def _written_by_run(
+    witness: Any,
+    records: list[dict] | None,
+    key_cols: list[str],
+    mappings: Any = None,
+    summary: Mapping[str, Any] | None = None,
+    target_rows: list[dict] | None = None,
+):
+    """``row -> True/False/None`` from what this run wrote, or None when unknown.
+
+    In order: the keyed write witness; an empty destination before the run
+    (every row is this run's); the writer's ``written_ids`` (a key in it is
+    this run's; a key outside it is an earlier run's only when the list
+    covers every row written and every listed key is on the destination); the
+    rows this run buffered.
+    """
+    from services.dest_precount import PRECOUNT_KEY
+
+    summary = summary or {}
     if witness is not None and getattr(witness, "complete", False) and getattr(witness, "rows", None):
         encoder, cols = witness.encoder, list(witness.key_columns)
 
@@ -217,10 +418,33 @@ def _written_by_run(witness: Any, records: list[dict] | None, key_cols: list[str
             return None if key is None else key in witness.rows
 
         return _by_witness
+    if summary.get(PRECOUNT_KEY) == 0:
+        return lambda row: True
+    ids = summary.get("written_ids")
+    if len(key_cols) == 1 and isinstance(ids, list) and ids:
+        col = key_cols[0]
+        listed = {_key_text(x) for x in ids if x is not None}
+        on_dest = {_key_text(r.get(col)) for r in target_rows or [] if isinstance(r, Mapping)}
+        written = int(summary.get("rows_written") or 0)
+        complete = written > 0 and len(listed) >= written and listed <= on_dest
+
+        def _by_ids(row: Mapping[str, Any]) -> bool | None:
+            if _key_text(row.get(col)) in listed:
+                return True
+            return False if complete else None
+
+        return _by_ids
     buffered = [r for r in records or [] if isinstance(r, Mapping)]
     if buffered and key_cols:
-        keys = {tuple(str(r.get(k)) for k in key_cols) for r in buffered}
-        return lambda row: tuple(str(row.get(k)) for k in key_cols) in keys
+        # Buffered rows are source rows: their keys carry the source names.
+        to_source = {
+            str(m.get("target")): str(m.get("source"))
+            for m in mappings or []
+            if isinstance(m, Mapping) and m.get("source") and m.get("target")
+        }
+        src_cols = [to_source.get(k, k) for k in key_cols]
+        keys = {tuple(_key_text(r.get(k)) for k in src_cols) for r in buffered}
+        return lambda row: tuple(_key_text(row.get(k)) for k in key_cols) in keys
     return None
 
 
@@ -238,4 +462,7 @@ def filter_text(spec: Mapping[str, Any]) -> str:
     return _node(spec)
 
 
-__all__ = ["AUDIT_KEY", "attach", "audit_filtered_destination", "filter_text", "measure", "rename_filter_columns"]
+__all__ = [
+    "AUDIT_KEY", "attach", "audit_filtered_destination", "filter_text", "measure", "note_not_run",
+    "rename_filter_columns", "rewritten_filter_columns",
+]

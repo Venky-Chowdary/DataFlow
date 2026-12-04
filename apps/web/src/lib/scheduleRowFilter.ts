@@ -74,6 +74,22 @@ export function studioReplayFilterConfig(
   return describeScheduleRowFilter(filter) ? { source_filter: { ...(filter as ScheduleRowFilter) } } : {};
 }
 
+/**
+ * The row filter Studio's Execute sends for a replayed schedule (undefined when
+ * it has none). DW-D442 round 3: Validate read with the filter but Execute sent
+ * none, so a filtered approval ran an unfiltered copy into the schedule's table.
+ */
+export function studioReplayExecuteFilter(
+  filter: ScheduleRowFilter | null | undefined,
+): ScheduleRowFilter | undefined {
+  return studioReplayFilterConfig(filter).source_filter;
+}
+
+/** Puts ``source_filter_json`` on an Execute form when there is a filter. */
+export function appendSourceFilterJson(form: FormData, filter: ScheduleRowFilter | null | undefined): void {
+  if (describeScheduleRowFilter(filter)) form.append("source_filter_json", JSON.stringify(filter));
+}
+
 /** The line Studio shows for a replayed schedule with a row filter ("" when it has none). */
 export function studioReplayFilterLine(filter: ScheduleRowFilter | null | undefined): string {
   const text = describeScheduleRowFilter(filter);

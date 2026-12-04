@@ -2,7 +2,12 @@ import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "r
 import { useShellLayoutClass } from "../lib/useShellLayoutClass";
 import { routeMessageText, routeOperationLabel, routePlanItemText } from "../lib/routeLabels";
 import { searchCatalogNames } from "../lib/schemaBrowse";
-import { studioReplayFilterConfig, studioReplayFilterLine, type ScheduleRowFilter } from "../lib/scheduleRowFilter";
+import {
+  studioReplayExecuteFilter,
+  studioReplayFilterConfig,
+  studioReplayFilterLine,
+  type ScheduleRowFilter,
+} from "../lib/scheduleRowFilter";
 import { StudioScheduleDialog } from "../components/transfer/StudioScheduleDialog";
 import { defaultStudioScheduleDraft, studioScheduleCreatedToast, type StudioScheduleDraft } from "../lib/studioScheduleDraft";
 import { JobTheater } from "../components/JobTheater";
@@ -6431,6 +6436,8 @@ export function TransferPage({
         readOptions: sourceKind === "file" ? readOptions : undefined,
         shapeRecipe: recipePayload(shapeSteps),
         approvedShapeRecipeHash: shapeIdentity?.hash || undefined,
+        // The replayed schedule's row filter, as Validate read with it (DW-D442).
+        sourceFilter: studioReplayExecuteFilter(replayScheduleId ? replayRowFilter : undefined),
         ...(recipeBinding ? {
           transformRecipeId: recipeBinding.recipe_id,
           transformRecipeVersion: recipeBinding.version,

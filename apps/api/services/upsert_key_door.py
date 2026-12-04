@@ -56,8 +56,12 @@ def declared_upsert_keys(
     return keys
 
 
-def _catalog_key(connector_id: str, table: str, schema: str, database: str) -> list[str] | None:
-    """The source table's catalog key; ``None`` when the catalog was not read."""
+def read_source_catalog(connector_id: str, table: str, schema: str = "", database: str = "") -> dict | None:
+    """The saved source's catalog of ``table`` (``columns``, ``primary_key_columns``).
+
+    ``None`` when it was not read within ``PROBE_SECONDS``, the connector is
+    unknown, or the source is a query / procedure extract (no catalog).
+    """
     from services.source_schema_authority import _saved_source_endpoint
 
     box: dict[str, Any] = {}
@@ -80,8 +84,7 @@ def _catalog_key(connector_id: str, table: str, schema: str, database: str) -> l
             endpoint.extra = extra
             info = introspect_endpoint(endpoint)
             if isinstance(info, dict) and info.get("columns"):
-                box["keys"] = [str(c).strip() for c in info.get("primary_key_columns") or []
-                               if str(c or "").strip()]
+                box["info"] = info
         except Exception:  # noqa: BLE001 - unread is unknown, never "no key"
             return
 
@@ -90,7 +93,15 @@ def _catalog_key(connector_id: str, table: str, schema: str, database: str) -> l
                               daemon=True)
     worker.start()
     worker.join(PROBE_SECONDS)
-    return None if worker.is_alive() else box.get("keys")
+    return None if worker.is_alive() else box.get("info")
+
+
+def _catalog_key(connector_id: str, table: str, schema: str, database: str) -> list[str] | None:
+    """The source table's catalog key; ``None`` when the catalog was not read."""
+    info = read_source_catalog(connector_id, table, schema, database)
+    if info is None:
+        return None
+    return [str(c).strip() for c in info.get("primary_key_columns") or [] if str(c or "").strip()]
 
 
 def assert_upsert_key_resolvable(

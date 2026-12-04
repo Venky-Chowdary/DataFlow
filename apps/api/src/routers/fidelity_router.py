@@ -117,6 +117,21 @@ def check_fidelity(
     schedule_id = (body.schedule_id or "").strip()
     if schedule_id:
         sched, transfer = _endpoints_from_schedule(schedule_id, ws, request)
+        if getattr(sched, "source_filter", None):
+            # The same skip as the post-run observer (schedule_runner
+            # ._observe_parallel_run): the destination holds the filtered rows,
+            # so an unfiltered column-profile compare would diverge every time
+            # and record a false failed cycle on the campaign (DW-D442).
+            raise HTTPException(status_code=409, detail={
+                "code": "FIDELITY_CHECK_FILTERED_SCHEDULE",
+                "message": (
+                    "This pipeline copies only the rows its row filter (source_filter) keeps, so "
+                    "its destination is not the source table's population and a Dual Run check "
+                    "of the two would diverge. Nothing was checked or recorded. Each run's own "
+                    "verification compares the destination with the filtered source."
+                ),
+                "schedule_id": schedule_id,
+            })
         report, campaign = run_and_record_campaign(
             dict(getattr(sched, "fidelity_campaign", None) or {}),
             source=transfer.source,

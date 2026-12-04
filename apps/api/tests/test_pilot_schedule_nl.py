@@ -169,6 +169,16 @@ def test_the_cadence_tail_is_not_read_as_the_destination_name():
 # --------------------------------------------------------------------------
 
 
+def _bound_filter(kw: dict[str, Any]) -> dict[str, Any]:
+    """What plan_transfer returns for the filter it was asked for: bound, canonical."""
+    spec = kw.get("source_filter")
+    if not isinstance(spec, dict) or not spec:
+        return {}
+    from services.row_filter import canonical_filter_spec
+
+    return {"source_filter": canonical_filter_spec(dict(spec))}
+
+
 def _plan_stub(**plan: Any):
     """A plan_transfer stand-in returning an execute-cleared plan."""
 
@@ -204,7 +214,7 @@ def _plan_stub(**plan: Any):
 
 @pytest.fixture
 def cleared_plan(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(schedule_tools, "plan_transfer", lambda **kw: _plan_stub())
+    monkeypatch.setattr(schedule_tools, "plan_transfer", lambda **kw: _plan_stub(**_bound_filter(kw)))
     monkeypatch.setattr(schedule_tools, "_is_execute_cleared", lambda pf: True)
 
 
@@ -251,7 +261,8 @@ def test_a_row_filter_is_staged_onto_the_schedule_and_shown(cleared_plan, monkey
     ({"column": "status", "operator": "eq", "value": "active"}, "full_refresh_mirror", "source_filter"),
 ])
 def test_a_row_filter_a_schedule_cannot_apply_is_refused_as_rest_refuses_it(monkeypatch, bad, mode, needle):
-    monkeypatch.setattr(schedule_tools, "plan_transfer", lambda **kw: _plan_stub(sync_mode=mode))
+    monkeypatch.setattr(schedule_tools, "plan_transfer",
+                        lambda **kw: _plan_stub(sync_mode=mode, **_bound_filter(kw)))
     monkeypatch.setattr(schedule_tools, "_is_execute_cleared", lambda pf: True)
     result = schedule_tools.create_schedule(cadence="daily at 02:00 UTC", source_filter=bad)
     assert result.success is False
