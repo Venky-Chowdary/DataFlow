@@ -139,8 +139,11 @@ def test_a_transient_failure_is_re_read_natively_never_reflected() -> None:
         "DPY-4024: call timeout of 45000 ms exceeded",
     ],
 )
-def test_a_read_cancelled_at_the_budget_is_refused_by_name(failure: str) -> None:
+def test_a_read_cancelled_at_the_budget_is_refused_by_name(failure: str, monkeypatch) -> None:
     """AC-1: say "could not be read natively", retriable, and classify nothing."""
+    import src.ai.copilot.tool_deadline as tool_deadline
+
+    monkeypatch.setattr(tool_deadline, "remaining_seconds", lambda: 40.0)  # inside a plan
     info, reflected, connects = _introspect([failure])
     assert reflected == []
     assert connects == 1, "a cancelled read is not re-read inside the spent budget"
@@ -162,10 +165,37 @@ def test_a_slow_first_failure_is_not_re_read(monkeypatch) -> None:
     """An ORA-03113 after a long wait: a second read would wait as long again."""
     import services.schema_introspect_enterprise as ent
 
+    import src.ai.copilot.tool_deadline as tool_deadline
+
     monkeypatch.setattr(ent, "_ORACLE_SLOW_FAILURE_SECONDS", 0.0)
+    monkeypatch.setattr(tool_deadline, "remaining_seconds", lambda: 40.0)  # inside a plan
     info, reflected, connects = _introspect(["ORA-03113: end-of-file on communication channel"])
     assert reflected == [] and connects == 1
     assert info["ok"] is False and info["native_types_unavailable"] is True
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "DPY-4011: the database or network closed the connection",
+        "ORA-01013: user requested cancel of current operation",
+        "DPY-4024: call timeout of 45000 ms exceeded",
+        "ORA-03113: end-of-file on communication channel",
+    ],
+)
+def test_a_run_without_a_deadline_always_re_reads_once(failure: str, monkeypatch) -> None:
+    """Delta review: Execute / a scheduled run has no plan budget to protect.
+
+    A firewall-dropped idle session, a timeout or a slow first failure is read
+    again once (after a short pause) and the run types natively, as production
+    went ahead after the same blip.
+    """
+    import services.schema_introspect_enterprise as ent
+
+    monkeypatch.setattr(ent, "_ORACLE_SLOW_FAILURE_SECONDS", 0.0)
+    info, reflected, connects = _introspect([failure])
+    assert reflected == [] and connects == 2
+    assert info["ok"] is True and _types(info)["RATIO"] == "BINARY_DOUBLE"
 
 
 def test_the_re_read_waits_for_the_tool_budget(monkeypatch) -> None:
@@ -347,12 +377,15 @@ def test_execute_refuses_rather_than_infer_from_sample_values() -> None:
     assert "could not be read natively" in detail and "ORA-03113" in detail
     assert "retry the plan" not in detail.lower(), "a run has no plan to retry"
     assert "run the transfer again" in detail and "scheduled run" in detail
+    # True on a multi-stream run too, where earlier streams may have landed.
+    assert "nothing was written" not in detail
+    assert "no row of R78_ORA was written from this read" in detail
 
 
 def test_execute_reader_refuses_the_run() -> None:
     """The reader's schema call raises, so the run stops before any write."""
     with pytest.raises(RuntimeError) as refused:
-        _run_schema(["DPY-4024: call timeout of 45000 ms exceeded"], rich=False)
+        _run_schema(["DPY-4024: call timeout of 45000 ms exceeded"] * 2, rich=False)
     text = str(refused.value)
     assert "DPY-4024" in text and "retry the plan" not in text.lower()
 

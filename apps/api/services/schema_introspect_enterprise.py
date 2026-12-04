@@ -279,8 +279,9 @@ _ORACLE_CONNECT_REFUSED = (
     "dpy-4027", "dpy-6000", "dpy-6001", "dpy-6005",
 )
 
-#: A first read that failed after this long is a slow catalog, not a blip
-#: (ORA-03113 / ORA-03135 after a long wait): a second read waits as long again.
+#: Inside a plan, a first read that failed after this long is a slow catalog,
+#: not a blip (ORA-03113 / ORA-03135 after a long wait): a second read waits as
+#: long again, past the plan's budget.
 _ORACLE_SLOW_FAILURE_SECONDS = 10.0
 
 
@@ -310,24 +311,38 @@ def oracle_native_types_unavailable(exc: BaseException, table: str) -> dict[str,
     }
 
 
+#: Pause before the one re-read of a run with no deadline: a dropped idle
+#: session (DPY-4011) or listener blip needs a moment, not a budget.
+_ORACLE_REREAD_BACKOFF_SECONDS = 0.5
+
+
 def _oracle_reread_allowed(error: str, elapsed: float) -> bool:
-    """Whether a failed native read earns one re-read inside the caller's budget."""
+    """Whether a failed native read earns one re-read.
+
+    Outside a tool call (Execute, a scheduled run) there is no plan budget:
+    always once, so a transient drop never refuses a run that production ran.
+    Inside one (a plan), not after a cancel / timeout or a slow first failure,
+    and only when the remaining budget holds another read as long plus the
+    answer. Sign-in and connect refusals never get here (no native flag).
+    """
+    from src.ai.copilot.tool_deadline import remaining_seconds
+
+    left = remaining_seconds()
+    if left is None:
+        return True
     text = (error or "").lower()
     if any(signal in text for signal in _ORACLE_CANCELLED):
         return False
     if elapsed >= _ORACLE_SLOW_FAILURE_SECONDS:
         return False
-    from src.ai.copilot.tool_deadline import remaining_seconds
-
-    left = remaining_seconds()
-    # Outside a tool call (Execute, a scheduled run) there is no deadline; in
-    # one, the re-read needs as long as the first read took, plus the answer.
-    return left is None or left > elapsed + 4.0
+    return left > elapsed + 4.0
 
 
 def _introspect_oracle(**kwargs) -> dict[str, Any]:
     """Oracle catalog read; a failed native read is re-read once or refused (D440)."""
     import time
+
+    from src.ai.copilot.tool_deadline import remaining_seconds
 
     started = time.monotonic()
     info = _introspect_oracle_once(**kwargs)
@@ -336,6 +351,8 @@ def _introspect_oracle(**kwargs) -> dict[str, Any]:
     if not _oracle_reread_allowed(str(info.get("error") or ""), time.monotonic() - started):
         return info
     logger.info("oracle native column read failed once; re-reading: %s", info.get("error"))
+    if remaining_seconds() is None:
+        time.sleep(_ORACLE_REREAD_BACKOFF_SECONDS)
     return _introspect_oracle_once(**kwargs)
 
 
