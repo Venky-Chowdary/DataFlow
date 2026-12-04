@@ -547,7 +547,6 @@ from .job_quarantine import (  # noqa: E402,F401 — re-export
     fail_closed_on_silent_loss,
 )
 from .engine_kafka import (  # noqa: E402
-    commit_kafka_offsets_landed_on_failure,
     commit_kafka_offsets_on_accept,
     kafka_nothing_past_committed,
     stamp_kafka_source,
@@ -3090,8 +3089,7 @@ class UniversalTransferEngine:
                 mapping_proof=_mapping_proof_for_request(request),
             )
         except WriteBatchBlocked as blocked:
-            blocked.destination_restored = _settle_overwrite_backup(request.destination, restore=True)
-            commit_kafka_offsets_landed_on_failure(request, blocked, restored=blocked.destination_restored)
+            blocked.destination_restored = _settle_blocked_write(request, blocked)
             dest_summary = {
                 **(blocked.dest_summary or {}),
                 "rejected_details": list(blocked.rejected_details),
@@ -3143,8 +3141,7 @@ class UniversalTransferEngine:
                     dest_summary=dest_summary,
                     recon=recon,
                 )
-            commit_kafka_offsets_landed_on_failure(  # D286 review: up to what landed
-                request, e, restored=_settle_backup_after_error(request.destination, e, request=request))
+            _settle_backup_after_error(request.destination, e, request=request)
             finalize_contract(contract_id, success=False)
             from .engine_runtime_failure import runtime_failure_result
 
@@ -4301,8 +4298,7 @@ class UniversalTransferEngine:
                 mapping_proof=_mapping_proof_for_request(request),
             )
         except WriteBatchBlocked as blocked:
-            blocked.destination_restored = _settle_overwrite_backup(request.destination, restore=True)
-            commit_kafka_offsets_landed_on_failure(request, blocked, restored=blocked.destination_restored)
+            blocked.destination_restored = _settle_blocked_write(request, blocked)
             dest_summary = {
                 **(blocked.dest_summary or {}),
                 "rejected_details": list(blocked.rejected_details),
@@ -4365,8 +4361,7 @@ class UniversalTransferEngine:
                     dest_summary=dest_summary,
                     recon=recon,
                 )
-            commit_kafka_offsets_landed_on_failure(  # D286 review: up to what landed
-                request, e, restored=_settle_backup_after_error(request.destination, e, request=request))
+            _settle_backup_after_error(request.destination, e, request=request)
             finalize_contract(contract_id, success=False)
             from .engine_runtime_failure import runtime_failure_result
 
@@ -5140,8 +5135,7 @@ class UniversalTransferEngine:
                 mapping_proof=_mapping_proof_for_request(request),
             )
         except WriteBatchBlocked as blocked:
-            blocked.destination_restored = _settle_overwrite_backup(request.destination, restore=True)
-            commit_kafka_offsets_landed_on_failure(request, blocked, restored=blocked.destination_restored)
+            blocked.destination_restored = _settle_blocked_write(request, blocked)
             dest_summary = {
                 **(blocked.dest_summary or {}),
                 "rejected_details": list(blocked.rejected_details),
@@ -5194,8 +5188,7 @@ class UniversalTransferEngine:
                     dest_summary=dest_summary,
                     recon=recon,
                 )
-            commit_kafka_offsets_landed_on_failure(  # D286 review: up to what landed
-                request, e, restored=_settle_backup_after_error(request.destination, e, request=request))
+            _settle_backup_after_error(request.destination, e, request=request)
             finalize_contract(contract_id, success=False)
             from .engine_runtime_failure import runtime_failure_result
 
@@ -5503,7 +5496,7 @@ from src.transfer.engine_finish import (  # noqa: E402,F401 - re-export
     _progress_write_or_cancel,
     _write_success_status,
     _finish_verified_run,
-    _settle_backup_after_error,
+    _settle_backup_after_error, _settle_blocked_write,
     _settle_overwrite_backup,
 )
 
