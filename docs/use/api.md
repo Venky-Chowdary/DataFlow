@@ -179,20 +179,23 @@ workspace's and organization's shares until it ends, so one organization
 never holds more lane workers than its share, live or stuck, and one
 unreachable system cannot use up the server. A workspace or organization
 holding several calls past their deadline starts no new call until they end.
-Nothing
-reached your system, and `Retry-After` (also `error.retry_after_sec`) says
-when to try again: 5 seconds, or 30 when the share is held by calls past
-their deadline.
+Once calls past their deadline hold half the server's spare lane workers,
+every organization's share shrinks to half of the workers the others leave
+free, never below a small floor, so an organization whose systems answer
+keeps being served while others' systems hang. Nothing reached your system,
+and `Retry-After` (also `error.retry_after_sec`) says when to try again: 5
+seconds, or 30 when the share is held by calls past their deadline.
 
 Deadlines on these routes: `POST /transfer/introspect` answers within
 `DATAFLOW_INTROSPECT_DEADLINE_SECONDS` (default 150) and a saved connector
 test within `DATAFLOW_SAVED_TEST_DEADLINE_SECONDS` (default 50), both below
 the web client's own wait. A connector test that reaches its deadline is
 recorded as failed (`last_test_ok` false); the probe still running behind it
-may record a later failure but never a success. A Validate that reaches its
-deadline records a blocked run and no approval. A call that was already
-saving its result at the deadline is waited for, so the answer always
-matches what was stored.
+never overwrites that record. A Validate that reaches its deadline records a
+blocked run and no approval. A call that was already saving its result at the
+deadline is waited for (5 seconds), so the answer matches what was stored; a
+save still running after that wait is withdrawn when it ends (a Validate run
+saved that late reads as blocked, and its approval is removed).
 
 `POST /transfer/map` still answers when it cannot read the destination's key
 columns or session settings (lane busy, a 20 s timeout or an error): the
