@@ -131,9 +131,18 @@ new high value.
   cursor value. A file export that cannot tell which rows at that value it
   already delivered delivers them again, and says so. See
   [the upgrade notes](../operate/backup-and-upgrade.md#incremental-rows-at-the-saved-cursor-value-incremental-proof-fixes).
-- A file that changed below the saved cursor is not read again by
-  `incremental_append`. Use `incremental_deduped` (upsert by key) or reset
-  the cursor to pick up corrections.
+- Every verified file load records the file's digest, so the next run sees a
+  changed file. `upsert` and `incremental_deduped` (with a primary key)
+  re-read a changed file and update its rows by key, and
+  `full_refresh_overwrite` reloads it. `incremental_append` inserts: rows at
+  or below the saved cursor are not read again, so an edit or removal there is
+  not applied, and the run says so.
+- The saved cursor lives in MongoDB when MongoDB is configured.
+  - If MongoDB cannot be read, the run stops before reading.
+  - If MongoDB refuses the new cursor after the rows landed, the run ends as
+    `completed_with_warnings` and says so. An append into a database table
+    saves that cursor at the start of its next run and does not load those rows
+    again. Other routes deliver them again.
 - On the fast copy path between PostgreSQL, MySQL and SQLite, the cursor types
   treated as safe are date, naive datetime or timestamp, text and integer.
   Time-zone-aware timestamps, booleans, floats, JSON and time-of-day columns

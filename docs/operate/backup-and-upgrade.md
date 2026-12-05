@@ -333,13 +333,31 @@ holds.
   The watermark keeps a count and digest of that group instead of the keys.
   When the group changes, a file export delivers the whole group again and
   says so. Pick a finer cursor column (a timestamp) to avoid this.
-- **A changed file under `incremental_append`.** A file that changed below
-  the saved watermark is not read again: an inserting write does not re-load
-  rows it already loaded. The run message says so. Use upsert with a key, or
-  reset the cursor, to pick up corrections.
-- **Watermark store.** When MongoDB holds the watermarks and refuses a write,
-  the run now stops. Before, it saved the watermark to a local file that no
-  run read.
+- **A changed file.** Every verified file load now records the file's digest,
+  on the fast copy path too. Before, only a run that wrote nothing recorded
+  it, so a corrected file was often not seen as changed, and
+  `incremental_deduped` dropped the correction without saying so. A file
+  loaded before the upgrade has no recorded digest: load it once more, or
+  load its correction with `upsert` or `full_refresh_overwrite`. After that,
+  `upsert` and `incremental_deduped` (with a primary key) re-read a changed
+  file and update its rows by key. `full_refresh_overwrite` reloads it.
+  `incremental_append` inserts, so it does not re-read rows at or below the
+  saved watermark, and the run message says so.
+- **An identical file loaded again in an append mode** is now a measured
+  no-op, as the file ledger always intended. Before, the digest was not
+  recorded and the rows were appended again.
+- **Watermark store.** When MongoDB holds the watermarks:
+  - If MongoDB refuses a watermark after the rows have landed, the run
+    verifies them and ends as `completed_with_warnings`: "N row(s) were
+    delivered but the watermark was not saved". An append into a database
+    table saves that watermark at the start of its next run, but only when the
+    destination is still exactly what the run left and the stored mark has not
+    moved. It does not load those rows again. A file export or an upsert
+    delivers them again (at least once).
+  - If MongoDB cannot be read, the run stops before reading anything and names
+    the error.
+  - Neither case uses the local file store any more: no run reads it while
+    MongoDB holds the watermarks.
 
 #### Enterprise hardening (PR 430)
 
