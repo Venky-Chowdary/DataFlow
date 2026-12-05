@@ -372,6 +372,7 @@
         {"test": "tests/test_execute_tracked_elasticsearch_to_postgresql.py::*", "reason": "Elasticsearch or PostgreSQL emulator not reachable", "why": "Elasticsearch is not started in CI; PostgreSQL is."},
         {"test": "tests/test_execute_tracked_s3_to_postgresql.py::*", "reason": "MinIO or PostgreSQL emulator not reachable", "why": "MinIO is not started in CI; PostgreSQL is."},
         {"test": "tests/test_d53_d70_exact_upsert_keys.py::*", "reason": "PAD SPACE key collation is MySQL / SQL Server behaviour", "why": "By design: the parametrised leg applies to MySQL / SQL Server collations only."},
+        {"test": "tests/test_d285_pgvector_overwrite_all_or_nothing.py::*[[]table*", "reason": "^the typed layout empties and loads in one PostgreSQL transaction: no backup$", "why": "By design: the backup/restore cases apply to the document layout only; the typed (table) layout overwrites in one PostgreSQL transaction, which test_pgvector_overwrite_failing_mid_run_leaves_the_table_exactly_as_it_was[table] proves in the same job."},
         {"test": "tests/test_rule_compiler_unique_live.py::*", "reason": "DATAFLOW_BR_LIVE=1 plus", "why": "Opt-in live bench that needs PostgreSQL, MySQL and SQL Server hosts at once (DATAFLOW_BR_LIVE)."}
       ]
     }
