@@ -6615,7 +6615,8 @@ def _run_dedupe_gate_checks(
 
 
 def _apply_infile_dedupe_gate(
-    stamped: dict[str, Any], ctx: dict[str, Any], dest_summary: dict[str, Any]
+    stamped: dict[str, Any], ctx: dict[str, Any], dest_summary: dict[str, Any],
+    validation_mode: str = "",
 ) -> None:
     """D402: a requested dedupe must leave one row per key on the destination."""
     from services.dedupe_postwrite import apply_infile_dedupe_check, infile_dedupe_check
@@ -6632,7 +6633,7 @@ def _apply_infile_dedupe_gate(
         whole_table=is_overwrite_sync(sync_mode) or (isinstance(before, int) and before == 0),
         sql_dialect=_unique_check_dialect(str(ctx.get("engine") or "")),
     )
-    apply_infile_dedupe_check(stamped, check)
+    apply_infile_dedupe_check(stamped, check, validation_mode)
 
 
 def _dedupe_winner_ordering_check(
@@ -7339,7 +7340,7 @@ def _run_reconciliation_impl(
                     + (f" — {_prior}" if _prior else "")
                 )
         if infile_dedupe_ctx:
-            _apply_infile_dedupe_gate(stamped, infile_dedupe_ctx, dest_summary)
+            _apply_infile_dedupe_gate(stamped, infile_dedupe_ctx, dest_summary, validation_mode)
         # Property 5 — attach L1–L5 ladder when both populations are available.
         try:
             stamped = _maybe_attach_verification_ladder(

@@ -69,6 +69,22 @@ def _plan_keeps_last(ctx: Any) -> bool:
         return token.strip().lower().replace("-", "_") == "keep_last"
 
 
+def _dedupe_key_targets(ctx: Any) -> list[str]:
+    """The declared dedupe key as the mapped rows name it (target columns), or []."""
+    plan = getattr(ctx, "plan", None)
+    raw = str(getattr(plan, "dedupe_key", "") or "")
+    keys = [part.strip() for part in raw.replace(";", ",").split(",") if part.strip()]
+    if not keys:
+        return []
+    by_source: dict[str, str] = {}
+    for m in getattr(plan, "mappings", None) or []:
+        src, tgt = str(getattr(m, "source", "") or ""), str(getattr(m, "target", "") or "")
+        if src and tgt:
+            by_source.setdefault(src, tgt)
+            by_source.setdefault(src.lower(), tgt)
+    return [by_source.get(k) or by_source.get(k.lower()) or k for k in keys]
+
+
 def _file_groups(rows: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
     """One group per file when the sample was tagged. Otherwise one batch."""
     tagged = any(isinstance(row, dict) and "_df_file" in row for row in rows)
@@ -3787,13 +3803,17 @@ def gate_g8_reconciliation(ctx: PreflightContext) -> GateResult:
         # A changelog topic repeating a key is otherwise blocked here as soon
         # as the destination table exists (D89).
         constraint_rows = mapped_rows
-        if pk_target and _plan_keeps_last(ctx):
+        # keep_last collapses on the declared dedupe key first (an overwrite has
+        # no pk_target): re-running a file overwrite into the table its first run
+        # keyed was refused for the very duplicates it collapses (D367/D402).
+        collapse_on = _dedupe_key_targets(ctx) or ([pk_target] if pk_target else [])
+        if collapse_on and _plan_keeps_last(ctx):
             from services.duplicate_policy import collapse_keep_last
 
             constraint_rows = [
                 row
                 for group in _file_groups(mapped_rows)
-                for row in collapse_keep_last(group, [pk_target])[0]
+                for row in collapse_keep_last(group, collapse_on)[0]
             ]
         composite_issues = _check_destination_unique_constraints(
             mapping_dicts,

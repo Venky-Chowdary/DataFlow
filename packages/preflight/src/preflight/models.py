@@ -181,6 +181,9 @@ class TransferPlan:
     # ``exact`` / ``destination``: the key equality keep_last collapses under
     # when the destination would merge distinct key texts (D402). Empty refuses.
     dedupe_key_equality: str = ""
+    # The declared dedupe key (source column names, comma separated): keep_last
+    # collapses on it, so the dry run checks destination keys on its survivors.
+    dedupe_key: str = ""
     # Operator duplicate policy (upsert / dedupe_skip / append). Empty means
     # the sync mode owns uniqueness. Explicit append allows duplicate keys,
     # including on full_refresh_overwrite.

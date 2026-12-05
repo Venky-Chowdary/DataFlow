@@ -198,7 +198,7 @@ def test_a_csv_export_whose_collapse_escaped_is_never_green(jobs, tmp_path, monk
 
     monkeypatch.setenv("DATAFLOW_EXPORTS_DIR", str(tmp_path / "exports"))
     monkeypatch.setattr(dp, "keep_last_reads_whole", lambda _request: False)
-    monkeypatch.setattr(dp, "keep_last_records", lambda _request, records: records)
+    monkeypatch.setattr(dp, "keep_last_records", lambda _request, records, *_a, **_kw: records)
     monkeypatch.setattr(dp, "iter_keep_last", lambda batches, _keys, **_kw: batches)
     extra = {"in_file_dedupe": "keep_last", "dedupe_key": "code"}
     request = TransferRequest(

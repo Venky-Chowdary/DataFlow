@@ -196,12 +196,16 @@ def collapse_for_destination(
     mappings: Any = None,
     extras: tuple = (),
     created_key: bool = False,
+    canon_cols: Any = None,
 ) -> list[dict]:
-    """keep_last under the equality the operator chose; refuse an ambiguous file."""
+    """keep_last under the equality the operator chose; refuse an ambiguous file.
+
+    ``canon_cols``: key columns compared as numbers (``services.dedupe_key_columns``).
+    """
     from services.duplicate_policy import collapse_keep_last
     from services.value_serializer import is_reader_null_cell
 
-    collapsed, _ = collapse_keep_last(list(rows), keys)
+    collapsed, _ = collapse_keep_last(list(rows), keys, canon_cols=canon_cols)
     if destination is None or str(getattr(destination, "kind", "database") or "") != "database":
         return collapsed  # a file export holds what it is sent: exact text is its equality
     choice = equality_choice(*extras)
@@ -230,9 +234,14 @@ def collapse_for_destination(
     if not groups:
         return collapsed
     if choice == DESTINATION:
+        from services.dedupe_key_columns import canonical_key_value
+
+        numeric = set(canon_cols or ())
+
         def _rep(row: dict) -> tuple:
             key = tuple(row.get(k) for k in keys)
-            return mapping.get(key, key)
+            rep = mapping.get(key, key)
+            return tuple(canonical_key_value(v) if k in numeric else v for k, v in zip(keys, rep))
 
         return collapse_keep_last(list(rows), keys, key_fn=_rep)[0]
     if choice == EXACT and not covered:

@@ -303,6 +303,8 @@ class PgOverwriteTransaction:
             unbind_overwrite_transaction(conn)
             return
         try:
+            if success and _precommit_refusal(self.job_id, conn):
+                success = False  # a requested dedupe would publish duplicates: keep the prior table
             if success:
                 try:
                     # Inside the write transaction: pg_current_xact_id() is
@@ -329,6 +331,7 @@ class PgOverwriteTransaction:
                 "PostgreSQL overwrite transaction finish failed: %s", exc, exc_info=exc
             )
         finally:
+            discard_precommit_checks(self.job_id)  # run or not, a finished load's checks leave
             self.active = False
             self.truncated = False
             self.truncated_tables.clear()
@@ -338,6 +341,126 @@ class PgOverwriteTransaction:
 
 _OVERWRITE_TXNS: dict[int, PgOverwriteTransaction] = {}
 _OVERWRITE_LOCK = threading.Lock()
+#: job id -> {(database, schema, table): check} run inside the overwrite
+#: transaction before COMMIT (D402 review, M4). Entries leave on finish and at job end.
+_PRECOMMIT_CHECKS: dict[str, dict[tuple[str, str, str], Any]] = {}
+
+
+def register_precommit_check(
+    job_id: str, check: Any, *, table: str = "", schema: str = "", database: str = ""
+) -> None:
+    """``check(conn) -> reason``: a non-empty reason rolls the overwrite back.
+
+    ``schema`` is the resolved schema (``public`` when none was named), so a
+    check only ever matches the table it was made for.
+    """
+    if job_id:
+        with _OVERWRITE_LOCK:
+            key = _table_key(database, schema, table)
+            _PRECOMMIT_CHECKS.setdefault(str(job_id), {})[key] = check
+
+
+def _ident(name: Any) -> str:
+    """One spelling for an identifier on both sides: quotes stripped, case folded."""
+    return str(name or "").strip().strip('"').replace('""', '"').casefold()
+
+
+def _table_key(database: Any, schema: Any, table: Any) -> tuple[str, str, str]:
+    """``(database, schema, table)`` as registration and lookup key it (no schema: ``public``)."""
+    return str(database or ""), _ident(schema) or "public", _ident(table)
+
+
+#: job id -> the dedupe key its request declared (D402 round 5). A COPY swap
+#: for such a job with no check registered for its table refuses, never commits unchecked.
+_DECLARED_DEDUPE: dict[str, list[str]] = {}
+
+
+def _is_internal_staging(table: str) -> bool:
+    """A Datawrap staging table (``_df_stg_<dest>``), never the table a user overwrites.
+
+    An incremental COPY loads into it with ``replace_destination``, so a table
+    a crashed run left behind is swapped, not created. Its rows reach the
+    destination only through the merge. Nothing reaps it, so refusing here
+    would refuse every later run of that route.
+    """
+    from services.copy_upsert import STAGING_PREFIX
+
+    return table.startswith(_ident(STAGING_PREFIX))
+
+
+def declare_dedupe_key(job_id: str, keys: Any) -> None:
+    """Record the dedupe key this job's request declared (set at job start)."""
+    if job_id and keys:
+        with _OVERWRITE_LOCK:
+            _DECLARED_DEDUPE[str(job_id)] = [str(k) for k in keys]
+
+
+def discard_precommit_checks(job_id: str, *, job_done: bool = False) -> None:
+    """Forget a job's checks (its load finished); ``job_done`` also forgets its declared key."""
+    with _OVERWRITE_LOCK:
+        _PRECOMMIT_CHECKS.pop(str(job_id or ""), None)
+        if job_done:
+            _DECLARED_DEDUPE.pop(str(job_id or ""), None)
+
+
+def _run_check(check: Any, conn: Any) -> str:
+    try:
+        reason = str(check(conn) or "")
+    except Exception as exc:  # noqa: BLE001 - an unproven key must not commit over the prior table
+        reason = (f"the pre-commit dedupe check could not run ({type(exc).__name__}); the overwrite "
+                  "was rolled back before commit and the previous table was kept")
+    if reason:
+        logger.error("PostgreSQL overwrite rolled back before commit: %s", reason)
+    return reason
+
+
+def _precommit_refusal(job_id: str, conn: Any) -> str:
+    """Run every check this job registered; the first refusal, or ""."""
+    with _OVERWRITE_LOCK:
+        checks = list(_PRECOMMIT_CHECKS.get(str(job_id or ""), {}).values())
+    for check in checks:
+        if reason := _run_check(check, conn):
+            return reason
+    return ""
+
+
+class PrecommitDedupeRefused(ValueError):
+    """A staged overwrite would publish a declared key more than once (never a fast-path fallback)."""
+
+
+def refuse_staged_overwrite_duplicates(cur: Any, schema: str, table: str, *, job_id: str = "") -> None:
+    """On a COPY overwrite's swap, before COMMIT: raise when this load's check refuses.
+
+    ``cur`` is the swap's cursor (its connection runs the check). Only the
+    swapping job's checks for exactly this database, schema and table run;
+    the job is the one ``execute_tracked`` bound (``bound_job_id``) unless
+    ``job_id`` names it. Another job's check never grades this load. A job
+    that declared a dedupe key but registered no check for this table refuses.
+    """
+    from services.auto_create_lifecycle import bound_job_id
+
+    job = str(job_id or bound_job_id() or "")
+    if not job:
+        return  # not a tracked run: nothing was registered for it
+    conn = getattr(cur, "connection", cur)
+    database, want_schema, want_table = _table_key(
+        getattr(getattr(conn, "info", None), "dbname", ""), schema, table)
+    with _OVERWRITE_LOCK:
+        checks = [check for (db, sch, tbl), check in _PRECOMMIT_CHECKS.get(job, {}).items()
+                  if (sch, tbl) == (want_schema, want_table)
+                  and (not db or not database or db == database)]
+        declared = list(_DECLARED_DEDUPE.get(job, []))
+    if declared and not checks and not _is_internal_staging(want_table):
+        # The check was skipped somewhere upstream: never publish an unchecked
+        # declared key over the prior table (D402 round 5 backstop).
+        reason = (f"dedupe_key ({', '.join(declared)}) is declared for this run, but no "
+                  f"pre-commit dedupe check was registered for {schema or 'public'}.{table}; "
+                  "the overwrite was refused before commit and the previous table was kept")
+        logger.error("PostgreSQL overwrite rolled back before commit: %s", reason)
+        raise PrecommitDedupeRefused(reason)
+    for check in checks:
+        if reason := _run_check(check, conn):
+            raise PrecommitDedupeRefused(reason)
 
 
 def bind_overwrite_transaction(conn: Any, txn: PgOverwriteTransaction) -> None:

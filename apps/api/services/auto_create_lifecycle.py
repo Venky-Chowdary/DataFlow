@@ -51,6 +51,11 @@ def bind_auto_create_job(job_id: str):
     return _cm()
 
 
+def bound_job_id() -> str:
+    """The transfer job this context runs for (``execute_tracked`` binds it), or ``""``."""
+    return (_CURRENT_JOB.get() or "").strip()
+
+
 def register_auto_create(
     *,
     db_type: str,

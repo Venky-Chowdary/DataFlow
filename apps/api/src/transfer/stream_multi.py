@@ -79,16 +79,19 @@ def _park_landed_stream_overwrite(destination: EndpointConfig) -> None:
     park_stream_overwrite_backup(destination)
 
 
-def _drop_destination_endpoint(destination: EndpointConfig) -> bool:
+def _drop_destination_endpoint(
+    destination: EndpointConfig, *, job_id: str = "", mappings: list[dict] | None = None
+) -> bool:
     """Clear one remapped destination the same way a single-stream overwrite does.
 
     Relational tables are emptied in place. Mongo is renamed aside so a failed
     load can restore the collection. Returns ``False`` only when the driver
-    cannot clear the object at all.
+    cannot clear the object at all. ``job_id`` registers this table's
+    PostgreSQL pre-commit dedupe check for the job (D402 round 5).
     """
     from .engine import _drop_destination_table
 
-    return _drop_destination_table(destination)
+    return _drop_destination_table(destination, mappings=mappings, job_id=job_id)
 
 
 def _settle_stream_set_aside(destination: EndpointConfig, exc: BaseException | None) -> None:
@@ -417,7 +420,8 @@ def run_non_cdc_multi_stream_sequential(
                 request_sync_mode=sync_mode,
                 contract_sync_mode=single_contracts[0].get("sync_mode"),
             ):
-                stream_module._drop_destination_endpoint(destination)
+                stream_module._drop_destination_endpoint(
+                    destination, job_id=str(job_id or ""), mappings=use_mappings)
 
             status = "completed"
             error: str | None = None
