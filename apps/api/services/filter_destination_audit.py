@@ -396,21 +396,47 @@ def _not_measured_why(audit: Mapping[str, Any]) -> str:
         )
     if reason == "ladder_did_not_read_the_destination":
         return f"the verification ladder did not read the destination ({audit.get('ladder_exit') or 'declined'})"
+    if reason == "ladder_stopped_after_reading_the_destination":
+        return (
+            "the verification ladder read the destination but stopped before the row-filter check "
+            f"({audit.get('ladder_exit') or 'declined'})"
+        )
     if reason == "filter_literal_not_comparable":
         return str(audit.get("detail") or "a literal is not a value of its column's type")
     return reason or "not measured"
 
 
+#: Ladder exits that carry a failure of their own about the filtered rows: the
+#: report already says what is wrong, and the ladder did read the destination.
+_EXITS_WITH_OWN_VERDICT = frozenset({
+    "source_filter_kept_rows_sql_does_not",
+    "filtered_reread_disagrees_with_destination",
+})
+#: Ladder exits taken after the destination population was read (round 10:
+#: they said "did not read the destination", which was false).
+_EXITS_AFTER_DEST_READ = frozenset({
+    "shaped_run_pinned_recipe",
+    "source_population_exceeds_budget",
+    "source_or_dest_population_empty",
+})
+
+
 def note_not_run(report: dict[str, Any], dest_summary: Mapping[str, Any] | None, exit_reason: str) -> dict[str, Any]:
-    """The report of a filtered run whose ladder returned before reading the destination.
+    """The report of a filtered run whose ladder returned before its row-filter check.
 
     The audit reads the ladder's destination population; without it nothing
-    was checked, and the report says so instead of saying nothing.
+    was checked, and the report says so instead of saying nothing — and says
+    whether the ladder had read the destination (round 10). An exit that
+    fails on the filtered rows itself is left as it is.
     """
     spec = (dest_summary or {}).get("source_filter")
     if not isinstance(spec, Mapping) or not spec or AUDIT_KEY in (report or {}):
         return report
-    audit = {"measured": False, "reason": "ladder_did_not_read_the_destination", "ladder_exit": exit_reason}
+    if exit_reason in _EXITS_WITH_OWN_VERDICT:
+        return report
+    reason = ("ladder_stopped_after_reading_the_destination" if exit_reason in _EXITS_AFTER_DEST_READ
+              else "ladder_did_not_read_the_destination")
+    audit = {"measured": False, "reason": reason, "ladder_exit": exit_reason}
     return attach(report, audit, filter_text=filter_text(spec))
 
 

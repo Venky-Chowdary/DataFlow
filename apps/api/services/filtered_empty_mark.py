@@ -19,10 +19,14 @@ first pass that kept no row, and re-stamped by each later pass that wrote
 nothing under a live marker. It holds only while the stored watermark is the
 one it was written with and the run's filter has its digest; the reset guard
 then accepts an existing table with 0 rows (a missing table is still refused).
-A pass that writes a row voids the marker (``None``: the file store merges
-metadata and a Mongo ``$set`` without metadata keeps it, so it is cleared
-explicitly) — so a destination that later held rows and was truncated is
-still refused as a reset, under the old filter or a new one.
+Any watermark write that does not carry the marker voids it, in both stores
+(:func:`services.sync_cursor.set_watermark`, round 10: the file store merged
+metadata and kept a stale marker through a COPY write, so a later truncate
+went unseen). Every writer that persists a watermark after delivering rows —
+the batch / final / COPY marks, file sinks, CDC, the batch loader — therefore
+voids it without knowing it exists; the pass end also clears it explicitly
+(:func:`record_filtered_empty` with ``wrote``). A destination that held rows
+and was truncated is still refused as a reset, under the old filter or a new one.
 
 A changed filter: when the marker's filter is not the run's and the
 destination is still empty, nothing was ever delivered under the old filter,
@@ -101,7 +105,7 @@ def honour_filtered_empty(run: Any, scope: Any) -> Any:
     return dataclasses.replace(scope, watermark=None)
 
 
-def record_filtered_empty(run: Any, cursor_key: str, *, first_pass: bool = False) -> None:
+def record_filtered_empty(run: Any, cursor_key: str, *, first_pass: bool = False, wrote: bool | None = None) -> None:
     """After a pass that wrote nothing: this route has delivered no row up to its mark.
 
     Written for a first pass whose filter kept none of the rows it read
@@ -123,7 +127,8 @@ def record_filtered_empty(run: Any, cursor_key: str, *, first_pass: bool = False
     from src.transfer.stream_row_accounting import incremental_pass_empty
 
     # A pass that wrote clears the marker with or without a filter (one may be dropped later).
-    wrote = not incremental_pass_empty(run.tally)
+    if wrote is None:  # the COPY fast path counts its rows elsewhere and says so (wrote=True)
+        wrote = not incremental_pass_empty(run.tally)
     if not (wrote or (spec and (first_pass or getattr(cfg, "filtered_empty_ok", False)))):
         return
     try:

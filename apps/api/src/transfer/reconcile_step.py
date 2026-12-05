@@ -4245,13 +4245,11 @@ def _maybe_attach_verification_ladder(
         report_["ladder_declined_reason"] = reason
         if _report_is_count_proof_only(report_):
             report_["unproven"] = True
-        if reason != "source_filter_kept_rows_sql_does_not":
-            # DW-D442 round 3: a filtered run whose ladder never read the
-            # destination says its row-filter audit did not run.
-            from services.filter_destination_audit import note_not_run
+        # DW-D442 rounds 3/10: a filtered run whose ladder stopped before its
+        # row-filter check says so, and whether it had read the destination.
+        from services.filter_destination_audit import note_not_run
 
-            report_ = note_not_run(report_, dest_summary, reason)
-        return report_
+        return note_not_run(report_, dest_summary, reason)
 
     dest_type = resolve_driver_type(endpoint.format)
     if _only_rows_recovered_behind_watermark(report, dest_summary):

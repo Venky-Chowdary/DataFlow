@@ -18,12 +18,13 @@ a call:
 * a declared ``procedure_result_schema`` (as staging uses);
 * on PostgreSQL, the catalog: the OUT / INOUT / TABLE parameters
   (``pg_proc.proargmodes`` / ``proargnames``), else the attributes of a
-  composite return type, else the function's own name for a scalar return
-  (what ``SELECT * FROM f()`` calls that column).
+  composite return type (through any domains over it), else the function's
+  own name for a base / array / enum / range / multirange return (what
+  ``SELECT * FROM f()`` calls that column).
 
-When neither can tell — ``RETURNS SETOF record`` with no column list, an
-unnamed OUT parameter, overloads that disagree, a procedure with no OUT
-parameter, another engine — :class:`services.procedure_source.ProcedureSourceError`
+When neither can tell — ``RETURNS SETOF record`` with no column list, a
+pseudo-type, a domain over a scalar, an unnamed OUT parameter, overloads that
+disagree, a procedure with no OUT parameter, another engine — :class:`services.procedure_source.ProcedureSourceError`
 is raised; the caller maps it to ``StreamHeaderUnknown`` and the stream is
 judged by the backstop at its own (single, real) read.
 """
@@ -39,7 +40,7 @@ _OUT_MODES = frozenset({"o", "b", "t"})
 _CATALOG_TIMEOUT_MS = 15_000
 
 _FUNCTIONS_SQL = """
-SELECT p.proname, p.prokind, t.typtype, t.typrelid, p.prorettype::regtype::text AS rettype,
+SELECT p.proname, p.prokind, t.typtype, t.typrelid, t.typbasetype, p.prorettype::regtype::text AS rettype,
        p.proargnames, p.proargmodes::text[] AS argmodes
   FROM pg_catalog.pg_proc p
   JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
@@ -47,6 +48,8 @@ SELECT p.proname, p.prokind, t.typtype, t.typrelid, p.prorettype::regtype::text 
  WHERE p.proname = :name
    AND CASE WHEN :schema = '' THEN pg_catalog.pg_function_is_visible(p.oid) ELSE n.nspname = :schema END
 """
+_BASE_SQL = "SELECT typtype, typrelid, typbasetype FROM pg_catalog.pg_type WHERE oid = :oid"
+_SCALAR_KINDS = frozenset({"b", "e", "r", "m"})  # base (arrays too), enum, range, multirange
 _ATTRS_SQL = """
 SELECT attname FROM pg_catalog.pg_attribute
  WHERE attrelid = :rel AND attnum > 0 AND NOT attisdropped ORDER BY attnum
@@ -64,12 +67,25 @@ def _columns_of(conn: Any, row: Mapping[str, Any]) -> tuple[str, ...] | None:
         return tuple(out) if all(out) else None  # an unnamed OUT column: unknown
     if row["prokind"] == "p":
         return None  # a procedure without OUT parameters returns no row
-    if row["typtype"] == "c":
-        attrs = conn.execute(sa.text(_ATTRS_SQL), {"rel": row["typrelid"]}).scalars().all()
+    kind, rel, base = row["typtype"], row["typrelid"], row["typbasetype"]
+    for _ in range(16):  # a domain (over a domain ...) is read as the type it is over
+        if kind != "d":
+            break
+        found = conn.execute(sa.text(_BASE_SQL), {"oid": base}).mappings().first()
+        if found is None:
+            return None
+        kind, rel, base = found["typtype"], found["typrelid"], found["typbasetype"]
+        if kind != "c" and kind != "d":
+            return None  # a domain over a scalar: left to the stream's own read (round 10)
+    if kind == "c":
+        attrs = conn.execute(sa.text(_ATTRS_SQL), {"rel": rel}).scalars().all()
         return tuple(str(a) for a in attrs) or None
-    if row["typtype"] == "p" or row["rettype"] in {"record", "void"}:
-        return None  # SETOF record / void / another pseudo-type
-    return (str(row["proname"]),)
+    if row["typtype"] in _SCALAR_KINDS:
+        # ``SELECT * FROM f()`` names a scalar result after the function (checked on
+        # PostgreSQL 16 for a base type, an array (of a composite too), an enum,
+        # a range and a multirange).
+        return (str(row["proname"]),)
+    return None  # a pseudo-type (SETOF record, void, ...), or a kind not described here
 
 
 def _pg_catalog_columns(cfg: Mapping[str, Any], identifier: str) -> tuple[str, ...] | None:

@@ -1073,6 +1073,13 @@ def set_watermark(cursor_key: str, watermark: str, *, metadata: dict[str, Any] |
     from services.cdc_ops_scope import stamp_owner
 
     metadata = stamp_owner(dict(metadata or {})) or None
+    # DW-D442 r10: the filtered-empty marker survives only a write that carries
+    # it (services.filtered_empty_mark); any other write voids it in both stores.
+    from services.filtered_empty_mark import MARK_KEY
+
+    keep_mark = isinstance((metadata or {}).get(MARK_KEY), dict)
+    if metadata and not keep_mark:
+        metadata.pop(MARK_KEY, None)
     job_id = str((metadata or {}).get("job_id") or "").strip()
     if job_id:
         _stamp_job_watermark(job_id, cursor_key, watermark, str((metadata or {}).get("cursor_column") or ""))
@@ -1087,14 +1094,10 @@ def set_watermark(cursor_key: str, watermark: str, *, metadata: dict[str, Any] |
             }
             if metadata:
                 update["metadata"] = metadata
-            coll.find_one_and_update(
-                {"key": cursor_key},
-                {
-                    "$set": update,
-                    "$setOnInsert": {"id": str(uuid.uuid4())},
-                },
-                upsert=True,
-            )
+            ops: dict[str, Any] = {"$set": update, "$setOnInsert": {"id": str(uuid.uuid4())}}
+            if not metadata:  # $set of metadata already replaced (dropped) the marker
+                ops["$unset"] = {f"metadata.{MARK_KEY}": ""}
+            coll.find_one_and_update({"key": cursor_key}, ops, upsert=True)
             return
         except Exception:
             _logger.exception("Mongo set_watermark failed for %s; falling back to file", cursor_key)
@@ -1109,6 +1112,8 @@ def set_watermark(cursor_key: str, watermark: str, *, metadata: dict[str, Any] |
                 entry["updated_at"] = _now()
                 if metadata:
                     entry["metadata"] = {**entry.get("metadata", {}), **metadata}
+                if not keep_mark and isinstance(entry.get("metadata"), dict):
+                    entry["metadata"].pop(MARK_KEY, None)
                 updated = True
                 break
         if not updated:

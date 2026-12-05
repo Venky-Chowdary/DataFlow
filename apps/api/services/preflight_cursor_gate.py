@@ -572,11 +572,21 @@ def cursor_destination_reset_issue(
             # The remedy this refusal names was taken: an audited rebaseline
             # accepted the reset, so this run starts a new history (QA C9).
             return ""
-    return (
-        f"Destination reset since the last incremental run: the stored watermark "
-        f"'{scope.watermark}' on '{scope.cursor_column}' claims those rows are "
+    claim = (
+        f"the stored watermark '{scope.watermark}' on '{scope.cursor_column}' claims those rows are "
         f"already at rest, but {_dest_state_text(dest_missing)} — resuming would skip "
-        f"the whole history and report success. Clear the cursor "
+        f"the whole history and report success."
+    )
+    if getattr(scope, "filtered_empty_ok", False):  # DW-D442 r10: the marker is live, the table is missing
+        claim = (
+            f"no row of this stream has been delivered yet (the row filter kept none of the rows up to "
+            f"the stored watermark '{scope.watermark}' on '{scope.cursor_column}'), but "
+            f"{_dest_state_text(dest_missing)}; the table is still required because that watermark and "
+            f"its filtered-empty marker were recorded against it, so a missing table cannot be told "
+            f"apart from a dropped or re-pointed destination."
+        )
+    return (
+        f"Destination reset since the last incremental run: {claim} Clear the cursor "
         f"({clear_cursor_remedy(scope.cursor_key)}) to re-snapshot, or "
         f"rebaseline the route ({REBASELINE_REMEDY}), or point the run at the "
         f"destination that holds the history."

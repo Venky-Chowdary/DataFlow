@@ -292,10 +292,10 @@ def test_a_ladder_that_returned_early_says_the_audit_did_not_run():
     from services.filter_destination_audit import note_not_run
 
     out = note_not_run({"passed": True, "message": "ok"}, {"source_filter": ID_NE_7},
-                       "source_population_exceeds_budget")
+                       "dest_population_read_failed")
     audit = out["source_filter_audit"]
     assert audit == {"measured": False, "reason": "ladder_did_not_read_the_destination",
-                     "ladder_exit": "source_population_exceeds_budget"}
+                     "ladder_exit": "dest_population_read_failed"}
     assert any("were not checked against the row filter (id ne 7)" in w for w in out["warnings"])
     assert note_not_run({"passed": True}, {}, "x") == {"passed": True}
 

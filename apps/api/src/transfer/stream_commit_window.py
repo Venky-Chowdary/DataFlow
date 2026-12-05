@@ -560,6 +560,10 @@ def persist_copy_watermark(run: Any, cursor_key: str, high: str | None, before: 
         run.tally.dest_summary.setdefault(
             "watermark_restore_point", _restore_point(cfg, cursor_key, before)
         )
+        from services.filtered_empty_mark import record_filtered_empty
+
+        # DW-D442 r10: COPY delivered rows (tally.written stays 0 on this path).
+        record_filtered_empty(run, cursor_key, wrote=True)
     return str(final)
 
 
