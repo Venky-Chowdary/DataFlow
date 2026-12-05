@@ -46,7 +46,7 @@ eval-type-backport==0.4.0
 fastapi==0.162.6
 fastavro==1.13.1
 fdb==2.0.4
-filelock==4.2.10
+filelock==4.3.3
 firebolt-sdk==1.18.3
 firebolt-sqlalchemy==1.1.2
 frozenlist==1.8.0
