@@ -103,9 +103,81 @@ def _plan_g9c_message(source_type: str, cfg: dict, table: str = "d422c_src") -> 
     return gates[0]["message"]
 
 
-def test_pg_wal_replica_cdc_schedule_is_refused_naming_the_blocker(tmp_path, monkeypatch):
-    if _pg_wal_level() != "replica":
-        pytest.skip("needs a local PostgreSQL with wal_level=replica")
+def _pg_reports_wal_level(monkeypatch, level: str) -> list[str]:
+    """The product's own ``SHOW wal_level`` read answers ``level``.
+
+    CI's PostgreSQL runs ``wal_level=logical`` (its CDC jobs need it), so the
+    live legs below cannot meet a log-off server there. Only the server's
+    answer is replaced: the save still dials the real server, reads the real
+    table and runs the plan's g9c gate end to end.
+    """
+    from services import cdc_host_prereq
+
+    real = cdc_host_prereq._show
+    asked: list[str] = []
+
+    def show(cur, name):
+        if name == "wal_level":
+            asked.append(name)
+            return level
+        return real(cur, name)
+
+    monkeypatch.setattr(cdc_host_prereq, "_show", show)
+    return asked
+
+
+def _mysql_reports_binlog_off(monkeypatch) -> list[str]:
+    """The CDC reader's own ``SHOW VARIABLES LIKE 'log_bin'`` answers OFF.
+
+    CI's MySQL runs with the binlog on (its CDC jobs need it). Every other
+    statement goes to the real server on the reader's real session.
+    """
+    from connectors import mysql_change_stream
+
+    real = mysql_change_stream.MySqlChangeStreamCdc._conn
+    asked: list[str] = []
+
+    class _Cursor:
+        def __init__(self, cur):
+            self._cur, self._row = cur, None
+
+        def execute(self, sql, *args, **kwargs):
+            if "LIKE 'log_bin'" in str(sql):
+                asked.append(str(sql))
+                self._row = ("log_bin", "OFF")
+                return 1
+            self._row = None
+            return self._cur.execute(sql, *args, **kwargs)
+
+        def fetchone(self):
+            return self._row if self._row is not None else self._cur.fetchone()
+
+        def __getattr__(self, name):
+            return getattr(self._cur, name)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self._cur.close()
+            return False
+
+    class _Conn:
+        def __init__(self, conn):
+            self._conn = conn
+
+        def cursor(self, *args, **kwargs):
+            return _Cursor(self._conn.cursor(*args, **kwargs))
+
+        def __getattr__(self, name):
+            return getattr(self._conn, name)
+
+    monkeypatch.setattr(mysql_change_stream.MySqlChangeStreamCdc, "_conn",
+                        lambda self: _Conn(real(self)))
+    return asked
+
+
+def _refuses_pg_cdc_save(tmp_path, monkeypatch) -> None:
     _, dst, _ = _world(tmp_path, monkeypatch)
     from services.schedule_store import list_schedules
 
@@ -120,9 +192,7 @@ def test_pg_wal_replica_cdc_schedule_is_refused_naming_the_blocker(tmp_path, mon
     assert len(list_schedules()) == before, "nothing may be saved"
 
 
-def test_mariadb_binlog_off_cdc_schedule_is_refused(tmp_path, monkeypatch):
-    if _mysql_log_bin() != "0":
-        pytest.skip("needs a local MariaDB/MySQL with the binlog off")
+def _refuses_mysql_cdc_save(tmp_path, monkeypatch) -> None:
     _, dst, _ = _world(tmp_path, monkeypatch)
     my = _connector("D422C MY", "mariadb", {**MY, "ssl": False})
     err = _blocked(_client().post("/schedules/", json=_cdc_body(my, dst, "my_cdc")),
@@ -130,9 +200,7 @@ def test_mariadb_binlog_off_cdc_schedule_is_refused(tmp_path, monkeypatch):
     assert _plan_g9c_message("mariadb", MY) in err["message"]
 
 
-def test_editing_a_saved_schedule_into_cdc_on_a_log_off_source_is_refused(tmp_path, monkeypatch):
-    if _pg_wal_level() != "replica":
-        pytest.skip("needs a local PostgreSQL with wal_level=replica")
+def _refuses_pg_edit_into_cdc(tmp_path, monkeypatch) -> None:
     _, dst, _ = _world(tmp_path, monkeypatch)
     from services.schedule_store import get_schedule
 
@@ -147,6 +215,65 @@ def test_editing_a_saved_schedule_into_cdc_on_a_log_off_source_is_refused(tmp_pa
     assert get_schedule(sid).sync_mode == "full_refresh_overwrite"
     # A cadence-only edit is not refused, and does not dial the source.
     assert client.patch(f"/schedules/{sid}", json={"interval": "hourly"}).status_code == 200
+
+
+def test_pg_wal_replica_cdc_schedule_is_refused_naming_the_blocker(tmp_path, monkeypatch):
+    if _pg_wal_level() != "replica":
+        pytest.skip("needs a local PostgreSQL with wal_level=replica")
+    _refuses_pg_cdc_save(tmp_path, monkeypatch)
+
+
+def test_mariadb_binlog_off_cdc_schedule_is_refused(tmp_path, monkeypatch):
+    if _mysql_log_bin() != "0":
+        pytest.skip("needs a local MariaDB/MySQL with the binlog off")
+    _refuses_mysql_cdc_save(tmp_path, monkeypatch)
+
+
+def test_editing_a_saved_schedule_into_cdc_on_a_log_off_source_is_refused(tmp_path, monkeypatch):
+    if _pg_wal_level() != "replica":
+        pytest.skip("needs a local PostgreSQL with wal_level=replica")
+    _refuses_pg_edit_into_cdc(tmp_path, monkeypatch)
+
+
+# The same three refusals on a CDC-ready server (CI's), with only the server's
+# answer about its change log replaced. These run wherever the engine runs.
+
+
+def test_a_pg_server_reporting_wal_level_replica_refuses_the_cdc_save(tmp_path, monkeypatch):
+    if not _pg_wal_level():
+        pytest.skip("PostgreSQL not reachable")
+    asked = _pg_reports_wal_level(monkeypatch, "replica")
+    _refuses_pg_cdc_save(tmp_path, monkeypatch)
+    assert asked, "the save never asked the server for its wal_level"
+
+
+def test_a_pg_server_reporting_wal_level_replica_refuses_the_edit_into_cdc(tmp_path, monkeypatch):
+    if not _pg_wal_level():
+        pytest.skip("PostgreSQL not reachable")
+    asked = _pg_reports_wal_level(monkeypatch, "replica")
+    _refuses_pg_edit_into_cdc(tmp_path, monkeypatch)
+    assert asked, "the edit never asked the server for its wal_level"
+
+
+def test_a_pg_server_reporting_wal_level_logical_saves_the_cdc_schedule(tmp_path, monkeypatch):
+    """The control: the same save on a logical server is not refused by g9c."""
+    if not _pg_wal_level():
+        pytest.skip("PostgreSQL not reachable")
+    asked = _pg_reports_wal_level(monkeypatch, "logical")
+    _, dst, _ = _world(tmp_path, monkeypatch)
+    pg = _connector("D422C PG3", "postgresql", PG)
+    resp = _client().post("/schedules/", json=_cdc_body(pg, dst, "pg_cdc_ok"))
+    assert asked, "the save never asked the server for its wal_level"
+    if resp.status_code == 422:
+        assert resp.json()["error"].get("blocker_id") != "g9c_cdc_log_capture", resp.text
+
+
+def test_a_mysql_server_reporting_the_binlog_off_refuses_the_cdc_save(tmp_path, monkeypatch):
+    if not _mysql_log_bin():
+        pytest.skip("MySQL/MariaDB not reachable")
+    asked = _mysql_reports_binlog_off(monkeypatch)
+    _refuses_mysql_cdc_save(tmp_path, monkeypatch)
+    assert asked, "the save never asked the server for log_bin"
 
 
 def test_unreachable_source_is_a_condition_of_the_moment_and_saves(tmp_path, monkeypatch):
