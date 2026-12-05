@@ -28,17 +28,27 @@ def _rows(*keys, name="eu"):
     return [{"k": k, "name": name} for k in keys]
 
 
-def _acct(kept, dest, *, states=None, overwrite=True, own=True, landed=None, kp=None, moved=(), lookup=True):
+def _eu(row):
+    return row.get("name") == "eu"
+
+
+def _acct(kept, dest, *, states=None, overwrite=True, own=True, landed=None, kp=None, moved=(), lookup=True,
+          when=_eu, answer_control=True):
     asked: list = []
+    in_kept = {r["k"] for r in kept}
 
     def look(wanted):
         asked.append(sorted(wanted, key=str))
-        return {f: states.get(r.get("k"), (GONE, None)) for f, r in wanted.items()}
+        out = {f: (states or {}).get(r.get("k"), (GONE, None)) for f, r in wanted.items()}
+        for f, r in wanted.items():  # the control key: the re-read and the destination agree on it
+            if r.get("k") in in_kept and r.get("k") not in (states or {}):
+                out[f] = (KEPT, dict(r)) if answer_control else (GONE, None)
+        return out
 
     out = account_filtered_reread(
         kept, dest, kp=kp or KeyPrint(["k"], "postgresql", {"k": "integer"}), overwrite=overwrite,
         own_rows=own, landed=len(dest) if landed is None else landed, held_out=set(), moved_rows=list(moved),
-        lookup=look if lookup else None, filter_pairs=PAIRS,
+        lookup=look if lookup else None, filter_pairs=PAIRS, kept_when_written=when,
     )
     return out, asked
 
@@ -65,7 +75,7 @@ def test_unknown_key_types_are_unproven_never_failed():
                                        (DROPPED, {"k": 4, "name": "us"})], ids=["deleted", "moved", "left_filter"])
 def test_a_landed_row_the_source_moved_on_from_is_explained(state, src):
     out, asked = _acct(_rows(1, 3), _rows(1, 3, 4), states={4: (state, src)})
-    assert out.kind == "" and len(asked) == 1 and len(asked[0]) == 1  # only the disagreeing key
+    assert out.kind == "" and len(asked) == 1 and len(asked[0]) == 2  # the disagreeing key and one control
     assert sum(out.explained.values()) == 1
 
 
@@ -114,3 +124,69 @@ def test_a_keyless_disagreement_is_unproven():
     kp = KeyPrint([], "postgresql", {})
     out, _ = _acct(_rows(1), _rows(1, 2), kp=kp)
     assert out.kind == UNACCOUNTED and "with no key" in out.why
+
+
+# Round 11: an explanation needs positive evidence; "cannot tell" is never one.
+
+
+def test_a_row_whose_filter_cell_the_destination_does_not_carry_is_not_explained():
+    dest = [{"k": 1, "name": "eu"}, {"k": 2}]  # the filter column was omitted on the write
+    out, _ = _acct(_rows(1), dest, states={2: (DROPPED, {"k": 2, "name": "us"})})
+    assert out.kind == UNACCOUNTED and "(k = 2)" in out.why and not out.explained.get("left_filter")
+
+
+def test_a_changed_filter_cell_whose_written_copy_fails_the_filter_is_not_explained():
+    # Written as 'xx' (the filter drops that too), 'us' now: it never passed the filter.
+    out, _ = _acct(_rows(1), _rows(1) + [{"k": 2, "name": "xx"}], states={2: (DROPPED, {"k": 2, "name": "us"})})
+    assert out.kind == UNACCOUNTED and not out.explained.get("left_filter")
+
+
+def test_a_changed_filter_cell_with_no_evaluator_is_not_explained():
+    out, _ = _acct(_rows(1), _rows(1, 2), states={2: (DROPPED, {"k": 2, "name": "us"})}, when=None)
+    assert out.kind == UNACCOUNTED
+
+
+def test_a_key_the_lookup_cannot_find_is_gone_only_when_a_control_key_is_found():
+    out, _ = _acct(_rows(1, 3), _rows(1, 3, 4), answer_control=False)
+    assert out.kind == UNACCOUNTED and "(k = 4)" in out.why and not out.explained.get("gone")
+
+
+def test_a_key_the_lookup_cannot_find_with_no_control_key_is_not_gone():
+    out, asked = _acct([], _rows(4))
+    assert out.kind == UNACCOUNTED and len(asked[0]) == 1 and not out.explained.get("gone")
+
+
+def test_a_key_the_lookup_did_not_answer_is_not_gone():
+    from src.transfer.filtered_reread_account import account_filtered_reread
+
+    out = account_filtered_reread(
+        _rows(1, 3), _rows(1, 3, 4), kp=KeyPrint(["k"], "postgresql", {"k": "integer"}), overwrite=True,
+        own_rows=True, landed=3, held_out=set(), moved_rows=[], filter_pairs=PAIRS, kept_when_written=_eu,
+        lookup=lambda wanted: {f: (KEPT, r) for f, r in wanted.items() if r.get("k") == 1},
+    )
+    assert out.kind == UNACCOUNTED and "(k = 4)" in out.why
+
+
+@pytest.mark.parametrize("transform,carried", [
+    (None, True), ("none", True), ("integer", True), ("string", True),
+    ("omit", False), ("upper", False), ("mask_pii", False), ("hash_pii", False), ("trim", False),
+])
+def test_a_filter_cell_explains_only_when_the_mapping_writes_it_as_read(transform, carried):
+    from src.transfer.reconcile_step import _filter_pairs
+
+    m = {"source": "name", "target": "name"}
+    if transform:
+        m["transform"] = transform
+    summary = {"source_filter": {"column": "name", "op": "eq", "value": "eu"}}
+    assert bool(_filter_pairs(summary, [m, {"source": "k", "target": "k"}])) is carried
+
+
+def test_a_filter_the_mapping_carries_only_in_part_explains_nothing():
+    from src.transfer.reconcile_step import _filter_pairs
+
+    spec = {"and": [{"column": "name", "op": "eq", "value": "eu"}, {"column": "ts", "op": "gt", "value": 1}]}
+    assert _filter_pairs({"source_filter": spec}, [{"source": "name", "target": "name"}]) == []
+    assert _filter_pairs({"source_filter": spec}, [{"source": "name", "target": "name"},
+                                                   {"source": "ts", "target": "ts"}]) == [("name", "name"), ("ts", "ts")]
+    assert _filter_pairs({"source_filter": spec}, [{"source": "name", "target": "name", "code_crosswalk": {"eu": "EU"}},
+                                                   {"source": "ts", "target": "ts"}]) == []

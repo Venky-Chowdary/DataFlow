@@ -3472,12 +3472,14 @@ def _source_filter_leaks(
     if leaks and fpairs:
         # Round 10: a landed row whose filter cells changed at the source after
         # the write left the filter since; it is drift, not a writer leak.
-        from .filtered_reread_account import KeyPrint, _cells_changed, key_types
+        # Round 11: only when shown (``_left_filter``), never when unknowable.
+        from .filtered_reread_account import KeyPrint, _left_filter, key_types
 
         kp = KeyPrint(pk, dest_type, key_types(dest_summary, mappings or []))
         src_by = {_ladder_key(r, [s for s, _ in pairs]): r for r in everything}
         dst_by = {_ladder_key(r, pk): r for r in target_rows}
-        moved = [k for k in leaks if _cells_changed(dst_by.get(k), src_by.get(k), fpairs, kp)]
+        kept_then = _kept_when_written(dest_summary, fpairs, src_type)
+        moved = [k for k in leaks if _left_filter(dst_by.get(k), src_by.get(k), fpairs, kp, kept_then)]
         if moved:
             report["filtered_reread_drift"] = {"left_filter": len(moved)}
         leaks = [k for k in leaks if k not in moved]
@@ -3497,7 +3499,7 @@ def _source_filter_leaks(
 def _filtered_reread_disagrees(
     report: dict[str, Any], dest_summary: dict[str, Any], sync_mode: str, kept_rows: list[dict],
     target_rows: list[dict], key_cols: list[str], *, current_col: str = "", mappings: list[dict] | None = None,
-    dest_type: str = "", moved_rows: list[dict] | None = None, lookup: Any = None,
+    dest_type: str = "", moved_rows: list[dict] | None = None, lookup: Any = None, src_type: str = "",
 ) -> dict[str, Any] | None:
     """MED-2: a failed or unproven report when the filtered re-read is not the landed rows.
 
@@ -3538,11 +3540,12 @@ def _filtered_reread_disagrees(
     if window is not None:
         _wt = window.renamed(to_target)
         in_run = lambda r: _wt.position(r, tiebreak_at_max=False) == IN_WINDOW  # noqa: E731
+    fpairs = _filter_pairs(dest_summary, mappings)
     acct = account_filtered_reread(
         kept_rows, target_rows, kp=kp, overwrite=overwrite,
         own_rows=overwrite or dest_summary.get(PRECOUNT_KEY) == 0, landed=landed, held_out=held_out,
-        moved_rows=moved_rows or [], lookup=lookup, filter_pairs=_filter_pairs(dest_summary, mappings),
-        in_run=in_run,
+        moved_rows=moved_rows or [], lookup=lookup, filter_pairs=fpairs,
+        in_run=in_run, kept_when_written=_kept_when_written(dest_summary, fpairs, src_type),
     )
     if acct.explained and any(acct.explained.values()):
         report["filtered_reread_drift"] = dict(acct.explained)
@@ -3582,8 +3585,20 @@ def _note_filtered_reread(report: dict[str, Any], dest_summary: dict[str, Any], 
         )
 
 
+#: Mapping transforms that write a filter cell as the source holds it (a typed
+#: cast is rendered alike by the destination-typed fingerprint).
+_CARRYING = {"", "none", "identity", "passthrough", "string", "varchar", "text"}
+
+
 def _filter_pairs(dest_summary: dict[str, Any], mappings: list[dict] | None) -> list[tuple[str, str]]:
-    """The declared filter's (source, destination) columns the mapping carries."""
+    """The declared filter's (source, destination) columns, when the mapping carries every one as written.
+
+    Round 11: [] unless each filter column lands exactly once through an
+    identity or typed-cast mapping. An omitted, rewritten (``upper``,
+    ``mask_pii``) or partly carried filter cannot show that a row left the
+    filter, so nothing is explained by it.
+    """
+    from services.decision_kernel.findings import TYPED_CAST_TRANSFORMS
     from services.row_filter import filter_columns
 
     from .proof_source_reader import _declared_filter
@@ -3596,9 +3611,27 @@ def _filter_pairs(dest_summary: dict[str, Any], mappings: list[dict] | None) -> 
         hits = [m for m in mappings or [] if str(m.get("source") or "") == c and m.get("target")] or [
             m for m in mappings or [] if str(m.get("source") or "").lower() == str(c).lower() and m.get("target")
         ]
-        if len(hits) == 1:
-            out.append((str(hits[0]["source"]), str(hits[0]["target"])))
+        how = str(hits[0].get("transform") or "").strip().lower() if len(hits) == 1 else "?"
+        if (how not in _CARRYING and how not in TYPED_CAST_TRANSFORMS) or hits[0].get("code_crosswalk") or hits[0].get("crosswalk"):
+            return []
+        out.append((str(hits[0]["source"]), str(hits[0]["target"])))
     return out
+
+
+def _kept_when_written(dest_summary: dict[str, Any], fpairs: list[tuple[str, str]], engine: str) -> Any:
+    """``kept(dest_row)``: the declared filter passes the destination's copy of its cells (None: cannot tell)."""
+    if not fpairs:
+        return None
+    from .filtered_reread_account import _get
+    from .proof_source_reader import apply_declared_source_filter
+
+    def kept(row: dict[str, Any]) -> bool | None:
+        try:
+            return bool(apply_declared_source_filter([{s: _get(row, t) for s, t in fpairs}], dest_summary, engine=engine))
+        except Exception:  # noqa: BLE001 - cannot tell is never an explanation
+            return None
+
+    return kept
 
 
 def _reread_key_lookup(
@@ -4596,7 +4629,7 @@ def _maybe_attach_verification_ladder(
         _sm = str(dest_summary.get("sync_mode") or dest_summary.get("effective_sync_mode") or "")
         disagree = _filtered_reread_disagrees(
             report, dest_summary, _sm, [], target_rows, key_cols, current_col=current_col,
-            mappings=mappings, dest_type=dest_type, lookup=reread_lookup,
+            mappings=mappings, dest_type=dest_type, lookup=reread_lookup, src_type=src_type,
         )
         if disagree:
             return _return(disagree, "filtered_reread_disagrees_with_destination")
@@ -4732,6 +4765,7 @@ def _maybe_attach_verification_ladder(
     disagree = reread_read and _filtered_reread_disagrees(
         report, dest_summary, sync_mode, source_rows, target_rows, key_cols, current_col=current_col,
         mappings=mappings, dest_type=dest_type, moved_rows=after_window_rows, lookup=reread_lookup,
+        src_type=src_type,
     )
     if disagree:
         return _return(disagree, "filtered_reread_disagrees_with_destination")

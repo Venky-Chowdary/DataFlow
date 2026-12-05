@@ -16,6 +16,12 @@ disagree (MED-2) there are three different stories, and the run says which:
   the run is unproven, never green, and says the source changed or the filter
   column read differently.
 
+Round 11: every explanation is positive evidence, and "cannot tell" never
+explains. A deletion needs the same lookup to find a key the re-read and the
+destination agree on; a row that left the filter needs the destination to
+carry every filter cell as read (no ``omit``, ``upper``, ``mask_pii``), one of
+them changed, and the written copy to pass the filter.
+
 Keys are compared by the destination-typed fingerprint Gate-8 uses
 (:func:`stream_boundary_keyed.boundary_cell`): a PostgreSQL ``CHAR(5)`` key
 ``'a    '`` and its MariaDB copy ``'a'`` are one key (round 10 item 1). With
@@ -116,14 +122,31 @@ def _named(key_cols: list[str], keys: list[tuple], rows: dict[tuple, dict] | Non
     return f"{', '.join(key_cols)} = {shown}"
 
 
-def _cells_changed(dest_row: dict | None, src_row: dict | None, pairs: list[tuple[str, str]], kp: KeyPrint) -> bool | None:
-    """True when a filter cell on the destination differs from the source now; None: not on the destination."""
+def _carries(row: dict[str, Any], col: str) -> bool:
+    return col in row or sum(1 for k in row if isinstance(k, str) and k.lower() == col.lower()) == 1
+
+
+def _left_filter(
+    dest_row: dict | None, src_row: dict | None, pairs: list[tuple[str, str]], kp: KeyPrint,
+    kept_when_written: Callable[[dict[str, Any]], bool | None] | None,
+) -> bool | None:
+    """Did a landed row leave the filter after the write? Round 11: only on positive evidence.
+
+    True needs all three: the destination carries every filter cell as written
+    (``pairs`` covers the whole filter through identity or typed-cast
+    mappings), one of them differs from the source's now, and the
+    destination's own copy passes the declared filter (the row was kept when
+    written). False: every filter cell is unchanged. None — cannot tell (a
+    cell the destination does not carry, or a written copy that does not
+    pass): never an explanation.
+    """
     if not pairs or not isinstance(dest_row, dict) or not isinstance(src_row, dict):
         return None
-    for src, tgt in pairs:
-        if kp.cell(_get(dest_row, tgt), tgt) != kp.cell(_get(src_row, src), tgt):
-            return True
-    return False
+    if not all(_carries(dest_row, t) and _carries(src_row, s) for s, t in pairs):
+        return None
+    if all(kp.cell(_get(dest_row, t), t) == kp.cell(_get(src_row, s), t) for s, t in pairs):
+        return False
+    return True if kept_when_written is not None and kept_when_written(dest_row) is True else None
 
 
 def account_filtered_reread(
@@ -139,6 +162,7 @@ def account_filtered_reread(
     lookup: Callable[[dict[tuple, dict[str, Any]]], dict[tuple, tuple[str, dict | None]] | None] | None,
     filter_pairs: list[tuple[str, str]],
     in_run: Callable[[dict[str, Any]], bool] | None = None,
+    kept_when_written: Callable[[dict[str, Any]], bool | None] | None = None,
 ) -> Account:
     """Reconcile the filtered re-read with the destination, accounting for drift key by key.
 
@@ -149,7 +173,15 @@ def account_filtered_reread(
     this run's write (an overwrite or a first load), so a landed row the
     filter drops unchanged is the writer's leak. ``filter_pairs``: the
     filter's (source, destination) columns that the mapping carries;
-    ``in_run(row)``: a destination row this run could have written (its window).
+    ``in_run(row)``: a destination row this run could have written (its window);
+    ``kept_when_written(dest_row)``: the declared filter passes the
+    destination's copy of the filter cells (None: cannot tell).
+
+    Round 11: every explanation is positive evidence. GONE counts only when
+    the same lookup finds a control key the re-read and the destination
+    agree on (a lookup that cannot spell the keys finds nothing, which is not
+    a deletion); a key the lookup did not answer, and a row whose filter
+    cells cannot be shown to have changed, stay open.
     """
     cols = kp.cols
     if not cols:
@@ -177,11 +209,16 @@ def account_filtered_reread(
     look = (missing - moved) | extras
     if len(look) > LOOKUP_CAP:
         return Account(UNACCOUNTED, f"{len(look)} key(s) differ, more than one run looks up at the source")
-    states = (lookup({f: by_dest.get(f) or by_kept.get(f) or {} for f in look}) if lookup else None) if look else {}
+    control = min(kept & have, key=str, default=None)
+    ask = {f: by_dest.get(f) or by_kept.get(f) or {} for f in look}
+    if look and control is not None:
+        ask[control] = by_dest[control]
+    states = (lookup(ask) if lookup else None) if look else {}
     if states is None:
         return Account(UNACCOUNTED, f"{len(look)} key(s) differ and the source could not be asked about them")
-    dropped_wrong = [f for f in missing - moved if states.get(f, (GONE,))[0] == KEPT]
-    kept_wrong = [f for f in extras if states.get(f, (GONE,))[0] == DROPPED]
+    gone_shown = control is not None and states.get(control, (GONE,))[0] in (KEPT, DROPPED, MOVED)
+    dropped_wrong = [f for f in missing - moved if states.get(f, ("",))[0] == KEPT]
+    kept_wrong = [f for f in extras if states.get(f, ("",))[0] == DROPPED]
     if dropped_wrong or kept_wrong:
         parts = []
         if dropped_wrong:
@@ -191,12 +228,12 @@ def account_filtered_reread(
         return Account(WRONG, "did not apply the filter as declared: it " + " and ".join(parts), dropped_wrong + kept_wrong)
     leaks, open_missing = [], []
     for f in missing - moved:
-        state, src_row = states.get(f, (GONE, None))
-        if state in (GONE, MOVED):
+        state, src_row = states.get(f, ("", None))
+        if state == MOVED or (state == GONE and gone_shown):
             explained["gone" if state == GONE else "moved"] += 1
             moved.add(f)
             continue
-        changed = _cells_changed(by_dest.get(f), src_row, filter_pairs, kp)
+        changed = _left_filter(by_dest.get(f), src_row, filter_pairs, kp, kept_when_written) if state == DROPPED else None
         if changed:
             explained["left_filter"] += 1
             moved.add(f)
