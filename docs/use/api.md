@@ -100,6 +100,18 @@ and the answer is 404. What happened is audited as
 with no extra step. `DELETE /api/v1/connectors/{id}`, the MCP
 `delete_connector` tool and the app's delete follow the same rule.
 
+### Schedules waiting on a decision
+
+`GET /api/v1/schedules/approvals/open` lists each parked schedule's route in
+words: `source_label` and `destination_label` are the connection's current
+name and the table (for example `Orders MySQL · orders`, `Connection deleted ·
+orders`, or `Connection name unavailable · orders` when the connection list
+could not be read), and `route` joins them with an arrow. `source` and
+`destination` keep the raw `<connector id>:<table>` form, and the connector
+ids are also in `source_connector.id` and `destination_connector.id`.
+`remedy` names the fix for a connection finding (host, port or sign-in) or a
+deleted connection, and is empty for any other finding.
+
 ## Errors
 
 Four shapes are in use. Handle all four, and read `detail` as a string when
@@ -160,7 +172,12 @@ unauthenticated limiter) send `Retry-After` with a plain `detail`.
 Many routes still answer a refusal this way. Do not parse the text.
 
 Request validation failures (HTTP 422) use the framework's standard list of
-field errors under `detail`.
+field errors under `detail`, and `error.message` names each field and what is
+wrong with it, missing fields first (for example "The request was not
+accepted: password is required."). It names the first ten fields, then how
+many more ("…and 4990 more"); `detail` keeps the full list. `detail` carries
+no `input` and no `ctx`, and where a rule's text quoted the value you sent
+(for example an invalid `interval`), that value reads "the submitted value".
 
 Status codes you will meet: 400 (bad request), 401, 403, 404, 409 (conflict,
 for example a Trust Report that changed while you were acting on it), 422,
@@ -209,6 +226,16 @@ may already have been dropped. List the slots again, or repeat the request
 with `dry_run`, to see what is left. The audit log records a
 `cdc.capture.cleanup` event with outcome `unknown` at the deadline, and the
 real outcome (with `after_deadline: true`) when the cleanup ends.
+
+Two schedule-save answers are safe to retry. `409`
+`SCHEDULE_CHANGED_DURING_SAVE` means your edit changed what a CDC schedule's
+change-log check is judged on (source, table, mappings, keys, sync mode, or
+enabling it) while another edit changed one of those first; `error.message`
+and `error.changed_fields` name what the other edit changed. Reload and save
+again. Edits that touch none of those (a rename, a pause) are not refused.
+`503` `SCHEDULE_SAVES_BUSY` means every schedule-save slot stayed busy for 10
+seconds, usually because other saves are waiting on slow sources; nothing was
+saved, and `Retry-After` says when to try again.
 
 ## Pagination
 

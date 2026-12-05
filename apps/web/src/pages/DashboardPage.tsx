@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { connectorDisplayName } from "../lib/connectorTypes";
 import { ConnectorIcon } from "../app/brand-icons";
 import { Connector, PipelineSchedule, TransferJob } from "../lib/types";
-import { fetchJobs, fetchOpsDlq, fetchOpsFreshness, fetchOpenScheduleApprovals } from "../lib/api";
+import { fetchJobs, fetchOpsDlq, fetchOpsFreshness, fetchOpenScheduleApprovals, fetchWorkspaceSettings } from "../lib/api";
 import { WORKSPACE_CHANGED_EVENT } from "../lib/workspace";
 import { formatRelativeTime } from "../lib/connectionWorkbench";
 import type { JobHistory } from "../lib/jobHistory";
@@ -84,6 +84,11 @@ function HealthRing({ score }: { score: number }) {
       </div>
     </div>
   );
+}
+
+/** The workspace's stored time zone: the Throughput card's days (D415). */
+async function readWorkspaceZone(): Promise<string> {
+  return (await fetchWorkspaceSettings()).timezone;
 }
 
 export function DashboardPage({
@@ -189,6 +194,7 @@ export function DashboardPage({
     jobs,
     `${stats.total}:${stats.completed}:${completed[0]?._id ?? ""}`,
     fetchJobs,
+    readWorkspaceZone,
   );
   const throughputSeries = throughput.series;
   const statusSlices = useMemo(
@@ -331,18 +337,20 @@ export function DashboardPage({
             <header className="df2-overview-v3-card-head">
               <div>
                 <h2 className="df2-overview-v3-card-title">Throughput</h2>
-                <p className="df2-overview-v3-card-sub">Conserved dest rows per day · append dest Δ, not dest after · unmeasured omitted</p>
+                <p className="df2-overview-v3-card-sub">Conserved dest rows per day ({throughput.timeZone} days) · append dest Δ, not dest after · unmeasured omitted</p>
                 {throughput.partial && (
                   <p className="df2-overview-v3-card-sub" role="note">{throughputPartialNote(throughput)}</p>
                 )}
               </div>
-              <span className="df2-overview-v3-card-badge">{throughput.total.toLocaleString()} conserved</span>
+              <span className="df2-overview-v3-card-badge">
+                {throughput.loading ? "Counting…" : `${throughput.total.toLocaleString()} conserved`}
+              </span>
             </header>
             <div className="df2-overview-v3-card-body df2-overview-v3-chart-body">
               {hasThroughput ? (
                 <ThroughputChart series={throughputSeries} />
               ) : (
-                <ThroughputChartPlaceholder series={throughputSeries} />
+                <ThroughputChartPlaceholder series={throughputSeries} loading={throughput.loading} />
               )}
             </div>
           </article>

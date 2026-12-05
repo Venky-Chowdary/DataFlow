@@ -1707,9 +1707,14 @@ export interface ScheduleApprovalInboxItem {
   schedule_id: string;
   schedule_name: string;
   workspace_id: string;
-  /** Raw ``<connector id>:<table>`` (API clients); the UI shows the named fields below. */
+  /** Raw ``<connector id>:<table>`` (API clients); the UI shows the labels below. */
   source: string;
   destination: string;
+  /** The route end in words, "QAR72-MY · r72_up_src2" (D435). */
+  source_label?: string;
+  destination_label?: string;
+  /** "<source label> → <destination label>". */
+  route?: string;
   source_connector?: ScheduleInboxConnector;
   source_table?: string;
   destination_connector?: ScheduleInboxConnector;

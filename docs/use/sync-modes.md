@@ -168,6 +168,14 @@ inserts, updates and deletes.
   does not fall back to polling, because polling would stop carrying deletes
   without saying so. If the server was never configured to emit a log, the
   run may fall back to query-based capture with the loss declared.
+- **Saving a CDC schedule** asks the source the same change-log question
+  that Validate asks. The save is refused only when the server was reached,
+  accepted the sign-in, and reports that its change log is off (for example
+  `wal_level=replica`, the binlog off, CDC and change tracking off on SQL
+  Server), or that a MongoDB collection has no pre-images for a business key.
+  Anything else saves, and the first run asks again: a host that is down, a
+  refused sign-in, a missing replication privilege, a missing driver, or no
+  answer within 8 seconds.
 - **Schema changes** on the source can pause CDC for review. See
   [../operate/runbooks.md](../operate/runbooks.md).
 - A MongoDB delete names only the document id. When the pipeline's key is a
