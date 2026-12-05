@@ -3424,6 +3424,7 @@ def _source_filter_leaks(
     source_endpoint: EndpointConfig | None,
     kept_rows: list[dict],
     target_rows: list[dict],
+    dest_type: str = "",
 ) -> dict[str, Any] | None:
     """F1: fail when the destination holds a row the source's own WHERE does not keep.
 
@@ -3456,10 +3457,11 @@ def _source_filter_leaks(
 
     src_type = resolve_driver_type(source_endpoint.format)
     src_cfg = resolve_connector_config(source_endpoint)
+    fpairs = _filter_pairs(dest_summary, mappings)
     try:
         everything = _read_verify_rows(
             src_type, src_cfg, table=str(source_endpoint.table or src_cfg.get("table") or ""),
-            columns=[s for s, _ in pairs],
+            columns=list(dict.fromkeys([*(s for s, _ in pairs), *(s for s, _ in fpairs)])),
         )
     except Exception as exc:  # the ladder below still grades what it can
         logging.getLogger(__name__).info("source filter leak check unavailable: %s", type(exc).__name__)
@@ -3467,6 +3469,18 @@ def _source_filter_leaks(
     from .proof_source_reader import filter_leak_keys
 
     leaks = filter_leak_keys(target_rows, kept_rows, everything, pairs, _ladder_key)
+    if leaks and fpairs:
+        # Round 10: a landed row whose filter cells changed at the source after
+        # the write left the filter since; it is drift, not a writer leak.
+        from .filtered_reread_account import KeyPrint, _cells_changed, key_types
+
+        kp = KeyPrint(pk, dest_type, key_types(dest_summary, mappings or []))
+        src_by = {_ladder_key(r, [s for s, _ in pairs]): r for r in everything}
+        dst_by = {_ladder_key(r, pk): r for r in target_rows}
+        moved = [k for k in leaks if _cells_changed(dst_by.get(k), src_by.get(k), fpairs, kp)]
+        if moved:
+            report["filtered_reread_drift"] = {"left_filter": len(moved)}
+        leaks = [k for k in leaks if k not in moved]
     if not leaks:
         return None
     named = ", ".join("/".join(map(str, k)) for k in leaks[:5])
@@ -3482,48 +3496,159 @@ def _source_filter_leaks(
 
 def _filtered_reread_disagrees(
     report: dict[str, Any], dest_summary: dict[str, Any], sync_mode: str, kept_rows: list[dict],
-    target_rows: list[dict], key_cols: list[str], *, current_col: str = "",
+    target_rows: list[dict], key_cols: list[str], *, current_col: str = "", mappings: list[dict] | None = None,
+    dest_type: str = "", moved_rows: list[dict] | None = None, lookup: Any = None,
 ) -> dict[str, Any] | None:
-    """MED-2: a failed report when the filtered proof re-read is not the landed rows.
+    """MED-2: a failed or unproven report when the filtered re-read is not the landed rows.
 
-    Only for a re-read narrowed by the declared source filter; the counts are
-    the ones the ladder already holds (no new read).
+    Only for a re-read narrowed by the declared source filter. The ladder's
+    own populations are compared by the destination-typed key; the keys they
+    disagree on, and only those, are looked up at the source to tell drift
+    after the write (explained) from a misapplied filter (failed) from what
+    neither can show (unproven) — :mod:`filtered_reread_account`.
     """
     if not report.get("source_filter_reread") or not (kept_rows or target_rows):
         return None
     from services.expected_rows import expected_destination_rows
+    from services.incremental_drift import IN_WINDOW, RunWindow
     from services.sync_cursor import is_overwrite_sync
 
-    from .proof_source_reader import filtered_reread_disagreement
+    from .filtered_reread_account import WRONG, LEAK, KeyPrint, account_filtered_reread, key_types
 
     terms = dict(
         rejected_rows=int(report.get("rejected_rows") or 0),
         coerced_null_rows=int(report.get("coerced_null_rows") or 0),
         rows_skipped=int(report.get("rows_skipped") or 0),
     )
-    read_terms = _read_side_row_terms(dest_summary)
-    landed = expected_destination_rows(_measured_count(report.get("source_rows"), 0), **terms, **read_terms)
-    read_terms["rows_source_filtered"] = 0  # the re-read is already filtered
+    landed = expected_destination_rows(
+        _measured_count(report.get("source_rows"), 0), **terms, **_read_side_row_terms(dest_summary)
+    )
+    kp = KeyPrint(key_cols, dest_type, key_types(dest_summary, mappings or []))
     held_out = {
-        k for k in (_rejected_key(d, key_cols) for d in dest_summary.get("rejected_details") or []
-                    if isinstance(d, dict)) if k is not None
+        f for d in dest_summary.get("rejected_details") or [] if isinstance(d, dict)
+        if (k := _rejected_key(d, key_cols)) is not None and (f := kp(dict(zip(key_cols, k)))) is not None
     } if key_cols else set()
-    why = filtered_reread_disagreement(
-        kept_rows, target_rows, key_cols=key_cols, key_of=_ladder_key, held_out=held_out, landed=landed,
-        overwrite=is_overwrite_sync(sync_mode) and not current_col
-        and sync_mode.lower() not in {"full_refresh_mirror", "mirror", "scd2"},
-        expected_of=lambda n: expected_destination_rows(n, **terms, **read_terms),
+    overwrite = (
+        is_overwrite_sync(sync_mode) and not current_col
+        and sync_mode.lower() not in {"full_refresh_mirror", "mirror", "scd2"}
     )
-    if not why:
+    window = RunWindow.from_summary(dest_summary)
+    to_target = {str(m.get("source")): str(m.get("target")) for m in mappings or [] if m.get("source") and m.get("target")}
+    in_run = None
+    if window is not None:
+        _wt = window.renamed(to_target)
+        in_run = lambda r: _wt.position(r, tiebreak_at_max=False) == IN_WINDOW  # noqa: E731
+    acct = account_filtered_reread(
+        kept_rows, target_rows, kp=kp, overwrite=overwrite,
+        own_rows=overwrite or dest_summary.get(PRECOUNT_KEY) == 0, landed=landed, held_out=held_out,
+        moved_rows=moved_rows or [], lookup=lookup, filter_pairs=_filter_pairs(dest_summary, mappings),
+        in_run=in_run,
+    )
+    if acct.explained and any(acct.explained.values()):
+        report["filtered_reread_drift"] = dict(acct.explained)
+    if not acct.kind:
         return None
-    msg = (
-        f"Verification ladder failed: the source re-read under the declared source filter {why}, "
-        "so it is not the rows this run judged and nothing was compared against them. "
-        "The migration is not proven."
-    )
     out = dict(report)
-    out.update(passed=False, message=msg, error=msg, filtered_reread_disagrees=why)
+    if acct.kind in (WRONG, LEAK):
+        msg = (
+            f"Verification ladder failed: the source re-read under the declared source filter {acct.why}, "
+            "so it is not the rows this run judged and nothing was compared against them. "
+            "The migration is not proven."
+        )
+        out.update(passed=False, message=msg, error=msg, filtered_reread_disagrees=acct.why)
+    else:
+        msg = (
+            "Verification ladder could not prove this run: the source re-read under the declared source "
+            f"filter disagrees with the destination, and {acct.why}. The source changed after the write, "
+            "or the filter column read differently; the migration is not proven."
+        )
+        out.update(passed=False, unproven=True, message=msg, error=msg, filtered_reread_unaccounted=acct.why)
+    if acct.keys:
+        out["filtered_reread_keys"] = [list(k) for k in acct.keys[:32]]
     return out
+
+
+def _filter_pairs(dest_summary: dict[str, Any], mappings: list[dict] | None) -> list[tuple[str, str]]:
+    """The declared filter's (source, destination) columns the mapping carries."""
+    from services.row_filter import filter_columns
+
+    from .proof_source_reader import _declared_filter
+
+    spec = _declared_filter(dest_summary)
+    if not spec:
+        return []
+    out = []
+    for c in filter_columns(spec):
+        hits = [m for m in mappings or [] if str(m.get("source") or "") == c and m.get("target")] or [
+            m for m in mappings or [] if str(m.get("source") or "").lower() == str(c).lower() and m.get("target")
+        ]
+        if len(hits) == 1:
+            out.append((str(hits[0]["source"]), str(hits[0]["target"])))
+    return out
+
+
+def _reread_key_lookup(
+    src_type: str, src_cfg: dict[str, Any], table: str, dest_summary: dict[str, Any],
+    mappings: list[dict] | None, key_cols: list[str], read_cols: list[str] | None, dest_type: str,
+) -> Any:
+    """``lookup(wanted)`` for :func:`filtered_reread_account.account_filtered_reread`.
+
+    Reads the source by the disagreeing keys only (``k IN (...)``): the raw
+    rows, then the ones the source's own WHERE keeps (MySQL, PostgreSQL, SQL
+    Server), or the typed evaluator over those rows where the reader takes no
+    WHERE (SQLite, Snowflake).
+    """
+    from services.incremental_drift import RunWindow
+
+    from .filtered_reread_account import KeyPrint, key_types, source_key_states
+    from .proof_source_reader import _declared_filter, apply_declared_source_filter, source_where
+
+    to_source = {str(m.get("target")): str(m.get("source")) for m in mappings or [] if m.get("source") and m.get("target")}
+    pairs = [(to_source.get(c, c), c) for c in key_cols]
+    from services.decision_kernel.findings import TYPED_CAST_TRANSFORMS
+    from services.verification_ladder import mappings_rewrite_written_cells
+
+    # A key the mapping rewrites (beyond a rename or a typed cast, which the
+    # destination-typed fingerprint renders alike) is not the source's key.
+    if not pairs or mappings_rewrite_written_cells([
+        {**m, "target": m.get("source"),
+         "transform": "none" if str(m.get("transform") or "").lower() in TYPED_CAST_TRANSFORMS else m.get("transform")}
+        for m in mappings or [] if str(m.get("target")) in key_cols
+    ]):
+        return None
+    window = RunWindow.from_summary(dest_summary)
+    cols = list(dict.fromkeys([*(read_cols or []), *(s for s, _ in pairs), *([window.cursor] if window else [])]))
+    spec = _declared_filter(dest_summary)
+    from services.row_filter import filter_columns
+
+    low = {c.lower() for c in cols}
+    cols += [c for c in filter_columns(spec or {}) if c and c.lower() not in low]
+
+    def where_of(node: dict) -> tuple[str, list[Any]] | None:
+        return source_where({**dest_summary, "source_filter": node}, src_type)
+
+    def read_raw(values: list[Any]) -> list[dict[str, Any]]:
+        node = {"column": pairs[0][0], "op": "in", "value": values}
+        where = where_of(node)
+        if where is not None:
+            return _read_verify_rows(src_type, src_cfg, table=table, columns=cols, where=where)
+        from services.target_sample import read_target_sample
+
+        return read_target_sample(
+            src_type, src_cfg, schema=str(src_cfg.get("schema") or ""), table_name=table, columns=cols,
+            limit=max(10_000, 20 * len(values)), sort_key=pairs[0][0], key_values=values,
+        )
+
+    def judge_kept(values: list[Any], raw: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        where = where_of({"and": [spec, {"column": pairs[0][0], "op": "in", "value": values}]})
+        if where is not None:
+            return _read_verify_rows(src_type, src_cfg, table=table, columns=[s for s, _ in pairs], where=where)
+        return apply_declared_source_filter(raw, dest_summary, engine=src_type)
+
+    kp = KeyPrint(key_cols, dest_type, key_types(dest_summary, mappings or []))
+    return lambda wanted: source_key_states(
+        wanted, key_pairs=pairs, kp=kp, read_raw=read_raw, judge_kept=judge_kept, window=window,
+    )
 
 
 def _measured_count(measured: Any, fallback: int) -> int:
@@ -4412,6 +4537,7 @@ def _maybe_attach_verification_ladder(
         )
     source_reread = False
     reread_read = False  # MED-2: the filtered re-read returned a population it read
+    reread_lookup = None  # and the source can be asked about the keys it disagrees on
     # D123/D132 — a source re-read is the pre-image. When the mapping renames
     # or transforms a cell, the re-read must be read by *source* name and run
     # through the writer's own mapping (below) before any layer compares it.
@@ -4443,6 +4569,10 @@ def _maybe_attach_verification_ladder(
                 )
                 # ``_read_verify_rows`` answers [] for an engine it cannot read.
                 reread_read = str(src_type).lower() in _VERIFY_READ_ENGINES
+                reread_lookup = reread_read and _reread_key_lookup(
+                    src_type, src_cfg, _src_table, dest_summary, mappings, key_cols,
+                    _mapped_sources(mappings, target_cols) if rewrites else target_cols, dest_type,
+                )
             except PopulationTooLarge as exc:
                 return _return(
                     _ladder_declined(report, exc.rows_read, exc.budget),
@@ -4454,8 +4584,10 @@ def _maybe_attach_verification_ladder(
     if reread_read and target_rows and not source_rows:
         # MED-2: a filtered re-read that kept nothing beside landed rows.
         _sm = str(dest_summary.get("sync_mode") or dest_summary.get("effective_sync_mode") or "")
-        disagree = _filtered_reread_disagrees(report, dest_summary, _sm, [], target_rows, key_cols,
-                                              current_col=current_col)
+        disagree = _filtered_reread_disagrees(
+            report, dest_summary, _sm, [], target_rows, key_cols, current_col=current_col,
+            mappings=mappings, dest_type=dest_type, lookup=reread_lookup,
+        )
         if disagree:
             return _return(disagree, "filtered_reread_disagrees_with_destination")
     if not source_rows or not target_rows:
@@ -4470,7 +4602,9 @@ def _maybe_attach_verification_ladder(
             report["unproven"] = True
         return _return(report, "source_or_dest_population_empty")
 
-    leaked = _source_filter_leaks(report, dest_summary, mappings, source_endpoint, source_rows, target_rows)
+    leaked = _source_filter_leaks(
+        report, dest_summary, mappings, source_endpoint, source_rows, target_rows, dest_type
+    )
     if leaked:
         return _return(leaked, "source_filter_kept_rows_sql_does_not")
 
@@ -4587,6 +4721,7 @@ def _maybe_attach_verification_ladder(
         after_window_rows = _as_written(after_window_rows)
     disagree = reread_read and _filtered_reread_disagrees(
         report, dest_summary, sync_mode, source_rows, target_rows, key_cols, current_col=current_col,
+        mappings=mappings, dest_type=dest_type, moved_rows=after_window_rows, lookup=reread_lookup,
     )
     if disagree:
         return _return(disagree, "filtered_reread_disagrees_with_destination")
@@ -4603,13 +4738,19 @@ def _maybe_attach_verification_ladder(
         and source_rows
     ):
         key_rows = [r for r in (records or []) if isinstance(r, dict)] or source_rows
-        batch_keys = {k for k in (_ladder_key(r, key_cols) for r in key_rows) if k is not None}
+        from .filtered_reread_account import KeyPrint, key_types
+
+        # Round 10: keys as the destination stores them — a MariaDB CHAR(5)
+        # 'a' is PostgreSQL's 'a    ' — when every key column's type is known.
+        _kp = KeyPrint(key_cols, dest_type, key_types(dest_summary, mappings))
+        _bkey = _kp if _kp.typed else (lambda r: _ladder_key(r, key_cols))
+        batch_keys = {k for k in (_bkey(r) for r in key_rows) if k is not None}
         if batch_keys:
-            target_rows = [r for r in target_rows if _ladder_key(r, key_cols) in batch_keys]
+            target_rows = [r for r in target_rows if _bkey(r) in batch_keys]
             # Same scope on the source side: an incremental re-read covers the
             # whole source table, and comparing it against the batch-keys-only
             # destination subset flags every legitimately-skipped source row.
-            source_rows = [r for r in source_rows if _ladder_key(r, key_cols) in batch_keys]
+            source_rows = [r for r in source_rows if _bkey(r) in batch_keys]
             batch_scoped = True
     from services.primary_key import sync_collapses_in_file_duplicates
 

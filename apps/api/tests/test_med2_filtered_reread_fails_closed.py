@@ -59,6 +59,11 @@ def test_a_wrong_filtered_reread_is_never_green(tmp_path, job_store, rereads, ca
     assert rereads and all(n != len(KEEP[op]) for _, n in rereads), rereads
     assert res.success is False, (op, mode, rereads)
     assert NOT_PROVEN in str(res.error), res.error
+    # Round 10: failed, never merely unproven — a fresh look at the source's
+    # own filter positively shows the re-read applied it to the wrong cells.
+    rec = res.reconciliation or {}
+    assert "did not apply the filter as declared" in str(res.error), res.error
+    assert not rec.get("unproven") and rec.get("verification_verdict") == "failed", rec.get("verification_verdict")
 
 
 @pytest.mark.parametrize("mode", MODES)
