@@ -20,7 +20,6 @@ they are opened (``connectors.write_resilience.apply_postgres_session_guards``,
 from __future__ import annotations
 
 import logging
-import re
 import threading
 from typing import Any
 
@@ -117,32 +116,6 @@ def _on_checkout(dbapi_connection: Any, record: Any, _proxy: Any) -> None:
         logger.debug("statement budget not applied (%s): %s", family, exc)
 
 
-_READ = re.compile(r"^\s*(?:/\*.*?\*/\s*|--[^\n]*\n\s*)*(select|with)\b", re.I | re.S)
-_NOT_A_PLAIN_READ = re.compile(r"\binto\b|\bfor\s+update\b|:=|/\*M?!", re.I)
-_WITH_WRITE = re.compile(r"^\s*(?:/\*.*?\*/\s*|--[^\n]*\n\s*)*with\b.*\b(?:delete|update|insert|replace)\b",
-                         re.I | re.S)
-_SERVER_STATUS_IN_TRANS = 1
-_WROTE = "_df_transaction_wrote"
-
-
-def _read_only_variable(dbapi_connection: Any) -> str:
-    """MariaDB 11.1 renamed ``tx_read_only`` to ``transaction_read_only``."""
-    version = getattr(dbapi_connection, "server_version", "") or ""
-    if isinstance(version, (bytes, bytearray)):
-        version = bytes(version).decode("utf-8", "replace")
-    found = re.search(r"(\d+)\.(\d+)\.\d+-MariaDB", str(version), re.I)
-    major_minor = (int(found.group(1)), int(found.group(2))) if found else (0, 0)
-    return "transaction_read_only" if major_minor >= (11, 1) else "tx_read_only"
-
-
-def _transaction_wrote(dbapi_connection: Any) -> bool:
-    """Whether the open transaction ran anything but plain reads (a new one has not)."""
-    status = getattr(dbapi_connection, "server_status", None)
-    if isinstance(status, int) and not status & _SERVER_STATUS_IN_TRANS:
-        setattr(dbapi_connection, _WROTE, False)  # no transaction open
-    return bool(getattr(dbapi_connection, _WROTE, False))
-
-
 def _bound_mariadb_read(
     _conn: Any, cursor: Any, statement: str, parameters: Any, _context: Any, executemany: bool
 ) -> tuple[str, Any]:
@@ -152,45 +125,33 @@ def _bound_mariadb_read(
     statement on the server (D423: the NULL-cursor COUNT ran unbounded on
     MariaDB) without leaving anything on the session, so a write, DDL or bulk
     statement on the same or a later checkout never runs under a limit that
-    would cut it part-way.
+    would cut it part-way. Every ``SELECT`` / ``WITH`` read is bounded,
+    whatever ran before it in its transaction; which statements count as
+    reads is ``mysql_session_hygiene.is_boundable_read`` (comments and a
+    leading ``(`` skipped; an executable ``/*! */`` comment, ``INTO``, ``:=``,
+    ``FOR UPDATE`` and ``WITH ... DELETE/UPDATE`` never bounded).
 
-    A ``SELECT`` can still write: a stored function it calls, directly or
-    through a view, or a write hidden in an executable ``/*! */`` comment. Cut
-    by the bound, such a write on a non-transactional (MyISAM, Aria) table
-    would stop part-way. So the bounded read also runs read-only
-    (``tx_read_only=1`` for that statement): MariaDB refuses any write in it
-    (ERROR 1792) before a row changes. That holds only while the transaction
-    has not written yet; after a write MariaDB no longer refuses, so a read
-    in a transaction that already ran anything but plain reads is not bounded.
-    A statement with an executable comment, and a ``WITH ... DELETE/UPDATE``,
-    is never bounded.
+    A read whose stored function writes (directly or through a view, an audit
+    function on MyISAM say) is bounded like any read: cut short, it may leave
+    some of those writes behind. It is not run read-only (review 4): MariaDB
+    applies ``SET STATEMENT tx_read_only=1`` only when the read opens the
+    transaction, and then the whole transaction stays read-only, so the
+    caller's own write after that read was refused (ERROR 1792); after any
+    earlier statement in the transaction the setting is ignored.
     """
     dbapi_connection = getattr(cursor, "connection", None)
-    if _family(dbapi_connection) != "mysql" or not _is_mariadb(dbapi_connection):
+    if executemany or _family(dbapi_connection) != "mysql" or not _is_mariadb(dbapi_connection):
         return statement, parameters
-    from connectors.mysql_session_hygiene import is_plain_read
+    from connectors.mysql_session_hygiene import is_boundable_read
 
-    wrote = _transaction_wrote(dbapi_connection)
-    if executemany or not is_plain_read(statement):
-        try:
-            setattr(dbapi_connection, _WROTE, True)
-        except (AttributeError, TypeError):
-            pass
-    if (
-        wrote
-        or executemany
-        or not _READ.match(statement or "")
-        or _NOT_A_PLAIN_READ.search(statement)
-        or _WITH_WRITE.match(statement)
-    ):
+    if not is_boundable_read(statement):
         return statement, parameters
     from src.ai.copilot.tool_deadline import statement_timeout_seconds
 
     seconds = statement_timeout_seconds()
     if seconds is None:
         return statement, parameters
-    read_only = _read_only_variable(dbapi_connection)
-    return f"SET STATEMENT {read_only}=1, max_statement_time={seconds:.3f} FOR {statement}", parameters
+    return f"SET STATEMENT max_statement_time={seconds:.3f} FOR {statement}", parameters
 
 
 def _on_connect(dbapi_connection: Any, _record: Any) -> None:

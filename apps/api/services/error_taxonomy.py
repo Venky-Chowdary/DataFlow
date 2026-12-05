@@ -915,8 +915,8 @@ _MYSQL_CODES: dict[str, str] = {
     "1048": "value.not_null", "1364": "value.not_null", "1366": "value.type_mismatch",
     "1265": "value.type_mismatch", "1406": "value.too_long", "1264": "value.numeric_overflow",
     "3819": "value.check_violation", "1062": "value.duplicate_key", "1452": "value.fk_violation",
-    "1451": "value.fk_violation", "3024": "timeout.statement", "1205": "timeout.lock",
-    "1213": "timeout.deadlock", "1114": "capacity.table_full", "1040": "capacity.connection_limit",
+    "1451": "value.fk_violation", "3024": "timeout.statement", "1969": "timeout.statement",
+    "1205": "timeout.lock", "1213": "timeout.deadlock", "1114": "capacity.table_full", "1040": "capacity.connection_limit",
     "1203": "capacity.connection_limit", "2005": "network.dns_not_found",
     "2006": "network.connection_lost", "2013": "network.connection_lost",
 }

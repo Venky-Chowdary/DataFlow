@@ -550,10 +550,8 @@ def test_write_ddl_and_bulk_statements_never_run_under_the_mariadb_read_budget()
             with engine.begin() as conn:
                 conn.execute(sa.text(f"CREATE TABLE {table} ENGINE=Aria AS SELECT SLEEP(2.2) AS s"))
                 conn.execute(sa.text(f"INSERT INTO {table} SELECT SLEEP(2.2)"))
-                # This transaction wrote: MariaDB would no longer refuse a write
-                # in a read-only statement, so its reads are not bounded either.
-                assert float(conn.execute(sa.text("SELECT @@SESSION.max_statement_time")).scalar()) == 0.0
-            with engine.connect() as conn:  # a fresh transaction: its reads are bounded
+                # A read after those writes, in the same transaction, is bounded
+                # all the same (review 4: every plain read is time-bounded).
                 assert float(conn.execute(sa.text("SELECT @@SESSION.max_statement_time")).scalar()) > 0
             for purpose in ("write", "bulk", "ddl"):
                 raw = get_connection(purpose=purpose, **_kw(c))
@@ -577,45 +575,293 @@ def _maria_engine(c: dict[str, Any]):
                     "username": c["username"], "password": c["password"], "ssl": False})
 
 
+def _audited(c: dict[str, Any], raw: Any, tag: str) -> tuple[str, str, str]:
+    """A MyISAM audit table, a stored function that writes a row of it per call
+    (50 ms each), and a view over that function: reading 200 rows writes 200."""
+    audit, fn, view = f"d308a_{tag}", f"d308wfn_{tag}", f"d308v_{tag}"
+    with raw.cursor() as cur:
+        cur.execute(f"CREATE TABLE {audit} (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=MyISAM")
+        cur.execute(f"CREATE FUNCTION {fn}(x INT) RETURNS INT NOT DETERMINISTIC MODIFIES SQL DATA "
+                    f"BEGIN INSERT INTO {audit} (v) VALUES (x); DO SLEEP(0.05); RETURN x; END")
+        cur.execute(f"CREATE VIEW {view} AS SELECT {fn}(seq) AS x FROM seq_1_to_200")
+    return audit, fn, view
+
+
+def _drop_audited(raw: Any, audit: str, fn: str, view: str) -> None:
+    with raw.cursor() as cur:
+        cur.execute(f"DROP VIEW IF EXISTS {view}")
+        cur.execute(f"DROP FUNCTION IF EXISTS {fn}")
+        cur.execute(f"DROP TABLE IF EXISTS {audit}")
+
+
 @pytest.mark.parametrize("through", ["direct", "view"])
-def test_a_read_whose_function_writes_is_refused_whole_not_cut_part_way(through):
-    """Review 3: a bounded SELECT calling a stored function that writes MyISAM rows
-    was cut after 30 of 200 writes. The bounded read runs read-only: refused whole."""
+def test_a_read_whose_function_writes_is_time_bounded_and_never_refused(through):
+    """Review 4: the read-only bound refused such a read (ERROR 1792), and a plan
+    over the view blocked on it. A read is time-bounded, never refused: cut at
+    the budget, it may leave some of the function's MyISAM writes behind."""
+    c = _maria()
+    import sqlalchemy as sa
+
+    from services.error_taxonomy import classify
+    from src.ai.copilot.tool_deadline import deadline_scope
+
+    raw = _raw(c)
+    audit, fn, view = _audited(c, raw, uuid.uuid4().hex[:8])
+    try:
+        read = (f"SELECT SUM({fn}(seq)) FROM seq_1_to_200" if through == "direct"
+                else f"SELECT SUM(x) FROM {view}")
+        engine = _maria_engine(c)
+        outcome: Any = None
+        started = time.monotonic()
+        with deadline_scope(1.5):
+            with engine.connect() as conn:
+                try:
+                    outcome = conn.execute(sa.text(read)).scalar()
+                except Exception as exc:  # noqa: BLE001 - the server's cut is the point
+                    outcome = exc
+        took = time.monotonic() - started
+        with raw.cursor() as cur:
+            cur.execute(f"SELECT COUNT(*) FROM {audit}")
+            written = int(cur.fetchone()[0])
+    finally:
+        _drop_audited(raw, audit, fn, view)
+        raw.close()
+    assert "1792" not in str(outcome) and "READ ONLY" not in str(outcome), outcome
+    assert isinstance(outcome, Exception) and classify(outcome).code == "timeout.statement", outcome
+    assert took < 4.0 and written < 200, (took, written)
+
+
+def test_a_bounded_read_leaves_its_transaction_writable():
+    """Review 4 (E1): ``SET STATEMENT tx_read_only=1`` on the read that opened an
+    InnoDB transaction made the whole transaction read-only, so the caller's
+    own write after it was refused (ERROR 1792)."""
     c = _maria()
     import sqlalchemy as sa
 
     from src.ai.copilot.tool_deadline import deadline_scope
 
-    tag = uuid.uuid4().hex[:8]
-    audit, fn, view = f"d308a_{tag}", f"d308wfn_{tag}", f"d308v_{tag}"
+    table = f"d308t_{uuid.uuid4().hex[:8]}"
     raw = _raw(c)
     try:
         with raw.cursor() as cur:
+            cur.execute(f"CREATE TABLE {table} (id INT PRIMARY KEY) ENGINE=InnoDB")
+            cur.execute(f"INSERT INTO {table} VALUES (1)")
+        with deadline_scope(5.0):
+            with _maria_engine(c).begin() as conn:
+                assert conn.execute(sa.text(f"SELECT COUNT(*) FROM {table}")).scalar() == 1
+                conn.execute(sa.text(f"INSERT INTO {table} VALUES (2)"))
+        with raw.cursor() as cur:
+            cur.execute(f"SELECT COUNT(*) FROM {table}")
+            assert int(cur.fetchone()[0]) == 2
+    finally:
+        with raw.cursor() as cur:
+            cur.execute(f"DROP TABLE IF EXISTS {table}")
+        raw.close()
+
+
+#: Review 4 (R3-2): what ran first in the transaction, and whether it is a read.
+_FIRST = {
+    "nothing": None,
+    "paren_read": "(SELECT COUNT(*) FROM {t})",
+    "hash_comment_read": "# c\nSELECT COUNT(*) FROM {t}",
+    "dash_comment_read": "-- c\nSELECT COUNT(*) FROM {t}",
+    "block_comment_paren_read": "/* c */ (SELECT COUNT(*) FROM {t})",
+    "show": "SHOW TABLES",
+    "write": "UPDATE {t} SET v = v WHERE id = 1",
+    "read_before_the_scope": "SELECT COUNT(*) FROM {t}",
+}
+
+
+@pytest.mark.parametrize("first", list(_FIRST))
+def test_every_plain_read_is_bounded_whatever_ran_before_it(first):
+    """Review 4: reads after a ``(SELECT``, a ``#`` comment, a read sent before the
+    tool's deadline began, or a write in the same transaction all carry the
+    budget; the bound is per statement and leaves nothing on the session."""
+    c = _maria()
+    import sqlalchemy as sa
+
+    from src.ai.copilot.tool_deadline import deadline_scope
+
+    table = f"d308f_{uuid.uuid4().hex[:8]}"
+    raw = _raw(c)
+    engine = _maria_engine(c)
+    sent: list[str] = []
+
+    def _seen(_conn, _cursor, statement, *_a) -> None:
+        sent.append(str(statement))
+
+    sql = (_FIRST[first] or "").format(t=table)
+    try:
+        with raw.cursor() as cur:
+            cur.execute(f"CREATE TABLE {table} (id INT PRIMARY KEY, v INT) ENGINE=InnoDB")
+            cur.execute(f"INSERT INTO {table} VALUES (1, 1)")
+        sa.event.listen(engine, "after_cursor_execute", _seen)
+        with engine.connect() as conn:
+            if first == "read_before_the_scope":
+                conn.execute(sa.text(sql))
+            with deadline_scope(1.5):
+                if sql and first != "read_before_the_scope":
+                    conn.execute(sa.text(sql))
+                    if first.endswith("_read"):
+                        assert sent[-1].startswith("SET STATEMENT max_statement_time="), sent[-1]
+                started = time.monotonic()
+                try:
+                    slept: Any = conn.execute(sa.text("SELECT SLEEP(4)")).scalar()
+                except Exception as exc:  # noqa: BLE001 - "max_statement_time exceeded"
+                    slept = exc
+                took = time.monotonic() - started
+                # The statement as sent (a failed one has no after_cursor_execute).
+                bounded = str(getattr(slept, "statement", "") or sent[-1])
+            # Nothing of the bound stays on the session or its transaction.
+            state = conn.execute(sa.text("SELECT @@SESSION.max_statement_time, @@tx_read_only")).one()
+            conn.execute(sa.text(f"INSERT INTO {table} VALUES (2, 2)"))
+            conn.commit()
+    finally:
+        sa.event.remove(engine, "after_cursor_execute", _seen)
+        with raw.cursor() as cur:
+            cur.execute(f"DROP TABLE IF EXISTS {table}")
+        raw.close()
+    assert bounded.startswith("SET STATEMENT max_statement_time=") and "read_only" not in bounded, bounded
+    # SLEEP answers 1 when interrupted, or the statement fails at the limit.
+    assert took < 3.0 and (slept == 1 or isinstance(slept, Exception)), (took, slept)
+    assert float(state[0]) == 0.0 and int(state[1]) == 0, state
+
+
+@pytest.mark.parametrize(
+    "sql,boundable",
+    [
+        ("SELECT 1", True), ("(SELECT 1)", True), ("# c\nSELECT 1", True), ("-- c\nSELECT 1", True),
+        ("/* c */ ( (SELECT 1))", True), ("WITH a AS (SELECT 1) SELECT * FROM a", True),
+        (b"SELECT 1", True), ("SELECT * FROM t LOCK IN SHARE MODE", True),
+        ("--c\nSELECT 1", False),  # not a comment to the server: "--" needs a space
+        ("/*!UPDATE t SET a = 1*/ SELECT 1", False), ("/*M!100000 SELECT 1*/", False),
+        ("SELECT 1 INTO @a", False), ("SELECT @a := 1", False), ("SELECT * FROM t FOR UPDATE", False),
+        ("WITH a AS (SELECT 1) DELETE FROM t", False), ("SHOW TABLES", False), ("UPDATE t SET a = 1", False),
+        ("selectx", False),
+    ],
+)
+def test_one_reading_of_a_statement_for_the_budget_and_the_session_hygiene(sql, boundable):
+    from connectors.mysql_session_hygiene import is_boundable_read, is_plain_read
+
+    assert is_boundable_read(sql) is boundable
+    if boundable:  # every boundable read is a read to the session hygiene too
+        assert is_plain_read(sql) is True
+
+
+def test_a_mariadb_statement_time_limit_is_a_statement_timeout():
+    import pymysql
+
+    from services.error_taxonomy import classify
+
+    exc = pymysql.err.OperationalError(1969, "Query execution was interrupted (max_statement_time exceeded)")
+    assert classify(exc, side="source", phase="probe").code == "timeout.statement"
+
+
+_RAW_DRIVER_TEXT = ("1792", "READ ONLY", "SET STATEMENT", "read_only", "[SQL")
+
+
+@pytest.mark.parametrize("mode", ["full_refresh_overwrite", "incremental_append"])
+def test_a_plan_over_a_view_that_writes_when_read_is_safe_to_start(monkeypatch, tmp_path, mode):
+    """Review 4 (R3-1): a balanced MariaDB -> PostgreSQL plan over a view whose
+    stored function writes an audit row per row read was blocked (overwrite:
+    "source uniqueness probe unavailable (1792 ... [SQL: SET STATEMENT
+    tx_read_only=1 ...") or warned with the same text (incremental). It is
+    safe to start, and no driver text or rewritten SQL reaches the plan."""
+    c = _maria()
+    p = _pg()
+    from services import connector_executor, connector_store, engine_pool
+    from src.ai.copilot.tools import get_pilot_tools
+
+    tag = uuid.uuid4().hex[:8]
+    base, audit, fn, view = f"d308pb_{tag}", f"d308pa_{tag}", f"d308pf_{tag}", f"d308pv_{tag}"
+    dest = f"{view}_dst"
+    raw = _raw(c)
+    try:
+        with raw.cursor() as cur:
+            # A nullable cursor: the plan probes it for NULLs (g_nullable_cursor).
+            cur.execute(f"CREATE TABLE {base} (id INT PRIMARY KEY, name VARCHAR(40), amount INT, "
+                        "updated_at DATETIME NULL)")
+            cur.executemany(f"INSERT INTO {base} VALUES (%s, %s, %s, %s)",
+                            [(i, f"n{i}", i, "2026-01-01 00:00:00") for i in range(1, 31)])
             cur.execute(f"CREATE TABLE {audit} (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=MyISAM")
             cur.execute(f"CREATE FUNCTION {fn}(x INT) RETURNS INT NOT DETERMINISTIC MODIFIES SQL DATA "
-                        f"BEGIN INSERT INTO {audit} (v) VALUES (x); DO SLEEP(0.05); RETURN x; END")
-            cur.execute(f"CREATE VIEW {view} AS SELECT {fn}(seq) AS x FROM seq_1_to_200")
-        read = (f"SELECT SUM({fn}(seq)) FROM seq_1_to_200" if through == "direct"
-                else f"SELECT SUM(x) FROM {view}")
-        engine = _maria_engine(c)
-        outcome: Any = None
-        with deadline_scope(1.5):
-            with engine.connect() as conn:
-                try:
-                    outcome = conn.execute(sa.text(read)).scalar()
-                except Exception as exc:  # noqa: BLE001 - the refusal is the point
-                    outcome = exc
+                        f"BEGIN INSERT INTO {audit} (v) VALUES (x); RETURN x; END")
+            # TEMPTABLE: every read of the view, whatever columns it asks for,
+            # runs the function on every row (an audit view).
+            cur.execute(f"CREATE ALGORITHM=TEMPTABLE VIEW {view} AS "
+                        f"SELECT id, name, {fn}(amount) AS amount, updated_at FROM {base}")
+        _store(monkeypatch, tmp_path)
+        connector_store.create_connector({
+            "name": "D308VSRC", "type": "mysql", "role": "source", "host": c["host"],
+            "port": int(c["port"]), "database": c["database"], "username": c["username"],
+            "password": c["password"], "ssl": False, "workspace_id": "",
+        })
+        connector_store.create_connector({
+            "name": "D308VDST", "type": "postgresql", "role": "destination", "host": p["host"],
+            "port": int(p["port"]), "database": p["database"], "username": p["username"],
+            "password": p["password"], "schema": "public", "workspace_id": "",
+        })
+        connector_executor.reset_for_tests()
+        engine_pool.reset_for_tests()
+        kw = {"cursor_column": "updated_at"} if mode == "incremental_append" else {}
+        # Through the tool, as Pilot calls it: its reads carry the call's budget.
+        res = get_pilot_tools().execute("plan_transfer", dict(
+            source_connector_name="D308VSRC", source_table=view, dest_connector_name="D308VDST",
+            dest_table=dest, sync_mode=mode, primary_key="id", validation_mode="balanced", **kw))
+        assert res.success, res.error
+        text = repr(res.output)
+        blocks = [(g.get("id"), g.get("message")) for g in (res.output["preflight"].get("gates") or [])
+                  if g.get("status") == "block"]
+        assert res.output["safe_to_start"] is True, blocks
+        leaked = [t for t in _RAW_DRIVER_TEXT if t in text]
+        assert not leaked, (leaked, text[max(0, text.find(leaked[0]) - 300):text.find(leaked[0]) + 120])
+    finally:
+        _drop_audited(raw, audit, fn, view)
         with raw.cursor() as cur:
-            cur.execute(f"SELECT COUNT(*) FROM {audit}")
-            written = int(cur.fetchone()[0])
+            cur.execute(f"DROP TABLE IF EXISTS {base}")
+        raw.close()
+        import psycopg2
+
+        pc = psycopg2.connect(host=p["host"], port=int(p["port"]), dbname=p["database"],
+                              user=p["username"], password=p["password"])
+        pc.autocommit = True
+        with pc.cursor() as cur:
+            cur.execute(f'DROP TABLE IF EXISTS public."{dest}"')
+        pc.close()
+
+
+def test_a_failed_plan_probe_shows_the_drivers_sentence_not_the_sql():
+    """A probe's failure is shown in the plan: the driver's sentence only, never
+    the statement as sent (a bounded MariaDB read is ``SET STATEMENT ... FOR``)."""
+    c = _maria()
+    from services.null_cursor_probe import probe_null_cursor_count
+    from services.source_duplicate_probe import probe_source_duplicate_keys_result
+    from src.ai.copilot.tool_deadline import deadline_scope
+
+    tag = uuid.uuid4().hex[:8]
+    fn, view = f"d308sf_{tag}", f"d308sv_{tag}"
+    raw = _raw(c)
+    cfg = {"type": "mysql", "host": c["host"], "port": int(c["port"]), "database": c["database"],
+           "username": c["username"], "password": c["password"], "ssl": False}
+    try:
+        with raw.cursor() as cur:
+            cur.execute(f"CREATE FUNCTION {fn}(x INT) RETURNS INT NOT DETERMINISTIC "
+                        "BEGIN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'audit refused'; RETURN x; END")
+            cur.execute(f"CREATE ALGORITHM=TEMPTABLE VIEW {view} AS SELECT seq AS id, {fn}(seq) AS updated_at "
+                        "FROM seq_1_to_10")
+        with deadline_scope(20.0):
+            unique = probe_source_duplicate_keys_result(
+                source_config=cfg, source_table=view, primary_key="id", primary_key_columns=["id"],
+            )
+            nulls = probe_null_cursor_count(source_config=cfg, source_table=view, cursor_column="updated_at")
     finally:
         with raw.cursor() as cur:
             cur.execute(f"DROP VIEW IF EXISTS {view}")
             cur.execute(f"DROP FUNCTION IF EXISTS {fn}")
-            cur.execute(f"DROP TABLE IF EXISTS {audit}")
         raw.close()
-    assert written == 0, f"{written}/200 rows written before the cut ({outcome!r})"
-    assert "1792" in str(outcome), outcome  # Cannot execute statement in a READ ONLY transaction
+    for result in (unique, nulls):
+        assert result.status == "error" and "audit refused" in result.message, result
+        assert not [t for t in _RAW_DRIVER_TEXT if t in result.message], result.message
 
 
 def test_an_executable_comment_is_never_bounded():

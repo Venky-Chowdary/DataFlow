@@ -35,10 +35,12 @@ _TOUCHED = "_df_session_touched"
 _CLEAN_RELEASE = "_df_released_clean"
 _HOME = "_df_session_home"
 
-_COMMENT = re.compile(r"^\s*(?:/\*(?![!M]).*?\*/\s*|--[^\n]*\n\s*|#[^\n]*\n\s*)*", re.S)
+#: What the server skips before a statement's first word: whitespace, ``/* */``,
+#: ``-- `` and ``#`` comments, and the parentheses of ``(SELECT ...)``.
+_LEAD = re.compile(r"(?:\s|\(|/\*(?!M?!).*?\*/|--(?=\s|$)[^\n]*|#[^\n]*)*", re.S)
 #: ``/*! ... */`` and ``/*M! ... */`` are executed by the server, not ignored.
 _EXECUTABLE_COMMENT = re.compile(r"/\*M?!")
-_READ_VERBS = ("select", "show", "describe", "desc", "explain", "with")
+_READ_VERB = re.compile(r"(?:select|show|describe|desc|explain|with)\b")
 #: Only the bare transaction verbs: ``BEGIN NOT ATOMIC ... END`` is a compound
 #: statement that can set anything.
 _TX = re.compile(
@@ -89,15 +91,49 @@ def _stateless_calls(body: str) -> bool:
     return True
 
 
-def is_plain_read(sql: Any) -> bool:
-    """A statement that leaves no session state behind once its transaction ends."""
+def statement_body(sql: Any) -> str | None:
+    """The statement from its first word, lower-cased; ``None`` when the server
+    would execute a comment in it (``/*! */``, ``/*M! */``).
+
+    The one reading of a statement's verb for the session hygiene here and the
+    MariaDB read budget (``services.statement_budget``): both skip the same
+    comments and a leading ``(``.
+    """
     text = sql.decode("utf-8", "replace") if isinstance(sql, (bytes, bytearray)) else str(sql or "")
     if _EXECUTABLE_COMMENT.search(text):
+        return None
+    return text[_LEAD.match(text).end():].lower()
+
+
+_BOUNDABLE_VERB = re.compile(r"(?:select|with)\b")
+_UNBOUNDED_READ = re.compile(r"\bfor\s+update\b|:=|\binto\b", re.I)
+_WITH_WRITE = re.compile(r"^with\b.*\b(?:delete|update|insert|replace)\b", re.S)
+
+
+def is_boundable_read(sql: Any) -> bool:
+    """A ``SELECT`` / ``WITH`` read that may run under a statement time limit.
+
+    Not one that writes or locks in its own text (``INTO``, ``:=``,
+    ``FOR UPDATE``, ``WITH ... DELETE``) or hides a statement in an
+    executable comment. A stored function it calls may still write.
+    """
+    body = statement_body(sql)
+    return (
+        body is not None
+        and _BOUNDABLE_VERB.match(body) is not None
+        and not _UNBOUNDED_READ.search(body)
+        and not _WITH_WRITE.match(body)
+    )
+
+
+def is_plain_read(sql: Any) -> bool:
+    """A statement that leaves no session state behind once its transaction ends."""
+    body = statement_body(sql)
+    if body is None:
         return False
-    body = _COMMENT.sub("", text, count=1).lstrip().lower()
     if _TX.fullmatch(body):
         return True
-    if not body.startswith(_READ_VERBS):
+    if _READ_VERB.match(body) is None or _WITH_WRITE.match(body):
         return False
     return not _SIDE_EFFECT.search(body) and _stateless_calls(body)
 

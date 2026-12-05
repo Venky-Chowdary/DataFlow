@@ -366,9 +366,11 @@ def probe_null_cursor_count(
             db_type=db_type,
         )
     except Exception as exc:  # noqa: BLE001 — a failed probe is unmeasured
+        from services.error_taxonomy import driver_sentence
+
         return NullCursorProbeResult(
             status="error",
-            message=f"NULL-cursor probe failed: {exc}"[:400],
+            message=f"NULL-cursor probe failed: {driver_sentence(exc)}"[:400],
             cursor_column=col,
         )
 

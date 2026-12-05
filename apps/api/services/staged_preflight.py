@@ -302,7 +302,10 @@ def bind_staged_preflight(
 
         if null_cursor_gate_unmeasured(row.get("result")):
             # The plan's NULL-cursor probe ran out of its step budget: Execute
-            # measures again with its own, larger one (D423).
+            # measures again with its own, larger one (D423). The cost: such a
+            # plan (balanced warns and stages it) makes Execute rerun the whole
+            # preflight, not only this probe, with up to 60 s for the probe
+            # (``NULL_CURSOR_PREFLIGHT_CAP_SECONDS``).
             row = None
     if row is not None and row.get("fingerprint") != fingerprint:
         row = None

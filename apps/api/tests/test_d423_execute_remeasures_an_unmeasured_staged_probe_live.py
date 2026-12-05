@@ -3,18 +3,22 @@
 A plan's NULL-cursor probe has the plan's step budget; Execute's preflight
 gives it a larger share of what is left. But Execute reused the plan's staged
 preflight (D308) whenever its fingerprint and destination schema matched, so
-a probe that timed out at plan time under strict stayed blocked at Execute
-and never got the larger budget.
+a probe that timed out at plan time was never measured at Execute: the job
+ran on the plan's unmeasured warning and never got the larger budget.
 
 Now a staged result whose NULL-cursor gate ran out of its budget is not
 reused: Execute runs the gates, and the probe answers with Execute's budget.
 
 PostgreSQL to PostgreSQL. The source is a view that sleeps per row (12 rows,
 about 3 s for a full read). The plan's step budget is lowered to 1.5 s, so its
-probe times out and strict blocks. The REST Execute route accepts a plan's
-``preflight_run_id`` (``TransferRequest.preflight_run_id``); staging that
-blocked plan through Pilot with its clearance check opened builds exactly the
-request Execute binds.
+probe times out. A balanced plan warns on that and stages it; Confirm (the
+``/copilot/confirm`` route, which builds the ``TransferRequest`` carrying the
+plan's ``preflight_run_id``) starts the job. Nothing on the way is patched
+but the plan's step budget. ``POST /api/transfer/execute`` takes no
+``preflight_run_id``: Confirm is the Execute that binds a staged plan.
+
+The cost: such a plan makes Execute rerun the whole preflight, not only this
+probe, with up to 60 s for the probe.
 """
 
 from __future__ import annotations
@@ -78,33 +82,38 @@ def _null_cursor_gate(result: dict[str, Any]) -> dict[str, Any]:
     return next(g for g in result.get("gates") or [] if g.get("id") == "g_nullable_cursor")
 
 
-def test_execute_measures_the_probe_a_strict_plan_could_not_finish(slow_route, monkeypatch):
+def test_execute_measures_the_probe_a_plan_could_not_finish(slow_route, monkeypatch):
     import services.null_cursor_probe as ncp
     import services.staged_preflight as staged_mod
-    import src.ai.copilot.transfer_tools as transfer_tools
     from conftest import spend_pilot_ack
     from src.ai.copilot.tools import get_pilot_tools
+    from src.transfer.engine import UniversalTransferEngine
 
     monkeypatch.setattr(ncp, "NULL_CURSOR_STEP_SECONDS", _PLAN_STEP, raising=False)
-    # Stage the blocked plan anyway: the run id is what an Execute carries.
-    monkeypatch.setattr(transfer_tools, "_is_execute_cleared", lambda _preflight: True)
+    submitted: list[Any] = []
+    real_create = UniversalTransferEngine._create_pending_job
 
-    # --- Plan (strict): the probe runs out of the plan's budget and blocks.
+    def create(self: Any, request: Any, *args: Any, **kwargs: Any) -> Any:
+        submitted.append(request)
+        return real_create(self, request, *args, **kwargs)
+
+    monkeypatch.setattr(UniversalTransferEngine, "_create_pending_job", create)
+
+    # --- Plan (balanced): the probe runs out of the plan's budget; it warns.
     staged = get_pilot_tools().execute("start_transfer", {
         "source_connector_id": slow_route["src"].id, "source_table": slow_route["view"],
         "dest_connector_id": slow_route["dst"].id, "dest_table": slow_route["dst_t"],
         "sync_mode": "incremental_append", "primary_key": "id", "cursor_column": "updated_at",
         "cursor_semantics": "modification_timestamp",
-        "validation_mode": "strict",
+        "validation_mode": "balanced",
     })
     assert staged.success, staged.error
     run_id = str(staged.output["preview"]["preflight_run_id"])
     plan_result = staged_mod._RUNS[run_id]["result"]
     plan_gate = _null_cursor_gate(plan_result)
-    assert plan_gate["status"] == "block", plan_gate
+    assert plan_gate["status"] == "warn", plan_gate
     assert plan_gate["details"]["probe_status"] == ncp.TIMED_OUT, plan_gate
     assert f"({_PLAN_STEP:g}s)" in plan_gate["message"], plan_gate["message"]
-    assert plan_result.get("passed") is False
 
     # --- Execute: the job's preflight probes again, with Execute's budget.
     execute_gates: list[dict[str, Any]] = []
@@ -123,6 +132,7 @@ def test_execute_measures_the_probe_a_strict_plan_could_not_finish(slow_route, m
     monkeypatch.setattr(ncp, "build_cursor_value_gates", build)
     monkeypatch.setattr(ncp, "_probe_budget_seconds", budget)
     job_id = spend_pilot_ack(staged.output["ack_id"], "d423x-test")["job_id"]
+    assert [r.preflight_run_id for r in submitted] == [run_id], submitted
     deadline = time.time() + 240
     job: dict[str, Any] = {}
     while time.time() < deadline:
@@ -131,8 +141,8 @@ def test_execute_measures_the_probe_a_strict_plan_could_not_finish(slow_route, m
             break
         time.sleep(0.5)
 
-    # Before: the staged, blocked result stood in for Execute's check, so the
-    # probe never ran again and the job was refused on the plan's timeout.
+    # Before: the staged result stood in for Execute's check, so the probe
+    # never ran again and the job ran with the plan's unmeasured warning.
     assert execute_gates, f"Execute reused the plan's unmeasured probe: {job.get('status')} {job.get('error')}"
     gate = execute_gates[0]
     assert gate["details"]["probe_status"] == "ran", gate
