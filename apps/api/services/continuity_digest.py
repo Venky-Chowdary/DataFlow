@@ -227,7 +227,7 @@ def _sum_rows(renderings: Any) -> tuple[int, int, int]:
 
 
 def _mongodb(cfg: dict[str, Any], table: str) -> dict[str, Any] | None:
-    from connectors.mongodb_common import _mongo_client, normalize_mongodb_connection_string
+    from connectors.mongodb_common import mongo_client_lease, normalize_mongodb_connection_string
 
     database = str(cfg.get("database") or "")
     conn_str = normalize_mongodb_connection_string(
@@ -240,9 +240,10 @@ def _mongodb(cfg: dict[str, Any], table: str) -> dict[str, Any] | None:
         ssl=bool(cfg.get("ssl")),
         auth_source=cfg.get("auth_source", ""),
     )
-    client = _mongo_client(conn_str)
-    coll = client[database or "test"][table]
-    n, a, b = _sum_rows(canonical(doc) for doc in coll.find({}, batch_size=10000))
+    # Leased: the cache must not close this client while the digest walks it (D447).
+    with mongo_client_lease(conn_str) as client:
+        coll = client[database or "test"][table]
+        n, a, b = _sum_rows(canonical(doc) for doc in coll.find({}, batch_size=10000))
     # Schemaless: a new field is data, so no column set is tracked.
     return _result(n, a, b, None)
 

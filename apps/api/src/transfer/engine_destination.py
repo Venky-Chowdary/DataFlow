@@ -393,6 +393,11 @@ def _failed_batch_undo_note_impl(
         dest_summary["partial_batch_undo_note"] = note
         base = message or "Reconciliation failed"
         return base if note in base else f"{base} {note}"
+    from services.dedupe_postwrite import PRECOMMIT_KEY
+
+    if dest_summary.get(PRECOMMIT_KEY):  # rolled back before COMMIT: nothing of this run landed
+        dest_summary["partial_batch_undo"] = "rolled_back"
+        return message or "Reconciliation failed"
     destination = getattr(request, "destination", None)
     if dest_summary.get("multi_stream") and destination is not None:
         from services.batch_undo import keep_failed_validation_for_inspection
@@ -701,6 +706,41 @@ def _drop_destination_table(
     return cleared
 
 
+def register_overwrite_dedupe_guard(
+    destination: EndpointConfig, *, mappings: list[dict] | None = None, job_id: str = ""
+) -> None:
+    """Register a PostgreSQL overwrite's pre-commit dedupe check without clearing (D402 round 5).
+
+    A resumed overwrite (the checkpoint has progress) skips the clear, which is
+    where the check used to be registered. Its COPY swap still replaces the
+    table, so the check is registered here as well.
+    """
+    if destination.kind != "database" or not job_id:
+        return
+    from .adapters import resolve_connector_config, resolve_dest_table
+    from .connector_capabilities import resolve_driver_type
+
+    db_type = resolve_driver_type(destination.format)
+    if db_type != "postgresql":
+        return
+    cfg = resolve_connector_config(destination)
+    _register_pg_guard(destination, cfg, resolve_dest_table(db_type, destination),
+                       cfg.get("schema"), mappings, job_id)
+
+
+def _register_pg_guard(
+    destination: EndpointConfig, cfg: dict, table_name: str, schema: Any,
+    mappings: list[dict] | None, job_id: str,
+) -> None:
+    """A declared key duplicated by this load rolls it back before COMMIT (D402 M4)."""
+    from connectors.write_resilience import register_precommit_check
+    from services.dedupe_postwrite import pg_overwrite_dedupe_guard
+
+    if guard := pg_overwrite_dedupe_guard(destination, table_name, schema, mappings):
+        register_precommit_check(job_id, guard, table=table_name, schema=str(schema or "public"),
+                                 database=str(cfg.get("database") or ""))
+
+
 def _forget_cleared_batches(destination: EndpointConfig, job_id: str) -> None:
     """Drop this job's write-ledger rows once its destination was cleared.
 
@@ -720,6 +760,24 @@ def _forget_cleared_batches(destination: EndpointConfig, job_id: str) -> None:
         cfg=resolve_connector_config(destination),
         job_id=job_id,
     )
+
+
+def _job_status_reader(mongo: Any) -> Any:
+    """``job_id -> status`` from the job store: who owns an S3 overwrite backup (D441).
+
+    A job the store has no record of reads ``missing`` (not the same as unread).
+    """
+    from connectors.overwrite_set_aside_s3 import OWNER_MISSING
+
+    def read(owner: str) -> str:
+        job = _job_claims(mongo).get_job(owner)
+        return str(job.get("status") or "") if job else OWNER_MISSING
+
+    return read
+
+
+def _job_claims(mongo: Any) -> Any:
+    return mongo if mongo is not None else _engine.get_mongodb_service()
 
 
 def _clear_destination_table(
@@ -773,6 +831,10 @@ def _clear_destination_table(
     from connectors.table_manager import overwrite_clear_kind
 
     clear_kind = overwrite_clear_kind(db_type)
+    if db_type == "pgvector" and str(cfg.get("type") or "").lower() == "pgvector":
+        # D285: the document-layout writer commits per call, so an in-place
+        # empty cannot share its transaction: keep the rows aside (set-aside below).
+        clear_kind = "set_aside"
     if clear_kind == "rename_collection":
         from connectors.table_manager import retire_mongodb_overwrite
 
@@ -798,6 +860,7 @@ def _clear_destination_table(
             extra = dict(destination.extra or {})
             extra["pg_overwrite_in_transaction"] = True
             destination.extra = extra
+            _register_pg_guard(destination, cfg, table_name, schema, mappings, job_id)
             return True
         # MySQL TRUNCATE auto-commits. A later refusal used to leave the
         # live table empty. Copy the prior rows aside, empty the live table
@@ -861,10 +924,19 @@ def _clear_destination_table(
             backup = retire_set_aside(
                 aside, cfg, table_name, schema,
                 governance_loss_approved=bool((destination.extra or {}).get(APPROVAL_KEY)),
+                job_id=job_id, job_status=_job_status_reader(mongo), job_claims=_job_claims(mongo),
             )
         except TableDropError as exc:
             logger.error("full_refresh set-aside failed for %s: %s", table_name, exc)
-            raise FullRefreshDropFailed(table_name, str(exc.cause)) from exc
+            from connectors.table_manager import OverwriteRefused
+
+            refused = isinstance(exc, OverwriteRefused)
+            raise FullRefreshDropFailed(
+                table_name,
+                str(exc) if refused else str(exc.cause),
+                getattr(exc, "remedy", None),
+                refused=refused,
+            ) from exc
         if backup:
             extra = dict(destination.extra or {})
             extra["overwrite_backup"] = backup

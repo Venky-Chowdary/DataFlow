@@ -48,11 +48,13 @@ def peek_declared_source(
     *,
     sdk_state: str | None = None,
     include_batch: bool = False,
+    flatten_record: dict | None = None,
 ) -> tuple:
     """Read the primary stream's CALL or SELECT, not the table behind it.
 
     When that statement exists, its result set is the schema. Table DDL
-    must not overlay columns the writer will never see.
+    must not overlay columns the writer will never see. ``flatten_record``
+    (a dict) is filled with a document reader's own flatten record (D443).
     """
     from services.multi_stream_plan import design_source_patch, patched_endpoint_extra
     from services.sync_cursor import resolve_selected_sync_contracts
@@ -65,12 +67,11 @@ def peek_declared_source(
     ]
     patch = design_source_patch(contracts, names)
     with patched_endpoint_extra(source, patch):
-        peeked = peek_stream_source(
-            source,
-            sdk_state=sdk_state,
-            include_batch=include_batch,
-        )
+        peeked = peek_stream_source(source, sdk_state=sdk_state, include_batch=True)
         columns, schema, total_rows, sample_rows = peeked[:4]
+    record = (getattr(peeked[4], "meta", None) or {}).get("flatten_record")
+    if flatten_record is not None and isinstance(record, dict):
+        flatten_record.update(record)
     if patch:
         schema = dict(schema)
     else:
@@ -86,6 +87,7 @@ def open_execute_shape(
     *,
     job_id: str,
     schema: dict | None = None,
+    flatten_record: dict | None = None,
 ) -> ExecuteShapePlan:
     """Partition a multi-table recipe. A refusal is a failed transfer, not a write."""
     from services.multi_stream_plan import (
@@ -165,6 +167,8 @@ def open_execute_shape(
                         source_columns=list(columns),
                         source_types=dict(schema or {}),
                     )
+                    if plan.design_runner is not None:
+                        plan.design_runner.observe_flatten_record(flatten_record)
                 except ShapeError as exc:
                     shape_refusal = f"{primary_name}: {exc}"
                     plan.design_runner = None
@@ -178,7 +182,7 @@ def open_execute_shape(
                 )
     elif not shape_refusal:
         try:
-            plan.shape_runner = _open_shape_runner(request, columns, schema)
+            plan.shape_runner = _open_shape_runner(request, columns, schema, flatten_record)
         except ShapeError as exc:
             message = str(exc)
             if not _set_graph_refusal(message):

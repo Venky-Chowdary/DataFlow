@@ -1121,6 +1121,74 @@ def dest_key_groups(
     return groups
 
 
+def _carrier_echo(stamped: str, live: str, dest_db: str = "") -> bool:
+    """True when the stamp only repeats the live carrier (DW-D334).
+
+    ``VARCHAR(10)`` and MySQL's ``VARCHAR(10) COLLATE utf8mb4_bin`` are one
+    column. A different width or type family is not an echo, nor is a live
+    column in another character set or a case/accent-folding collation
+    (``carrier_equality``). A stamp that names a CHARACTER SET was drawn by
+    someone: it stays a ceiling (PR #448 review).
+    """
+    from services.decision_kernel.carrier_equality import (
+        split_text_attributes,
+        text_attributes_match,
+    )
+
+    want = split_text_attributes(stamped)
+    if want.charset:
+        return False
+
+    def _norm(text: str) -> str:
+        return re.sub(r"\s+", "", split_text_attributes(text).base).casefold()
+
+    left, right = _norm(stamped), _norm(live)
+    return bool(left) and left == right and text_attributes_match(stamped, live, dest_db)
+
+
+def _carry_text_attributes(old: str, new: str, dest_db: str = "") -> str | None:
+    """``new`` (upper-cased as before) keeping ``old``'s charset and collation.
+
+    A widen to an unsized carrier (``TEXT``) came back without the clause, so
+    ``utf8mb4_bin`` fell to the case-insensitive database default; and the
+    collation name was upper-cased (PostgreSQL ``"EN-X-ICU"`` does not exist).
+    The clause keeps its original spelling. A carrier that cannot take it
+    (an Oracle LOB) is no widen at all: None.
+    """
+    from services.decision_kernel.carrier_equality import (
+        split_text_attributes,
+        text_attributes_ddl,
+    )
+
+    was = split_text_attributes(old)
+    now = split_text_attributes(new)
+    if not was.tail:
+        return new.upper()
+    if now.tail and (
+        now.collation.casefold() != was.collation.casefold()
+        or now.charset != was.charset
+    ):
+        # The widen picked its own attributes (a national promotion).
+        return new.upper()
+    from services.collation_carry import _accepts_collation
+    from services.dest_dialect_facts import (
+        _collation_compatible_with_dest,
+        _normalize_dest_db,
+    )
+
+    db = _normalize_dest_db(dest_db)
+    if was.collation and db and not _collation_compatible_with_dest(db, was.collation):
+        # Another engine's name on this carrier is not this engine's clause.
+        return new.upper()
+    base = now.base.upper()
+    if not _accepts_collation(base) or (
+        "oracle" in db and re.match(r"^N?CLOB\b", base)
+    ):
+        return None
+    tail = text_attributes_ddl(was, dest_db)
+    return f"{base} {tail}" if tail else base
+
+
 def dest_widen_proposal(
     mapping: dict[str, Any],
     src: str,
@@ -1162,11 +1230,13 @@ def dest_widen_proposal(
         # On a table Datawrap created, a stamp that only echoes the live column
         # is the catalog, not a ceiling the operator drew: schedules drop the
         # stamp's provenance and then refused a same-family widen (DW-D334).
-        # On anyone else's table the live type is the ceiling (D161).
+        # MySQL reports that echo with its collation (VARCHAR(10) COLLATE
+        # UTF8MB4_BIN). That spelling is the same carrier. On anyone else's
+        # table the live type is the ceiling (D161).
         from services.managed_table import destination_is_owned
 
         if not (
-            stamped and tgt_type and stamped.casefold() == str(tgt_type).casefold()
+            _carrier_echo(stamped, tgt_type, dest_db)
             and destination_is_owned()
         ):
             return None
@@ -1199,12 +1269,15 @@ def dest_widen_proposal(
         tgt_type, new_type, dest_db=dest_db
     ):
         return None
+    carried = _carry_text_attributes(tgt_type, new_type, dest_db)
+    if carried is None:
+        return None
     return {
         "kind": "widen_type",
         "column": src,
         "target": tgt,
         "old_type": tgt_type.upper(),
-        "new_type": new_type.upper(),
+        "new_type": carried,
         "reason": "dest_widen_available",
         # A key column's widen rewrites the table under a lock: it needs this
         # run's explicit acknowledgement, never a propagate policy alone.

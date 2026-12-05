@@ -35,6 +35,7 @@ from services.shape_expr import (
     is_blank,
 )
 from services.shape_models import ROUTE_COLUMN, ShapeRecipe, ShapeStep
+from services.value_serializer import is_missing_sentinel
 
 __all__ = [
     "ShapeRowError",
@@ -622,6 +623,11 @@ class ShapeEngine:
         )
         self._row_index = -1
         self._output_columns: list[str] = list(recipe.output_columns or recipe.input_columns)
+        # The document reader's flatten record over the read so far (D443):
+        # drop_column also drops what it flattened out of a real sub-document.
+        self._flatten_lineage: dict[str, str] = recipe.descendant_lineage()
+        self._flatten_fields: set[str] = set()
+        self._dropped: dict[str, tuple[str, ...]] = dict(recipe.dropped_descendants or {})
         # Streaming state, per step index: dedupe seen-sets, surrogate counters,
         # lookup tables built once.
         self._state: dict[int, Any] = {}
@@ -651,6 +657,44 @@ class ShapeEngine:
     def output_columns(self) -> tuple[str, ...]:
         """Columns the recipe declared, plus any a flatten/unnest step discovered."""
         return tuple(self._output_columns)
+
+    def observe_flatten_record(self, record: Mapping[str, Any] | None) -> None:
+        """Fold a document reader's flatten record (one page, or a whole read).
+
+        Each page's own record, never a guess from values: a JSON-looking
+        string is not a sub-document, and a child that is also a literal field
+        somewhere is refused (``ShapeError``) rather than dropped (D443, M1).
+        """
+        if not isinstance(record, Mapping) or not self.recipe.drop_origins:
+            return
+        lineage = {str(k): str(v) for k, v in dict(record.get("lineage") or {}).items()}
+        fields = {str(f) for f in record.get("fields") or ()}
+        if lineage.items() <= self._flatten_lineage.items() and fields <= self._flatten_fields:
+            return
+        for child, parent in lineage.items():
+            self._flatten_lineage.setdefault(child, parent)
+        self._flatten_fields |= fields
+        from services.shape_models import resolve_dropped_descendants
+
+        self._dropped = resolve_dropped_descendants(
+            self.steps, self.recipe.drop_origins, self._flatten_lineage, self._flatten_fields
+        )
+        gone: set[str] = set()
+        for index, step in enumerate(self.steps):
+            if step.op == "drop_column" and step.column in self._dropped:
+                remade = {name for later in self.steps[index + 1 :] for name in later.writes}
+                gone |= set(self._dropped[step.column]) - remade
+        self._output_columns = [c for c in self._output_columns if c not in gone]
+
+    def flatten_record(self) -> dict[str, Any]:
+        """What this engine has observed — a fork starts from the same record."""
+        return {"lineage": dict(self._flatten_lineage), "fields": sorted(self._flatten_fields)}
+
+    def descendant_lineage(self) -> dict[str, str]:
+        """``{child: source field}`` the drops removed — the proof re-parses with it."""
+        from services.shape_models import descendant_lineage
+
+        return descendant_lineage(self.recipe.drop_origins, self._dropped)
 
     # -- public API ---------------------------------------------------------
 
@@ -1067,6 +1111,9 @@ class ShapeEngine:
 
         if op == "drop_column":
             row.pop(step.column, None)
+            # The columns a document reader flattened out of it go too (D443).
+            for name in self._dropped.get(step.column, ()):
+                row.pop(name, None)
             return row
 
         if op == "keep_columns":
@@ -1077,9 +1124,27 @@ class ShapeEngine:
             target = str(options.get("to") or "")
             if step.column not in row or not target:
                 return row
+            if target != step.column and target in row and not is_missing_sentinel(row[target]):
+                # Parse refuses a rename onto a known column; a schemaless row
+                # can still carry one. Neither value is silently discarded.
+                raise ShapeRowError(
+                    f"transform step {index + 1} (rename_column), source row "
+                    f"{self._row_index + 1}: cannot rename '{step.column}' to "
+                    f"'{target}' — the row already has a '{target}' value; "
+                    "renaming would discard one of them",
+                    step=step,
+                    step_index=index,
+                    row_index=self._row_index,
+                    column=step.column,
+                )
+            # The renamed value wins only over an absent pad: a document reader
+            # pads the run's known columns onto every page as absent cells, and
+            # that pad replaced every renamed ``memo`` on the proof's re-read
+            # (D443).
             return {
                 (target if key == step.column else key): value
                 for key, value in row.items()
+                if key != target or key == step.column
             }
 
         if op == "constant_column":

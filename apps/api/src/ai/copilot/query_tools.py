@@ -157,12 +157,21 @@ def _tool_result(name: str, *, success: bool, output: Any = None, error: str = "
     return ToolResult(name=name, success=success, output=output, error=error)
 
 
+def _is_sqlserver_family(dialect: str) -> bool:
+    from src.transfer.connector_capabilities import resolve_driver_type
+
+    return bool(dialect) and resolve_driver_type(dialect) == "sqlserver"
+
+
 def _quote_ident(name: str, dialect: str) -> str:
     parts = name.split(".")
     d = (dialect or "").lower()
     if d in {"mysql", "mariadb", "tidb"}:
         return ".".join(f"`{p}`" for p in parts)
-    if d in {"mssql", "sqlserver"}:
+    if d in {"mssql", "sqlserver"} or _is_sqlserver_family(d):
+        # Every SQL Server spelling (azure_sql, sql_server): brackets read the
+        # same under any QUOTED_IDENTIFIER, and the plan sample's DATETIME2(7)
+        # projection recognises them (D372).
         return ".".join(f"[{p}]" for p in parts)
     return ".".join(f'"{p}"' for p in parts)
 
@@ -645,7 +654,9 @@ def sample_connector_object(
             )
         # The sample feeds Map and the preflight gates: JSON cells as their
         # document text, as the Execute reader carries them (D207).
-        rows, columns, schema, truncated = _run_query(saved, body, json_engine_text=True)
+        rows, columns, schema, truncated = _run_query(
+            saved, body, json_engine_text=True, plan_sample=True
+        )
         preview_rows = rows if full_rows else rows[: min(limit, 25)]
         meta = {
             "connector_id": cid,

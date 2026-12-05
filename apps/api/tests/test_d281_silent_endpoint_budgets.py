@@ -296,9 +296,15 @@ def test_connector_tests_on_a_silent_host_do_not_starve_metadata_routes(api) -> 
             response = api.get(path)
             assert response.status_code == 200, (path, response.text[:200])
             assert time.monotonic() - started < 1.0, path
-        ready = api.get("/health/ready")
-        # The pool is full of stuck calls: readiness says so (D321 AC-2).
-        assert ready.status_code == 503, ready.text[:300]
+        # The pool is full of calls to a silent host. /health says so
+        # ("degraded", the pool not ok), but the pod stays ready: D281 AC-3
+        # ("black-hole calls in flight: /api/v1/health stays ready"). Making
+        # readiness fail here let one customer's dead tunnel, retried across
+        # pods, take every pod out of rotation (D321 round 2).
+        health = api.get("/api/v1/health").json()
+        assert health["connector_pool"]["ok"] is False, health["connector_pool"]
+        assert health["status"] == "degraded", health
+        assert health["api_pool"]["ready"] is True, health["api_pool"]
         for t in threads:
             t.join(timeout=60)
     finally:

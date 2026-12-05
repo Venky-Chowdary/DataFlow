@@ -68,6 +68,14 @@ def stamp_dedupe_request(dest_summary: dict[str, Any], request: Any) -> None:
 
     dest_summary[KEYS_SOURCE] = list(keys)
     dest_summary[KEYS_TARGET] = _target_names(keys, getattr(request, "mappings", None))
+    from services.dedupe_key_columns import NOTE_KEY
+
+    dest_extra = dict(getattr(getattr(request, "destination", None), "extra", None) or {})
+    note = str(dest_extra.get(NOTE_KEY) or "")
+    if note:
+        dest_summary[NOTE_KEY] = note  # a case-only match of the declared key, disclosed
+    if dest_extra.get(PRECOMMIT_KEY):
+        dest_summary[PRECOMMIT_KEY] = str(dest_extra[PRECOMMIT_KEY])
     options = route_duplicate_options(
         dict(getattr(getattr(request, "source", None), "extra", None) or {}),
         dict(getattr(getattr(request, "destination", None), "extra", None) or {}),
@@ -112,11 +120,9 @@ def billed_scan_opt_in_refusal(request: Any) -> str:
 
 
 def _mongo_duplicate_keys(cfg: dict[str, Any], table: str, keys: list[str]) -> int:
-    from connectors.mongodb_common import _mongo_client
+    from connectors.mongodb_common import mongo_client_lease
     from connectors.mongodb_reader import _connection_string
 
-    # The shared pooled client the read-back uses; it is not ours to close.
-    db = _mongo_client(_connection_string(cfg))[str(cfg.get("database") or "")]
     group = {"_id": {k: f"${k}" for k in keys}, "n": {"$sum": 1}}
     pipeline = [
         {"$match": {k: {"$ne": None} for k in keys}},
@@ -124,7 +130,11 @@ def _mongo_duplicate_keys(cfg: dict[str, Any], table: str, keys: list[str]) -> i
         {"$match": {"n": {"$gt": 1}}},
         {"$count": "dups"},
     ]
-    out = list(db[table].aggregate(pipeline, allowDiskUse=True))
+    # The shared pooled client, leased so the cache keeps it open for the
+    # aggregation (a full-collection $group can run for minutes; D447).
+    with mongo_client_lease(_connection_string(cfg)) as client:
+        db = client[str(cfg.get("database") or "")]
+        out = list(db[table].aggregate(pipeline, allowDiskUse=True))
     return int(out[0]["dups"]) if out else 0
 
 
@@ -184,6 +194,23 @@ def _text_columns(conn: Any, dialect: str, *, schema: str, table: str) -> set[st
     return out
 
 
+def _pg_json_columns(conn: Any, dialect: str, *, schema: str, table: str) -> set[str]:
+    """Lower-cased names of a PostgreSQL table's ``json`` (not ``jsonb``) columns."""
+    if dialect != "postgresql":
+        return set()
+    import sqlalchemy as sa
+
+    try:
+        columns = sa.inspect(conn).get_columns(table, schema=schema or None)
+    except Exception:  # noqa: BLE001 - unread types: json keys stay as they are
+        logger.debug("dedupe check: column types unread for %s", table)
+        return set()
+    from sqlalchemy.dialects.postgresql import JSONB
+
+    return {str(c.get("name") or "").lower() for c in columns
+            if isinstance(c.get("type"), sa.JSON) and not isinstance(c.get("type"), JSONB)}
+
+
 class _AllText(set):
     def __contains__(self, _item: object) -> bool:
         return True
@@ -221,10 +248,13 @@ def count_duplicate_keys(
                                   table=table, columns=columns):
                 return None
             text_cols = _text_columns(conn, dialect, schema=schema, table=table)
+            json_cols = _pg_json_columns(conn, dialect, schema=schema, table=table)
             # Exact bytes only for text: a numeric, date/time, uuid or binary key
             # is one value however it is spelled ('1.0' = '1.00'), so it groups natively.
             keys = ", ".join(
-                _key_expr(dialect, q, exact and name.lower() in text_cols)
+                # PostgreSQL json has no equality operator: it groups as jsonb.
+                f"CAST({q} AS jsonb)" if name.lower() in json_cols
+                else _key_expr(dialect, q, exact and name.lower() in text_cols)
                 for name, q in zip(columns, cols)
             )
             where = " AND ".join(f"{c} IS NOT NULL" for c in cols)
@@ -310,6 +340,8 @@ def infile_dedupe_check(
         return None
     equality = str(dest_summary.get("dedupe_key_equality") or EXACT_TEXT)
     base: dict[str, Any] = {"check": "dedupe_key_unique", "keys": keys, "equality": equality}
+    if dest_summary.get(PRECOMMIT_KEY):
+        return {**base, "status": "failed", "duplicates": 1, "detail": str(dest_summary[PRECOMMIT_KEY])}
     if not whole_table:
         # Prior rows were not written by this run; an append keeps every
         # version (R6), so uniqueness is not this run's contract there.
@@ -336,8 +368,14 @@ def infile_dedupe_check(
     return _verdict(base, keys, dups)
 
 
-def apply_infile_dedupe_check(stamped: dict[str, Any], check: dict[str, Any] | None) -> None:
-    """Fold the check into the Gate-8 report: a duplicated key is never green."""
+def apply_infile_dedupe_check(
+    stamped: dict[str, Any], check: dict[str, Any] | None, validation_mode: str = ""
+) -> None:
+    """Fold the check into the Gate-8 report: a duplicated key is never green.
+
+    Unverified is unproven; strict / maximum also fail the job (the business
+    rule convention), unless the operator declined a billed scan.
+    """
     if not check:
         return
     stamped.setdefault("dedupe_checks", []).append(check)
@@ -351,7 +389,95 @@ def apply_infile_dedupe_check(stamped: dict[str, Any], check: dict[str, Any] | N
         stamped["migration_proven"] = False
         stamped["verification_verdict"] = "partial"
         prior = str(stamped.get("message") or "").strip()
+        strict = str(validation_mode or "").strip().lower() in {"strict", "maximum"}
+        if strict and not str(check.get("reason") or "").startswith("dedupe not checked on a billed"):
+            stamped["passed"] = False
+            stamped["verification_verdict"] = "failed"
+            stamped["details"] = {**dict(stamped.get("details") or {}), "reason": "dedupe_unverified"}
         stamped["message"] = (
             f"Dedupe unverified ({check.get('reason')}): one row per key is not proven"
+            + (" — strict validation needs it proven, so the run is not verified" if strict and not stamped.get("passed", True) else "")
             + (f" — {prior}" if prior else "")
         )
+
+
+PRECOMMIT_KEY = "dedupe_precommit_refused"
+
+
+def _pg_group_expr(sql: Any, col: Any, kind: str, exact: bool) -> Any:
+    """A key column as the guard groups it: text as bytes (exact), json as jsonb (json has no ``=``)."""
+    if kind == "text" and exact:
+        return sql.SQL('CAST({} AS TEXT) COLLATE "C"').format(col)
+    if kind == "json":
+        return sql.SQL("CAST({} AS jsonb)").format(col)
+    return col
+
+
+def pg_overwrite_dedupe_guard(destination: Any, table_name: str, schema: str, mappings: Any = None) -> Any:
+    """A check the PostgreSQL overwrite runs inside its transaction before COMMIT (D402 review, M4).
+
+    PostgreSQL empties the table in place inside the load transaction, so a
+    duplicated key found by the post-write check came after the prior rows
+    were already gone. Run before COMMIT, a duplicated declared key rolls the
+    whole overwrite back: the previous table stays, and the job fails with the
+    reason (``PRECOMMIT_KEY`` on ``destination.extra``). ``None`` when no key
+    is declared.
+
+    The row writer runs it at :class:`PgOverwriteTransaction` finish; a COPY
+    overwrite runs it on its staged swap
+    (:func:`connectors.write_resilience.refuse_staged_overwrite_duplicates`).
+    A check that cannot run refuses too, in every validation mode: committing
+    an unproven key could replace the prior table with duplicates.
+    """
+    from services.duplicate_policy import declared_dedupe_columns
+
+    if not declared_dedupe_columns(dict(getattr(destination, "extra", None) or {})):
+        return None
+
+    def check(conn: Any) -> str:
+        from psycopg2 import sql
+
+        from services.dedupe_equality import DESTINATION, equality_choice
+        from services.dedupe_key_columns import RESOLVED_KEY, parse_key
+
+        extra = dict(getattr(destination, "extra", None) or {})
+        keys = parse_key(extra.get(RESOLVED_KEY)) or declared_dedupe_columns(extra)
+        names = _target_names(keys, mappings)
+        ref = sql.Identifier(schema or "public", table_name)
+        exact = equality_choice(extra) != DESTINATION
+        with conn.cursor() as cur:
+            cur.execute("SAVEPOINT df_dedupe_guard")
+            try:
+                # Grouped as the collapse compared: text keys as bytes unless the
+                # operator chose the destination's equality (as the post-write check).
+                cur.execute(sql.SQL("SELECT attname, attcollation <> 0, format_type(atttypid, NULL) "
+                                    "FROM pg_attribute WHERE attrelid = {}::regclass AND attnum > 0 "
+                                    "AND NOT attisdropped").format(sql.Literal(ref.as_string(conn))))
+                kinds = {str(r[0]): ("text" if r[1] else str(r[2])) for r in cur.fetchall()}
+                cols = [sql.Identifier(c) for c in names]
+                grouped = [_pg_group_expr(sql, c, kinds.get(n, ""), exact) for n, c in zip(names, cols)]
+                stmt = sql.SQL("SELECT {g} FROM {ref} WHERE {nn} GROUP BY {g} HAVING COUNT(*) > 1 LIMIT 3").format(
+                    g=sql.SQL(", ").join(grouped), ref=ref,
+                    nn=sql.SQL(" AND ").join(sql.SQL("{} IS NOT NULL").format(c) for c in cols),
+                )
+                cur.execute(stmt)
+                found = cur.fetchall()
+            except Exception as exc:  # noqa: BLE001 - unproven: refused below, never committed
+                cur.execute("ROLLBACK TO SAVEPOINT df_dedupe_guard")
+                found, failed = [], type(exc).__name__
+            else:
+                failed = ""
+                cur.execute("RELEASE SAVEPOINT df_dedupe_guard")
+        if not (found or failed):
+            return ""
+        shown = ", ".join(str(row[0] if len(row) == 1 else tuple(row)) for row in found)
+        what = (f"key(s) {shown} would be held more than once" if found
+                else f"the pre-commit check could not run ({failed})")
+        reason = (
+            f"dedupe on {', '.join(keys)} was requested but {what}; the overwrite was rolled "
+            "back before commit and the previous table was kept"
+        )
+        destination.extra = {**extra, PRECOMMIT_KEY: reason}
+        return reason
+
+    return check

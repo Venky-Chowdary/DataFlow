@@ -438,8 +438,14 @@ def _filter_batch(run, batch):
         headers = list(batch.headers or [])
         if cfg.pin_ledger is not None:
             cfg.pin_ledger.add_page(headers, batch.rows)
+        # This page's own flatten record (D443): a dropped document field
+        # drops what this page flattened out of it, whatever the sample held.
+        cfg.shape_runner.observe_flatten_record(
+            (getattr(batch, "meta", None) or {}).get("flatten_record")
+        )
         _shape_inputs_folded = {
-            str(s).casefold() for s in (cfg.shape_inputs or [])
+            str(s).casefold()
+            for s in (*(cfg.shape_inputs or []), *cfg.shape_runner.implicit_drops())
         }
         unknown = [
             h
@@ -547,6 +553,9 @@ def _advance_fetch_cursor(run, page: Any) -> None:
 
 def _prepare_batch(run, idx: int, raw_batch: Any) -> Any:
     cur = run.cur
+    from .stream_kafka import _kafka_note_page_cursor
+
+    _kafka_note_page_cursor(run, idx)
     prepared = _filter_batch(run, raw_batch)
     _advance_fetch_cursor(run, prepared)
     cur.fetch_offset += _raw_page_rows(prepared)

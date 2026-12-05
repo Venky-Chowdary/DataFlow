@@ -964,10 +964,12 @@ def verify_mongodb_collection(
         keyed_readback_scope,
     )
 
+    held = None
     try:
         from connectors.mongodb_common import (
-            _mongo_client,
+            lease_mongo_client,
             normalize_mongodb_connection_string,
+            release_mongo_client,
         )
 
         conn_str = normalize_mongodb_connection_string(
@@ -980,7 +982,9 @@ def verify_mongodb_collection(
             ssl=ssl,
             auth_source=auth_source,
         )
-        client = _mongo_client(conn_str)
+        # Leased for the whole read-back: the digest iterates find() for as
+        # long as the collection takes, and the cache must not close it (D447).
+        client = held = lease_mongo_client(conn_str)
         db = client[database or "test"]
         coll = db[table_name]
         count = coll.count_documents({})
@@ -1026,6 +1030,9 @@ def verify_mongodb_collection(
     except Exception as exc:
         logger.warning("Reconciliation read-back failed: %s", exc, exc_info=exc)
         return -1, ""
+    finally:
+        if held is not None:
+            release_mongo_client(held)
 
 
 def verify_redis_prefix(
@@ -1156,7 +1163,22 @@ def verify_dynamodb_table(
             for page in paginator.paginate(TableName=table_name, Select="COUNT")
         )
 
+        from connectors.dynamodb_writer import dynamo_attr_off_type
+
         deserializer = TypeDeserializer()
+        types_ci = {str(k).casefold(): v for k, v in (dest_types or {}).items()}
+
+        def _cell(name: str, attr: dict) -> Any:
+            value = deserializer.deserialize(attr)
+            if dynamo_attr_off_type(attr, types_ci.get(name.casefold())):
+                # Stored under another attribute type than the column's (an S
+                # under a numeric column): never verifies equal to the source.
+                logger.warning(
+                    "DynamoDB read-back: %s.%s stored as %s, column type %s",
+                    table_name, name, next(iter(attr)), types_ci.get(name.casefold()),
+                )
+                return f"<{next(iter(attr))}>{value}"
+            return value
 
         def _item_iter():
             yielded = 0
@@ -1165,9 +1187,7 @@ def verify_dynamodb_table(
                     if limit and yielded >= limit:
                         break
                     # Wire form (see Mongo / Redis above).
-                    yield payload_record_wire(
-                        {k: deserializer.deserialize(v) for k, v in item.items()}
-                    )
+                    yield payload_record_wire({k: _cell(k, v) for k, v in item.items()})
                     yielded += 1
 
         columns = target_columns or []

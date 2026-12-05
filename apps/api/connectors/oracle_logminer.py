@@ -1867,7 +1867,7 @@ class OracleLogMinerCdc:
         return values if len(values) == 3 else None
 
     def _conn(self):
-        from connectors.generic_sql import get_connection
+        from connectors.generic_sql import connection_options, get_connection, with_connection_options
 
         return get_connection(
             host=self.cfg.get("host") or "localhost",
@@ -1878,6 +1878,9 @@ class OracleLogMinerCdc:
             connection_string=self.cfg.get("connection_string") or "",
             ssl=bool(self.cfg.get("ssl")),
             db_type="oracle",
+            # The connector's handshake options (connect_timeout included), as
+            # the SQL Server reader passes them.
+            **connection_options(with_connection_options(self.cfg)),
         )
 
     def capture_head_position(self) -> str | None:

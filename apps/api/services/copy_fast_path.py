@@ -1686,6 +1686,7 @@ def copy_between_postgres(
 
     source_conn = _connect(source_cfg)
     dest_conn = _connect(dest_cfg)
+    dest_committed = False
     try:
         source_conn.autocommit = False
         dest_conn.autocommit = False
@@ -2064,10 +2065,12 @@ def copy_between_postgres(
                 f"{result.target_checksum})"
             )
         dest_conn.commit()
+        dest_committed = True
         source_conn.commit()
         return result
     except Exception as failure:
-        rolled_back = True
+        # A rollback after the destination committed is a no-op, not evidence.
+        rolled_back = not dest_committed
         for conn in (dest_conn, source_conn):
             try:
                 conn.rollback()
@@ -2077,8 +2080,9 @@ def copy_between_postgres(
         from services.error_handling import TransferCancelled
 
         if isinstance(failure, TransferCancelled) and rolled_back:
-            # C16: the whole copy (DDL, clear and rows) was one transaction and
-            # it rolled back — the route's evidence, not a row-count guess.
+            # C16: the whole copy (DDL, clear and rows) was one uncommitted
+            # transaction and it rolled back — the route's evidence, not a
+            # row-count guess.
             from services.job_status import mark_write_rolled_back
 
             mark_write_rolled_back(failure)

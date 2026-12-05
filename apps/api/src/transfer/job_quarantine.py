@@ -514,11 +514,17 @@ def fail_closed_on_silent_loss(
         )
     except PopulationConservationError as exc:
         from services.mongodb_service import get_mongodb_service
+        from src.transfer.engine_finish import OVERWRITE_RESTORED_NOTE, _settle_backup_after_error
 
         note = str(exc)
         dest_summary = dict(dest_summary)
         dest_summary["silent_loss"] = True
         dest_summary["conservation_error"] = note[:500]
+        # D285: this run never committed. Its overwrite backup goes back now; a
+        # leaked one was settled by the next run instead, over newer rows.
+        if _settle_backup_after_error(request.destination, exc):
+            note = f"{note} {OVERWRITE_RESTORED_NOTE}"
+            dest_summary.update(partial_batch_undo="restored", partial_batch_undo_note=OVERWRITE_RESTORED_NOTE)
         get_mongodb_service().update_job_status(
             job_id,
             "failed",

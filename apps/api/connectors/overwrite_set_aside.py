@@ -48,6 +48,9 @@ copy of the pre-run data: it becomes this run's backup (Snowflake renames it
 back first, since it is the original object). When both exist, nothing can
 tell a failed restore (the backup is the truth) from a failed discard (the
 live object is the truth), so the overwrite is refused with both left in place.
+S3 records that answer (D441): a leased marker in the backup prefix names
+the owning job, and the job store's verdict on that job settles the leftover
+(:mod:`connectors.overwrite_set_aside_s3`).
 """
 
 from __future__ import annotations
@@ -55,12 +58,14 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from connectors.overwrite_set_aside_s3 import S3SetAside as _S3
 from connectors.table_manager import TableDropError
+from connectors.vector_overwrite_set_aside import VECTOR_HANDLERS, VECTOR_SET_ASIDE_ENGINES
 
 logger = logging.getLogger(__name__)
 
 #: Engines whose overwrite clear sets the previous generation aside.
-SET_ASIDE_ENGINES = frozenset({"snowflake", "bigquery", "elasticsearch", "s3"})
+SET_ASIDE_ENGINES = frozenset({"snowflake", "bigquery", "elasticsearch", "s3"}) | VECTOR_SET_ASIDE_ENGINES
 
 _SUFFIX = "__df_bak"
 
@@ -123,6 +128,37 @@ _AMBIGUOUS_HELP = {
         "{backup} holds the export objects from before an earlier overwrite; {table} holds "
         "that run's export. Copy the objects back or delete the prefix, then run again."
     ),
+    # D285: a vector backup next to its live object is never settled automatically.
+    "weaviate": (
+        "{backup} is the copy of class {table} an earlier overwrite took before it emptied "
+        "{table}{known}; that run did not finish settling it, so {table} may hold a partial "
+        "load. To keep {table} as it is: delete the class {backup}. To go back to the objects "
+        "from before that run: delete {table}'s objects, copy every object of {backup} except "
+        "the record object back into {table} with its id and vector, then delete {backup}. "
+        "Then run again."
+    ),
+    "qdrant": (
+        "{backup} is the copy of collection {table} an earlier overwrite took before it "
+        "replaced {table}; that run did not finish settling it, so {table} may hold a partial "
+        "load, and aliases that named {table} may still point at {backup}. To keep {table}: "
+        "move those aliases to {table}, then delete collection {backup}. To go back to the "
+        "points from before that run: delete collection {table}, create it with {backup}'s "
+        "configuration and payload indexes, copy {backup}'s points into it, move the aliases "
+        "back to {table}, then delete {backup}. Then run again."
+    ),
+    "pgvector": (
+        "{backup} holds the rows {table} had before an earlier overwrite; {table} holds what "
+        "that run left. To keep {table}: DROP TABLE {backup};  to go back to the rows from "
+        "before it, in one transaction: note each user trigger's firing mode (SELECT tgname, "
+        "tgenabled FROM pg_trigger WHERE tgrelid = '{table}'::regclass AND NOT tgisinternal); "
+        "ALTER TABLE {table} DISABLE TRIGGER USER; DELETE FROM {table}; INSERT INTO {table} "
+        "(<columns>) OVERRIDING SYSTEM VALUE SELECT <columns> FROM {backup}, listing every "
+        "column except generated ones; enable each trigger again in its mode (ALTER TABLE "
+        "{table} ENABLE [ALWAYS | REPLICA] TRIGGER <name>), and leave a trigger whose noted "
+        "mode was D disabled; for each entry under \"sequences\" "
+        "in the record (SELECT obj_description('{backup}'::regclass)) run SELECT "
+        "setval('<sequence>', <value>, <is_called>); DROP TABLE {backup}; COMMIT. Then run again."
+    ),
 }
 
 
@@ -133,12 +169,15 @@ def _refuse_ambiguous(table_name: str, backup: str, engine: str = "", known: str
     ``_meta`` record and both document counts), never a guess.
     """
     detail = _AMBIGUOUS_HELP.get(engine, "").format(table=table_name, backup=backup, known=known)
-    return TableDropError(
+    refused = TableDropError(
         table_name,
         f"backup {backup} from an earlier overwrite is still present next to {table_name}. "
         + (detail or "One of them holds the pre-run data and the other a replacement; "
            "drop the one you do not need, then run again."),
     )
+    # The detail is the remedy; "grant DROP/DELETE or append" would not help (D441).
+    refused.remedy = ""
+    return refused
 
 
 def retire_set_aside(
@@ -148,6 +187,9 @@ def retire_set_aside(
     schema: str | None = None,
     *,
     governance_loss_approved: bool = False,
+    job_id: str = "",
+    job_status: Any = None,
+    job_claims: Any = None,
 ) -> str | None:
     """Set the live object aside. Returns the backup name, or ``None`` when absent.
 
@@ -155,13 +197,19 @@ def retire_set_aside(
     kept, or when the object's access control could not be carried and the
     loss was not approved at Validate (``governance_loss_approved``). The
     overwrite then fails before anything was removed.
+
+    S3 (D441): ``job_id`` owns the backup's lease, and ``job_status(job_id)``
+    (the job store's status) settles a backup an earlier run left behind.
+    ``job_claims`` (the job store) holds the lease where the object store does
+    not enforce conditional writes.
     """
     handler = _HANDLERS.get(engine)
     if handler is None:
         raise TableDropError(table_name, f"no set-aside overwrite for {engine!r}")
     try:
         if engine == "s3":
-            return handler.retire(cfg, table_name, schema)
+            return handler.retire(cfg, table_name, schema, job_id=job_id, job_status=job_status,
+                                  job_claims=job_claims)
         return handler.retire(cfg, table_name, schema, approved=governance_loss_approved)
     except TableDropError:
         raise
@@ -1104,127 +1152,7 @@ class _Elasticsearch:
 
 
 # ----------------------------------------------------------------------- S3
-
-
-class _S3:
-    """Copy the export's objects aside. The writer still replaces the live keys."""
-
-    @staticmethod
-    def _client(cfg: dict[str, Any]) -> Any:
-        from connectors.aws_common import boto3_client
-
-        return boto3_client("s3", cfg)
-
-    @staticmethod
-    def _base(cfg: dict[str, Any], table_name: str, schema: str | None) -> str:
-        from connectors.object_store_common import normalize_object_base_key
-        from services.dialect_profiles import schema_from_cfg
-
-        # The writer's own prefix rule, so the backup covers the key it replaces.
-        prefix = schema_from_cfg("s3", cfg, schema=schema)
-        return normalize_object_base_key(
-            table_name, str(prefix or ""), str(cfg.get("file_format") or "")
-        )
-
-    @staticmethod
-    def _bucket(cfg: dict[str, Any]) -> str:
-        bucket = str(cfg.get("database") or "").strip()
-        if not bucket:
-            raise ValueError("S3 overwrite needs a bucket")
-        return bucket
-
-    @staticmethod
-    def _list(client: Any, bucket: str, prefix: str) -> list[str]:
-        keys: list[str] = []
-        paginator = client.get_paginator("list_objects_v2")
-        for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
-            keys.extend(str(item["Key"]) for item in page.get("Contents") or [])
-        return keys
-
-    def _export_keys(self, client: Any, bucket: str, base: str) -> list[str]:
-        from connectors.object_store_common import object_parts_prefix
-
-        keys = [base] if self._present(client, bucket, base) else []
-        for key in self._list(client, bucket, object_parts_prefix(base)):
-            if key not in keys:
-                keys.append(key)
-        return keys
-
-    @staticmethod
-    def _missing(exc: BaseException, codes: set[str]) -> bool:
-        code = str((getattr(exc, "response", None) or {}).get("Error", {}).get("Code", ""))
-        return code in codes
-
-    def _present(self, client: Any, bucket: str, key: str) -> bool:
-        try:
-            client.head_object(Bucket=bucket, Key=key)
-            return True
-        except Exception as exc:  # noqa: BLE001 - 404 is absent, anything else is real
-            if self._missing(exc, {"404", "NoSuchKey", "NotFound"}):
-                return False
-            raise
-
-    def _bucket_exists(self, client: Any, bucket: str) -> bool:
-        try:
-            client.head_bucket(Bucket=bucket)
-            return True
-        except Exception as exc:  # noqa: BLE001 - a missing bucket has nothing to keep
-            if self._missing(exc, {"404", "NoSuchBucket", "NotFound"}):
-                return False
-            raise
-
-    @staticmethod
-    def _copy(client: Any, bucket: str, src: str, dst: str) -> None:
-        # Managed copy: multipart for objects over 5 GB.
-        client.copy({"Bucket": bucket, "Key": src}, bucket, dst)
-
-    @staticmethod
-    def _backup_prefix(base: str) -> str:
-        return f"{base}.{_SUFFIX}/"
-
-    def _put_back(self, client: Any, bucket: str, prefix: str) -> None:
-        for bkey in self._list(client, bucket, prefix):
-            self._copy(client, bucket, bkey, bkey[len(prefix):])
-        for bkey in self._list(client, bucket, prefix):
-            client.delete_object(Bucket=bucket, Key=bkey)
-
-    def retire(self, cfg: dict[str, Any], table_name: str, schema: str | None) -> str | None:
-        client = self._client(cfg)
-        bucket = self._bucket(cfg)
-        base = self._base(cfg, table_name, schema)
-        if not self._bucket_exists(client, bucket):
-            # The writer creates the bucket; there is no previous export.
-            return None
-        prefix = self._backup_prefix(base)
-        live = self._export_keys(client, bucket, base)
-        stale = self._list(client, bucket, prefix)
-        if stale and live:
-            raise _refuse_ambiguous(base, prefix, "s3")
-        if not live:
-            return prefix if stale else None
-        for key in live:
-            self._copy(client, bucket, key, prefix + key)
-        return prefix
-
-    def restore(
-        self, cfg: dict[str, Any], table_name: str, backup: str, schema: str | None
-    ) -> None:
-        client = self._client(cfg)
-        bucket = self._bucket(cfg)
-        base = _live_name_from_backup(backup, "") or self._base(cfg, table_name, schema)
-        if not self._list(client, bucket, backup):
-            raise TableDropError(base, f"backup {backup} is missing")
-        for key in self._export_keys(client, bucket, base):
-            client.delete_object(Bucket=bucket, Key=key)
-        self._put_back(client, bucket, backup)
-
-    def discard(
-        self, cfg: dict[str, Any], table_name: str, backup: str, schema: str | None
-    ) -> None:
-        client = self._client(cfg)
-        bucket = self._bucket(cfg)
-        for key in self._list(client, bucket, backup):
-            client.delete_object(Bucket=bucket, Key=key)
+# connectors.overwrite_set_aside_s3 (a leased, owned backup prefix, D441).
 
 
 def _close_quietly(handle: Any) -> None:
@@ -1239,4 +1167,6 @@ _HANDLERS: dict[str, Any] = {
     "bigquery": _BigQuery(),
     "elasticsearch": _Elasticsearch(),
     "s3": _S3(),
+    # Weaviate, Qdrant and pgvector documents (D285): connectors.vector_overwrite_set_aside.
+    **VECTOR_HANDLERS,
 }

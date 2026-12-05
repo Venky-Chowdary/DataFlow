@@ -13,7 +13,12 @@ import json
 from typing import Any
 
 import requests
-from services.value_serializer import cell_to_string, json_default, load_http_json
+from services.value_serializer import (
+    SQL_NULL_SENTINEL,
+    cell_to_string,
+    json_default,
+    load_http_json,
+)
 
 from connectors.saas_common import ReadBatch, humanize_http_error
 
@@ -133,6 +138,25 @@ def _node_record_from_row(row: list[Any]) -> dict[str, Any]:
     return {}
 
 
+def _node_cell(record: dict[str, Any], header: str) -> str:
+    """One node's cell — a property the node does not carry is SQL NULL, not "".
+
+    Neo4j stores no NULL properties: ``SET n.p = null`` removes the property,
+    so absence *is* Neo4j's NULL. Spelling it ``""`` made Validate refuse it as
+    an empty value ("Empty value cannot coerce to json", D446). The reader
+    always returns whole nodes, so an absent property is a known NULL — not a
+    "not read" pad: an upsert must clear the stored value when the property is
+    removed, which the missing sentinel (skip on sparse upsert) would not do.
+    A real empty string stays ``""``.
+    """
+    if header not in record:
+        return SQL_NULL_SENTINEL
+    value = record[header]
+    if value is None:
+        return SQL_NULL_SENTINEL
+    return cell_to_string(value)
+
+
 def _extract_rows(body: Any) -> tuple[list[str], list[list[str]]]:
     results = (body or {}).get("results") or []
     if not results:
@@ -161,7 +185,7 @@ def _extract_rows(body: Any) -> tuple[list[str], list[list[str]]]:
                 if k not in seen:
                     seen.add(k)
                     headers.append(k)
-        matrix = [[cell_to_string(rec.get(h)) for h in headers] for rec in records]
+        matrix = [[_node_cell(rec, h) for h in headers] for rec in records]
         return headers, matrix
 
     # Generic column projection (custom Cypher).
@@ -178,6 +202,9 @@ def _extract_rows(body: Any) -> tuple[list[str], list[list[str]]]:
                     **(value.get("properties") or {}),
                 }
                 flat_row.append(json.dumps(envelope, default=json_default))
+            elif value is None:
+                # Cypher null (a property the node lacks) is SQL NULL, not "".
+                flat_row.append(SQL_NULL_SENTINEL)
             else:
                 flat_row.append(cell_to_string(value))
         rows.append(flat_row)

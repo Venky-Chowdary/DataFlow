@@ -156,15 +156,29 @@ def submit(job_id: str, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> co
 
     # The heartbeat starts at submit, not when a pool thread is free. A job
     # queued behind TRANSFER_WORKERS running transfers otherwise loses its
-    # lease while it waits and looks ownerless to another replica.
-    stop_heartbeat = start_lease_heartbeat(
-        _lease_store,
-        job_id,
-        ttl_seconds=ttl_seconds,
-        on_lost=_mark_lease_lost,
-        fence=fence,
-    )
+    # lease while it waits and looks ownerless to another replica. It beats on
+    # the one shared heartbeat thread: a thread per queued job grew without
+    # bound while the queue did (D447 review).
+    try:
+        stop_heartbeat = start_lease_heartbeat(
+            _lease_store,
+            job_id,
+            ttl_seconds=ttl_seconds,
+            on_lost=_mark_lease_lost,
+            fence=fence,
+            shared=True,
+        )
+    except RuntimeError as exc:
+        _lease_store.release(job_id, fence=fence)
+        _raise_no_thread(exc, job_id)
+        raise
     mark_local_run(job_id)
+    from services.platform_capacity import StartGate, note_spawn_failure
+
+    #: Started or refused, never both: when no worker thread could take the
+    #: job, its item may still be queued in the pool, and a worker that frees
+    #: up must not run it after its lease was released (D447).
+    gate = StartGate()
 
     def _done() -> None:
         # Release only the lease THIS run took. After a same-process takeover
@@ -213,10 +227,20 @@ def submit(job_id: str, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> co
                     pass
 
     try:
-        future = executor.submit(_leased_fn, *args, **kwargs)
+        future = executor.submit(gate.wrap(_leased_fn), *args, **kwargs)
+    except RuntimeError as exc:
+        if gate.refuse():
+            _done()
+            _raise_no_thread(exc, job_id)
+            raise
+        # A worker that freed up already took it: it runs (and releases) as usual.
+        note_spawn_failure(exc)
+        future = gate.mirror
     except Exception:
-        _done()
-        raise
+        if gate.refuse():
+            _done()
+            raise
+        future = gate.mirror
     with _futures_lock:
         _futures[future] = job_id
 
@@ -228,6 +252,21 @@ def submit(job_id: str, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> co
 
     future.add_done_callback(_forget)
     return future
+
+
+def _raise_no_thread(exc: RuntimeError, job_id: str) -> None:
+    """A job that could not get a worker thread: Datawrap's capacity, by name."""
+    from services.platform_capacity import (
+        PlatformCapacityExhausted,
+        capacity_message,
+        note_spawn_failure,
+    )
+
+    resource = note_spawn_failure(exc)
+    if resource:
+        raise PlatformCapacityExhausted(
+            capacity_message(f"transfer job {job_id}", resource, str(exc)), resource=resource
+        ) from exc
 
 
 def drain(grace_seconds: float | None = None) -> list[str]:

@@ -138,6 +138,83 @@ def stamp_route_duplicate_options(request: Any) -> None:
     if changed:
         extra.update(changed)
         dest.extra = extra
+    _stamp_declared_dedupe_key(request)
+
+
+def _route_sync_mode(request: Any) -> str:
+    from services.sync_cursor import resolve_effective_sync_mode, resolve_sync_contract
+
+    contract = resolve_sync_contract(getattr(request, "stream_contracts", None))
+    return resolve_effective_sync_mode(
+        str(getattr(request, "sync_mode", "") or ""),
+        getattr(contract, "sync_mode", None) if contract else None,
+    )
+
+
+def _stamp_declared_dedupe_key(request: Any) -> None:
+    """A declared ``dedupe_key`` is honoured on the write, not only proven after it (D402).
+
+    The file writer reads the key from ``destination.extra``; a key declared on
+    the source alone refused a stamped keep_last ("no dedupe key is declared").
+    A record-batch overwrite with the key and no in-file choice keeps the last
+    row of each key, the collapse ``start_transfer`` stamps: a run that named
+    only ``dedupe_key`` wrote every copy and kept them on the destination.
+    """
+    source = getattr(request, "source", None)
+    dest = getattr(request, "destination", None)
+    if source is None or dest is None:
+        return
+    src_extra = dict(getattr(source, "extra", None) or {})
+    dst_extra = dict(getattr(dest, "extra", None) or {})
+    keys = declared_dedupe_columns(dst_extra, src_extra)
+    if not keys:
+        return
+    stamped = {} if str(dst_extra.get("dedupe_key") or "").strip() else {"dedupe_key": ",".join(keys)}
+    equality = str(src_extra.get("dedupe_key_equality") or "").strip()
+    if equality and not str(dst_extra.get("dedupe_key_equality") or "").strip():
+        stamped["dedupe_key_equality"] = equality
+    from services.preflight_source_kind import file_overwrite_keep_last
+
+    if not route_duplicate_options(src_extra, dst_extra).get("in_file_dedupe") and file_overwrite_keep_last(
+        source_kind=str(getattr(source, "kind", "") or ""),
+        source_format=str(getattr(source, "format", "") or ""),
+        sync_mode=_route_sync_mode(request),
+        dedupe_key=",".join(keys),
+    ):
+        stamped["in_file_dedupe"] = "keep_last"
+        source.extra = {**src_extra, "in_file_dedupe": "keep_last"}
+    if stamped:
+        dest.extra = {**dst_extra, **stamped}
+
+
+def declared_dedupe_refusal(request: Any) -> str:
+    """Why a declared ``dedupe_key`` would be written unhonoured, or "" (D402).
+
+    Run after :func:`stamp_route_duplicate_options`. A record-batch source on
+    an insert mode (append) with no in-file choice and no keyed duplicate
+    policy keeps every copy of the key: the run refuses before any write, with
+    the plan's own reason, instead of landing both copies.
+    """
+    source = getattr(request, "source", None)
+    extras = (
+        dict(getattr(source, "extra", None) or {}),
+        dict(getattr(getattr(request, "destination", None), "extra", None) or {}),
+    )
+    keys = declared_dedupe_columns(*extras)
+    if not keys:
+        return ""
+    options = route_duplicate_options(*extras, request_duplicate_option(request))
+    if options.get("in_file_dedupe") or options.get("duplicate_policy") in {"upsert", "dedupe_skip"}:
+        return ""
+    from services.preflight_source_kind import dedupe_key_unhonoured_reason, source_is_record_batch
+
+    kind, fmt = str(getattr(source, "kind", "") or ""), str(getattr(source, "format", "") or "")
+    if not source_is_record_batch(kind, fmt):
+        return ""  # a table: Validate owns that refusal and Gate-8 proves the key
+    return dedupe_key_unhonoured_reason(
+        source_kind=kind, source_format=fmt, sync_mode=_route_sync_mode(request),
+        dedupe_key=",".join(keys), mode_was_explicit=True,
+    )
 
 
 def _same_route_option(extra: dict[str, Any], key: str, value: Any) -> bool:
@@ -318,7 +395,7 @@ def multi_stream_keep_last_refusal(source_format: str, stream_contracts: Any) ->
     )
 
 
-def keep_last_records(request: Any, records: list[dict]) -> list[dict]:
+def keep_last_records(request: Any, records: list[dict], schema: Any = None) -> list[dict]:
     """The buffered route's keep_last: the same collapse the file stream runs.
 
     ``file_stream`` collapses through :func:`iter_keep_last`; a file the engine
@@ -342,13 +419,16 @@ def keep_last_records(request: Any, records: list[dict]) -> list[dict]:
 
     source = getattr(request, "source", None)
     dest = getattr(request, "destination", None)
+    created_key = _keys_are_contract_key(keys, contract)
+    keys, numeric = resolve_collapse_keys(
+        keys, records, destination=dest, column_types=schema, mappings=getattr(request, "mappings", None))
     # D402: collapse under the key equality the destination will hold.
     collapsed = collapse_for_destination(
         list(records), keys, destination=dest, mappings=getattr(request, "mappings", None),
         extras=(dict(getattr(source, "extra", None) or {}), dict(getattr(dest, "extra", None) or {})),
-        created_key=_keys_are_contract_key(keys, contract),
+        created_key=created_key, canon_cols=numeric,
     )
-    repeated = duplicate_keys_remaining(collapsed, keys)
+    repeated = duplicate_keys_remaining(collapsed, keys, canon_cols=numeric)
     if repeated:
         shown = ", ".join(str(item) for item in repeated[:3])
         raise ValueError(
@@ -378,6 +458,11 @@ def keep_last_key_columns(request: Any, contract: Any = None) -> list[str]:
     """
     source = getattr(request, "source", None)
     dest = getattr(request, "destination", None)
+    from services.dedupe_key_columns import RESOLVED_KEY, parse_key
+
+    resolved = parse_key(dict(getattr(dest, "extra", None) or {}).get(RESOLVED_KEY))
+    if resolved:
+        return resolved  # the declared key as the source spells it (resolve_collapse_keys)
     declared = declared_dedupe_columns(
         dict(getattr(source, "extra", None) or {}),
         dict(getattr(dest, "extra", None) or {}),
@@ -388,19 +473,22 @@ def keep_last_key_columns(request: Any, contract: Any = None) -> list[str]:
     return list(contract.primary_key_columns()) if has_key else []
 
 
-def duplicate_keys_remaining(rows: list[dict], key_columns: list[str]) -> list[tuple]:
+def duplicate_keys_remaining(rows: list[dict], key_columns: list[str], canon_cols: Any = None) -> list[tuple]:
     """Key identities that still occur twice after a collapse. NULL keys are kept."""
+    from services.dedupe_key_columns import canonical_key_value
     from services.value_serializer import is_reader_null_cell
 
+    numeric = set(canon_cols or ())
     keys = [str(col) for col in key_columns if str(col).strip()]
     seen: set[tuple] = set()
     repeated: list[tuple] = []
     for row in rows:
         if not isinstance(row, dict):
             continue
-        identity = tuple(row.get(col) for col in keys)
-        if any(value is None or is_reader_null_cell(value) for value in identity):
+        raw = tuple(row.get(col) for col in keys)
+        if any(value is None or is_reader_null_cell(value) for value in raw):
             continue
+        identity = tuple(canonical_key_value(v) if c in numeric else v for c, v in zip(keys, raw))
         if identity in seen and identity not in repeated:
             repeated.append(identity)
         seen.add(identity)
@@ -867,6 +955,7 @@ def collapse_keep_last(
     rows: list[dict],
     key_columns: list[str],
     key_fn: Any = None,
+    canon_cols: Any = None,
 ) -> tuple[list[dict], int]:
     """Keep the last row for each key. Earlier copies are not a second insert.
 
@@ -874,11 +963,13 @@ def collapse_keep_last(
     of calling this. Rows with a NULL / missing key are kept in order: ``''`` is
     a key like any other, so two ``''`` rows collapse (D53).
     """
+    from services.dedupe_key_columns import canonical_key_value
     from services.value_serializer import is_reader_null_cell
 
     keys = [str(col) for col in key_columns if str(col).strip()]
     if not keys:
         return list(rows), 0
+    numeric = set(canon_cols or ())  # compared as numbers: ' 3' and '3' are one key (D402)
     index: dict[tuple, int] = {}
     kept: list[dict] = []
     dropped = 0
@@ -886,7 +977,9 @@ def collapse_keep_last(
         if not isinstance(row, dict):
             kept.append(row)
             continue
-        identity = key_fn(row) if key_fn is not None else tuple(row.get(col) for col in keys)
+        # A key_fn reads the key its own way (another case, a destination equality).
+        identity = key_fn(row) if key_fn is not None else tuple(
+            canonical_key_value(row.get(col)) if col in numeric else row.get(col) for col in keys)
         if not isinstance(identity, tuple):
             identity = (identity,)
         if any(value is None or is_reader_null_cell(value) for value in identity):
@@ -908,8 +1001,32 @@ def _keys_are_contract_key(keys: list[str], contract: Any) -> bool:
     return bool(declared) and declared == [str(k).lower() for k in keys]
 
 
+def resolve_collapse_keys(key_columns: list[str], rows: list[dict], *, destination: Any = None,
+                          column_types: Any = None, mappings: Any = None) -> tuple[list[str], set[str]]:
+    """The declared key as the rows spell it, and its numeric columns (D402 review).
+
+    Refuses a key naming no column (or several by case) before anything is
+    written; a case-only match is used and recorded on ``destination.extra``
+    so the post-write check groups the column that landed.
+    """
+    from services.dedupe_key_columns import (
+        NOTE_KEY,
+        RESOLVED_KEY,
+        numeric_key_columns,
+        resolve_key_columns,
+        row_columns,
+    )
+
+    keys, note = resolve_key_columns(list(key_columns), row_columns(rows))
+    if destination is not None and keys != list(key_columns):
+        destination.extra = {**dict(getattr(destination, "extra", None) or {}),
+                             RESOLVED_KEY: ",".join(keys), NOTE_KEY: note}
+    return keys, numeric_key_columns(keys, column_types, mappings)
+
+
 def iter_keep_last(batches, key_columns: list[str], *, destination: Any = None,
-                   mappings: Any = None, extras: tuple = (), created_key: bool = False):
+                   mappings: Any = None, extras: tuple = (), created_key: bool = False,
+                   column_types: Any = None):
     """Collapse one file to last-wins, then yield it in the original chunk sizes.
 
     With ``destination`` the collapse follows the destination's key equality
@@ -922,15 +1039,17 @@ def iter_keep_last(batches, key_columns: list[str], *, destination: Any = None,
         if chunk and width == 0:
             width = len(chunk)
         rows.extend(chunk)
+    keys, numeric = resolve_collapse_keys(
+        key_columns, rows, destination=destination, column_types=column_types, mappings=mappings)
     if destination is not None:
         from services.dedupe_equality import collapse_for_destination
 
         collapsed = collapse_for_destination(
-            rows, key_columns, destination=destination, mappings=mappings,
-            extras=extras, created_key=created_key,
+            rows, keys, destination=destination, mappings=mappings,
+            extras=extras, created_key=created_key, canon_cols=numeric,
         )
     else:
-        collapsed, _dropped = collapse_keep_last(rows, key_columns)
+        collapsed, _dropped = collapse_keep_last(rows, keys, canon_cols=numeric)
     step = width or 1000
     for start in range(0, len(collapsed), step):
         yield collapsed[start : start + step]

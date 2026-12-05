@@ -129,6 +129,9 @@ def _write_success_status(mongo: Any, job_id: str, status: str, **fields: Any) -
     from services.added_column_stale_rows import pop_unmeasured_note
 
     unmeasured = pop_unmeasured_note(job_id)  # D438: never a silent green
+    null_unmeasured = str((fields.get("destination_summary") or {}).get("null_cursor_unmeasured") or "")
+    if null_unmeasured:  # D423: a NULL-cursor count the run could not take exactly
+        unmeasured = f"{unmeasured} {null_unmeasured}".strip()
     if unmeasured:
         fields["post_commit_warnings"] = [*(fields.get("post_commit_warnings") or []), unmeasured]
         fields["message"] = f"{fields.get('message') or ''} {unmeasured}".strip()
@@ -137,6 +140,7 @@ def _write_success_status(mongo: Any, job_id: str, status: str, **fields: Any) -
         fields.update(error=shortfall, message=shortfall, phase="failed")
     elif status == "completed" and (
         unmeasured or _boundary_duplicates_accepted(fields.get("destination_summary"))
+        or any((w.get("overwrite_backup") or {}).get("uncommitted") for w in warnings or [] if isinstance(w, dict))
     ):
         # D335: a route that accepted possible boundary duplicates never reads green;
         # nor does one whose added column was not measured on copied rows (D438).
@@ -326,13 +330,30 @@ def _settle_backup_after_error(
     restored = _settle_overwrite_backup(destination, restore=restore)
     from .overwrite_outcome import carry_onto_exception
 
-    if carry_onto_exception(destination, exc) is not None or getattr(exc, "overwrite_restore", None):
+    carried = carry_onto_exception(destination, exc) is not None or getattr(exc, "overwrite_restore", None)
+    if request is not None:
+        from .engine_kafka import commit_kafka_offsets_landed_on_failure
+
+        # After every rollback above: offsets up to the Kafka pages kept (D286 review).
+        commit_kafka_offsets_landed_on_failure(request, exc, restored=bool(restored or carried))
+    if carried:
         return restored  # the job reports the exact recovery (N1)
     if restore and restored:
         # The stream's undo judged the live object before this restore ran
         # ("already held N row(s) ... left in place"). The backup is the
         # rollback, and it just put the pre-run object back (E1-025).
         setattr(exc, "failed_batch_undo_note", OVERWRITE_RESTORED_NOTE)
+    return restored
+
+
+def _settle_blocked_write(request: Any, blocked: BaseException) -> bool:
+    """A blocked write: put the pre-run backup back, then commit the Kafka
+    offsets of the pages the run kept, unless that backup came back (D286 review)."""
+    from src.transfer.engine import _settle_overwrite_backup  # lazy: honours monkeypatches
+    from .engine_kafka import commit_kafka_offsets_landed_on_failure
+
+    restored = _settle_overwrite_backup(request.destination, restore=True)
+    commit_kafka_offsets_landed_on_failure(request, blocked, restored=restored)
     return restored
 
 
@@ -469,6 +490,8 @@ def settle_single_overwrite_backup(destination: EndpointConfig, *, restore: bool
 
             discard_mysql_overwrite(cfg, str(backup))
         ok = True
+        if restore:
+            _void_checkpoint_after_restore()
     except Exception as exc:  # noqa: BLE001 - backup settle must not hide the transfer result
         logger.error(
             "Overwrite backup %s failed for %s: %s",
@@ -487,6 +510,25 @@ def settle_single_overwrite_backup(destination: EndpointConfig, *, restore: bool
         extra.pop("overwrite_backup_engine", None)
         destination.extra = extra
     return ok
+
+
+def _void_checkpoint_after_restore() -> None:
+    """D285 M1: the restored backup removed every row this run wrote, so its checkpoint goes.
+
+    A resume reads the checkpoint's row count as committed and skips that many
+    source rows; after a restore none of them is in the destination.
+    """
+    from services.cancel_check import active_job_store
+
+    bound = active_job_store()
+    if bound is None:
+        return
+    try:
+        from services.checkpoint_service import Checkpoint, CheckpointService
+
+        CheckpointService(bound[0]).record_cancelled_progress(Checkpoint(job_id=str(bound[1])))
+    except Exception:  # noqa: BLE001 - the restore stands; a resume of an overwrite restarts anyway
+        logger.warning("checkpoint of job %s not voided after a restore", bound[1], exc_info=True)
 
 
 #: ``destination.extra`` key: ``{table: {overwrite_backup, overwrite_backup_engine}}``

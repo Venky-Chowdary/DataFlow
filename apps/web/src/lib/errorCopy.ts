@@ -154,3 +154,47 @@ export function errorCodeOf(error: unknown): string {
   const code = (error as { code?: unknown } | null)?.code;
   return typeof code === "string" ? code : "";
 }
+
+/** 503 from a route that calls a connected system (D321): no worker was free. */
+export const CONNECTOR_LANE_BUSY = "CONNECTOR_LANE_BUSY";
+
+/**
+ * Seconds to wait before retrying a refusal: the `Retry-After` header (seconds
+ * form), else the envelope's `retry_after_sec`; bounded to 1..300, 0 when none.
+ */
+export function retryAfterSeconds(header: string | null | undefined, body?: unknown): number {
+  const fromHeader = Number(String(header ?? "").trim());
+  const err = asRecord(asRecord(body)?.error);
+  const fromBody = Number(err?.retry_after_sec);
+  const seconds = Number.isFinite(fromHeader) && fromHeader > 0
+    ? fromHeader
+    : Number.isFinite(fromBody) && fromBody > 0 ? fromBody : 0;
+  return seconds ? Math.min(300, Math.max(1, Math.ceil(seconds))) : 0;
+}
+
+/**
+ * The copy for CONNECTOR_LANE_BUSY: the API's reason (what was not started and
+ * why), then one concrete wait. The API's "try again in a few seconds" becomes
+ * the number of seconds the server asked for.
+ */
+export function connectorLaneBusyCopy(message: string | null | undefined, seconds: number): string {
+  const wait = seconds > 0 ? `Try again in ${seconds} s` : "Try again shortly";
+  const text = String(message ?? "").trim();
+  if (!text) {
+    return (
+      "Datawrap is busy with other calls to connected systems, so this was not started. "
+      + `Nothing reached your system. ${wait}.`
+    );
+  }
+  const vague = /Try again (?:in a few seconds|shortly)/;
+  return vague.test(text) ? text.replace(vague, wait) : `${text} ${wait}.`;
+}
+
+/** One note per destination read Map had to do without (D321: lane busy, timeout). */
+export function mapProbeFallbackNotes(result: unknown): string[] {
+  const notes = asRecord(result)?.destination_probe_fallbacks;
+  if (!Array.isArray(notes)) return [];
+  return notes
+    .map((note) => asRecord(note)?.message)
+    .filter((message): message is string => typeof message === "string" && Boolean(message.trim()));
+}

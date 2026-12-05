@@ -145,6 +145,9 @@ class _Progress:
 
     started: float = field(default_factory=time.monotonic)
     limit: float = 0.0
+    #: The tool call this budget belongs to; ``""`` for a ``deadline_scope``
+    #: (Execute preflight, REST Validate).
+    tool: str = ""
     slots: dict[int, _Slot] = field(default_factory=dict)
     lock: threading.Lock = field(default_factory=threading.Lock)
     #: Driver connections opened for this call, per worker thread, so an
@@ -158,6 +161,15 @@ class _Progress:
     #: blocking I/O nobody will end.
     interrupted: bool = False
     interrupted_threads: set[int] = field(default_factory=set)
+    #: The caller stopped waiting (deadline or disconnect): the route has
+    #: answered without this call's result, so the call must not persist a
+    #: result of its own afterwards (:func:`call_abandoned`, D321 round 2).
+    abandoned: bool = False
+    #: The worker is persisting its outcome now (:func:`committing`): the
+    #: route waits for it at the deadline instead of answering without it, so
+    #: the answer and the stored state never disagree (D321 round 3).
+    committing: bool = False
+    commit_done: threading.Event = field(default_factory=threading.Event)
 
     # Read-only views of the call's own (first) step, kept for callers that
     # inspect a single step.
@@ -207,6 +219,12 @@ def remaining_seconds() -> float | None:
     if step_end is not None:
         left = min(left, step_end - time.monotonic())
     return max(0.0, left)
+
+
+def current_tool() -> str:
+    """The tool call this thread works for; ``""`` outside one (or under ``deadline_scope``)."""
+    progress = _progress.get()
+    return progress.tool if progress is not None else ""
 
 
 def step_seconds(cap: float, *, reserve: float = ANSWER_RESERVE_SECONDS) -> float:
@@ -473,6 +491,17 @@ def _clear_step() -> None:
 #: call can never shut a session another call is using.
 _owners: "weakref.WeakValueDictionary[int, _Progress]" = weakref.WeakValueDictionary()
 _owners_lock = threading.Lock()
+#: Signalled when an interrupt in progress ends (shares ``_owners_lock``).
+_owners_changed = threading.Condition(_owners_lock)
+#: Connections an abandoned call is interrupting right now, by ``id(conn)``.
+#: The driver call (a socket shutdown, or python-oracledb's ``cancel()``,
+#: which can block for seconds) runs outside the lock so other checkouts
+#: never wait on it (D321 r4); a checkout of one of these waits for that
+#: interrupt alone, and its pool then discards the connection.
+_interrupting: set[int] = set()
+#: Longest a checkout waits for an interrupt of the connection it drew;
+#: inside a tool call, never past the call's own deadline.
+INTERRUPT_WAIT_SECONDS = 30.0
 
 
 def _socket_identity(conn: Any) -> tuple[int, int] | None:
@@ -506,7 +535,51 @@ def _drop_from(progress: _Progress, key: int) -> None:
             thread_conns.pop(key, None)
 
 
-def register_connection(conn: Any) -> None:
+def _take_ownership(key: int, progress: _Progress | None) -> tuple[bool, _Progress | None]:
+    """Give connection ``key`` to ``progress`` (``None``: to no call).
+
+    Waits while an abandoned call is interrupting that connection; the
+    ownership check of :func:`interrupt_connections` and this hand-over are
+    serialised by ``_owners_lock``, so the connection is either still the old
+    call's when its interrupt starts or already the new owner's (and then
+    never interrupted). Returns whether an interrupt was waited for (the
+    connection's socket may be shut) and the previous owner.
+    """
+    with _owners_changed:
+        was_interrupted = key in _interrupting
+        if was_interrupted:
+            # The caller's own deadline bounds the wait (D321 r5): a lane call
+            # never waits past it for another call's interrupt. Either way
+            # the checkout then fails and its pool draws another connection.
+            left = remaining_seconds()
+            wait = INTERRUPT_WAIT_SECONDS if left is None else min(INTERRUPT_WAIT_SECONDS, left)
+            if not _owners_changed.wait_for(lambda: key not in _interrupting, timeout=wait):
+                logger.warning("checkout stopped waiting %.1fs for a connection interrupt", wait)
+        previous = _owners.pop(key, None)
+        if progress is not None:
+            _owners[key] = progress
+    return was_interrupted, previous
+
+
+def claim_connection(conn: Any) -> bool:
+    """A pool hands ``conn`` to the current thread: register it with the running call.
+
+    Outside a tool call it leaves every call's registry instead, so no call's
+    deadline can touch a transfer job's session. Returns False when an
+    abandoned call was interrupting the connection as it was drawn: its
+    socket may be shut, and the pool must discard it rather than hand it out.
+    """
+    if conn is None:
+        return True
+    if _progress.get() is not None:
+        return not register_connection(conn)
+    was_interrupted, owner = _take_ownership(id(conn), None)
+    if owner is not None:
+        _drop_from(owner, id(conn))
+    return not was_interrupted
+
+
+def register_connection(conn: Any) -> bool:
     """Remember a driver connection this thread uses for the current tool call.
 
     A call abandoned at its deadline is interrupted through these: a worker
@@ -517,16 +590,15 @@ def register_connection(conn: Any) -> None:
 
     Registration moves ownership: the connection leaves every other thread's
     and every other call's bucket, so a probe that borrowed a session and
-    handed it back cannot shut it under the thread now using it.
+    handed it back cannot shut it under the thread now using it. Returns
+    whether an interrupt of the connection was waited for first.
     """
     progress = _progress.get()
     if progress is None or conn is None:
-        return
+        return False
     key = id(conn)
     thread = threading.get_ident()
-    with _owners_lock:
-        previous = _owners.get(key)
-        _owners[key] = progress
+    was_interrupted, previous = _take_ownership(key, progress)
     if previous is not None and previous is not progress:
         _drop_from(previous, key)
     with progress.lock:
@@ -541,6 +613,7 @@ def register_connection(conn: Any) -> None:
             _interrupt_connection(_Registered(conn))
         except Exception as exc:  # noqa: BLE001 - best effort
             logger.debug("late connection interrupt skipped: %s", exc)
+    return was_interrupted
 
 
 def unregister_connection(conn: Any) -> None:
@@ -642,6 +715,102 @@ def _interrupt_connection(entry: Any) -> bool:
     return False
 
 
+def call_abandoned() -> bool:
+    """Whether the caller of the running call already answered without it.
+
+    A route body checks it right before it persists an outcome (a connector's
+    ``last_test_ok``, a Validate approval): past the deadline the route has
+    answered "failed" or "timed out", and a late write would contradict that
+    answer. A write that started before the deadline completes; one that
+    would start after it never does.
+    """
+    progress = _progress.get()
+    return progress is not None and progress.abandoned
+
+
+#: How long a route waits, past its deadline, for a worker that is writing
+#: its outcome (a store write, never a customer system).
+COMMIT_GRACE_SECONDS = 5.0
+
+
+def begin_commit() -> bool:
+    """Start persisting the running call's outcome; False when the caller already answered.
+
+    Atomic with :func:`settle_or_abandon`: either the call is abandoned first
+    (the route answered without it, nothing may be stored that says
+    otherwise) or the commit started first (the route waits for it).
+    Outside a tool call it always succeeds.
+    """
+    progress = _progress.get()
+    if progress is None:
+        return True
+    with progress.lock:
+        if progress.abandoned:
+            return False
+        progress.committing = True
+        progress.commit_done.clear()
+    return True
+
+
+def end_commit() -> bool:
+    """The outcome is stored (or the write failed): the route may answer now.
+
+    Returns False when the route stopped waiting while the write ran (its
+    grace ran out, :func:`settle_or_abandon` with ``final``): the route
+    answered without this outcome, and the caller withdraws what it stored
+    (D321 r4). Outside a tool call it returns True.
+    """
+    progress = _progress.get()
+    if progress is None:
+        return True
+    with progress.lock:
+        if not progress.committing:
+            return not progress.abandoned
+        progress.committing = False
+        waited = not progress.abandoned
+    progress.commit_done.set()
+    return waited
+
+
+@contextlib.contextmanager
+def committing():
+    """``with committing() as allowed:`` persist an outcome only while the caller waits."""
+    allowed = begin_commit()
+    try:
+        yield allowed
+    finally:
+        if allowed:
+            end_commit()
+
+
+#: How long the route waits for the result of a commit that ended just as
+#: its grace ran out (the worker only returns after it).
+COMMIT_RESULT_SECONDS = 2.0
+
+
+def settle_or_abandon(progress: _Progress, final: bool = False) -> float:
+    """At the deadline: seconds to wait for a worker writing its outcome, else abandon.
+
+    Returns :data:`COMMIT_GRACE_SECONDS` when the worker is inside
+    :func:`committing` (the route then waits for its result); otherwise marks
+    the call abandoned, so no commit can start afterwards, and returns 0.
+
+    ``final`` (the grace ran out): a commit still running is abandoned under
+    the same lock :func:`end_commit` takes, so exactly one side decides. The
+    worker's ``end_commit`` then says the route answered without it, and the
+    worker withdraws what it wrote; a commit that ended first gets
+    :data:`COMMIT_RESULT_SECONDS` for its result to arrive.
+    """
+    with progress.lock:
+        if progress.committing:
+            if not final:
+                return COMMIT_GRACE_SECONDS
+        elif final and not progress.abandoned:
+            return COMMIT_RESULT_SECONDS
+        progress.abandoned = True
+    return 0.0
+
+
 def interrupt_connections(progress: _Progress, thread: int | None = None) -> int:
     """Interrupt the connections a call (or one of its threads) still holds.
 
@@ -659,17 +828,27 @@ def interrupt_connections(progress: _Progress, thread: int | None = None) -> int
             entries = list(progress.connections.pop(thread, {}).values())
     done = 0
     for entry in entries:
+        key = id(entry.conn)
         with _owners_lock:
             # Only the current owner may shut it: a pooled session checked out
-            # again by another call since then belongs to that call.
-            if _owners.get(id(entry.conn)) is not progress:
+            # again by another call since then belongs to that call (D321 r3).
+            # Ownership ends and the "interrupting" mark is set under one
+            # lock; a checkout of this connection then waits for the mark to
+            # clear (and its pool discards it), while the driver call below
+            # runs without the lock, so no other checkout waits on it (r4).
+            if _owners.get(key) is not progress:
                 continue
-            _owners.pop(id(entry.conn), None)
+            _owners.pop(key, None)
+            _interrupting.add(key)
         try:
             if _interrupt_connection(entry):
                 done += 1
         except Exception as exc:  # noqa: BLE001 - best effort, per connection
             logger.debug("connection interrupt skipped: %s", exc)
+        finally:
+            with _owners_changed:
+                _interrupting.discard(key)
+                _owners_changed.notify_all()
     return done
 
 
@@ -812,7 +991,7 @@ def run_with_deadline(
 
     statement_budget.install()
     limit = deadline_seconds(tool) if seconds is None else seconds
-    progress = _Progress(limit=limit)
+    progress = _Progress(limit=limit, tool=tool)
 
     def work() -> Any:
         # ``_progress`` is set on the worker's copy of the caller's context, so
@@ -823,11 +1002,16 @@ def run_with_deadline(
         with endpoint_session_scope():
             return fn()
 
+    from services.connector_lane import tenant_key_now
+
+    workspace = current_workspace_stamp(for_write=False)
     try:
         return get_executor().run(
             tool,
             work,
-            workspace=current_workspace_stamp(for_write=False),
+            workspace=workspace,
+            # Its pressure share is the organization's, as on the lane (D321 r5).
+            tenant=tenant_key_now(workspace),
             seconds=limit,
             describe_timeout=lambda: _timeout_message(tool, limit, progress),
             label=lambda: stuck_label(tool, progress),
@@ -856,13 +1040,24 @@ async def run_off_event_loop(
     deadline; the loop only awaits a thread that the deadline bounds. That
     waiting thread comes from the connector lane, not the default executor
     every other route offloads to: waits on dead hosts used to take those
-    threads and stall ``/api/v1/jobs`` for the length of the deadline.
+    threads and stall ``/api/v1/jobs`` for the length of the deadline. A full
+    lane is answered at once: ``503`` ``CONNECTOR_LANE_BUSY`` with
+    ``Retry-After``, nothing started (D321).
     """
-    from services.call_lanes import run_in_lane
+    from services.call_lanes import LaneFull, run_in_lane_or_refuse
+    from services.connector_lane import RETRY_AFTER_SECONDS, ConnectorLaneBusy
 
-    return await run_in_lane(
-        "connector", run_with_deadline, tool, fn, on_timeout, seconds=seconds
-    )
+    try:
+        return await run_in_lane_or_refuse(
+            "connector", run_with_deadline, tool, fn, on_timeout, seconds=seconds
+        )
+    except LaneFull:
+        raise ConnectorLaneBusy(
+            f"{tool} was not started: every thread that waits on connected systems "
+            "is taken on this server. Nothing reached your system. Try again shortly.",
+            scope="server",
+            retry_after=RETRY_AFTER_SECONDS,
+        ) from None
 
 
 @dataclass
@@ -1091,6 +1286,24 @@ PREFLIGHT_DEADLINE_ENV = "DATAFLOW_PREFLIGHT_DEADLINE_SECONDS"
 
 def preflight_deadline_seconds() -> float:
     return _seconds_from_env(PREFLIGHT_DEADLINE_ENV, DEFAULT_QUERY_DEADLINE_SECONDS)
+
+
+#: ``POST /transfer/introspect``: a Snowflake warehouse's cold start takes one
+#: to two minutes, and the web waits 180 s; the server answers first (D321 r2).
+DEFAULT_INTROSPECT_DEADLINE_SECONDS = 150.0
+#: ``POST /connectors/saved/{id}/test``: the web gives up at 60 s, so the
+#: server's "did not answer" (naming the host) arrives before that (D321 r2).
+DEFAULT_SAVED_TEST_DEADLINE_SECONDS = 50.0
+
+
+def introspect_deadline_seconds() -> float:
+    """``DATAFLOW_INTROSPECT_DEADLINE_SECONDS`` (default 150)."""
+    return _seconds_from_env("INTROSPECT_DEADLINE_SECONDS", DEFAULT_INTROSPECT_DEADLINE_SECONDS)
+
+
+def saved_test_deadline_seconds() -> float:
+    """``DATAFLOW_SAVED_TEST_DEADLINE_SECONDS`` (default 50)."""
+    return _seconds_from_env("SAVED_TEST_DEADLINE_SECONDS", DEFAULT_SAVED_TEST_DEADLINE_SECONDS)
 
 
 @contextlib.contextmanager

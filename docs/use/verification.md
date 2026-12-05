@@ -221,6 +221,21 @@ Limits: the check uses the Validate sample, not every row. A sample with no
 values is not proof the column is empty. The ledger records who approved; it
 does not verify that person's identity beyond their session.
 
+### Time limits on plan reads (MariaDB)
+
+Pilot's plan and other tool calls read a MariaDB source with
+`max_statement_time` set on each read, never on the session. The limit is the
+time the tool call has left. A read that reaches the limit is stopped by the
+server, and the gate that needed it reports the probe as unmeasured. A
+write, DDL or bulk load never runs under this limit.
+
+Limit: a view or `SELECT` that calls a stored function which writes, such as
+an audit function that logs each row read, can be cut part-way. On MyISAM or
+Aria tables the rows the function wrote before the cut stay; InnoDB undoes
+them with the statement. MariaDB has no per-statement read-only guard that
+would not also refuse the run's own later writes in the same transaction, so
+Datawrap does not try to refuse such a read in advance.
+
 ## Gate-8 (after the write)
 
 Gate-8 is the comparison of source and destination after the write. The
@@ -522,6 +537,24 @@ So, in the product's words:
 - A mirror or SCD2 **read-back** is never called proven or explained.
 - **Unverifiable** is not a pass and not a fail. It means there is nothing to
   sign.
+
+### Masked values in reject messages
+
+A job error or summary that names a refused cell or record masks any value
+that may identify a person: emails, SSNs, card numbers, IBANs, IP addresses,
+phone numbers, and any key of 9 to 15 digits. An order id or an epoch in
+milliseconds is that long too, so it reads as masked (`1***#4b377c`), in
+the reason text and in `id=...`. Row numbers and keys of up to 8 digits stay
+readable.
+
+- The mask is a keyed hash, the same for the same value everywhere in one
+  deployment: two messages about one row show the same mask, so they can be
+  matched.
+- The real value is in the quarantine ledger for the job, not in the message.
+- The key is derived from `DATAFLOW_SECRETS_KEY` (`DATAWRAP_SECRETS_KEY`).
+  Set it; production refuses to run without it. Development without it
+  derives the key from `AUTH_SECRET`; where no key can be derived at all, each
+  process uses a random key and masks from different workers do not match.
 
 ## Known causes of a difference
 

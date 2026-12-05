@@ -585,6 +585,46 @@ def _weaviate_live_property_types(schema_doc: dict[str, Any] | None) -> dict[str
     return out
 
 
+def weaviate_destination_schema(cfg: dict[str, Any], class_name: str) -> dict[str, str]:
+    """Carriers of an existing class as the plan's destination schema (D285 side note).
+
+    The destination probe answered ``table_exists`` with no column types, so
+    every append into a class Datawrap had created was refused at plan as
+    "schema could not be read" and "fidelity collapse" on columns the class
+    stores exactly (a decimal in its ``text`` carrier). The writer reads the
+    same document before it binds. A reserved name (``id``) is the object
+    identity, carried by ``source_id``; engine bookkeeping (``_df_*``) is not
+    a mapped column. Raises when the class cannot be read.
+    """
+    base = _base_url(
+        str(cfg.get("host") or ""),
+        int(cfg.get("port") or 8080),
+        bool(cfg.get("ssl")),
+        str(cfg.get("connection_string") or ""),
+    )
+    session = _requests_session()
+    try:
+        resp = session.get(
+            f"{base}/v1/schema/{_class_name(class_name)}",
+            headers=_headers(resolve_api_key(dict(cfg))),
+            timeout=10,
+        )
+        if resp.status_code != 200:
+            raise RuntimeError(f"Weaviate class schema read returned {resp.status_code}")
+        doc = resp.json() if resp.content else {}
+    finally:
+        session.close()
+    out: dict[str, str] = {}
+    for prop in (doc.get("properties") if isinstance(doc, dict) else None) or []:
+        name = str(prop.get("name") or "").strip() if isinstance(prop, dict) else ""
+        if name and not name.startswith("_df_"):
+            out[name] = _weaviate_property_to_carrier(prop.get("dataType"))
+    if "source_id" in out:
+        for reserved in ("id",):
+            out.setdefault(reserved, out["source_id"])
+    return out
+
+
 _WEAVIATE_OBJECT_PAGE = 100
 # Offset list is capped by QUERY_MAXIMUM_RESULTS (~10_000). Cursor ``after``
 # is the identity-COPY / census path and is not bound by that window.
@@ -1148,7 +1188,7 @@ def write_mapped_rows(
             sync_cfg,
             class_name,
             records,
-            identity_columns=vector_identity_columns(pk_cols, mappings, records),
+            identity_columns=(identity_cols := vector_identity_columns(pk_cols, mappings, records)),
             model=embedding_model,
             content_column=content_column,
             embedding_column=embedding_column,
@@ -1223,6 +1263,8 @@ def write_mapped_rows(
                 rejected_rows=len(map_rejected),
                 meta={
                     "embedding_usage": usage.to_dict(),
+                    **_census_meta(None, sync_context["unchanged_source_ids"], wrote=False,
+                                   row_keys=_row_keys(records, identity_cols)),
                     "vector_docs_unchanged_skipped": sync_context["unchanged_skipped"],
                     "vector_docs_embedded": 0,
                     "stale_chunks_deleted": 0,
@@ -1341,7 +1383,19 @@ def write_mapped_rows(
     fingerprint_status = "unknown"
     stale_chunks_deleted = 0
     stale_cleanup_skipped = 0
+    rejected_source_ids: set[str] = set()
+    from connectors.weaviate_write_journal import (
+        WeaviateWriteJournal,
+        fingerprint_object_id,
+        rolled_back_result,
+    )
+
+    # D285: this call is all or nothing; batches committed before it stay (D134).
+    journal: WeaviateWriteJournal | None = None
     try:
+        if class_existed:
+            journal = WeaviateWriteJournal(session, base_url, hdrs, class_name, sync_cfg)
+            journal.capture(objects, fingerprint_object_id(class_name), _row_keys(records, identity_cols))
         if not class_existed:
             _ensure_class(
                 session,
@@ -1420,16 +1474,17 @@ def write_mapped_rows(
         if _final_abort:
             return WriteResult(
                 ok=False,
-                rows_written=inserted,
                 table_name=class_name,
                 target_schema=schema or "",
                 checksum="",
-                chunks_completed=(inserted + 99) // 100,
-                error=_final_abort,
                 rejected_details=rejected,
                 rejected_rows=len(rejected),
                 warnings=[r.get("reason") or "" for r in rejected[:10] if r.get("reason")],
-                meta={"embedding_usage": usage.to_dict()},
+                **rolled_back_result(
+                    journal, _final_abort, rows_written=inserted,
+                    chunks_completed=(inserted + 99) // 100,
+                    meta={"embedding_usage": usage.to_dict()},
+                ),
             )
         keep: dict[str, set[str]] = {}
         for obj in objects:
@@ -1456,15 +1511,16 @@ def write_mapped_rows(
     except Exception as exc:
         return WriteResult(
             ok=False,
-            rows_written=inserted,
             table_name=class_name,
             target_schema=schema or "",
             checksum="",
-            chunks_completed=(inserted + 99) // 100,
-            error=str(exc),
             rejected_details=rejected,
             rejected_rows=len(rejected),
-            meta={"embedding_usage": usage.to_dict()},
+            **rolled_back_result(
+                journal, str(exc), rows_written=inserted,
+                chunks_completed=(inserted + 99) // 100,
+                meta={"embedding_usage": usage.to_dict()},
+            ),
         )
 
     return WriteResult(
@@ -1480,6 +1536,8 @@ def write_mapped_rows(
         meta={
             **_weaviate_gate8_meta(objects),
             "embedding_usage": usage.to_dict(),
+            **_census_meta(journal, sync_context["unchanged_source_ids"], rejected_source_ids,
+                           row_keys=_row_keys(records, identity_cols)),
             "vector_docs_unchanged_skipped": sync_context["unchanged_skipped"],
             "vector_docs_embedded": sync_context["embedded_docs"],
             "vector_fingerprint_status": fingerprint_status,
@@ -1487,6 +1545,35 @@ def write_mapped_rows(
             "vector_stale_cleanup_skipped_docs": stale_cleanup_skipped,
         },
     )
+
+
+def _row_keys(records: Any, identity_cols: Any) -> list[str]:
+    """The document key of every row the call read (as the vectorizer derives it)."""
+    from services.vector_sync import vector_record_key
+
+    return [vector_record_key(r, identity_cols) for r in records or ()]
+
+
+def _census_meta(journal: Any, unchanged: Any, rejected: Any = (), *, wrote: bool = True,
+                 row_keys: Any = ()) -> dict[str, int]:
+    """The call's identity census for the row ledger (D285).
+
+    ``wrote=False``: the call wrote nothing, every document was unchanged
+    (a row whose document is not among them stays unaccounted).
+    A call into a class this run created has no journal and no census: the
+    ledger counts that class from zero.
+    """
+    from connectors.weaviate_write_journal import (
+        IDENTITIES_ADDED_KEY,
+        IDENTITIES_PRESENT_KEY,
+        identity_census,
+    )
+
+    if not wrote:
+        same = {str(s) for s in unchanged or ()}
+        keys = [str(k) for k in row_keys or ()] or sorted(same)
+        return {IDENTITIES_ADDED_KEY: 0, IDENTITIES_PRESENT_KEY: sum(1 for k in keys if k in same)}
+    return identity_census(journal, unchanged or (), rejected or (), row_keys or ())
 
 
 def _weaviate_gate8_meta(objects: list[dict[str, Any]]) -> dict[str, Any]:

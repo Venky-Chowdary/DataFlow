@@ -133,8 +133,15 @@ def incremental_pass_empty(tally: Any) -> bool:
     also writes 0, but it read them. Stamping it 'no new source rows' zeroed
     the source count under rows_skipped N, and the trust report then counted
     the stored rows twice as rows this run did not write (D376 a).
+
+    A pass that held every row it read out to quarantine read rows too:
+    reporting it as "no new rows" passed a run whose only messages were Kafka
+    poison as a green no-op with nothing quarantined (D286). It takes the
+    all-rows-quarantined failure instead, which names the findings.
     """
     if int(getattr(tally, "written", 0) or 0):
+        return False
+    if int(getattr(tally, "rejected_total", 0) or 0):
         return False
     summary = getattr(tally, "dest_summary", None)
     return not (isinstance(summary, dict) and summary.get("skipped_identity_keys"))

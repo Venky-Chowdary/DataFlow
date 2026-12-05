@@ -643,13 +643,15 @@ def write_mapped_rows(
     )
     policy = transform_error_policy(error_policy)
 
+    held = None
     try:
-        from connectors.mongodb_common import _mongo_client
+        from connectors.mongodb_common import _mongo_client, hold_mongo_client
 
         conn_str = _connection_string(host, port, username, password, connection_string, database, ssl, auth_source)
         # Reuse a cached MongoClient per connection string to avoid paying the
-        # connection handshake cost on every batch.
-        client = _mongo_client(conn_str)
+        # connection handshake cost on every batch. Held for the chunk loop:
+        # the cache never drops it under a running write (D447).
+        client = held = hold_mongo_client(_mongo_client(conn_str))
 
         db = client[db_name]
         try:
@@ -1709,6 +1711,11 @@ def write_mapped_rows(
             rejected_rows=len(rejected_details) if "rejected_details" in locals() else 0,
             warnings=transform_errors if "transform_errors" in locals() else [],
         )
+    finally:
+        if held is not None:
+            from connectors.mongodb_common import release_mongo_client
+
+            release_mongo_client(held)
 
 
 def _is_document_type(type_text: Any) -> bool:

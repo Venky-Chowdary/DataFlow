@@ -264,6 +264,35 @@ def _logical_from_json_schema_prop(prop: Any) -> str:
     }.get(jtype, "TEXT")
 
 
+class UndecodableKafkaValue(bytes):
+    """A Kafka value no column can come out of (poison, never a row).
+
+    ``reason`` says why: not UTF-8 text, or a Confluent-framed body that is
+    not JSON while no Schema Registry is configured to decode it.
+    """
+
+    reason: str = "non-UTF-8 Kafka message"
+
+    def __new__(cls, data: bytes, reason: str = "") -> "UndecodableKafkaValue":
+        obj = super().__new__(cls, data)
+        if reason:
+            obj.reason = reason
+        return obj
+
+
+_UTF8_BOM = "\ufeff"
+
+
+def _utf8_text(data: bytes) -> str:
+    """UTF-8 text without a leading byte-order mark (raises on non-UTF-8).
+
+    A BOM is an encoding signature, not content: ``\\ufeff{"id": 1}`` is a
+    JSON object, and leaving the mark on made it non-JSON poison.
+    """
+    text = data.decode("utf-8")
+    return text[1:] if text.startswith(_UTF8_BOM) else text
+
+
 def decode_kafka_value(
     raw: bytes | bytearray | memoryview | str | None,
     *,
@@ -278,7 +307,7 @@ def decode_kafka_value(
     if raw is None:
         return None
     if isinstance(raw, str):
-        text = raw.strip()
+        text = raw.lstrip(_UTF8_BOM).strip()
         if not text:
             return ""
         try:
@@ -297,18 +326,25 @@ def decode_kafka_value(
             return decode_with_registered_schema(schema_doc, body)
         # No registry URL — only accept UTF-8 JSON bodies (legacy JSON subjects).
         try:
-            return json_loads_exact(body.decode("utf-8"), keep_literals=True)
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise SchemaRegistryError(
-                f"Confluent payload for schema id {schema_id} is not valid JSON and "
-                f"no schema_registry_url was configured to resolve Avro/Protobuf: {exc}"
-            ) from exc
+            return json_loads_exact(_utf8_text(body), keep_literals=True)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            # A leading 0x00 is also just a byte some binary payloads start
+            # with. With no registry to resolve the id there is nothing to
+            # decode against: the message is poison (quarantined with its
+            # exact bytes), not a reason to fail the plan and the run.
+            return UndecodableKafkaValue(
+                data,
+                f"Confluent-framed Kafka message (schema id {schema_id}) is not JSON "
+                "and no schema_registry_url is configured to decode it",
+            )
 
     # Non-framed bytes — try UTF-8 JSON, else opaque string.
     try:
-        text = data.decode("utf-8")
+        text = _utf8_text(data)
     except UnicodeDecodeError:
-        return {"_kafka_value_b64": data.hex()}
+        # Not text: no columns can come out of it. The caller quarantines it
+        # as poison with the exact bytes; a dict here became a data row (D286).
+        return UndecodableKafkaValue(data)
     try:
         return json_loads_exact(text, keep_literals=True)
     except json.JSONDecodeError:

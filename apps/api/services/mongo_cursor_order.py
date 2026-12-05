@@ -39,13 +39,21 @@ def _probe(cfg: dict[str, Any], collection: str, field: str) -> str:
 
     Raises when the collection cannot be read (the caller reports it unmeasured).
     """
-    from connectors.mongodb_reader import _connection_string, _mongo_client, stored_cursor_bson_kind
-    from services.cursor_order import SHAPE_PADDED_NUMBER, text_cursor_refusal, text_cursor_shape
+    from connectors.mongodb_common import mongo_client_lease
+    from connectors.mongodb_reader import _connection_string
 
     database = str(cfg.get("database") or "")
     if not (database and collection and field):
         return ""
-    coll = _mongo_client(_connection_string(cfg))[database][collection]
+    # Leased for the sampling reads: the cache must not close it meanwhile (D447).
+    with mongo_client_lease(_connection_string(cfg)) as client:
+        return _probe_collection(client[database][collection], field)
+
+
+def _probe_collection(coll: Any, field: str) -> str:
+    from connectors.mongodb_reader import stored_cursor_bson_kind
+    from services.cursor_order import SHAPE_PADDED_NUMBER, text_cursor_refusal, text_cursor_shape
+
     try:
         kind = stored_cursor_bson_kind(coll, field)
     except ValueError as mixed:

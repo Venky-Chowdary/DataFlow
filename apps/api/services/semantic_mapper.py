@@ -107,9 +107,11 @@ from services.semantic_abbreviations import ABBREVIATIONS  # noqa: E402
 from services.mapping_assignment_policy import (  # noqa: E402
     pin_decisive_pairs, presented_mappings, rescore_pairs, solver_moves, suggestion_policy,
 )
+from services.pair_score_memo import memoized, pure, scoped  # noqa: E402  (D444 per-call memo)
 
 
 
+@pure
 def _normalize(name: str) -> str:
     s = name.strip()
     s = re.sub(r"([a-z])([A-Z])", r"\1_\2", s)
@@ -315,6 +317,7 @@ def _semantic_tokens(name: str) -> list[str]:
     return deduped
 
 
+@pure
 def _semantic_form(name: str) -> str:
     return "_".join(_semantic_tokens(name))
 
@@ -479,6 +482,7 @@ _STEM_IRREGULAR: dict[str, str] = {
 }
 
 
+@pure
 def _light_stem(token: str) -> str:
     t = (token or "").strip().lower()
     if not t:
@@ -762,13 +766,19 @@ def _type_compat_penalty(
     Lossy pairs must not clear Map auto-approve / G4 after an Exact-name boost —
     demote hard enough that calibrated confidence stays ≤0.84.
     """
-    from services.decision_kernel import is_lossy_coercion, normalize_logical_type
-
     if not src_type or not tgt_type:
         return 0.0
     if source_name and _identity_onto_numeric_landmine(source_name, src_type, tgt_type):
         # Stronger than generic lossy — must lose to create-new text path.
         return 0.92
+    return _type_pair_penalty(src_type, tgt_type, dest_db=dest_db)
+
+
+@memoized
+def _type_pair_penalty(src_type: str, tgt_type: str, *, dest_db: str = "") -> float:
+    """The name-free part of ``_type_compat_penalty``: one answer per type pair."""
+    from services.decision_kernel import is_lossy_coercion, normalize_logical_type
+
     if is_lossy_coercion(src_type, tgt_type, dest_db=dest_db):
         src = normalize_logical_type(src_type)
         tgt = normalize_logical_type(tgt_type)
@@ -783,6 +793,7 @@ def _type_compat_penalty(
         return 0.5
     return 0.0
 
+@memoized
 def _type_aware_boost(src_type: str, tgt_type: str, *, dest_db: str = "") -> float:
     """Boost score for exact or highly compatible type matches."""
     from services.decision_kernel import is_lossy_coercion, normalize_logical_type
@@ -808,6 +819,7 @@ def _type_aware_boost(src_type: str, tgt_type: str, *, dest_db: str = "") -> flo
     return 0.0
 
 
+@memoized
 def _sample_consistency_boost(samples: list[str] | None, source_type: str, target_type: str) -> float:
     """Boost score when sample values parse cleanly for target logical type."""
     if not samples or len(samples) < 2:
@@ -854,6 +866,7 @@ def _sample_consistency_boost(samples: list[str] | None, source_type: str, targe
     return 0.0
 
 
+@memoized
 def _scored_dest_type(src_type: str, tgt_type: str, dest_db: str) -> str:
     """The destination type a pair is judged against.
 
@@ -1312,6 +1325,7 @@ def pair_mapping_authority(source: str, target: str) -> dict:
     }
 
 
+@scoped
 def map_columns(
     source_columns: list[str],
     target_columns: list[str],

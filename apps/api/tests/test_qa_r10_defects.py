@@ -346,7 +346,16 @@ def test_create_connector_refuses_a_bad_port_and_a_10_host_before_probe(monkeypa
 
 
 def test_next_schedule_is_the_soonest_future_run(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
     import src.ai.copilot.workspace_briefing as wb
+
+    # Dates are relative to now: fixed calendar dates turned "soon" into the
+    # past once the wall clock passed them and the test failed on its own.
+    now = datetime.now(timezone.utc)
+    stale = (now - timedelta(days=30)).isoformat()
+    soon = (now + timedelta(days=1)).isoformat()
+    later = (now + timedelta(days=2)).isoformat()
 
     monkeypatch.setattr(wb, "_load_connectors", lambda workspace_id: [])
     monkeypatch.setattr(wb, "_load_jobs", lambda workspace_id: ([], {"total": 0, "by_status": {}}))
@@ -354,9 +363,9 @@ def test_next_schedule_is_the_soonest_future_run(monkeypatch):
     monkeypatch.setattr(
         wb, "_load_schedules",
         lambda workspace_id: [
-            {"name": "stale", "enabled": True, "next_run_at": "2026-10-10T00:00:00+00:00"},
-            {"name": "later", "enabled": True, "next_run_at": "2026-12-02T00:00:00+00:00"},
-            {"name": "soon", "enabled": True, "next_run_at": "2026-12-01T00:00:00+00:00"},
+            {"name": "stale", "enabled": True, "next_run_at": stale},
+            {"name": "later", "enabled": True, "next_run_at": later},
+            {"name": "soon", "enabled": True, "next_run_at": soon},
         ],
     )
     brief = wb.collect_workspace_briefing()
@@ -367,7 +376,7 @@ def test_next_schedule_is_the_soonest_future_run(monkeypatch):
     monkeypatch.setattr(
         wb, "_load_schedules",
         lambda workspace_id: [
-            {"name": "stale", "enabled": True, "next_run_at": "2026-10-10T00:00:00+00:00"},
+            {"name": "stale", "enabled": True, "next_run_at": stale},
         ],
     )
     past = wb.collect_workspace_briefing()

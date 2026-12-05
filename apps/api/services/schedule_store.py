@@ -2059,9 +2059,12 @@ def create_schedule(
         enabled_note = ""
     if enabled_note and warnings is not None:
         warnings.append(enabled_note)
+    from services.schedule_cdc_log_guard import assert_schedule_cdc_log_capture
     from services.schedule_source_probe import assert_schedule_source
 
     # Outside the name lock: a catalog round trip must not serialise saves.
+    # A replayed save returned above, after its own (single) probe.
+    assert_schedule_cdc_log_capture({**payload, "sync_mode": sync_mode})
     assert_schedule_source(payload, armed=enabled, warnings=warnings)
     with _NAME_LOCK:
         _assert_unique_schedule_name_locked(str(payload.get("name") or ""))
@@ -2351,6 +2354,83 @@ def _normalize_zone_if_unchanged(schedule_id: str, invalid_zone: str) -> bool | 
     return None
 
 
+#: What the change-log question (g9c) is judged on, besides the sync mode.
+_CDC_LOG_KEYS = frozenset({*_PLAN_ROUTE_KEYS, "primary_key", "cursor_semantics"})
+
+
+def _cdc_log_question_changed(
+    current: PipelineSchedule, data: Mapping[str, Any], merged: Mapping[str, Any], enabling: bool
+) -> bool:
+    """Enabling a CDC route, editing what g9c reads, or turning a route into CDC."""
+    from services.schedule_cdc_log_guard import is_cdc_schedule
+
+    if not is_cdc_schedule(merged):
+        return False
+    return enabling or _cdc_log_inputs_edited(current, data) or not is_cdc_schedule(current.to_dict())
+
+
+def _cdc_log_inputs_edited(current: PipelineSchedule, data: Mapping[str, Any]) -> bool:
+    """The edit changes something the change-log answer is given for."""
+    return any(
+        key in data and data[key] != getattr(current, key, None)
+        for key in (*_CDC_LOG_KEYS, "sync_mode")
+    )
+
+
+#: The code of a CDC edit whose route moved while its change log was asked.
+CDC_ROUTE_MOVED_CODE = "SCHEDULE_CHANGED_DURING_SAVE"
+
+#: How a moved change-log input is named to the operator.
+_CDC_LOG_KEY_LABELS = {
+    "mappings": "column mappings",
+    "stream_contracts": "stream contracts",
+    "cursor_column": "cursor column",
+    "source_connector_id": "source connection",
+    "source_table": "source table",
+    "primary_key": "primary key",
+    "cursor_semantics": "cursor semantics",
+    "sync_mode": "sync mode",
+}
+
+
+def _cdc_log_basis(merged: Mapping[str, Any]) -> list[tuple[str, Any]]:
+    """What the change-log answer was given for: the route keys and the sync mode."""
+    return [(key, merged.get(key)) for key in sorted({*_CDC_LOG_KEYS, "sync_mode"})]
+
+
+def _refuse_moved_cdc_route(
+    current: PipelineSchedule, data: Mapping[str, Any], basis: list[tuple[str, Any]]
+) -> None:
+    """Under the lock: the CDC route about to be stored is the one judged outside it.
+
+    The change-log probe runs outside the lock on the row read before it. Two
+    edits in flight (one turning on CDC, one moving the source) could each be
+    judged on a row the other changed, and store a CDC route nobody probed
+    (D422 delta review MED-1). The probe is never repeated under the lock: the
+    later edit is refused and retried, which asks the question again.
+    """
+    from services.schedule_cdc_log_guard import is_cdc_schedule
+
+    merged = {**current.to_dict(), **data}
+    if not is_cdc_schedule(merged):
+        return
+    moved = [key for (key, was), (_, now) in zip(basis, _cdc_log_basis(merged)) if was != now]
+    if not moved:
+        return
+    from services.api_errors import ApiError
+
+    names = [_CDC_LOG_KEY_LABELS.get(key, key) for key in moved]
+    named = names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+    raise ApiError(
+        409,
+        CDC_ROUTE_MOVED_CODE,
+        f"This edit was not saved, because another edit changed this schedule's {named} "
+        "while its source's change log was being checked for this edit. Reload the "
+        "schedule and save your edit again.",
+        extra={"changed_fields": moved},
+    )
+
+
 def update_schedule(
     schedule_id: str,
     data: dict[str, Any],
@@ -2371,6 +2451,7 @@ def update_schedule(
         refuse_control_characters("Pipeline name", data.get("name"))
     data = canonicalize_policy_fields(data)
     current = get_schedule(schedule_id)
+    basis = None
     if current is not None:
         merged = {**current.to_dict(), **data}
         armed = bool(merged.get("enabled"))
@@ -2382,6 +2463,17 @@ def update_schedule(
             from services.schedule_source_probe import assert_schedule_source
 
             assert_schedule_source(merged, armed=armed, warnings=warnings)
+        if enabling or _cdc_log_inputs_edited(current, data):
+            # Only an edit that moves what the change log is judged on is held to
+            # the row it read: bookkeeping, a rename or a pause racing a mapping
+            # edit is not refused (D422 final review). That covers the edit that
+            # was probed and the one that moved a route not yet CDC when read.
+            basis = _cdc_log_basis(merged)
+        if _cdc_log_question_changed(current, data, merged, enabling):
+            from services.schedule_cdc_log_guard import assert_schedule_cdc_log_capture
+
+            # The source's change log, asked outside the lock (D422 review H1).
+            assert_schedule_cdc_log_capture(merged)
         plan_changed = any(
             key in data and data[key] != getattr(current, key, None)
             for key in ("mappings", "validation_mode")
@@ -2395,17 +2487,22 @@ def update_schedule(
                 merged.get("mappings"), str(merged.get("validation_mode") or "strict")
             )
     with _NAME_LOCK:
-        return _update_schedule_locked(schedule_id, data, warnings=warnings)
+        return _update_schedule_locked(schedule_id, data, warnings=warnings, cdc_basis=basis)
 
 
 def _update_schedule_locked(
     schedule_id: str, data: dict[str, Any], *, warnings: list[str] | None = None,
+    cdc_basis: list[tuple[str, Any]] | None = None,
 ) -> PipelineSchedule | None:
+    asked = data
     data = drop_blank_validate_identity(data)
     schedules = _load_all()
     for i, s in enumerate(schedules):
         if s.id != schedule_id:
             continue
+        if cdc_basis is not None:
+            # Judged on the edit as it was probed, before any normalising.
+            _refuse_moved_cdc_route(s, asked, cdc_basis)
         interval = resolve_machine_interval(data, s.interval)
         interval, cron_norm = canonicalize_cadence(
             interval, str(data.get("cron", s.cron) or "")

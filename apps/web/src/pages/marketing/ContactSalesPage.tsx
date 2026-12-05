@@ -127,17 +127,33 @@ export function contactSalesError(status: number, data: { error?: string } | nul
   if (status === 422 && code) {
     return `Check the form: ${code}.`;
   }
+  if (code === "mail_not_sent") {
+    // D103 AC-2: the lead is saved (``lead_saved``) but the mail to sales was
+    // refused or cannot be sent. An error, never "sent".
+    return "We saved your request but could not send it to our sales team. Please email sales@datawrap.io directly.";
+  }
   return "We could not send your request. Please email sales@datawrap.io directly.";
 }
 
-/** What the visitor is told after the API answered (D103). The lead is
- *  stored before any mail, so "ok" with ``queued: false`` means it was kept
- *  but the sales team was not alerted: promising a reply would be untrue. */
-export type ContactSalesOutcome = "received" | "saved_unsent" | "error";
+/** The answer of ``POST /contact-sales``. */
+export interface ContactSalesReply {
+  ok?: boolean;
+  queued?: boolean;
+  delivery?: "sent" | "pending" | "failed";
+  error?: string;
+}
 
-export function contactSalesOutcome(status: number, data: { ok?: boolean; queued?: boolean } | null): ContactSalesOutcome {
+/** What the visitor is told after the API answered (D103). The lead is
+ *  stored before any mail. "Received" only when the mail to sales went out;
+ *  ``delivery: "pending"`` (202) means a send is still being retried, and
+ *  ``queued: false`` that the team was not alerted: promising a reply would
+ *  be untrue. A failed send is a non-2xx ``mail_not_sent`` error (AC-2). */
+export type ContactSalesOutcome = "received" | "pending" | "saved_unsent" | "error";
+
+export function contactSalesOutcome(status: number, data: ContactSalesReply | null): ContactSalesOutcome {
   if (status < 200 || status >= 300 || !data?.ok) return "error";
-  return data.queued === false ? "saved_unsent" : "received";
+  if (data.queued === false || data.delivery === "failed") return "saved_unsent";
+  return data.delivery === "pending" ? "pending" : "received";
 }
 
 interface ContactSalesConfig {
@@ -223,7 +239,7 @@ export function ContactSalesPage({
   onNavigate: (route: PublicRoute) => void;
   onGetStarted?: () => void;
 }) {
-  const [outcome, setOutcome] = useState<"" | "received" | "saved_unsent">("");
+  const [outcome, setOutcome] = useState<"" | Exclude<ContactSalesOutcome, "error">>("");
   const sent = outcome !== "";
   const [sources, setSources] = useState<string[]>([]);
   const [destinations, setDestinations] = useState<string[]>([]);
@@ -304,7 +320,7 @@ export function ContactSalesPage({
     setError("");
     try {
       let res = await postLead();
-      let data = (await res.json().catch(() => null)) as { ok?: boolean; queued?: boolean; error?: string } | null;
+      let data = (await res.json().catch(() => null)) as ContactSalesReply | null;
       // A stale page (>1h) carries an expired/used token: refetch config and
       // retry once — the visitor never sees it.
       if (res.status === 400 && data?.error === "form_expired") {
@@ -312,7 +328,7 @@ export function ContactSalesPage({
         setTurnstileSiteKey(cfg.siteKey);
         formTokenRef.current = cfg.formToken;
         res = await postLead();
-        data = (await res.json().catch(() => null)) as { ok?: boolean; queued?: boolean; error?: string } | null;
+        data = (await res.json().catch(() => null)) as ContactSalesReply | null;
       }
       const result = contactSalesOutcome(res.status, data);
       if (result === "error") {
@@ -355,9 +371,18 @@ export function ContactSalesPage({
           {sent ? (
             <div className="mk-ct-f-success" role="status">
               <div className="mk-ct-f-success-mark" aria-hidden>
-                <DtIcon name={outcome === "saved_unsent" ? "alert" : "check"} size={20} />
+                <DtIcon name={outcome === "received" ? "check" : "alert"} size={20} />
               </div>
-              {outcome === "saved_unsent" ? (
+              {outcome === "pending" ? (
+                <>
+                  <h2>Request saved</h2>
+                  <p>We saved your request. Delivery to the sales team is delayed and still being retried.</p>
+                  <p>
+                    If you don&apos;t hear from us within one business day, email{" "}
+                    <a href="mailto:sales@datawrap.io?subject=Datawrap%20pilot%20request">sales@datawrap.io</a>.
+                  </p>
+                </>
+              ) : outcome === "saved_unsent" ? (
                 <>
                   <h2>Request saved</h2>
                   <p>We saved your request, but couldn&apos;t alert the sales team automatically.</p>

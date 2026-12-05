@@ -303,6 +303,8 @@ class PgOverwriteTransaction:
             unbind_overwrite_transaction(conn)
             return
         try:
+            if success and _precommit_refusal(self.job_id, conn):
+                success = False  # a requested dedupe would publish duplicates: keep the prior table
             if success:
                 try:
                     # Inside the write transaction: pg_current_xact_id() is
@@ -329,6 +331,7 @@ class PgOverwriteTransaction:
                 "PostgreSQL overwrite transaction finish failed: %s", exc, exc_info=exc
             )
         finally:
+            discard_precommit_checks(self.job_id)  # run or not, a finished load's checks leave
             self.active = False
             self.truncated = False
             self.truncated_tables.clear()
@@ -338,6 +341,126 @@ class PgOverwriteTransaction:
 
 _OVERWRITE_TXNS: dict[int, PgOverwriteTransaction] = {}
 _OVERWRITE_LOCK = threading.Lock()
+#: job id -> {(database, schema, table): check} run inside the overwrite
+#: transaction before COMMIT (D402 review, M4). Entries leave on finish and at job end.
+_PRECOMMIT_CHECKS: dict[str, dict[tuple[str, str, str], Any]] = {}
+
+
+def register_precommit_check(
+    job_id: str, check: Any, *, table: str = "", schema: str = "", database: str = ""
+) -> None:
+    """``check(conn) -> reason``: a non-empty reason rolls the overwrite back.
+
+    ``schema`` is the resolved schema (``public`` when none was named), so a
+    check only ever matches the table it was made for.
+    """
+    if job_id:
+        with _OVERWRITE_LOCK:
+            key = _table_key(database, schema, table)
+            _PRECOMMIT_CHECKS.setdefault(str(job_id), {})[key] = check
+
+
+def _ident(name: Any) -> str:
+    """One spelling for an identifier on both sides: quotes stripped, case folded."""
+    return str(name or "").strip().strip('"').replace('""', '"').casefold()
+
+
+def _table_key(database: Any, schema: Any, table: Any) -> tuple[str, str, str]:
+    """``(database, schema, table)`` as registration and lookup key it (no schema: ``public``)."""
+    return str(database or ""), _ident(schema) or "public", _ident(table)
+
+
+#: job id -> the dedupe key its request declared (D402 round 5). A COPY swap
+#: for such a job with no check registered for its table refuses, never commits unchecked.
+_DECLARED_DEDUPE: dict[str, list[str]] = {}
+
+
+def _is_internal_staging(table: str) -> bool:
+    """A Datawrap staging table (``_df_stg_<dest>``), never the table a user overwrites.
+
+    An incremental COPY loads into it with ``replace_destination``, so a table
+    a crashed run left behind is swapped, not created. Its rows reach the
+    destination only through the merge. Nothing reaps it, so refusing here
+    would refuse every later run of that route.
+    """
+    from services.copy_upsert import STAGING_PREFIX
+
+    return table.startswith(_ident(STAGING_PREFIX))
+
+
+def declare_dedupe_key(job_id: str, keys: Any) -> None:
+    """Record the dedupe key this job's request declared (set at job start)."""
+    if job_id and keys:
+        with _OVERWRITE_LOCK:
+            _DECLARED_DEDUPE[str(job_id)] = [str(k) for k in keys]
+
+
+def discard_precommit_checks(job_id: str, *, job_done: bool = False) -> None:
+    """Forget a job's checks (its load finished); ``job_done`` also forgets its declared key."""
+    with _OVERWRITE_LOCK:
+        _PRECOMMIT_CHECKS.pop(str(job_id or ""), None)
+        if job_done:
+            _DECLARED_DEDUPE.pop(str(job_id or ""), None)
+
+
+def _run_check(check: Any, conn: Any) -> str:
+    try:
+        reason = str(check(conn) or "")
+    except Exception as exc:  # noqa: BLE001 - an unproven key must not commit over the prior table
+        reason = (f"the pre-commit dedupe check could not run ({type(exc).__name__}); the overwrite "
+                  "was rolled back before commit and the previous table was kept")
+    if reason:
+        logger.error("PostgreSQL overwrite rolled back before commit: %s", reason)
+    return reason
+
+
+def _precommit_refusal(job_id: str, conn: Any) -> str:
+    """Run every check this job registered; the first refusal, or ""."""
+    with _OVERWRITE_LOCK:
+        checks = list(_PRECOMMIT_CHECKS.get(str(job_id or ""), {}).values())
+    for check in checks:
+        if reason := _run_check(check, conn):
+            return reason
+    return ""
+
+
+class PrecommitDedupeRefused(ValueError):
+    """A staged overwrite would publish a declared key more than once (never a fast-path fallback)."""
+
+
+def refuse_staged_overwrite_duplicates(cur: Any, schema: str, table: str, *, job_id: str = "") -> None:
+    """On a COPY overwrite's swap, before COMMIT: raise when this load's check refuses.
+
+    ``cur`` is the swap's cursor (its connection runs the check). Only the
+    swapping job's checks for exactly this database, schema and table run;
+    the job is the one ``execute_tracked`` bound (``bound_job_id``) unless
+    ``job_id`` names it. Another job's check never grades this load. A job
+    that declared a dedupe key but registered no check for this table refuses.
+    """
+    from services.auto_create_lifecycle import bound_job_id
+
+    job = str(job_id or bound_job_id() or "")
+    if not job:
+        return  # not a tracked run: nothing was registered for it
+    conn = getattr(cur, "connection", cur)
+    database, want_schema, want_table = _table_key(
+        getattr(getattr(conn, "info", None), "dbname", ""), schema, table)
+    with _OVERWRITE_LOCK:
+        checks = [check for (db, sch, tbl), check in _PRECOMMIT_CHECKS.get(job, {}).items()
+                  if (sch, tbl) == (want_schema, want_table)
+                  and (not db or not database or db == database)]
+        declared = list(_DECLARED_DEDUPE.get(job, []))
+    if declared and not checks and not _is_internal_staging(want_table):
+        # The check was skipped somewhere upstream: never publish an unchecked
+        # declared key over the prior table (D402 round 5 backstop).
+        reason = (f"dedupe_key ({', '.join(declared)}) is declared for this run, but no "
+                  f"pre-commit dedupe check was registered for {schema or 'public'}.{table}; "
+                  "the overwrite was refused before commit and the previous table was kept")
+        logger.error("PostgreSQL overwrite rolled back before commit: %s", reason)
+        raise PrecommitDedupeRefused(reason)
+    for check in checks:
+        if reason := _run_check(check, conn):
+            raise PrecommitDedupeRefused(reason)
 
 
 def bind_overwrite_transaction(conn: Any, txn: PgOverwriteTransaction) -> None:
@@ -384,7 +507,7 @@ def close_quietly(conn: Any) -> None:
         logger.warning("Exception suppressed: %s", exc, exc_info=exc)
 
 
-def apply_postgres_session_guards(conn: Any) -> None:
+def apply_postgres_session_guards(conn: Any, *, reset_first: bool = False) -> bool:
     """Disable aggressive statement/idle kills that abort long Railway transfers.
 
     ``statement_timeout`` and ``idle_in_transaction_session_timeout`` stay at 0
@@ -393,6 +516,11 @@ def apply_postgres_session_guards(conn: Any) -> None:
     a contended table lock, e.g. a concurrent DDL or an open transaction held by
     the operator.  DDL paths that need a shorter fail-fast window can ``SET LOCAL``
     a lower value and ``RESET`` afterwards.
+
+    The settings go in one round trip (a multi-statement simple query is one
+    implicit transaction: all of them apply or none). Four round trips per
+    login, and five per reuse with ``RESET ALL`` (``reset_first``), were most
+    of what a tunnelled PostgreSQL source plan spent on setup (D423).
     """
     from src.ai.copilot.tool_deadline import (
         register_connection,
@@ -408,25 +536,32 @@ def apply_postgres_session_guards(conn: Any) -> None:
         # A silent socket has no server to cancel on: the abandoned call shuts
         # it from the caller's side instead (D281).
         register_connection(conn)
+    from services.brand import session_application_name
+
+    statements = [
+        *(["RESET ALL"] if reset_first else []),
+        f"SET statement_timeout = {statement_ms}",
+        # Likewise a transaction a tool left open (a scan it stopped at its
+        # budget) is ended by the server at the call's deadline, so it cannot
+        # hold locks on the customer's table afterwards.
+        f"SET idle_in_transaction_session_timeout = {statement_ms}",
+        f"SET lock_timeout = {destination_lock_wait_seconds() * 1000}",
+        # A constant from services.brand ("dataflow" / "datawrap"), never input.
+        f"SET application_name = '{session_application_name()}'",
+    ]
     try:
         conn.autocommit = True
         with conn.cursor() as cur:
-            cur.execute(f"SET statement_timeout = {statement_ms}")
-            # Likewise a transaction a tool left open (a scan it stopped at
-            # its budget) is ended by the server at the call's deadline, so it
-            # cannot hold locks on the customer's table afterwards.
-            cur.execute(f"SET idle_in_transaction_session_timeout = {statement_ms}")
-            cur.execute(f"SET lock_timeout = {destination_lock_wait_seconds() * 1000}")
-            from services.brand import session_application_name
-
-            # A constant from services.brand ("dataflow" / "datawrap"), never input.
-            cur.execute(f"SET application_name = '{session_application_name()}'")
+            # Integers and a brand constant only: no input reaches this text.
+            cur.execute("; ".join(statements))
         conn.autocommit = False
+        return True
     except Exception:
         try:
             conn.autocommit = False
         except Exception as exc:
             logger.warning("Exception suppressed: %s", exc, exc_info=exc)
+        return False
 
 
 def apply_mysql_session_guards(
@@ -455,13 +590,19 @@ def apply_mysql_session_guards(
     # Inside a tool call the abandoned call can end this session's blocked
     # I/O (D281); outside one this is a no-op.
     register_connection(conn)
+    net = max(600, int(io_timeout or 0))
+    from connectors.mysql_session_batch import apply_session_guards_batched
+
+    # Two round trips instead of fifteen (D308); any surprise falls through to
+    # the statement-by-statement path below, which owns every error rule.
+    if apply_session_guards_batched(conn, lock_s=lock_s, net=net):
+        return
     try:
         with conn.cursor() as cur:
             cur.execute("SET SESSION wait_timeout = 28800")
             cur.execute("SET SESSION interactive_timeout = 28800")
             # Server-side waits on the client: never below the 600s bulk
             # floor, raised for a purpose whose client waits longer (reconcile).
-            net = max(600, int(io_timeout or 0))
             cur.execute("SET SESSION net_read_timeout = %s", (net,))
             cur.execute("SET SESSION net_write_timeout = %s", (net,))
             # TIMESTAMP conversion is session-relative. The same pin is used by
@@ -510,21 +651,24 @@ _MYSQL_STRICT_MODES = (
 )
 
 
-def _fractional_rounding_modes(cur: Any) -> tuple[str, ...]:
-    """``TIME_ROUND_FRACTIONAL`` on MariaDB 10.4+, else nothing.
+def _server_version_text(cur: Any) -> str:
+    try:
+        cur.execute("SELECT VERSION()")
+        row = cur.fetchone()
+    except Exception as exc:  # noqa: BLE001 — a version probe never blocks a write
+        logger.info("Could not read the server version: %s", exc)
+        return ""
+    return str((row or [""])[0] or "")
+
+
+def fractional_rounding_modes_for(version: str) -> tuple[str, ...]:
+    """``TIME_ROUND_FRACTIONAL`` on MariaDB 10.4+ (``version`` is ``VERSION()``), else nothing.
 
     MariaDB truncates the fractional seconds a narrower ``DATETIME(n)`` /
     ``TIME(n)`` cannot hold; MySQL rounds them. Rounding on both makes what
     lands equal the instant Gate-8 models (``services.carrier_instant``), so a
     faithful narrowing is not reported as a difference and a real one is.
     """
-    try:
-        cur.execute("SELECT VERSION()")
-        row = cur.fetchone()
-    except Exception as exc:  # noqa: BLE001 — a version probe never blocks a write
-        logger.info("Could not read the server version: %s", exc)
-        return ()
-    version = str((row or [""])[0] or "")
     if "mariadb" not in version.lower():
         return ()
     try:
@@ -532,6 +676,25 @@ def _fractional_rounding_modes(cur: Any) -> tuple[str, ...]:
     except ValueError:
         return ()
     return ("TIME_ROUND_FRACTIONAL",) if (major, minor) >= (10, 4) else ()
+
+
+def strict_sql_mode_for(current: str, version: str) -> str | None:
+    """The session ``sql_mode`` with the fail-closed flags added, or ``None`` if unchanged.
+
+    Pure: ``current`` is ``@@SESSION.sql_mode`` and ``version`` is ``VERSION()``.
+    """
+    parts = [p.strip().upper() for p in str(current or "").split(",") if p.strip()]
+    changed = False
+    for mode in (*_MYSQL_STRICT_MODES, *fractional_rounding_modes_for(version)):
+        if mode not in parts:
+            parts.append(mode)
+            changed = True
+    if "TIME_TRUNCATE_FRACTIONAL" in parts:
+        # MySQL's opt-in truncation: what lands must be the rounded instant
+        # Gate-8 models (services.carrier_instant), never a silently cut one.
+        parts.remove("TIME_TRUNCATE_FRACTIONAL")
+        changed = True
+    return ",".join(parts) if changed else None
 
 
 def _ensure_mysql_strict_sql_mode(cur: Any, *, require: bool = True) -> None:
@@ -547,21 +710,10 @@ def _ensure_mysql_strict_sql_mode(cur: Any, *, require: bool = True) -> None:
             ) from exc
         logger.warning("Could not read MySQL sql_mode: %s", exc, exc_info=exc)
         return
-    parts = [p.strip().upper() for p in str(current).split(",") if p.strip()]
-    changed = False
-    for mode in (*_MYSQL_STRICT_MODES, *_fractional_rounding_modes(cur)):
-        if mode not in parts:
-            parts.append(mode)
-            changed = True
-    if "TIME_TRUNCATE_FRACTIONAL" in parts:
-        # MySQL's opt-in truncation: what lands must be the rounded instant
-        # Gate-8 models (services.carrier_instant), never a silently cut one.
-        parts.remove("TIME_TRUNCATE_FRACTIONAL")
-        changed = True
-    if not changed:
+    new_mode = strict_sql_mode_for(str(current), _server_version_text(cur))
+    if new_mode is None:
         return
     # Modes are fixed constants / server-returned tokens — not user input.
-    new_mode = ",".join(parts)
     try:
         cur.execute("SET SESSION sql_mode = %s", (new_mode,))
     except Exception as exc:

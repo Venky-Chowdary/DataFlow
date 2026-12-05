@@ -26,6 +26,7 @@ import { performOracleEmptyAction, STUDIO_ORACLE_EMPTY_KINDS } from "../lib/orac
 import { CONTINUITY_GATE_ID } from "../components/transfer/ContinuityRecoveryForm";
 import { PERMISSIONS, useWriteGate } from "../lib/PermissionsContext";
 import { MAPPING_TIMEOUT_MS, mappingErrorSummary, mappingTimeoutCopy, withEgressHint } from "../lib/mappingError";
+import { mapProbeFallbackNotes } from "../lib/errorCopy";
 import { PermissionNotice } from "../components/PermissionNotice";
 import { PlanConflictDialog } from "../components/transfer/PlanConflictDialog";
 import {
@@ -491,6 +492,8 @@ export function TransferPage({
   const [destProcedureBefore, setDestProcedureBefore] = useState("");
   const [destProcedureAfter, setDestProcedureAfter] = useState("");
   const [destProcedureParamMap, setDestProcedureParamMap] = useState<Record<string, string>>({});
+  /** Destination reads the last Map did without (D321): shown on the Map step until the next Map. */
+  const [mapProbeNotes, setMapProbeNotes] = useState<string[]>([]);
   const [shapeContract, setShapeContract] = useState<{
     shape?: string;
     extra_source_columns?: string[];
@@ -1356,6 +1359,14 @@ export function TransferPage({
       number_locale: numberLocale,
       source_kind: sourceKind,
       source_type: resolveDriverType(sourceConnector?.type || "") || undefined,
+      // A document source's drop_column also drops what the reader flattened
+      // out of that sub-document (D443): the server reads the same source.
+      source_connector_id: sourceKind === "database" ? sourceConnectorId || undefined : undefined,
+      source_table: sourceKind !== "database"
+        ? undefined
+        : sourceConnector?.type === "mongodb"
+          ? sourceCollection || undefined
+          : sourceReadMode === "table" ? sourceTable || undefined : undefined,
       dest_db: destDriverType || undefined,
     })
       .then((res) => {
@@ -1367,7 +1378,7 @@ export function TransferPage({
     return () => {
       cancelled = true;
     };
-  }, [step, currentSourceColumnsKey, columnMappings, samplePreviewRows, currentSourceSchema, currentSourceColumns, shapeSteps, dateLocale, numberLocale, sourceKind, sourceConnector?.type, destDriverType]);
+  }, [step, currentSourceColumnsKey, columnMappings, samplePreviewRows, currentSourceSchema, currentSourceColumns, shapeSteps, dateLocale, numberLocale, sourceKind, sourceConnector?.type, destDriverType, sourceConnectorId, sourceCollection, sourceTable, sourceReadMode]);
 
   // A name-matched column is a starting point for the operator, never a claim
   // about the column's behaviour — the declaration beside it carries that.
@@ -2104,6 +2115,13 @@ export function TransferPage({
         } else {
           setShapeContract(null);
         }
+        // D321: a destination read Map could not make (server busy, timeout)
+        // is named, with what Map did instead, rather than passed over.
+        const probeNotes = mapProbeFallbackNotes(result);
+        setMapProbeNotes(probeNotes);
+        if (probeNotes.length) {
+          toast({ title: "Map could not check the destination", message: probeNotes.join(" "), tone: "warning" });
+        }
         return commitMappings(
           mapped,
           Boolean(result.llm?.llm_used),
@@ -2131,6 +2149,7 @@ export function TransferPage({
             .catch(() => undefined);
         }
         console.error("Mapping pipeline failed:", e);
+        setMapProbeNotes([]);
         let fallback = reapplySeededTargets(
           buildMappingsFromSource(analysisCols, mapTargetCols),
           jobSeedMappingsRef.current,
@@ -2633,6 +2652,7 @@ export function TransferPage({
     setStreamFields({});
     setStreamMappings({});
     setColumnMappings([]);
+    setMapProbeNotes([]); // the note was about the mappings just cleared
     setTransferPlan(null);
     setPersistedPlanId(null);
     setPreflight(null);
@@ -7577,6 +7597,7 @@ export function TransferPage({
     setPrimaryKeyField("");
     setStreamFields({});
     setColumnMappings([]);
+    setMapProbeNotes([]); // the note was about the mappings just cleared
     jobSeedMappingsRef.current = null;
     setDestColumns([]);
     setDestSchemaMap({});
@@ -7718,6 +7739,11 @@ export function TransferPage({
 
       <div className={`df2-transfer-studio-body ${step === STEP_MAP ? "is-map-step is-full-width" : ""}${step === STEP_VALIDATE ? " is-validate-step is-full-width" : " is-full-width"}`}>
       <section className="df2-transfer-main-panel" key={step} aria-label="Transfer step">
+      {step === STEP_MAP && mapProbeNotes.length > 0 && !analyzing && (
+        <p className="df2-label-hint" role="status" data-testid="map-probe-fallbacks">
+          <strong>Map could not check the destination.</strong> {mapProbeNotes.join(" ")}
+        </p>
+      )}
       {(step === STEP_MAP || (studioFlags.canvas && step === STEP_VALIDATE)) && columnMappings.length > 0 && !analyzing && (
         <TransferMapStep
           columnMappings={columnMappings}

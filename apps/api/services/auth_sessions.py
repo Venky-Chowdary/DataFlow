@@ -106,6 +106,11 @@ def _mongo(fn, default=None):
     try:
         return fn(coll)
     except Exception as exc:  # noqa: BLE001 — the file store still answers
+        from services.platform_capacity import raise_if_resource_failure
+
+        # No thread / memory is Datawrap's capacity, not a missing session:
+        # read as "no row" it signed valid sessions out with 401 (D448).
+        raise_if_resource_failure(exc, "signing in this request")
         logger.warning("auth_sessions mongo call failed (%s)", type(exc).__name__)
         return default
 

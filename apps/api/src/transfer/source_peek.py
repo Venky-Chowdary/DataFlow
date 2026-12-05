@@ -284,9 +284,17 @@ def peek_stream_source(
                 schema = {c: "string" for c in columns}
     sample_rows = [dict(zip(probe.headers, row)) for row in probe.rows[:100]]
     total_rows = probe.total_rows
-    if total_rows is None and not probe.rows and (getattr(probe, "meta", None) or {}).get("final_page"):
+    probe_meta = getattr(probe, "meta", None) or {}
+    if (
+        total_rows is None
+        and not probe.rows
+        and probe_meta.get("final_page")
+        and not probe_meta.get("rejected_rows")
+    ):
         # A topic read to the run's frozen log end with nothing in it: a
-        # measured 0, not an unknown size (D151).
+        # measured 0, not an unknown size (D151). Poison is not nothing: a
+        # page of only undecodable messages must still run, so they are
+        # quarantined and the group moves past them (D286).
         total_rows = 0
     result = (columns, schema, total_rows, sample_rows)
     return (*result, probe) if include_batch else result

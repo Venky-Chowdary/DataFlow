@@ -359,7 +359,9 @@ def _connector_dict(
 
                 pool_by_id = [
                     x.to_dict() if hasattr(x, "to_dict") else dict(x.__dict__)
-                    for x in list_connectors()
+                    # The caller's workspace, named explicitly: a name passed
+                    # as the id must never resolve another workspace's connector.
+                    for x in list_connectors(workspace_id=scope)
                 ]
                 named = reference_matches(cid, pool_by_id)
                 if len(named) == 1:

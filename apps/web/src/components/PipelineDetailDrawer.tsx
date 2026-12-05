@@ -7,15 +7,22 @@ import { FilterTabs } from "./ui/FilterTabs";
 import { ScheduleRunHistory } from "./schedules/ScheduleRunHistory";
 import { ApprovalInbox } from "./schedules/ApprovalInbox";
 import {
+  ACCEPT_DESTINATION_BASELINE_LABEL,
+  continuityRebaselineDestination,
+  destinationRecoveryOffered,
   historyRefreshKey,
+  jobBaselineAcceptOffer,
   nextRunView,
+  type ContinuityJobRef,
   type DestinationRecoveryAction,
 } from "../lib/scheduleRunStatus";
+import { ContinuityRecoveryForm } from "./transfer/ContinuityRecoveryForm";
 import { ScheduleHeldPanel } from "./schedules/ScheduleHeldPanel";
 import {
   fetchContractBreaker,
   fetchJob,
   fetchSchedule,
+  rebaselineContinuity,
   revokeScheduleAuthorization,
   runScheduleParallelCheck,
   type ContractBreaker,
@@ -140,6 +147,8 @@ export function PipelineDetailDrawer({
   // Resetting a contract breaker is an editor-level write on the contract; every
   // other write in this drawer is refused before the click, so this one is too.
   const breakerReset = useWriteGate(PERMISSIONS.connectorWrite);
+  // D204: the rebaseline endpoint enforces connector.write.
+  const baselineGate = useWriteGate(PERMISSIONS.connectorWrite, "accept the destination as the baseline");
 
   useEffect(() => {
     if (!open || !sched?.id) {
@@ -223,6 +232,16 @@ export function PipelineDetailDrawer({
   const coerced = Number(lastJob?.coerced_null_rows ?? 0);
   const lastTrust = lastJob ? computeJobTrustScore(lastJob) : null;
   const lastDest = destHeadline(lastJob);
+  // D204: one "accept as baseline" control. The held panel already offers it
+  // when the schedule is stalled on the finding; a caller who may not manage
+  // the schedule is not offered it.
+  const scheduleRecovers = destinationRecoveryOffered(sched) && Boolean(onRecoverDestination);
+  const lastJobBaseline = jobBaselineAcceptOffer(lastJob as ContinuityJobRef | null, baselineGate.allowed) === "offer"
+    ? continuityRebaselineDestination(lastJob as ContinuityJobRef | null)
+    : null;
+  const showBaselineAccept = !manageRefusal
+    && !(nextRun.stalled && scheduleRecovers)
+    && (scheduleRecovers || Boolean(lastJobBaseline));
   const needsAttention =
     Boolean(sched.last_status && /fail|error/i.test(String(sched.last_status)))
     || rejected > 0
@@ -532,6 +551,22 @@ export function PipelineDetailDrawer({
           schedule={sched}
           manageRefusal={manageRefusal}
           onRecoverDestination={onRecoverDestination}
+        />
+      )}
+
+      {showBaselineAccept && (
+        <ContinuityRecoveryForm
+          missing={false}
+          acceptLabel={ACCEPT_DESTINATION_BASELINE_LABEL}
+          onAccept={async (reason) => {
+            // The schedule's own recovery (audited, re-arms it) when it is
+            // parked on the finding; else the table the failed run named.
+            if (scheduleRecovers && onRecoverDestination) {
+              await onRecoverDestination("rebaseline", reason);
+            } else if (lastJobBaseline) {
+              await rebaselineContinuity(lastJobBaseline, reason);
+            }
+          }}
         />
       )}
 

@@ -334,8 +334,11 @@ def test_duplicates_that_escape_the_collapse_are_never_green(route, route_ctx) -
     mp.setattr(dp, "keep_last_reads_whole", lambda _request: False)
     mp.setattr(dp, "iter_keep_last", lambda batches, _keys, **_kw: batches)
     result, job, rows, _ = _run(route, route_ctx, "full_refresh_overwrite")
-    assert sorted(r[0] for r in rows).count(3) == 2, (route, "the escape was not reproduced", rows)
     assert result.success is False, (route, job.get("message"))
     assert job.get("status") != "completed", (route, job.get("status"), job.get("message"))
     text = f"{result.error or ''} {job.get('error') or ''} {job.get('message') or ''}"
+    # The escape is reproduced (key 3 twice) and caught before COMMIT: the
+    # PostgreSQL overwrite rolls back, so the duplicate never lands (review M4).
     assert "dedupe" in text.lower() and "more than once" in text.lower(), text
+    assert "rolled back before commit" in text.lower(), text
+    assert sorted(r[0] for r in rows).count(3) < 2, (route, "a duplicated key landed", rows)

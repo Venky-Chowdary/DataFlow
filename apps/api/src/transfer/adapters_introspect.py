@@ -252,6 +252,23 @@ def _introspect_table_schema_rich(
             collations=coll,
         )
 
+    if info.get("native_types_unavailable") or (db_type == "oracle" and not info.get("ok")):
+        # D440: the Oracle catalog read did not finish (re-read once, within
+        # budget, by the introspect) or never signed in. A run never types a
+        # column from its values or from reflection in its place: it refuses,
+        # in words that fit a run or a scheduled run (no plan to retry here).
+        # Scoped to this table: on a multi-stream run, earlier streams may
+        # already have landed (and are undone or kept by the run, not here).
+        keys = dict(empty_keys)
+        keys["probe_error"] = (
+            f"{str(info.get('error') or 'Oracle column types were not read.').strip()} "
+            f"No column was typed from sample values and no row of {table or 'this table'} "
+            "was written from this read; run the transfer again once Oracle answers "
+            "(a scheduled run tries again at its next run)."
+        )
+        keys["native_types_unavailable"] = True
+        return {}, {}, keys
+
     # Retry once with flipped SSL when the first probe failed (common when the
     # connector ssl flag does not match the host's TLS requirement).
     if not info.get("ok") and db_type in (
@@ -369,8 +386,12 @@ def _introspect_table_schema(
     *,
     strict_namespace: bool = False,
 ) -> dict[str, str]:
-    """Load column types from INFORMATION_SCHEMA or infer from sample records."""
-    types, _nulls, _keys = _introspect_table_schema_rich(
+    """Load column types from INFORMATION_SCHEMA or infer from sample records.
+
+    A source whose native column types could not be read (D440) raises: the
+    reader's caller refuses the run rather than classify from sample values.
+    """
+    types, _nulls, keys = _introspect_table_schema_rich(
         db_type,
         cfg,
         table,
@@ -378,6 +399,8 @@ def _introspect_table_schema(
         records=records,
         strict_namespace=strict_namespace,
     )
+    if keys.get("native_types_unavailable"):
+        raise RuntimeError(str(keys.get("probe_error") or "native column types unread"))
     return types
 
 

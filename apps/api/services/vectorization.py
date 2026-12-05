@@ -217,6 +217,15 @@ def refuse_unchosen_embedding_provider(probe: dict[str, Any], endpoint: Any) -> 
     probe["can_write"] = False
     probe["embedding_provider_refusal"] = reason
     probe["message"] = reason
+    # G2 reads this, not can_write alone: without it the gate fell through to
+    # "INSERT privilege denied" while the probe said can_write=true (DW-D445).
+    # Appended, never replacing: a key or vector-type denial stays listed (L3).
+    privilege = dict(probe.get("privilege_probe") or {})
+    privilege["write_refusals"] = [
+        *list(privilege.get("write_refusals") or []),
+        {"check": "embedding_provider", "detail": reason},
+    ]
+    probe["privilege_probe"] = privilege
 
 
 @lru_cache(maxsize=8)
@@ -1007,9 +1016,11 @@ def vectorize_records(
     # byte-identical. A single INSERT ... ON CONFLICT DO UPDATE refuses to touch
     # the same row twice ("cannot affect row a second time", QA MX2-17). Last
     # wins, matching the DO UPDATE semantics the statement encodes anyway.
+    # An unchanged-skip marker has no id: each one names its own document and
+    # is never collapsed (D285: all but the last were dropped from the census).
     seen_ids: dict[str, int] = {}
     for idx, row in enumerate(rows):
-        seen_ids[str(row.get("id") or "")] = idx
+        seen_ids[str(row.get("id") or f"\0{idx}")] = idx
     if len(seen_ids) < len(rows):
         keep = set(seen_ids.values())
         rows = [row for idx, row in enumerate(rows) if idx in keep]

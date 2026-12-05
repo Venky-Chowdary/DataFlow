@@ -140,6 +140,73 @@ export function historyRefreshKey(sched: PipelineSchedule): string {
 /** The finding a dropped / externally changed append destination parks on (QA C9). */
 export const DESTINATION_CONTINUITY_CODE = "DESTINATION_CONTINUITY";
 
+/** The job and schedule control that calls the rebaseline endpoint (D204). */
+export const ACCEPT_DESTINATION_BASELINE_LABEL = "Accept current destination as baseline";
+
+export function isDestinationContinuityFailure(job: {
+  error_code?: string | null;
+  error_details?: Record<string, unknown> | null;
+} | null | undefined): boolean {
+  if (!job) return false;
+  const code = String(job.error_code || job.error_details?.code || "");
+  const reason = String(job.error_details?.reason || "");
+  return code === DESTINATION_CONTINUITY_CODE || reason === "destination_continuity_mismatch";
+}
+
+/** The fields of a failed job that name the table its continuity check refused. */
+export interface ContinuityJobRef {
+  dest_connector_id?: string | null;
+  destination_type?: string | null;
+  destination_collection?: string | null;
+  transfer_request?: { destination?: Record<string, unknown> | null } | null;
+}
+
+/**
+ * The destination endpoint a rebaseline must name: the one the failed run
+ * wrote, from its stored request (connector, schema, database and table), so
+ * the accepted baseline is the table that was refused and not the saved
+ * connector's default schema. `null` when the job does not name a saved
+ * database connector and a table; the control is then not offered.
+ */
+export function continuityRebaselineDestination(
+  job: ContinuityJobRef | null | undefined,
+): Record<string, string> | null {
+  if (!job) return null;
+  const dest = (job.transfer_request?.destination || {}) as Record<string, unknown>;
+  const text = (v: unknown) => (typeof v === "string" ? v.trim() : "");
+  const kind = text(dest.kind) || "database";
+  if (kind !== "database") return null;
+  const connectorId = text(dest.connector_id) || text(job.dest_connector_id);
+  const table = text(dest.table) || text(dest.collection) || text(job.destination_collection);
+  if (!connectorId || !table) return null;
+  const out: Record<string, string> = {
+    kind,
+    format: text(dest.format) || text(job.destination_type),
+    connector_id: connectorId,
+    table,
+  };
+  const schema = text(dest.schema) || text(dest.db_schema);
+  if (schema) out.schema = schema;
+  const database = text(dest.database);
+  if (database) out.database = database;
+  return out;
+}
+
+/**
+ * Whether a failed job offers "Accept current destination as baseline".
+ * `refused` when the caller lacks `connector.write`, the permission the
+ * rebaseline endpoint enforces: the control is replaced by the refusal.
+ */
+export type BaselineAcceptOffer = "offer" | "refused" | "none";
+
+export function jobBaselineAcceptOffer(
+  job: (ContinuityJobRef & Parameters<typeof isDestinationContinuityFailure>[0]) | null | undefined,
+  canWriteConnector: boolean,
+): BaselineAcceptOffer {
+  if (!job || !isDestinationContinuityFailure(job) || !continuityRebaselineDestination(job)) return "none";
+  return canWriteConnector ? "offer" : "refused";
+}
+
 export type DestinationRecoveryAction = "rebaseline" | "rebuild";
 
 /** Whether the schedule is parked on a destination change it can recover from. */
