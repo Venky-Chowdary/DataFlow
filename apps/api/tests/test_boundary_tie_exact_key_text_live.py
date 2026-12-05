@@ -10,6 +10,11 @@ the run "the window was appended twice" (my-my, pg-pg, pg-my). Keys are now
 spelled by ``key_identity_text`` (exact; only NULL is "no key"), the rule the
 upsert and census keys already use (D53 / D70). An edit of that row at the
 watermark is still refused, never appended.
+
+Round 9 MED-1: on the COPY route the tie record typed the cursor and value
+columns but not the key, so Gate-8 fingerprinted keys untyped and folded
+``'c'`` and ``'c '`` (two primary keys) into one: "more often than the source"
+over an exact destination. The key column is typed now.
 """
 
 from __future__ import annotations
@@ -115,3 +120,39 @@ def test_source_key_text_is_exact_and_oracle_reads_blank_as_null(dest, blank):
                           dest_bind_dialect=None, dest_type=dest)
     rows = [["c "], [" c"], [""], ["__DF_SQL_NULL__"], [None]]
     assert [k["k"] for k in source_key_texts(cfg, ["k"], rows)] == ["c ", " c", blank, None, None]
+
+
+TWIN_DDL = {"pg": "varchar(20)", "my": "varchar(20) COLLATE utf8mb4_nopad_bin"}
+
+
+@pytest.mark.parametrize("side", ["pg", "my"])
+def test_copy_route_keeps_twin_keys_that_differ_by_a_trailing_space(drops, monkeypatch, side):
+    """'c ' and 'c' are two primary keys, both at the mark; the COPY route runs both passes."""
+    import src.transfer.stream as stream_mod
+
+    used: list[str] = []
+    real = stream_mod._try_copy_fast_path
+
+    def spy(*a, **k):
+        out = real(*a, **k)
+        used.append("declined" if out is None else "used")
+        return out
+
+    monkeypatch.setattr(stream_mod, "_try_copy_fast_path", spy)
+    keys = ["a", "b", "c ", "c", "e", "f"]
+    u = live.uid()
+    src, dst = f"tkts_{u}", f"tktd_{u}"
+    drops.extend([(side, src), (side, dst)])
+    cddl = "datetime" if side == "my" else "timestamp"
+    _x(side, f"CREATE TABLE {_q(side, src)} (k {TWIN_DDL[side]} PRIMARY KEY, name varchar(40), "
+             f"updated_at {cddl} NOT NULL, x int)")
+    for i in range(6):
+        _x(side, f"INSERT INTO {_q(side, src)} VALUES (%s,%s,%s,%s)", (keys[i], f"N{i + 1}", CURS[i], i))
+    first = _run(_req(side, side, src, dst))
+    assert first.success, first.error
+    _x(side, f"INSERT INTO {_q(side, src)} VALUES (%s,%s,%s,%s)", ("z", "N7", "2026-11-01 10:05:00", 7))
+    second = _run(_req(side, side, src, dst))
+    assert used and used[-1] == "used", used
+    rows = [tuple(r) for r in _x(side, f"SELECT k, x FROM {_q(side, dst)} ORDER BY x")]
+    assert second.success, second.error
+    assert rows == [("a", 0), ("b", 1), ("c ", 2), ("c", 3), ("e", 4), ("f", 5), ("z", 7)], rows

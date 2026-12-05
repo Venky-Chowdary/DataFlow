@@ -84,7 +84,9 @@ def _compare(cfg: Any, sql: Any) -> dict[str, Any] | None:
     group = sql.group(vcols)
     if not group:
         return None
-    types = _carrier_types(cfg, table, [sql.cursor_col, *vcols])
+    # The key is typed too: Gate-8 re-reads these keys, and an untyped text
+    # fingerprint folds 'c', 'c ' and ' c' into one key (round 9 MED-1).
+    types = _carrier_types(cfg, table, list(dict.fromkeys([sql.cursor_col, sql.key_col, *vcols])))
     recorded = seed_columns(cfg) is not None
     gained = [c in gained_cols for c in vcols]
     exact = [False] * len(vcols)
