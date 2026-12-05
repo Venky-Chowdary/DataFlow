@@ -164,7 +164,7 @@ def _fetch_source_batch(run, last_batch):
             cur.kafka_cursor is None or cur.kafka_cursor.get("exhausted")
         ):
             return None
-        batch, cur.kafka_cursor = _stream._unwrap_read(
+        batch, read_to = _stream._unwrap_read(
             _stream._read_batch(
                 cfg.src_read_type,
                 cfg.src_cfg,
@@ -177,6 +177,9 @@ def _fetch_source_batch(run, last_batch):
                 known_total_rows=cfg.total_rows,
             )
         )
+        from .stream_kafka import _kafka_read_position
+
+        cur.kafka_cursor = _kafka_read_position(cur.kafka_cursor, read_to)
         return batch
     if cfg.src_type == "qdrant":
         if cur.qdrant_offset is None and last_batch is not None:

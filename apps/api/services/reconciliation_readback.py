@@ -1163,7 +1163,22 @@ def verify_dynamodb_table(
             for page in paginator.paginate(TableName=table_name, Select="COUNT")
         )
 
+        from connectors.dynamodb_writer import dynamo_attr_off_type
+
         deserializer = TypeDeserializer()
+        types_ci = {str(k).casefold(): v for k, v in (dest_types or {}).items()}
+
+        def _cell(name: str, attr: dict) -> Any:
+            value = deserializer.deserialize(attr)
+            if dynamo_attr_off_type(attr, types_ci.get(name.casefold())):
+                # Stored under another attribute type than the column's (an S
+                # under a numeric column): never verifies equal to the source.
+                logger.warning(
+                    "DynamoDB read-back: %s.%s stored as %s, column type %s",
+                    table_name, name, next(iter(attr)), types_ci.get(name.casefold()),
+                )
+                return f"<{next(iter(attr))}>{value}"
+            return value
 
         def _item_iter():
             yielded = 0
@@ -1172,9 +1187,7 @@ def verify_dynamodb_table(
                     if limit and yielded >= limit:
                         break
                     # Wire form (see Mongo / Redis above).
-                    yield payload_record_wire(
-                        {k: deserializer.deserialize(v) for k, v in item.items()}
-                    )
+                    yield payload_record_wire({k: _cell(k, v) for k, v in item.items()})
                     yielded += 1
 
         columns = target_columns or []

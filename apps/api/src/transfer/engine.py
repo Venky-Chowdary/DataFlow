@@ -3021,7 +3021,7 @@ class UniversalTransferEngine:
                 mapping_proof=_mapping_proof_for_request(request),
             )
         except WriteBatchBlocked as blocked:
-            blocked.destination_restored = _settle_overwrite_backup(request.destination, restore=True)
+            blocked.destination_restored = _settle_blocked_write(request, blocked)
             dest_summary = {
                 **(blocked.dest_summary or {}),
                 "rejected_details": list(blocked.rejected_details),
@@ -4235,7 +4235,7 @@ class UniversalTransferEngine:
                 mapping_proof=_mapping_proof_for_request(request),
             )
         except WriteBatchBlocked as blocked:
-            blocked.destination_restored = _settle_overwrite_backup(request.destination, restore=True)
+            blocked.destination_restored = _settle_blocked_write(request, blocked)
             dest_summary = {
                 **(blocked.dest_summary or {}),
                 "rejected_details": list(blocked.rejected_details),
@@ -5075,7 +5075,7 @@ class UniversalTransferEngine:
                 mapping_proof=_mapping_proof_for_request(request),
             )
         except WriteBatchBlocked as blocked:
-            blocked.destination_restored = _settle_overwrite_backup(request.destination, restore=True)
+            blocked.destination_restored = _settle_blocked_write(request, blocked)
             dest_summary = {
                 **(blocked.dest_summary or {}),
                 "rejected_details": list(blocked.rejected_details),
@@ -5441,7 +5441,7 @@ from src.transfer.engine_finish import (  # noqa: E402,F401 - re-export
     _progress_write_or_cancel,
     _write_success_status,
     _finish_verified_run,
-    _settle_backup_after_error,
+    _settle_backup_after_error, _settle_blocked_write,
     _settle_overwrite_backup,
 )
 

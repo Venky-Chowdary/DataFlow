@@ -330,13 +330,30 @@ def _settle_backup_after_error(
     restored = _settle_overwrite_backup(destination, restore=restore)
     from .overwrite_outcome import carry_onto_exception
 
-    if carry_onto_exception(destination, exc) is not None or getattr(exc, "overwrite_restore", None):
+    carried = carry_onto_exception(destination, exc) is not None or getattr(exc, "overwrite_restore", None)
+    if request is not None:
+        from .engine_kafka import commit_kafka_offsets_landed_on_failure
+
+        # After every rollback above: offsets up to the Kafka pages kept (D286 review).
+        commit_kafka_offsets_landed_on_failure(request, exc, restored=bool(restored or carried))
+    if carried:
         return restored  # the job reports the exact recovery (N1)
     if restore and restored:
         # The stream's undo judged the live object before this restore ran
         # ("already held N row(s) ... left in place"). The backup is the
         # rollback, and it just put the pre-run object back (E1-025).
         setattr(exc, "failed_batch_undo_note", OVERWRITE_RESTORED_NOTE)
+    return restored
+
+
+def _settle_blocked_write(request: Any, blocked: BaseException) -> bool:
+    """A blocked write: put the pre-run backup back, then commit the Kafka
+    offsets of the pages the run kept, unless that backup came back (D286 review)."""
+    from src.transfer.engine import _settle_overwrite_backup  # lazy: honours monkeypatches
+    from .engine_kafka import commit_kafka_offsets_landed_on_failure
+
+    restored = _settle_overwrite_backup(request.destination, restore=True)
+    commit_kafka_offsets_landed_on_failure(request, blocked, restored=restored)
     return restored
 
 

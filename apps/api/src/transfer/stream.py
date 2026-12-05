@@ -1606,7 +1606,7 @@ def _stream_database_transfer_impl(
         run.cfg.total_rows = min(run.cfg.total_rows, run.cfg.limit)
 
     checkpoint_service = checkpoint_service or CheckpointService()
-    checkpoint = checkpoint or Checkpoint(job_id=run.cfg.job_id or "")
+    checkpoint = _checkpoint_resume_point(run, checkpoint, checkpoint_service) or Checkpoint(job_id=run.cfg.job_id or "")
     checkpoint.source_type = run.cfg.src_type
     checkpoint.dest_type = run.cfg.dest_type
     checkpoint.write_mode = run.cfg.write_mode
@@ -1680,8 +1680,8 @@ def _stream_database_transfer_impl(
             f"SHAPE recipe {run.cfg.shape_runner.recipe_hash} applied on the read: "
             f"{run.cfg.shape_runner.recipe.describe()}"
         )
-    if inherit_note:
-        run.cfg.ddl_log.append(inherit_note)
+    for note in filter(None, (inherit_note, run.cfg.resume_note)):  # F1: a resume that starts over says so
+        run.cfg.ddl_log.append(note)
 
     run.tally.written = checkpoint.rows_processed or 0
     offset = checkpoint.offset or 0
@@ -2581,6 +2581,8 @@ def _stream_database_transfer_impl(
                         f"continue (rows cannot disappear): {qexc}"
                     ) from qexc
 
+        if _hold_resume_point(run, idx, _held_now, on_checkpoint):  # F1: no resume point past held rows
+            return
         # Persist durable checkpoint after the batch is committed.  We use the
         # ordered result stream so checkpoint offsets/cursors can never skip
         # ahead of an in-flight batch.
@@ -2604,7 +2606,7 @@ def _stream_database_transfer_impl(
         checkpoint.es_search_after = run.cur.es_search_after
         checkpoint.redis_scan_state = run.cur.redis_scan_state
         checkpoint.dynamodb_cursor = run.cur.ddb_cursor
-        checkpoint.kafka_cursor = run.cur.kafka_cursor
+        _kafka_landed_page(run, idx, checkpoint, result)  # D85/D286: only what was applied
         checkpoint.qdrant_offset = run.cur.qdrant_offset
         checkpoint.checksum = last_checksum
         checkpoint.phase = "writing"
@@ -2634,17 +2636,6 @@ def _stream_database_transfer_impl(
                 ) from wm_exc
         # Fail-closed: no durable resume point ⇒ abort (do not keep writing).
         checkpoint_service.require_save(checkpoint)
-        if run.cfg.src_type == "kafka" and run.cur.kafka_cursor:
-            # D85 — never commit consumer offsets inside the run. Accumulate the
-            # per-partition end offsets in the checkpoint cursor so a crash
-            # resumes the full uncommitted range; the engine commits the group
-            # offsets exactly once, only after the job is accepted (reconcile
-            # passed + destination committed). A failure/cancel leaves the
-            # broker position untouched, so the next run re-reads every
-            # uncommitted message (at-least-once).
-            run.cur.kafka_cursor = _kafka_accumulate_offsets(run.tally.dest_summary, run.cur.kafka_cursor)
-            checkpoint.kafka_cursor = run.cur.kafka_cursor
-            checkpoint_service.require_save(checkpoint)
         if run.cfg.total_rows and int(run.tally.written or 0) >= int(run.cfg.total_rows):
             mark_write_complete(run.cfg.destination, str(run.cfg.dest_table or ""))  # every row committed (D302)
         if on_checkpoint:
@@ -2776,7 +2767,9 @@ def _stream_database_transfer_impl(
             )
         if not isinstance(_row_exc, TransferCancelled):
             _undo_failed_write(run, _row_exc)
-        _kafka_failure_offset_note(run.cfg.src_type, run.tally.dest_summary, _row_exc)
+        _kafka_failure_offset_note(
+            run.cfg.src_type, run.tally.dest_summary, _row_exc,
+            sync_mode=str(run.cfg.effective_sync or ""), rows_written=int(run.tally.written or 0))
         raise
     finally:
         if run_after:
@@ -3802,6 +3795,7 @@ def __getattr__(name: str):
 from src.transfer.stream_kafka import (  # noqa: E402,F401 - re-export
     _kafka_accumulate_offsets,
     _kafka_failure_offset_note,
+    _kafka_landed_page,
 )
 
 
@@ -3819,6 +3813,7 @@ from src.transfer.stream_pin_ledger import (  # noqa: E402,F401 - re-export
 from src.transfer.stream_boundary import (  # noqa: E402,F401 - re-export
     _boundary_append_dedupe,
 )
+from src.transfer.stream_resume_point import _checkpoint_resume_point, _hold_resume_point  # noqa: E402,F401
 from src.transfer.stream_write_ledger import (  # noqa: E402,F401 - re-export
     _arm_strict_keyed_backup,
     _checkpoint_for_job,

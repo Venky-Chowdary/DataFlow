@@ -233,7 +233,8 @@ def test_proof_bundle_holds_strict_preflight_until_acknowledged():
     holds = [b for b in blockers if "PII/compliance review required" in b]
     assert len(holds) == 1, blockers
     assert bundle["transfer_decision"]["decision"] == "review"
-    assert "direct identifiers (email/phone/IP) in 3 of 4 column(s)" in holds[0]
+    # The reason names the identifier kinds this table holds (no IP here).
+    assert "direct identifiers (email/phone) in 3 of 4 column(s)" in holds[0]
     assert "contact (email by sample value)" in holds[0]
     acked = build_preflight_proof_bundle(
         columns=_EM_COLS, sample_rows=_EM_ROWS,

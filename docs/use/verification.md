@@ -538,6 +538,24 @@ So, in the product's words:
 - **Unverifiable** is not a pass and not a fail. It means there is nothing to
   sign.
 
+### Masked values in reject messages
+
+A job error or summary that names a refused cell or record masks any value
+that may identify a person: emails, SSNs, card numbers, IBANs, IP addresses,
+phone numbers, and any key of 9 to 15 digits. An order id or an epoch in
+milliseconds is that long too, so it reads as masked (`1***#4b377c`), in
+the reason text and in `id=...`. Row numbers and keys of up to 8 digits stay
+readable.
+
+- The mask is a keyed hash, the same for the same value everywhere in one
+  deployment: two messages about one row show the same mask, so they can be
+  matched.
+- The real value is in the quarantine ledger for the job, not in the message.
+- The key is derived from `DATAFLOW_SECRETS_KEY` (`DATAWRAP_SECRETS_KEY`).
+  Set it; production refuses to run without it. Development without it
+  derives the key from `AUTH_SECRET`; where no key can be derived at all, each
+  process uses a random key and masks from different workers do not match.
+
 ## Known causes of a difference
 
 A difference is "explained" when it matches one of these rules: whitespace,

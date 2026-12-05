@@ -93,7 +93,7 @@ The scan covers the runtime Python under `apps/api/src`, `apps/api/services`,
 
 <!-- BEGIN GENERATED: config-flags (docs/tools/gen_config_reference.py) -->
 
-606 flags: 525 accept both prefixes, 5 are read under one exact product-prefixed name only, 76 are unprefixed.
+616 flags: 535 accept both prefixes, 5 are read under one exact product-prefixed name only, 76 are unprefixed.
 
 ### Flags that accept both prefixes
 
@@ -101,6 +101,7 @@ Set `DATAWRAP_<flag>` (preferred) or `DATAFLOW_<flag>`. The table shows the part
 
 | Flag | Default | What it does | Read in |
 |---|---|---|---|
+| `ABANDONED_HELPER_MAX` | `32.0` | Read by `abandoned_helper_max()`: Datawrap's own process resources: worker threads, memory, open files (D447) | `apps/api/services/platform_capacity.py` |
 | `ACK_BACKEND` | unset | Where pending approvals are kept: `file` (one process) or `mongo` (shared). `file` is refused when `MULTI_REPLICA=1`. | `apps/api/services/process_role.py` |
 | `ADLS_ADLS_COPY` | `1` | Read by `adls_adls_copy_enabled()`: ADLS → ADLS server-side start_copy_from_url (identity bulk) | `apps/api/services/copy_adls_adls.py` |
 | `ADMIN_EMAIL` | `""` | Email of the bootstrap administrator. Production needs this pair or `AUTH_USERS`. Some readers accept only `DATAFLOW_ADMIN_EMAIL`. | `apps/api/services/legacy_workspace_backfill.py`, `apps/api/services/live_fleet_proof.py` +2 more |
@@ -210,6 +211,8 @@ Set `DATAWRAP_<flag>` (preferred) or `DATAFLOW_<flag>`. The table shows the part
 | `CONTACT_EMAIL_REFILL_PER_SEC` | computed | Read at module level: Public contact-sales intake (D103) | `apps/api/src/routers/contact_router.py` |
 | `CONTACT_IP_CAPACITY` | `5.0` | Read at module level: Public contact-sales intake (D103) | `apps/api/src/routers/contact_router.py` |
 | `CONTACT_IP_REFILL_PER_SEC` | computed | Read at module level: Public contact-sales intake (D103) | `apps/api/src/routers/contact_router.py` |
+| `CONTACT_MAIL_MAX_WAITERS` | `16.0` | How many `POST /api/v1/contact-sales` requests may wait for their sales mail's outcome at once (D103). Past it a post answers 202 `delivery: pending` at once; the lead is saved and the mail queued either way. | `apps/api/src/routers/contact_router.py` |
+| `CONTACT_MAIL_WAIT_SEC` | `8.0` | How long, in seconds, `POST /api/v1/contact-sales` waits for the sales mail's outbox outcome before answering, counted from the request's arrival (D103). Sent: 200; still in flight or being retried: 202 `delivery: pending`; refused or not configured: 502/503 `mail_not_sent` with the lead saved. `0` = answer at once (pending unless it already failed). | `apps/api/src/routers/contact_router.py` |
 | `CONTRACTS_PATH` | `""` | Read by `_default_path()`: Durable file-backed contract store — survives restarts when Mongo is memory/unavailable | `apps/api/services/contract_file_store.py` |
 | `CONTROL_STORE_BACKEND` | `""` | Read by `control_store_backend()`: `file` or `mongo` for every store in this module | `apps/api/services/shared_doc_store.py` |
 | `CONTROL_STORE_CACHE_SECONDS` | `2` | Read by `_cache_seconds()`: Control-plane documents and logs that every replica must agree on | `apps/api/services/shared_doc_store.py` |
@@ -369,6 +372,8 @@ Set `DATAWRAP_<flag>` (preferred) or `DATAFLOW_<flag>`. The table shows the part
 | `MFA_SSO_EXEMPT` | `True` | Read by `sso_exempt()`: SSO sessions skip the workspace MFA gate (default on: the IdP does MFA) | `apps/api/services/mfa_enforcement.py` |
 | `MILVUS_MILVUS_COPY` | `1` | Read by `milvus_milvus_copy_enabled()`: Milvus → Milvus query + upsert (identity bulk) | `apps/api/services/copy_milvus_milvus.py` |
 | `MONGO_BATCH_SIZE` | `1000` | Read at module level: MongoDB bulk writer — CSV file to collection with checkpoint batches | `apps/api/connectors/mongodb_writer.py` |
+| `MONGO_CLIENT_CACHE_MAX` | `32` | Read by `_evict_idle_locked()`: Drop least recently used, unleased clients past the limit that sat idle long enough | `apps/api/connectors/mongodb_common.py` |
+| `MONGO_CLIENT_IDLE_SECONDS` | `900.0` | Read by `_evict_idle_locked()`: Drop least recently used, unleased clients past the limit that sat idle long enough | `apps/api/connectors/mongodb_common.py` |
 | `MONGO_FLATTEN_NESTED` | unset | Read by `mongo_flatten_enabled()`: Operator / env switch — default on so Mongo→SQL maps nested leaves | `apps/api/services/json_intelligence.py` |
 | `MONGO_ICEBERG_COPY` | `1` | Read by `mongo_iceberg_copy_enabled()`: MongoDB snapshot find → Iceberg catalog snapshot (cross-engine bulk) | `apps/api/services/copy_mongo_iceberg.py` |
 | `MONGO_MONGO_COPY` | `1` | Read by `mongo_mongo_copy_enabled()`: MongoDB snapshot find → MongoDB insert_many (identity bulk) | `apps/api/services/copy_mongo_mongo.py` |
@@ -495,6 +500,7 @@ Set `DATAWRAP_<flag>` (preferred) or `DATAFLOW_<flag>`. The table shows the part
 | `RESEND_WEBHOOK_SECRET` | `""` | Read by `secret()`: Svix-signed webhook verification (P2-10) | `apps/api/services/webhook_verify.py` |
 | `RESIDENCY_STRICT` | `""` | `1` enforces `DEFAULT_REGION` as the data region of every workspace that records none. Without it, only workspaces with a data region are fenced. | `apps/api/services/data_residency.py` |
 | `RESOURCE_ACL_STORE` | `""` | Read by `_store_path()`: Resource-level ACL grants beyond coarse RBAC roles | `apps/api/services/resource_acl.py` |
+| `RESOURCE_FAILURE_WINDOW_SECONDS` | `120.0` | Read by `health()`: Thread and resource numbers for `/health`; `ok` False names the resource | `apps/api/services/platform_capacity.py` |
 | `RESUME_MAX_AGE_HOURS` | `168` | Read by `evaluate_resume_safety()`: Decide whether Resume is safe for operators | `apps/api/services/checkpoint_service.py` |
 | `RETRY_AFTER_MAX_SECONDS` | `300.0` | Read at module level: Error handling for the universal transfer orchestrator | `apps/api/services/error_handling.py` |
 | `RETRY_BASE_DELAY_SECONDS` | `1.0` | Read at module level: Runtime configuration for Datawrap API (and other readers) Some readers accept only `DATAFLOW_RETRY_BASE_DELAY_SECONDS`. | `apps/api/services/config.py`, `apps/api/services/error_handling.py` |
@@ -599,6 +605,8 @@ Set `DATAWRAP_<flag>` (preferred) or `DATAFLOW_<flag>`. The table shows the part
 | `TEST_MSSQL_HOST` | `127.0.0.1` | Read by `bind_live_engine()`: Bind one unique engine to a live desktop backend, or a skip reason | `apps/api/services/desktop_lab_cross.py` |
 | `TEST_MSSQL_PASSWORD` | `""` | Read by `bind_live_engine()`: Bind one unique engine to a live desktop backend, or a skip reason (and other readers) | `apps/api/services/desktop_lab_cross.py`, `apps/api/services/million_row_bench.py` |
 | `TEXT_CURSOR_SHAPE_CHECK_SECONDS` | `""` | How often, in seconds, a text cursor's every-row shape scan re-runs on a route (default daily). It also re-runs when the table's estimated size moves by more than 10%, and always on a route's first run. | `apps/api/services/cursor_order.py` |
+| `THREAD_BUDGET` | `0` | Read by `thread_budget()`: Live threads this process may hold (0: no known limit) | `apps/api/services/platform_capacity.py` |
+| `THREAD_HEADROOM_PCT` | `90.0` | Read by `_headroom_limit()`: Datawrap's own process resources: worker threads, memory, open files (D447) | `apps/api/services/platform_capacity.py` |
 | `TOKEN_TTL_SEC` | set in code (not shown) | Lifetime of a session token in seconds. | `apps/api/src/services/auth_service.py` |
 | `TOOL_DEADLINE_SECONDS` | `45.0` | Read by `deadline_seconds()`: A deadline for pilot/MCP tools that reach out to a customer's database (D169, D181) | `apps/api/src/ai/copilot/tool_deadline.py` |
 | `TRACE_CONSOLE` | `0` | Read by `ensure_provider()`: Initialize the global TracerProvider once. Safe to call repeatedly | `apps/api/services/tracing.py` |
@@ -611,6 +619,8 @@ Set `DATAWRAP_<flag>` (preferred) or `DATAFLOW_<flag>`. The table shows the part
 | `TURNSTILE_SECRET` | `""` | Read by `secret()`: Cloudflare Turnstile verification (P2-5) | `apps/api/services/turnstile.py` |
 | `TURNSTILE_SITE_KEY` | `""` | Read by `turnstile_site_key()`: Cloudflare Turnstile site key — public by design, safe to hand the SPA | `apps/api/services/signup_config.py` |
 | `UPLOAD_DIR` | `""` | Directory for uploaded source files. | `apps/api/services/platform_config.py`, `apps/api/src/ai/copilot/tools.py` |
+| `VALIDATE_QUEUE_WAIT_SECONDS` | `""` | Read by `queue_wait_seconds()`: How long a Validate run may wait for a worker before it ends, unstarted | `apps/api/services/plan_preflight_job.py` |
+| `VECTOR_OVERWRITE_BACKUP_MAX_OBJECTS` | `""` | Read by `backup_max_objects()`: Largest destination an overwrite keeps aside; `0` refuses every occupied one | `apps/api/connectors/vector_overwrite_set_aside.py` |
 | `VECTOR_STORE_BACKEND` | `memory` | Read by `_init_backend()`: Datawrap — Vector Store | `apps/api/src/ai/rag/vector_store.py` |
 | `VECTOR_STORE_DIR` | `""` | Directory for the local vector store. | `apps/api/services/platform_config.py`, `apps/api/src/ai/rag/bootstrap.py` +1 more |
 | `VERIFICATION_LADDER_MAX_ROWS` | `250000` | Largest table, in rows, that the in-memory verification ladder compares row by row. | `apps/api/services/verification_ladder.py` |

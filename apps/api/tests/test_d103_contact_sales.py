@@ -101,7 +101,7 @@ def test_valid_lead_persists_and_mails_sales_through_outbox(client, monkeypatch)
     res = client.post("/api/v1/contact-sales", json=_payload(sources=["Oracle"]))
     assert res.status_code == 200, res.text
     body = res.json()
-    assert body == {"ok": True, "lead_id": "lead-1", "queued": True}
+    assert body == {"ok": True, "lead_id": "lead-1", "queued": True, "delivery": "sent"}
     assert persisted[0]["email"] == "ada@example.com"
 
     mails = _sales_mail()
@@ -144,6 +144,13 @@ def test_lead_uses_configured_provider_not_a_second_stack(client, monkeypatch):
 
 
 def test_send_failure_is_recorded_on_the_outbox_and_never_loses_the_lead(client, monkeypatch):
+    """The provider refuses the sales mail: the lead is kept, the outbox row
+    is failed, and the visitor is told it was not sent (D103 AC-2).
+
+    This test used to assert ``200 {"ok": true, "queued": true}`` for this
+    refusal, the answer the form renders as "Request received": the very
+    false "sent" AC-2 forbids. The route now waits a short bound for the
+    row's outcome and answers 502 ``mail_not_sent`` with the saved lead."""
     from services import mail_outbox
     from services.email_sender import EmailProviderError
 
@@ -158,7 +165,10 @@ def test_send_failure_is_recorded_on_the_outbox_and_never_loses_the_lead(client,
     monkeypatch.setattr("src.routers.contact_router.persist_lead", _persisted(persisted, "lead-2"))
 
     res = client.post("/api/v1/contact-sales", json=_payload())
-    assert res.status_code == 200 and res.json()["ok"] is True
+    assert res.status_code == 502, res.text
+    assert {k: v for k, v in res.json().items() if k != "reference"} == {"ok": False, "error": "mail_not_sent", "reason": "mail_refused",
+                          "lead_id": "lead-2", "lead_saved": True, "queued": False,
+                          "delivery": "failed"}
     assert persisted and persisted[0]["lead_id"] == "lead-2"
     from tests.helpers.mail_wait import drain_mail_lane
 
@@ -174,8 +184,11 @@ def test_queue_outage_still_returns_the_persisted_lead(client, monkeypatch):
     persisted = []
     monkeypatch.setattr("src.routers.contact_router.persist_lead", _persisted(persisted, "lead-3"))
     res = client.post("/api/v1/contact-sales", json=_payload())
-    assert res.status_code == 200
-    assert res.json() == {"ok": True, "lead_id": "lead-3", "queued": False}
+    # No outbox row means no mail will ever go: an error, never "sent" (AC-2).
+    assert res.status_code == 503
+    assert {k: v for k, v in res.json().items() if k != "reference"} == {"ok": False, "error": "mail_not_sent", "reason": "mail_queue_unavailable",
+                          "lead_id": "lead-3", "lead_saved": True, "queued": False,
+                          "delivery": "failed"}
     assert persisted
 
 

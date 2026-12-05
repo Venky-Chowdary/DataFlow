@@ -24,12 +24,44 @@ public landing page) but defended:
   the same durable outbox and ``DATAWRAP_EMAIL_PROVIDER`` driver as every
   auth mail (bounded retries, failure audited as ``mail.send_failed``); the
   outbox row's idempotency key ``sales-lead:<lead_id>`` ties the two.
+- **truthful answer** (D103 AC-2: a send failure shows an error, never
+  "sent") — the route waits a short bound for the outbox row's outcome:
+
+  ===========  ======  =====================================================
+  delivery     status  body
+  ===========  ======  =====================================================
+  ``sent``     200     ``ok: true, queued: true``
+  ``pending``  202     ``ok: true, queued: true`` — a transient failure is
+                       being retried, or the bound ran out; not yet sent
+  ``failed``   502     ``ok: false, error: mail_not_sent,
+                       reason: mail_refused`` — the provider refused it
+  ``failed``   503     ``ok: false, error: mail_not_sent, reason:
+                       mail_not_configured | mail_queue_unavailable``
+  ===========  ======  =====================================================
+
+  Every answer after validation carries ``lead_id``; a failed one also says
+  ``lead_saved: true`` — the lead is kept whatever the mail did. A 5xx here
+  counts toward the API's error-rate alerting like any other 5xx.
+- **cheap wait** (D103 review) — the bound runs from the request's arrival.
+  Saving the lead and queueing the mail run on a small dedicated executor,
+  never on the event loop or the shared default executor. The wait is an
+  in-process future the outbox resolves when it records the row's outcome
+  (``services.mail_outcome``); the outbox is polled only as a fallback for an
+  outcome recorded by another process, backing off from 250 ms to 2 s. At
+  most ``DATAFLOW_CONTACT_MAIL_MAX_WAITERS`` requests wait at once; past
+  that a post answers 202 ``pending`` at once (the mail is queued either way).
 """
 
 from __future__ import annotations
 
+import asyncio
+import contextvars
+import functools
 import logging
 import re
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
@@ -72,6 +104,24 @@ _EMAIL_CAPACITY = _env_float("DATAFLOW_CONTACT_EMAIL_CAPACITY", 2.0)
 _EMAIL_REFILL = _env_float("DATAFLOW_CONTACT_EMAIL_REFILL_PER_SEC", 2.0 / 3600.0)
 
 _RATE_STORE = TokenBucketStore()
+
+#: Lead persistence, mail queueing and the fallback status read: bounded and
+#: separate from the loop's default executor, so a burst of posts cannot
+#: starve other endpoints' thread work.
+_CONTACT_IO = ThreadPoolExecutor(max_workers=4, thread_name_prefix="contact-io")
+#: Requests waiting for their mail's outcome at once; past it, 202 pending.
+_WAITER_SLOTS = threading.BoundedSemaphore(
+    max(1, int(_env_float("DATAFLOW_CONTACT_MAIL_MAX_WAITERS", 16.0))))
+#: Fallback poll of the outbox (another process recorded the outcome).
+_POLL_FIRST_SEC = 0.25
+_POLL_MAX_SEC = 2.0
+
+
+async def _contact_io(fn, *args):
+    """``fn(*args)`` on the contact executor, in this request's context."""
+    loop = asyncio.get_running_loop()
+    call = functools.partial(contextvars.copy_context().run, fn, *args)
+    return await loop.run_in_executor(_CONTACT_IO, call)
 
 
 class ContactSalesIn(BaseModel):
@@ -128,6 +178,8 @@ async def contact_sales_config():
 
 @router.post("/contact-sales")
 async def contact_sales(body: ContactSalesIn, request: Request):
+    # The mail wait is bounded from here, not from after the lead is saved.
+    arrived = time.monotonic()
     # Honeypot filled → bot. Return a normal success shape and do nothing.
     if body.website.strip():
         return JSONResponse({"ok": True, "lead_id": None, "delivered": False})
@@ -201,16 +253,99 @@ async def contact_sales(body: ContactSalesIn, request: Request):
         "client_ip": client_ip,
         "user_agent": str(request.headers.get("user-agent") or "")[:300],
     }
-    stored = persist_lead(lead)
-    try:
-        from services.signup_service import send_sales_lead
-
-        send_sales_lead(stored)
-        queued = True
-    except Exception:  # noqa: BLE001 — the lead is persisted; never fail the visitor
-        LOG.error("contact lead %s: mail not queued", stored["lead_id"], exc_info=True)
-        queued = False
-
+    stored = await _contact_io(persist_lead, lead)
+    wait = max(0.0, _env_float("DATAFLOW_CONTACT_MAIL_WAIT_SEC", 8.0))
+    delivery, reason = await _send_lead_mail(stored, deadline=arrived + wait)
+    lead_id = stored["lead_id"]
+    if delivery == "failed":
+        LOG.warning("contact lead %s: mail to sales not sent (%s)", lead_id, reason)
+        return JSONResponse(
+            {"ok": False, "error": "mail_not_sent", "reason": reason,
+             "lead_id": lead_id, "lead_saved": True, "queued": False,
+             "delivery": "failed"},
+            status_code=502 if reason == "mail_refused" else 503,
+        )
     return JSONResponse(
-        {"ok": True, "lead_id": stored["lead_id"], "queued": queued}
+        {"ok": True, "lead_id": lead_id, "queued": True, "delivery": delivery},
+        status_code=200 if delivery == "sent" else 202,
     )
+
+
+#: Outbox statuses after which the row is never sent.
+_UNSENT_FINAL = frozenset({"failed", "expired", "superseded"})
+
+
+async def _send_lead_mail(stored: dict, *, deadline: float) -> tuple[str, str]:
+    """``(delivery, reason)`` for the sales mail: ``sent``, ``pending`` or
+    ``failed`` with ``mail_refused`` / ``mail_not_configured`` /
+    ``mail_queue_unavailable``.
+
+    The mail still goes through the durable outbox lane; the request waits
+    until ``deadline`` (monotonic) at most for that row's first outcome. A
+    queued row that already failed once is being retried (pending), never
+    reported as sent. Past ``DATAFLOW_CONTACT_MAIL_MAX_WAITERS`` concurrent
+    waiters the answer is pending at once.
+    """
+    from services.signup_service import send_sales_lead
+
+    try:
+        row_id = await _contact_io(send_sales_lead, stored)
+    except Exception:  # noqa: BLE001 — the lead is persisted; answer, never 500
+        LOG.error("contact lead %s: mail not queued", stored["lead_id"], exc_info=True)
+        return "failed", "mail_queue_unavailable"
+    if not _WAITER_SLOTS.acquire(blocking=False):
+        LOG.info("contact lead %s: mail queued; waiter cap reached, answering pending",
+                 stored["lead_id"])
+        return "pending", ""
+    try:
+        return await _await_mail_outcome(row_id, stored["lead_id"], deadline)
+    finally:
+        _WAITER_SLOTS.release()
+
+
+def _mail_verdict(state: dict) -> tuple[str, str] | None:
+    """The answer an outbox state settles, or ``None`` while it is undecided."""
+    from services.email_sender import EmailNotConfigured
+
+    status = state.get("status")
+    if status == "sent":
+        return "sent", ""
+    if status in _UNSENT_FINAL:
+        not_configured = str(state.get("last_error") or "").startswith(
+            EmailNotConfigured.__name__)
+        return "failed", "mail_not_configured" if not_configured else "mail_refused"
+    if status == "queued" and (state.get("retrying") or int(state.get("attempts") or 0) > 0):
+        return "pending", ""
+    return None
+
+
+async def _await_mail_outcome(row_id: str, lead_id: str, deadline: float) -> tuple[str, str]:
+    """Await the outbox's in-process signal for ``row_id``; read the row only
+    first (the lane may have finished before the handle existed) and then as
+    a backed-off fallback."""
+    from services import mail_outbox, mail_outcome
+
+    signal = mail_outcome.wait_handle(row_id)
+    interval = _POLL_FIRST_SEC
+    try:
+        while True:
+            try:
+                state = await _contact_io(mail_outbox.status_of, row_id) or {}
+            except Exception:  # noqa: BLE001 — a status read is not a send failure
+                LOG.warning("contact lead %s: outbox status unreadable", lead_id, exc_info=True)
+                return "pending", ""
+            verdict = _mail_verdict(state)
+            if verdict:
+                return verdict
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return "pending", ""
+            try:
+                state = await asyncio.wait_for(
+                    asyncio.shield(signal), timeout=min(interval, remaining))
+            except asyncio.TimeoutError:
+                interval = min(interval * 2, _POLL_MAX_SEC)
+                continue
+            return _mail_verdict(state) or ("pending", "")
+    finally:
+        mail_outcome.release(row_id, signal)

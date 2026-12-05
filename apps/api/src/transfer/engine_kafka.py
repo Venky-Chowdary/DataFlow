@@ -175,3 +175,65 @@ def commit_kafka_offsets_on_accept(request: Any, dest_summary: dict) -> None:
     kafka_commit["committed"] = True
     kafka_commit["committed_offsets"] = [dict(item) for item in pending]
     dest_summary["kafka_offsets"] = kafka_commit
+
+
+def commit_kafka_offsets_landed_on_failure(request: Any, exc: BaseException, *, restored: Any = False) -> None:
+    """Commit a failed Kafka run's offsets up to the last page it kept (D286 review).
+
+    A strict reject on page 3 of an incremental append left pages 1-2 in the
+    destination but the group offsets at the start, so the next run re-read and
+    re-appended them (every row twice). D85 stays: nothing past what landed is
+    committed. The stream stamps ``exc.kafka_landed_offsets`` only for a mode
+    that keeps earlier pages and an undo that removed nothing; its offsets are
+    those of the contiguous prefix of applied pages (a parallel destination may
+    also have written pages past the failed one: those are re-read, never
+    skipped). This runs after the engine's own rollback
+    (:func:`engine_finish._settle_backup_after_error`, ``_settle_blocked_write``),
+    so a restored backup or a multi-table undo commits nothing. A commit error
+    keeps the failure (and the at-least-once re-read) and is named on it.
+    Never raises.
+    """
+    landed = getattr(exc, "kafka_landed_offsets", None)
+    if (
+        not isinstance(landed, dict)
+        or (request.source.format or "") != "kafka"
+        or restored
+        or getattr(exc, "multi_stream_undo", None)
+        or getattr(exc, "overwrite_restore", None)
+    ):
+        return
+    pending = landed.get("pending_offsets") or []
+    exc.args = tuple(_landed_wording(arg, None, landed.get("rows_kept")) for arg in exc.args)
+    try:
+        from connectors.kafka_reader import commit_kafka_offsets
+
+        commit_kafka_offsets(
+            resolve_connector_config(request.source),
+            {k: landed.get(k) for k in ("group_id", "topic", "pending_offsets")},
+        )
+    except Exception as commit_exc:  # noqa: BLE001 - the run's own failure must surface
+        exc.args = (*exc.args, f"Committing the offsets of the pages written failed ({type(commit_exc).__name__}).")
+        return
+    exc.args = tuple(_landed_wording(arg, pending, None) for arg in exc.args)
+    setattr(exc, "kafka_committed_offsets", [dict(item) for item in pending])
+
+
+def _landed_wording(arg: Any, pending: list | None, kept: Any) -> Any:
+    """Restate a failed run's message for the pages it kept (D286 review).
+
+    "strict error policy blocks partial write" read as "nothing landed" while
+    an append run kept its earlier pages; and the offset note said nothing was
+    committed. Overwrite and undone runs never reach here and keep the wording.
+    """
+    if not isinstance(arg, str):
+        return arg
+    if pending is not None and arg.startswith("Kafka consumer offsets NOT committed"):
+        return (f"Kafka consumer offsets committed through the last page written in order (committed: "
+                f"{pending}); the next run re-reads from there.")
+    if isinstance(kept, int) and "strict error policy blocks partial write" in arg:
+        return arg.replace(
+            "strict error policy blocks partial write",
+            f"strict error policy stopped the run at this page ({kept:,} row(s) this run wrote were kept)",
+            1,
+        )
+    return arg

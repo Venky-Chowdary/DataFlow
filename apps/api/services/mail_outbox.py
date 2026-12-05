@@ -223,21 +223,39 @@ def mark(row_id: str, status: str, *, claim_token: str | None = None,
         flt: dict[str, Any] = {"_id": row_id}
         if claim_token is not None:
             flt["claim_token"] = claim_token
-        db[COLLECTION].update_one(flt, update)
-        return
-    with json_doc_transaction(_path(), {"rows": {}}) as doc:
-        row = doc.setdefault("rows", {}).get(row_id)
-        if row is None:
-            return
-        if claim_token is not None and row.get("claim_token") != claim_token:
-            return
-        row["status"] = status
-        row["finished_at"] = _now_iso()
-        if error:
-            row["last_error"] = error
-        if status in _TERMINAL:
-            for k in _BODY_KEYS:
-                row.pop(k, None)
+        applied = _matched(db[COLLECTION].update_one(flt, update))
+    else:
+        with json_doc_transaction(_path(), {"rows": {}}) as doc:
+            row = doc.setdefault("rows", {}).get(row_id)
+            applied = row is not None and (
+                claim_token is None or row.get("claim_token") == claim_token)
+            if applied:
+                row["status"] = status
+                row["finished_at"] = _now_iso()
+                if error:
+                    row["last_error"] = error
+                if status in _TERMINAL:
+                    for k in _BODY_KEYS:
+                        row.pop(k, None)
+    if applied:
+        _publish(row_id, {"status": status, "last_error": error})
+
+
+def _matched(result: Any) -> bool:
+    """Whether a Mongo update hit the row (a stale claim token matches none)."""
+    matched = getattr(result, "matched_count", None)
+    return True if matched is None else bool(matched)
+
+
+def _publish(row_id: str, state: dict[str, Any]) -> None:
+    """Wake an in-process waiter on this row (the Contact Sales route); a
+    signal failure never fails the outbox write it follows."""
+    try:
+        from services.mail_outcome import publish
+
+        publish(row_id, state)
+    except Exception:  # noqa: BLE001 - the waiter falls back to polling
+        logger.warning("mail outcome signal failed", exc_info=True)
 
 
 def reschedule(row_id: str, delay_sec: float, reason: str = "",
@@ -254,26 +272,44 @@ def reschedule(row_id: str, delay_sec: float, reason: str = "",
         flt: dict[str, Any] = {"_id": row_id}
         if claim_token is not None:
             flt["claim_token"] = claim_token
-        db[COLLECTION].update_one(flt, {
+        applied = _matched(db[COLLECTION].update_one(flt, {
             "$set": {"status": "queued", "next_attempt_at": next_at,
                      "last_error": reason},
             "$inc": {"attempts": 1},
             "$unset": {"claimed_at": "", "lease_until": "",
-                       "claim_token": ""}})
-        return
-    with json_doc_transaction(_path(), {"rows": {}}) as doc:
-        row = doc.setdefault("rows", {}).get(row_id)
-        if row is None:
-            return
-        if claim_token is not None and row.get("claim_token") != claim_token:
-            return
-        row["status"] = "queued"
-        row["next_attempt_at"] = next_at
-        row["last_error"] = reason
-        row["attempts"] = int(row.get("attempts") or 0) + 1
-        row.pop("claimed_at", None)
-        row.pop("lease_until", None)
-        row.pop("claim_token", None)
+                       "claim_token": ""}}))
+    else:
+        with json_doc_transaction(_path(), {"rows": {}}) as doc:
+            row = doc.setdefault("rows", {}).get(row_id)
+            applied = row is not None and (
+                claim_token is None or row.get("claim_token") == claim_token)
+            if applied:
+                row["status"] = "queued"
+                row["next_attempt_at"] = next_at
+                row["last_error"] = reason
+                row["attempts"] = int(row.get("attempts") or 0) + 1
+                row.pop("claimed_at", None)
+                row.pop("lease_until", None)
+                row.pop("claim_token", None)
+    if applied:
+        # A failed attempt that will be retried: not sent, not final.
+        _publish(row_id, {"status": "queued", "retrying": True, "last_error": reason})
+
+
+def status_of(row_id: str) -> dict[str, Any] | None:
+    """One row's delivery state, never its body: ``status``, ``attempts``,
+    ``last_error``. ``None`` when the row is unknown."""
+    db = _database()
+    if db is not None:
+        row = db[COLLECTION].find_one(
+            {"_id": row_id}, {"status": 1, "attempts": 1, "last_error": 1})
+    else:
+        row = load_json_doc(_path(), {"rows": {}}).get("rows", {}).get(row_id)
+    if row is None:
+        return None
+    return {"status": str(row.get("status") or ""),
+            "attempts": int(row.get("attempts") or 0),
+            "last_error": str(row.get("last_error") or "")}
 
 
 def queued() -> list[dict[str, Any]]:
