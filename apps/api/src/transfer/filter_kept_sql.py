@@ -23,11 +23,21 @@ writer's evaluator is still the only judge; the callable says so
 A judge that raised (as opposed to answering False) is counted on
 :attr:`KeptWhenWritten.raised`: the source could not judge the written copy,
 so the row is neither explained nor a leak — the ladder reports it unproven.
+
+Round 14: the judge's own session runs in UTC, and a zone-less cell of a
+``timestamptz`` column is given ``+00:00``. The writer stores an instant as UTC
+on a destination without zones and the typed filter reads a zone-less bound as
+UTC, so a source role set to another zone (``Asia/Tokyo``) shifted every such
+cell by its offset: east of UTC a legitimate drift failed as a leak, west of it
+a real leak could be excused. An array cell is passed as the column's own
+array literal (``{1,2}``), and a JSON or binary cell as its own text, never as
+Python's ``repr`` of it, which the column's input function refuses.
 """
 
 from __future__ import annotations
 
 import logging
+from datetime import datetime, timezone
 from typing import Any, Callable
 
 _PG = {"postgresql", "postgres"}
@@ -109,11 +119,15 @@ def _source_sql_judge(
                 ssl=bool(cfg.get("ssl", False)),
             )
             held["conn"].autocommit = True
+            with held["conn"].cursor() as cur:
+                # Zone-less instants are UTC to the writer and the typed filter:
+                # never to whatever zone the source role or server sets.
+                cur.execute("SET TIME ZONE 'UTC'")
         return held["conn"]
 
     def statement() -> Any:
         if "stmt" not in held:
-            types = _filter_column_types(conn(), schema, table, columns)
+            types = held["types"] = _filter_column_types(conn(), schema, table, columns)
             cells = sql.SQL(", ").join(
                 sql.SQL("CAST(%s AS {}) AS {}").format(sql.SQL(types[c]), sql.Identifier(c)) for c in columns
             )
@@ -122,9 +136,10 @@ def _source_sql_judge(
 
     def judge(row: dict[str, Any]) -> bool | None:
         by_source = {s: _get(row, t) for s, t in fpairs}
-        params = [_cell(by_source.get(c)) for c in columns]
+        stmt = statement()
+        params = [_cell(by_source.get(c), held["types"][c]) for c in columns]
         with conn().cursor() as cur:
-            cur.execute(statement(), (*params, *where[1]))
+            cur.execute(stmt, (*params, *where[1]))
             return cur.fetchone() is not None
 
     def close() -> None:
@@ -174,16 +189,35 @@ def _filter_column_types(conn: Any, schema: str, table: str, columns: list[str])
     return found
 
 
-def _cell(value: Any) -> Any:
+def _cell(value: Any, sql_type: str = "") -> Any:
     """A destination cell as the text the source column's own input function reads."""
-    from services.value_serializer import is_reader_null_cell, unescape_wire_text
+    from services.value_serializer import is_reader_null_cell
 
     if value is None or is_reader_null_cell(value):
         return None
     if isinstance(value, bool):
         return value
+    return _text(value, sql_type)
+
+
+def _text(value: Any, sql_type: str) -> Any:
+    """One scalar cell's text; a zone-less instant of a zoned column is UTC."""
+    from services.value_serializer import unescape_wire_text
+
     if isinstance(value, str):
-        return unescape_wire_text(value)
+        value = unescape_wire_text(value)
+    zoned = sql_type.startswith("timestamp") and sql_type.endswith("with time zone")
+    if zoned and isinstance(value, str):
+        try:
+            parsed = datetime.fromisoformat(value.strip())
+        except ValueError:
+            return value  # not ISO: the UTC session reads it
+        return value if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc).isoformat()
+    if zoned and isinstance(value, datetime) and value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc).isoformat()
+    if isinstance(value, str):
+        return value
     if hasattr(value, "isoformat"):
         return value.isoformat()
     return str(value)
+
