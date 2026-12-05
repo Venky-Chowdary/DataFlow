@@ -127,6 +127,13 @@ new high value.
 - Incremental reads **cannot see deletes** in the source. Use mirror or CDC
   when deletes matter.
 - A row that was changed without its cursor value moving forward is missed.
+- File and file-export routes record the exact keys delivered at the saved
+  cursor value. A file export that cannot tell which rows at that value it
+  already delivered delivers them again, and says so. See
+  [the upgrade notes](../operate/backup-and-upgrade.md#incremental-rows-at-the-saved-cursor-value-incremental-proof-fixes).
+- A file that changed below the saved cursor is not read again by
+  `incremental_append`. Use `incremental_deduped` (upsert by key) or reset
+  the cursor to pick up corrections.
 - On the fast copy path between PostgreSQL, MySQL and SQLite, the cursor types
   treated as safe are date, naive datetime or timestamp, text and integer.
   Time-zone-aware timestamps, booleans, floats, JSON and time-of-day columns

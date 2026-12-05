@@ -312,6 +312,35 @@ upgrade: the API moves files in both at its first start.
   run). `key_census_every` is off by default; when on, a missing key fails the
   run. Kill switch: `DATAWRAP_COMMIT_SAFE_WINDOW=0`.
 
+#### Incremental rows at the saved cursor value (incremental proof fixes)
+
+File and file-export routes now record the exact keys they delivered at the
+saved cursor value, stored with the watermark (`tie_keys`). A run decides a
+row at that value by its full key, not by the one key the watermark text
+holds.
+
+- **First run after the upgrade, file exports.** A file-export route
+  (`file_export` destination, for example PostgreSQL to CSV) has no
+  destination to ask which rows it already holds. On its first incremental
+  run after the upgrade, its last group of rows sharing the saved cursor
+  value is exported once more. The run message says so ("… were delivered
+  again …"). From then on the watermark keeps the keys and nothing repeats.
+  The one exception is a group whose only row is the one the watermark names:
+  that group is not exported again.
+- **File to database routes.** They ask the destination about the rows at
+  the saved cursor value on that first run, so nothing is repeated.
+- **More than 10,000 rows at one cursor value, or keys over about 1 MB.**
+  The watermark keeps a count and digest of that group instead of the keys.
+  When the group changes, a file export delivers the whole group again and
+  says so. Pick a finer cursor column (a timestamp) to avoid this.
+- **A changed file under `incremental_append`.** A file that changed below
+  the saved watermark is not read again: an inserting write does not re-load
+  rows it already loaded. The run message says so. Use upsert with a key, or
+  reset the cursor, to pick up corrections.
+- **Watermark store.** When MongoDB holds the watermarks and refuses a write,
+  the run now stops. Before, it saved the watermark to a local file that no
+  run read.
+
 #### Enterprise hardening (PR 430)
 
 New defaults. Each turns a protection on that was off or audit-only before.
