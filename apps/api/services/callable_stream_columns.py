@@ -37,7 +37,7 @@ from typing import Any, Mapping
 logger = logging.getLogger(__name__)
 
 _OUT_MODES = frozenset({"o", "b", "t"})
-_CATALOG_TIMEOUT_MS = 15_000
+_CATALOG_TIMEOUT_S = 15.0
 
 _FUNCTIONS_SQL = """
 SELECT p.proname, p.prokind, t.typtype, t.typrelid, t.typbasetype, p.prorettype::regtype::text AS rettype,
@@ -93,13 +93,13 @@ def _pg_catalog_columns(cfg: Mapping[str, Any], identifier: str) -> tuple[str, .
 
     from connectors.generic_sql import _engine
     from services.engine_pool import release_engine
+    from services.null_marker_probe import statement_timeout
 
     parts = [p.lower() for p in identifier.split(".")]  # unquoted: PostgreSQL folds to lower case
     params = {"name": parts[-1], "schema": parts[-2] if len(parts) > 1 else ""}
     engine = _engine(dict(cfg))
     try:
-        with engine.connect() as conn:
-            conn.execute(sa.text(f"SET LOCAL statement_timeout = {_CATALOG_TIMEOUT_MS}"))
+        with engine.connect() as conn, statement_timeout(conn, "postgresql", _CATALOG_TIMEOUT_S):
             rows = conn.execute(sa.text(_FUNCTIONS_SQL), params).mappings().all()
             found = {_columns_of(conn, row) for row in rows}
             conn.rollback()
@@ -115,14 +115,22 @@ def _pg_query_columns(cfg: Mapping[str, Any], sql: str, params: Mapping[str, Any
 
     from connectors.generic_sql import _engine
     from services.engine_pool import release_engine
+    from services.null_marker_probe import statement_timeout
     from services.sql_literals import escape_sqlalchemy_literal_colons
 
-    body = escape_sqlalchemy_literal_colons(sql).strip().rstrip(";")
+    # The stream's own text is the subquery, as its real read runs it; the
+    # wrapper around it is composed by SQLAlchemy, never formatted. The newline
+    # ends a trailing ``-- comment`` before the compiler's closing parenthesis.
+    body = escape_sqlalchemy_literal_colons(sql).strip().rstrip(";") + "\n"
+    header = (
+        sa.select(sa.literal_column("*"))
+        .select_from(sa.text(body).columns().subquery("_df_header"))
+        .limit(sa.literal_column("0"))  # a literal LIMIT 0: no bind a stream's ``:param_1`` could set
+    )
     engine = _engine(dict(cfg))
     try:
-        with engine.connect() as conn:
-            conn.execute(sa.text(f"SET LOCAL statement_timeout = {_CATALOG_TIMEOUT_MS}"))
-            result = conn.execute(sa.text(f"SELECT * FROM ({body}\n) AS _df_header LIMIT 0"), dict(params))
+        with engine.connect() as conn, statement_timeout(conn, "postgresql", _CATALOG_TIMEOUT_S):
+            result = conn.execute(header, dict(params))
             columns = [str(k) for k in result.keys()]
             result.close()
             conn.rollback()
