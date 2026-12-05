@@ -1500,6 +1500,17 @@ def _kept_table_carriers(
     }
 
 
+#: What the run knows about the file it loaded (``services.file_load_ledger``).
+_FILE_IDENTITY_KEYS = (
+    "file_digest", "file_route_key", "file_checksum_changed", "file_change_reread", "file_change_reread_declined",
+)
+
+
+def _keep_file_identity(dest_summary: dict[str, Any], identity: dict[str, Any]) -> None:
+    for key, value in identity.items():
+        dest_summary.setdefault(key, value)
+
+
 @date_locale_scoped  # the order this file's dates settle is this load's, never the caller's next read
 def stream_file_to_database(
     content: bytes | str | os.PathLike,
@@ -2090,6 +2101,10 @@ def stream_file_to_database(
         watermark = None
         incremental = False
         dest_summary["file_change_reread"] = True
+    # Round 14: the COPY result and each row batch replace the summary. The
+    # file's identity outlives them, so every verified load records its digest
+    # (a changed file is then seen on the next run, whatever path loaded it).
+    file_identity = {k: dest_summary[k] for k in _FILE_IDENTITY_KEYS if k in dest_summary}
     # Rounds 11, 12: the rows at the stored mark's own cursor value are judged
     # by the exact key tuples the watermark record keeps (else the destination
     # is asked), never by the mark's one-column, stripped tie part; the keys
@@ -2296,6 +2311,7 @@ def stream_file_to_database(
         # pass fingerprinted on this basis and Gate-8 must read back on it.
         dest_summary.setdefault("gate8_digest_types", dict(fingerprint_dest_types))
         _stamp_reconcile_sample_locale(dest_summary, number_locale)
+        _keep_file_identity(dest_summary, file_identity)
         return rows_copied, copy_ddl, dest_summary, columns
 
     keep_last_key: list[str] = []
@@ -3633,4 +3649,5 @@ def stream_file_to_database(
     dest_summary.update(dest_summary_extra_cells)
     dest_summary["empty_string_as_null_cells"] = int(empty_cell_nulls[0])
     _stamp_reconcile_sample_locale(dest_summary, number_locale)
+    _keep_file_identity(dest_summary, file_identity)
     return written, ddl_log, dest_summary, columns

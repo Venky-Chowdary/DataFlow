@@ -71,7 +71,7 @@ def test_a_changed_file_after_a_no_op_names_what_was_not_read_again(tmp_path, mo
         assert rec.get("file_change_reread_declined") is True, msg
         assert "The file changed since it was last loaded" in msg, msg
         assert "rows at or below the stored watermark were not read again" in msg, msg
-        assert "use upsert with a key, or reset the cursor" in msg, msg
+        assert "upsert or incremental_deduped (with a primary key)" in msg and "full_refresh_overwrite" in msg, msg
         assert _rows(dst, dest) == [("a", 1), ("c", 2)]  # nothing appended twice, nothing re-loaded
         r4 = _go(dst, THIRD[case], dest)  # the same file again: unchanged, nothing to say
         assert "The file changed since it was last loaded" not in str((r4.reconciliation or {}).get("message"))

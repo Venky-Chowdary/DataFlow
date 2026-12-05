@@ -3657,8 +3657,9 @@ def _note_file_change_declined(report: dict[str, Any], dest_summary: dict[str, A
     note = (
         " The file changed since it was last loaded, and rows at or below the stored watermark were not "
         "read again: this incremental write inserts, so it does not re-load rows already loaded, and an edit "
-        "or removal among them is not applied to the destination. To pick up corrections, use upsert with a "
-        "key, or reset the cursor and load the file again."
+        "or removal among them is not applied to the destination. To pick up corrections, load the file with "
+        "upsert or incremental_deduped (with a primary key), which re-read a changed file and update its rows "
+        "by key, or with full_refresh_overwrite, which reloads it."
     )
     report["message"] = f"{str(report.get('message') or '').rstrip()}{note}".strip()
 
