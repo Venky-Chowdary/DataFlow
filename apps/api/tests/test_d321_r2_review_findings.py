@@ -225,9 +225,16 @@ def test_sustained_api_pool_starvation_takes_the_pod_out_with_hysteresis(fresh_l
             await c.get("/health/ready")
             hogs = [asyncio.ensure_future(run_in_threadpool(release.wait, 30)) for _ in range(45)]
             started = time.monotonic()
-            while time.monotonic() - started < 3.5:
+            # Hold until the pod leaves rotation (or a generous deadline): the
+            # 2 s sustain is measured from the monitor's own samples, which a
+            # loaded CI runner can start late (PR #450: the first poll after the
+            # hogs took 1.6 s and the 503 came at ~3.6 s, just past a fixed
+            # 3.5 s window). The burst rule below still pins the early 200s.
+            while time.monotonic() - started < 10.0:
                 r = await c.get("/health/ready")
                 timeline.append((round(time.monotonic() - started, 2), "held", r.status_code))
+                if r.status_code == 503 and time.monotonic() - started >= 2.0:
+                    break
                 await asyncio.sleep(0.25)
             release.set()
             await asyncio.gather(*hogs)
