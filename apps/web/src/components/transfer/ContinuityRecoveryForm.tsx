@@ -39,6 +39,8 @@ interface ContinuityRecoveryFormProps {
   onAccept?: (reason: string) => Promise<void>;
   /** Switch to full_refresh_overwrite and rebuild from the source. */
   onRebuild?: () => void;
+  /** Button label. The job and schedule views name the baseline explicitly. */
+  acceptLabel?: string;
 }
 
 /**
@@ -46,7 +48,12 @@ interface ContinuityRecoveryFormProps {
  * because it is written to the audit log; rebuilding needs none because it
  * re-derives the destination from the source.
  */
-export function ContinuityRecoveryForm({ missing, onAccept, onRebuild }: ContinuityRecoveryFormProps) {
+export function ContinuityRecoveryForm({
+  missing,
+  onAccept,
+  onRebuild,
+  acceptLabel,
+}: ContinuityRecoveryFormProps) {
   const { toast } = useToast();
   const inputId = useId();
   const [reason, setReason] = useState("");
@@ -100,7 +107,7 @@ export function ContinuityRecoveryForm({ missing, onAccept, onRebuild }: Continu
               disabled={!trimmed || busy}
               leadingIcon={<DtIcon name="shield" size={14} />}
             >
-              {busy ? "Recording…" : missing ? "Accept removal" : "Accept current destination"}
+              {busy ? "Recording…" : missing ? "Accept removal" : (acceptLabel || "Accept current destination")}
             </Button>
           </div>
         </>

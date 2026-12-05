@@ -35,9 +35,15 @@ import { CopyIdChip } from "../components/ui/CopyIdChip";
 import { PageFrame } from "../components/ui/PageFrame";
 import { PageShell } from "../components/ui/PageShell";
 import { useToast } from "../components/Toast";
+import { ContinuityRecoveryForm } from "../components/transfer/ContinuityRecoveryForm";
+import {
+  ACCEPT_DESTINATION_BASELINE_LABEL,
+  continuityRebaselineDestination,
+  jobBaselineAcceptOffer,
+} from "../lib/scheduleRunStatus";
 import { useConfirm } from "../components/ui/ConfirmDialog";
 import { useActiveData } from "../lib/DataContext";
-import { confirmCopilotAction, fetchJob, fetchJobMappingProof, renameJob, retryJob, resumeJob, stageJobSync, RetryRefusedError, SyncAlreadyRunningError } from "../lib/api";
+import { confirmCopilotAction, fetchJob, fetchJobMappingProof, rebaselineContinuity, renameJob, retryJob, resumeJob, stageJobSync, RetryRefusedError, SyncAlreadyRunningError } from "../lib/api";
 import {
   jobFilterCounts,
   jobHistoryFromResponse,
@@ -253,6 +259,8 @@ type JobEvidenceDrawer =
 
 interface JobDetailRecord extends JobProgress {
   transfer_request?: {
+    /** The destination endpoint the run wrote (secrets masked by the API). */
+    destination?: Record<string, unknown> | null;
     mappings?: {
       source?: string;
       target?: string;
@@ -387,6 +395,8 @@ export function JobsPage({ jobs: recentJobs, history: recentHistory, onRefresh, 
   const mobileBackRef = useRef<HTMLButtonElement>(null);
   const mobileDetailOpenRef = useRef(false);
   const [liveJob, setLiveJob] = useState<JobDetailRecord | null>(null);
+  // D204: the table the failed run's continuity check refused (schema included).
+  const rebaselineTarget = useMemo(() => continuityRebaselineDestination(liveJob), [liveJob]);
   const [detailNonce, setDetailNonce] = useState(0);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailRead, setDetailRead] = useState<{ id: string | null; state: JobDetailRead }>({ id: null, state: "pending" });
@@ -981,6 +991,9 @@ export function JobsPage({ jobs: recentJobs, history: recentHistory, onRefresh, 
     setMobileListOpen(false);
   }, []);
   const jobRunGate = useWriteGate(PERMISSIONS.jobRun);
+  // D204: the rebaseline endpoint enforces connector.write; so does the control.
+  const baselineGate = useWriteGate(PERMISSIONS.connectorWrite, "accept the destination as the baseline");
+  const baselineOffer = jobBaselineAcceptOffer(liveJob, baselineGate.allowed);
   const pickJob = useCallback((jobId: string) => {
     setSelectedId(jobId);
     setExplicitPick(true);
@@ -2185,6 +2198,29 @@ export function JobsPage({ jobs: recentJobs, history: recentHistory, onRefresh, 
                               <p className="df2-permission-inline" data-testid="jobs-sync-refusal">{jobRunGate.reason}</p>
                             )}
                           </div>
+                        )}
+                        {detailTab === "detail" && selected.status === "failed" && baselineOffer === "refused" && (
+                          <p className="df2-permission-inline" data-testid="jobs-baseline-refusal" {...baselineGate.attrs}>
+                            {baselineGate.reason}
+                          </p>
+                        )}
+                        {detailTab === "detail" && selected.status === "failed" && baselineOffer === "offer" && rebaselineTarget && (
+                          <ContinuityRecoveryForm
+                            missing={liveJob?.error_details?.mismatch === "destination_missing"}
+                            acceptLabel={ACCEPT_DESTINATION_BASELINE_LABEL}
+                            onAccept={async (reason) => {
+                              // The server requires and audits the reason too.
+                              const out = await rebaselineContinuity(rebaselineTarget, reason);
+                              const released = Array.isArray(out.released_schedules) ? out.released_schedules.length : 0;
+                              toast({
+                                title: "Destination accepted as the baseline",
+                                message: released
+                                  ? "The schedule can run again. The reason is in the audit log."
+                                  : "Recorded in the audit log. The destination was not changed.",
+                                tone: "success",
+                              });
+                            }}
+                          />
                         )}
                         {detailTab === "detail" && selected.status === "failed" && (
                           <div className="df2-jobs-v3-actions">
