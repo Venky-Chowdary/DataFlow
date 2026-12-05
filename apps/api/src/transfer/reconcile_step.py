@@ -3647,6 +3647,22 @@ def _note_filtered_reread_skipped(
     _note_filtered_reread(report, dest_summary, engine, False, reason)
 
 
+def _note_file_change_declined(report: dict[str, Any], dest_summary: dict[str, Any]) -> None:
+    """Round 13: say in plain words that a changed file was not re-read below the stored mark."""
+    if not isinstance(report, dict) or not isinstance(dest_summary, dict):
+        return
+    if not dest_summary.get("file_change_reread_declined"):
+        return
+    report["file_change_reread_declined"] = True
+    note = (
+        " The file changed since it was last loaded, and rows at or below the stored watermark were not "
+        "read again: this incremental write inserts, so it does not re-load rows already loaded, and an edit "
+        "or removal among them is not applied to the destination. To pick up corrections, use upsert with a "
+        "key, or reset the cursor and load the file again."
+    )
+    report["message"] = f"{str(report.get('message') or '').rstrip()}{note}".strip()
+
+
 def _note_watermark_tie(report: dict[str, Any], dest_summary: dict[str, Any]) -> None:
     """Rounds 11, 12: what a file or batch route found at its stored watermark's own cursor value."""
     tie = dest_summary.get("watermark_tie") if isinstance(dest_summary, dict) else None
@@ -8018,6 +8034,7 @@ def _run_reconciliation_impl(
             )
         _note_filtered_reread_skipped(stamped, dest_summary, source_endpoint, records)
         _note_watermark_tie(stamped, dest_summary)
+        _note_file_change_declined(stamped, dest_summary)
         if physical_state:
             stamped["physical_state"] = dict(physical_state)
         stamped = _apply_n5_gate8_extensions(stamped, n5_ctx)
