@@ -1255,11 +1255,13 @@ def probe_source_duplicate_keys_result(
                 cfg, db_type, table, pk_columns, limit=limit
             )
             if not complete:
+                from services.error_taxonomy import driver_sentence
+
                 return SourceDuplicateProbeResult(
                     findings=findings,
                     status="skipped_unsupported",
                     message=(
-                        f"{db_type} SQL uniqueness probe failed ({sql_exc}); "
+                        f"{db_type} SQL uniqueness probe failed ({driver_sentence(sql_exc)}); "
                         f"payload exceeds the {_PAYLOAD_SCAN_CAP:,}-row "
                         f"scan cap ({scanned:,} read); uniqueness on "
                         f"({pk_label}) is unproven for the remainder"
@@ -1288,9 +1290,13 @@ def probe_source_duplicate_keys_result(
         )
     except Exception as exc:
         logger.warning("Source duplicate-key probe failed: %s", exc, exc_info=exc)
+        from services.error_taxonomy import driver_sentence
+
         return SourceDuplicateProbeResult(
             status="error",
-            message=f"Source uniqueness probe failed: {exc}"[:400],
+            # The driver's sentence only: never the SQL sent (D308 rewrites a
+            # bounded MariaDB read) or a host.
+            message=f"Source uniqueness probe failed: {driver_sentence(exc)}"[:400],
             db_type=db_type,
             primary_key_columns=pk_columns,
         )

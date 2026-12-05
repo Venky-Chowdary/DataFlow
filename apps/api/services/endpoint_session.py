@@ -30,7 +30,9 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import hashlib
 import logging
+import secrets
 import threading
 from collections.abc import Callable, Hashable, Iterable, Iterator
 from typing import Any
@@ -53,9 +55,12 @@ class _Pool:
 
 
 class _Scope:
-    def __init__(self, engines: frozenset[str] | None = None) -> None:
+    def __init__(self, engines: frozenset[str] | None = None, *, share_reads: bool = True) -> None:
         #: Engines this scope shares; ``None`` means every engine.
         self.engines = engines
+        #: Row reads share a session too (a plan's sample and fit scan, D308).
+        #: A transfer job's reads keep their own sessions.
+        self.share_reads = share_reads
         self.lock = threading.Lock()
         self.pools: dict[tuple[str, Hashable], _Pool] = {}
         self.closed = False
@@ -84,16 +89,19 @@ def _close_quietly(conn: Any, close: Callable[[Any], None]) -> None:
 
 
 @contextlib.contextmanager
-def endpoint_session_scope(engines: Iterable[str] | None = None) -> Iterator[None]:
+def endpoint_session_scope(
+    engines: Iterable[str] | None = None, *, share_reads: bool = True
+) -> Iterator[None]:
     """Share one session per endpoint until the block ends (re-entrant).
 
     ``engines`` limits sharing to those engines (a transfer job shares its
-    SFTP login; its database sessions stay its own).
+    SFTP login; its database sessions stay its own). ``share_reads=False``
+    keeps row reads on their own sessions (a transfer job's reads).
     """
     if _scope.get() is not None:
         yield
         return
-    scope = _Scope(frozenset(engines) if engines is not None else None)
+    scope = _Scope(frozenset(engines) if engines is not None else None, share_reads=share_reads)
     token = _scope.set(scope)
     try:
         yield
@@ -114,6 +122,21 @@ def in_scope(engine: str = "") -> bool:
         # budget) holds a copy of a scope that is gone: it owns its sessions.
         return False
     return not engine or scope.engines is None or engine in scope.engines
+
+
+def scope_shares_reads(engine: str = "") -> bool:
+    """Row reads of ``engine`` share the scope's session (a tool call, not a job)."""
+    scope = _scope.get()
+    return in_scope(engine) and scope is not None and scope.share_reads
+
+
+#: A per-process key: a pool key is a keyed one-way digest, so no password,
+#: token or private key is ever held in (or printed from) a scope's pools.
+_KEY_SALT = secrets.token_bytes(16)
+
+
+def _digest(key: Hashable) -> str:
+    return hashlib.blake2b(repr(key).encode("utf-8", "replace"), key=_KEY_SALT, digest_size=20).hexdigest()
 
 
 def scope_stats() -> dict[str, dict[str, int]]:
@@ -138,7 +161,8 @@ def borrow(
     the caller owns ``conn`` as before. Inside a scope the caller must call
     ``release()`` instead of closing (shared sessions: ``release`` is a no-op).
     ``key`` must hold everything that makes two logins different (host, port,
-    database, user, credential, role, warehouse...).
+    database, user, credential, TLS plan, role, warehouse...). It is kept only
+    as a keyed digest.
     """
     scope = _scope.get()
     if (
@@ -148,7 +172,7 @@ def borrow(
     ):
         # Closed: nothing would ever close a session opened into it (D187).
         return open_fn(), None
-    pool_key = (engine, key)
+    pool_key = (engine, _digest(key))
     with scope.lock:
         pool = scope.pools.get(pool_key)
         if pool is None:

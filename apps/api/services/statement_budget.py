@@ -41,6 +41,18 @@ def _family(dbapi_connection: Any) -> str:
     return ""
 
 
+def _is_mariadb(dbapi_connection: Any) -> bool:
+    """From the handshake PyMySQL kept (``5.5.5-10.11.14-MariaDB-...``): no round trip.
+
+    MariaDB behind a proxy that announces a MySQL version is taken for MySQL,
+    as before this check: its ``MAX_EXECUTION_TIME`` fails and is logged.
+    """
+    version = getattr(dbapi_connection, "server_version", "") or ""
+    if isinstance(version, (bytes, bytearray)):
+        version = bytes(version).decode("utf-8", "replace")
+    return "mariadb" in str(version).lower()
+
+
 def _execute(dbapi_connection: Any, statement: str, *, outside_transaction: bool = False) -> None:
     """Run one session statement; PostgreSQL runs it outside any transaction so
     the consumer's first statement (``SET TRANSACTION READ ONLY``) still opens it."""
@@ -86,6 +98,12 @@ def _on_checkout(dbapi_connection: Any, record: Any, _proxy: Any) -> None:
                 f"SET statement_timeout = {millis}",
                 outside_transaction=True,
             )
+        elif family == "mysql" and _is_mariadb(dbapi_connection):
+            # MariaDB has no MAX_EXECUTION_TIME, and its max_statement_time
+            # also cuts DML and DDL (half-applied on Aria/MyISAM). Nothing is
+            # set on the session: each read carries the budget itself
+            # (``_bound_mariadb_read``).
+            return
         elif family == "mysql":
             _execute(dbapi_connection, f"SET SESSION MAX_EXECUTION_TIME = {millis}")
         elif family == "pyodbc":
@@ -96,6 +114,44 @@ def _on_checkout(dbapi_connection: Any, record: Any, _proxy: Any) -> None:
         record.info[_FLAG] = family
     except Exception as exc:  # noqa: BLE001 - a bound is best effort
         logger.debug("statement budget not applied (%s): %s", family, exc)
+
+
+def _bound_mariadb_read(
+    _conn: Any, cursor: Any, statement: str, parameters: Any, _context: Any, executemany: bool
+) -> tuple[str, Any]:
+    """A MariaDB read inside a tool call carries the call's budget, and only a read.
+
+    ``SET STATEMENT max_statement_time=N FOR SELECT ...`` bounds that one
+    statement on the server (D423: the NULL-cursor COUNT ran unbounded on
+    MariaDB) without leaving anything on the session, so a write, DDL or bulk
+    statement on the same or a later checkout never runs under a limit that
+    would cut it part-way. Every ``SELECT`` / ``WITH`` read is bounded,
+    whatever ran before it in its transaction; which statements count as
+    reads is ``mysql_session_hygiene.is_boundable_read`` (comments and a
+    leading ``(`` skipped; an executable ``/*! */`` comment, ``INTO``, ``:=``,
+    ``FOR UPDATE`` and ``WITH ... DELETE/UPDATE`` never bounded).
+
+    A read whose stored function writes (directly or through a view, an audit
+    function on MyISAM say) is bounded like any read: cut short, it may leave
+    some of those writes behind. It is not run read-only (review 4): MariaDB
+    applies ``SET STATEMENT tx_read_only=1`` only when the read opens the
+    transaction, and then the whole transaction stays read-only, so the
+    caller's own write after that read was refused (ERROR 1792); after any
+    earlier statement in the transaction the setting is ignored.
+    """
+    dbapi_connection = getattr(cursor, "connection", None)
+    if executemany or _family(dbapi_connection) != "mysql" or not _is_mariadb(dbapi_connection):
+        return statement, parameters
+    from connectors.mysql_session_hygiene import is_boundable_read
+
+    if not is_boundable_read(statement):
+        return statement, parameters
+    from src.ai.copilot.tool_deadline import statement_timeout_seconds
+
+    seconds = statement_timeout_seconds()
+    if seconds is None:
+        return statement, parameters
+    return f"SET STATEMENT max_statement_time={seconds:.3f} FOR {statement}", parameters
 
 
 def _on_connect(dbapi_connection: Any, _record: Any) -> None:
@@ -196,6 +252,7 @@ def install() -> None:
             return
         try:
             from sqlalchemy import event
+            from sqlalchemy.engine import Engine
             from sqlalchemy.engine.default import DefaultDialect
             from sqlalchemy.pool import Pool
         except ImportError:  # pragma: no cover - SQLAlchemy is a dependency
@@ -208,4 +265,5 @@ def install() -> None:
         event.listen(Pool, "close_detached", _on_gone)
         event.listen(Pool, "invalidate", _on_gone)
         event.listen(DefaultDialect, "do_connect", _on_do_connect)
+        event.listen(Engine, "before_cursor_execute", _bound_mariadb_read, retval=True)
         _installed = True

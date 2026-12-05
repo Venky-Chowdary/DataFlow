@@ -221,6 +221,21 @@ Limits: the check uses the Validate sample, not every row. A sample with no
 values is not proof the column is empty. The ledger records who approved; it
 does not verify that person's identity beyond their session.
 
+### Time limits on plan reads (MariaDB)
+
+Pilot's plan and other tool calls read a MariaDB source with
+`max_statement_time` set on each read, never on the session. The limit is the
+time the tool call has left. A read that reaches the limit is stopped by the
+server, and the gate that needed it reports the probe as unmeasured. A
+write, DDL or bulk load never runs under this limit.
+
+Limit: a view or `SELECT` that calls a stored function which writes, such as
+an audit function that logs each row read, can be cut part-way. On MyISAM or
+Aria tables the rows the function wrote before the cut stay; InnoDB undoes
+them with the statement. MariaDB has no per-statement read-only guard that
+would not also refuse the run's own later writes in the same transaction, so
+Datawrap does not try to refuse such a read in advance.
+
 ## Gate-8 (after the write)
 
 Gate-8 is the comparison of source and destination after the write. The

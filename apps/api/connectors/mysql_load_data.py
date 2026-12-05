@@ -242,6 +242,21 @@ def _remember_identity(connection: Any, text: str) -> None:
         pass
 
 
+def remember_server_identity(connection: Any, version: Any, comment: Any) -> str:
+    """Cache ``@@version`` / ``@@version_comment`` read elsewhere; same rules as below."""
+    text = " ".join(str(v).strip() for v in (version, comment) if v is not None and str(v).strip())
+    if any(marker in text.lower() for marker in _PROXY_MARKERS):
+        text = ""  # the proxy answered for itself: the backend is unknown
+    _remember_identity(connection, text)
+    return text
+
+
+def both_checks_off(unique_checks: Any, foreign_key_checks: Any) -> bool:
+    """The session state that starts MariaDB's empty-table bulk insert mode."""
+    return (str(unique_checks).strip().lower() in _OFF_VALUES
+            and str(foreign_key_checks).strip().lower() in _OFF_VALUES)
+
+
 def mysql_server_version_text(cursor: Any, conn: Any | None = None, *, query: bool = True) -> str:
     """What the server says it is: ``@@version`` plus ``@@version_comment``.
 

@@ -129,6 +129,9 @@ def _write_success_status(mongo: Any, job_id: str, status: str, **fields: Any) -
     from services.added_column_stale_rows import pop_unmeasured_note
 
     unmeasured = pop_unmeasured_note(job_id)  # D438: never a silent green
+    null_unmeasured = str((fields.get("destination_summary") or {}).get("null_cursor_unmeasured") or "")
+    if null_unmeasured:  # D423: a NULL-cursor count the run could not take exactly
+        unmeasured = f"{unmeasured} {null_unmeasured}".strip()
     if unmeasured:
         fields["post_commit_warnings"] = [*(fields.get("post_commit_warnings") or []), unmeasured]
         fields["message"] = f"{fields.get('message') or ''} {unmeasured}".strip()

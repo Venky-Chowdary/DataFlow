@@ -88,6 +88,9 @@ def test_mysql_introspect_opens_one_session_per_preflight(monkeypatch) -> None:
         def rollback(self):
             return None
 
+        def query(self, sql, unbuffered=False):  # noqa: ARG002 - PyMySQL's signature
+            return 0
+
         def close(self):
             return None
 

@@ -1238,10 +1238,16 @@ def plan_transfer(
 
     def _read_destination() -> dict[str, Any]:
         try:
-            return _introspect(dst_conn, dst_table, purpose="destination")
+            info = dict(_introspect(dst_conn, dst_table, purpose="destination"))
         except Exception as exc:
             _LOG.warning("plan_transfer dest introspect failed: %s", exc, exc_info=True)
             return {"ok": False, "error": str(exc), "columns": [], "db_type": "", "cfg": {}}
+        # Map grades an Oracle zone pair on the destination session. Reading it
+        # here keeps a destination login out of the Map step (D444).
+        from services.oracle_session_scope import probe_destination_pin
+
+        info["oracle_pin"] = probe_destination_pin(_engine_format(info), info.get("config") or None)
+        return info
 
     def _read_source() -> tuple[dict[str, Any], list[dict[str, Any]]]:
         info = _introspect(src_conn, src_table, purpose="source", execute_shape=True)
@@ -1517,7 +1523,7 @@ def plan_transfer(
     with oracle_destination_scope(
         # A table this run creates reads back not-found; its connection is
         # still the session the run writes on. An unopened one stays unconfirmed.
-        _engine_format(dst_info), dst_info.get("config") or None
+        _engine_format(dst_info), dst_info.get("config") or None, probed=dst_info.get("oracle_pin"),
     ):
         mapping = run_mapping_pipeline(
             [r["name"] for r in src_rows],

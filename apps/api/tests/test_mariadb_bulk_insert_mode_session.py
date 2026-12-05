@@ -28,8 +28,13 @@ from connectors.mysql_load_data import (  # noqa: E402
     mysql_bulk_load_session_settings,
     parse_mysql_family_version,
 )
+from connectors.mysql_session_batch import STATE_SQL  # noqa: E402
 
 IDENTITY_SQL = "SELECT @@version AS v, @@version_comment AS c"
+STRICT_MODE = (
+    "STRICT_TRANS_TABLES,STRICT_ALL_TABLES,ERROR_FOR_DIVISION_BY_ZERO,"
+    "NO_ZERO_DATE,NO_ZERO_IN_DATE,NO_ENGINE_SUBSTITUTION"
+)
 MARIADB_10_11 = "5.5.5-10.11.14-MariaDB-0ubuntu0.24.04.1"
 MARIADB_10_6_0 = "5.5.5-10.6.0-MariaDB"
 MARIADB_10_5 = "5.5.5-10.5.27-MariaDB-log"
@@ -62,17 +67,26 @@ class _Cursor:
         self.sql: list[str] = []
         self._row: Any = None
 
-    def execute(self, sql: str, *_args: Any) -> None:
+    def execute(self, sql: str, *args: Any) -> None:
         if self.fail_on and self.fail_on in sql:
             raise RuntimeError("refused")
         self.sql.append(sql)
         if sql == IDENTITY_SQL:
             self._row = self.version_row
+        elif sql == STATE_SQL:
+            # The batched login read (D308): mode, identity and both checks.
+            version, comment = self.version_row or (None, None)
+            self._row = (STRICT_MODE, version, comment, *self.session)
+        elif sql.startswith("SET @@SESSION."):
+            names = re.findall(r"@@SESSION\.(\w+) = %s", sql)
+            for name, value in zip(names, args[0] if args else ()):
+                if name in ("unique_checks", "foreign_key_checks"):
+                    self.session[name == "foreign_key_checks"] = int(value)
+            self._row = None
         elif sql.startswith("SELECT @@SESSION.unique_checks"):
             self._row = tuple(self.session)
         elif sql.startswith("SELECT @@SESSION.sql_mode"):
-            self._row = ("STRICT_TRANS_TABLES,STRICT_ALL_TABLES,ERROR_FOR_DIVISION_BY_ZERO,"
-                         "NO_ZERO_DATE,NO_ZERO_IN_DATE,NO_ENGINE_SUBSTITUTION",)
+            self._row = (STRICT_MODE,)
         else:
             m = re.fullmatch(r"SET SESSION unique_checks=(\d)", sql)
             if m:
@@ -263,10 +277,13 @@ def test_write_session_guards_turn_a_check_on_for_mariadb_with_globals_off():
 
     conn = _GuardConn(MARIADB_10_11, session=(0, 0))
     apply_mysql_session_guards(conn)
-    assert "SET SESSION unique_checks=1" in conn.cur.sql
+    assert conn.cur.session == [1, 0]
     conn = _GuardConn(MYSQL_8, session=(0, 0))
     apply_mysql_session_guards(conn)
-    assert not any("unique_checks" in s for s in conn.cur.sql)
+    # MySQL has no such bulk insert mode: its session keeps both checks off
+    # (the login reads them in its one state read, D308, but never sets them).
+    assert conn.cur.session == [0, 0]
+    assert not any(s.startswith("SET") and "unique_checks" in s for s in conn.cur.sql)
 
 
 def test_pooled_sqlalchemy_mariadb_session_is_guarded_and_never_breaks_the_pool():

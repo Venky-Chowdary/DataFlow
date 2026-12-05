@@ -1048,7 +1048,7 @@ def _stream_database_transfer_impl(
     # filtered scan drops NULLs before the client-side bound could refuse
     # them), so the probe runs for every source it can measure; a source that
     # hands NULL-cursor rows over is refused by the client-side bound instead.
-    null_cursor_rows_skipped: int | None = None
+    null_cursor_rows_skipped: Any = None
     if run.cfg.incremental and run.cfg.cursor_source_col and run.cfg.watermark:
         null_cursor_rows_skipped = _null_cursor_rows_skipped(
             run.cfg.src_cfg, cursor_source_object or run.cfg.table, run.cfg.cursor_source_col
@@ -3713,20 +3713,19 @@ def _stream_database_transfer_impl(
     return run.tally.written, run.cfg.ddl_log, run.tally.dest_summary, run.cfg.columns
 
 
-def _null_cursor_rows_skipped(src_cfg: Any, table: str, cursor_column: str) -> int | None:
-    """Source rows a ``cursor > watermark`` read can never see (None = unmeasured)."""
-    try:
-        from services.null_cursor_probe import probe_null_cursor_count
+def _null_cursor_rows_skipped(src_cfg: Any, table: str, cursor_column: str) -> Any:
+    """The NULL-cursor probe a ``cursor > watermark`` read is stamped with (D99, D423)."""
+    from services.null_cursor_probe import failed_probe, probe_null_cursor_count
 
-        probe = probe_null_cursor_count(
+    try:
+        return probe_null_cursor_count(
             source_config=src_cfg,
             source_table=table,
             source_collection=str((src_cfg or {}).get("collection") or ""),
             cursor_column=cursor_column,
         )
-    except Exception:  # noqa: BLE001 — unmeasured is stamped as unmeasured
-        return None
-    return int(probe.null_count or 0) if probe.ran else None
+    except Exception as exc:  # noqa: BLE001 — unmeasured is stamped as unmeasured
+        return failed_probe(exc)  # the driver's sentence, never the SQL sent
 
 
 def _typed_value_source(fmt: str) -> bool:
