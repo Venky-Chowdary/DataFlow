@@ -148,6 +148,18 @@ def unsigned_bare_int_fits_signed_target(source_type: str, target_type: str) -> 
     return tgt_w is not None and tgt_w >= 64
 
 
+#: JSON wires whose ``decimal`` field is the cell's exact text: Kafka writes a
+#: DECIMAL and a string field as the same JSON string (``to_json_value``, D203),
+#: and its reader samples that field back as ``VARCHAR``. Grading DECIMAL ->
+#: VARCHAR as a collapse there held run 2 of every CSV -> Kafka append for a
+#: review of the carrier run 1 wrote (D418). Every Kafka-family spelling is
+#: the same wire: the set is ``services.copy_kafka_common._KAFKA_FAMILY``
+#: (test_review_pe_delta pins the two equal).
+_EXACT_TEXT_DECIMAL_WIRES = frozenset({
+    "kafka", "apache_kafka", "confluent", "confluent_kafka", "redpanda", "msk", "amazon_msk",
+})
+
+
 def dest_lacks_fixed_point_decimal(dest_db: str) -> bool:
     """True when the destination engine has no fixed-point DECIMAL carrier.
 
@@ -171,6 +183,8 @@ def dest_lacks_fixed_point_decimal(dest_db: str) -> bool:
     db = _normalize_dest_db(dest_db) if dest_db else ""
     if not db:
         return False
+    if db in _EXACT_TEXT_DECIMAL_WIRES:
+        return True
     if db in _DECIMAL_PARAM_TEMPLATES:
         return False
     carrier = DDL_TYPES.get(db, {}).get(LOGICAL_DECIMAL) or DEFAULT_DDL.get(db)

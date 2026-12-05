@@ -1716,6 +1716,7 @@ def _run_query(
     surface: str = "query",
     json_engine_text: bool = False,
     workspace_id: str = "",
+    plan_sample: bool = False,
 ):
     ctype = (connector.type or "").lower().strip()
     with connector_operation(
@@ -1741,7 +1742,9 @@ def _run_query(
                 )
             else:
                 # MySQL-wire family must use pymysql dialect (handled in generic_sql._DRIVERNAME_MAP).
-                result = _run_sql_query(connector, body, json_engine_text=json_engine_text)
+                result = _run_sql_query(
+                    connector, body, json_engine_text=json_engine_text, plan_sample=plan_sample
+                )
         except HTTPException as exc:
             if exc.status_code < 500:
                 op.failed(category="invalid_request", error=exc)
@@ -2151,6 +2154,7 @@ def _run_sql_query(
     apply_limit: bool = True,
     on_row=None,
     statement_timeout_seconds: float | None = None,
+    plan_sample: bool = False,
 ):
     """Run one read-only query; an Oracle ORA-01466 before any row is re-run.
 
@@ -2175,6 +2179,7 @@ def _run_sql_query(
                 apply_limit=apply_limit,
                 on_row=counting_on_row,
                 statement_timeout_seconds=statement_timeout_seconds,
+                plan_sample=plan_sample,
             )
         except Exception as exc:
             if attempt + 1 >= attempts or delivered[0] or not _oracle_definition_changed(exc):
@@ -2195,6 +2200,7 @@ def _run_sql_query_once(
     apply_limit: bool = True,
     on_row=None,
     statement_timeout_seconds: float | None = None,
+    plan_sample: bool = False,
 ):
     raw_query = body.query.strip()
     if not raw_query:
@@ -2283,6 +2289,13 @@ def _run_sql_query_once(
 
                 restore_json = exact_pg_json_numbers(conn)
 
+            if plan_sample and _is_sqlserver_dialect(dialect):
+                # The plan's own TOP-n sample reads DATETIME2(7) as Execute does
+                # (D372). Only that generated statement: a user's query, export
+                # or playground SQL is never rewritten.
+                from connectors.sqlserver_tick import seven_digit_sample_sql
+
+                clean_query = seven_digit_sample_sql(conn, clean_query, plan_sample=True)
             tz_positions: frozenset[int] = frozenset()
             if _is_oracle_connector(connector.type):
                 # python-oracledb reads TIMESTAMP WITH [LOCAL] TIME ZONE naive,

@@ -1326,7 +1326,10 @@ def plan_transfer(
             return _tool_result(
                 tool,
                 success=False,
-                error=_source_read_error(src_conn, src_table, str(src_info["error"] or "")),
+                error=_source_read_error(
+                    src_conn, src_table, str(src_info["error"] or ""),
+                    types_unread=bool((src_info.get("raw") or {}).get("native_types_unavailable")),
+                ),
             )
     if dest_exists is None and not dst_info.get("ok"):
         # D436: a destination that refused the sign-in is that finding, not an
@@ -1969,11 +1972,17 @@ def _source_notes(src_info: dict[str, Any]) -> list[dict[str, Any]]:
     return notes
 
 
-def _source_read_error(src_conn: dict[str, Any], src_table: str, detail: str) -> str:
+def _source_read_error(
+    src_conn: dict[str, Any], src_table: str, detail: str, *, types_unread: bool = False
+) -> str:
     """Why the source could not be read, naming the source system (D169).
 
     A source that never answered read "Could not read `orders` ... Ask me to
     list tables": the advice for a missing table, for a host that is down.
+    ``types_unread``: the signed-in catalog read did not finish, so native
+    column types are unknown; nothing was classified and the remedy is a
+    retry of the plan (D440). A rejected sign-in is never that: it names the
+    credential first.
     """
     target = describe_target(src_conn)
     name = src_conn.get("name") or "the source"
@@ -1986,6 +1995,8 @@ def _source_read_error(src_conn: dict[str, Any], src_table: str, detail: str) ->
     if finding:
         # D436: a rejected sign-in names the credential, not "list tables".
         return f"Source connection {name}: {finding} Nothing was staged."
+    if types_unread:
+        return f"Source {where}, `{src_table}`: {detail.strip()} Retry the plan. Nothing was staged."
     from services.error_taxonomy import (
         SQLSERVER_OBJECT_OR_AUTH,
         sqlserver_error_numbers,

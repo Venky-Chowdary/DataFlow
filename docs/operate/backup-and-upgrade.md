@@ -452,6 +452,40 @@ is still running signs contracts the old way, and they are refused too.
 Drain or stop the old API and worker processes, or keep schedules paused,
 until every process runs this build.
 
+#### SQL Server DATETIME2(7) seventh digit (D372)
+
+- **What changed.** A SQL Server `DATETIME2(7)` value whose seventh
+  fractional digit (100 ns) is not zero now keeps that digit wherever
+  Datawrap spells a timestamp as text: JSON payloads, query results and Map's
+  sample values. Before, a source read with the pyodbc driver carried the
+  digit only into SQL Server and text destinations; JSON payloads were
+  written with six digits (`.123456` for `.1234567`). A value
+  whose seventh digit is zero, and every other source, is spelled exactly as
+  before.
+- **The plan sees the digit too.** `plan_transfer` still samples SQL Server
+  with its bounded `SELECT TOP n` preview. Under pymssql that preview now
+  reads `DATETIME2(7)` columns as SQL Server's own style-121 text
+  (`2024-01-01 10:00:00.1234567`), the text Execute's reader uses, so a plan
+  flags a used seventh digit going into a six-digit column before Execute
+  does. Only the sampler's own statement is read this way: a query, export
+  or playground statement you write is never rewritten.
+- **What a re-run notices.** Rows written by an earlier release can hold six
+  digits where the source has seven. A re-run of the same route that
+  compares what it writes with what an earlier run wrote can see such a value
+  as changed once:
+  - Redis documents and hashes (written as JSON text) may be rewritten once
+    with seven digits.
+  - Vector metadata hashes (`vector_metadata_hash`) change for those rows,
+    so the vectors may be upserted once.
+  - SaaS payloads and BigQuery `STRING` values that carry the timestamp as
+    JSON text carry seven digits.
+  - The query API (`POST /api/v1/query/execute`) and the copilot's samples
+    show seven digits for these values.
+- **What to do.** Nothing for most routes. If a downstream consumer parses
+  these JSON timestamps with a six-digit pattern, check that it accepts seven
+  fractional digits before upgrading. A full re-run with overwrite makes
+  earlier rows match the new spelling.
+
 ## Not covered
 
 - Tested restore times or recovery objectives. No restore has been rehearsed

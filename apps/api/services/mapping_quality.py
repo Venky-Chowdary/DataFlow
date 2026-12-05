@@ -433,7 +433,18 @@ def _is_dialect_sanctioned_carrier(
     except Exception:
         return False
     target_logical = _logical_type(target_type)
-    return any(e and _logical_type(e) == target_logical for e in expected)
+    if any(e and _logical_type(e) == target_logical for e in expected):
+        return True
+    if target_logical in {"string", "text"} and any(e and _logical_type(e) == "decimal" for e in expected):
+        # Kafka writes its decimal carrier as the exact JSON text and samples
+        # it back as VARCHAR: that is run 1's own field, not a cross-family
+        # guess (D418). Only that wire: a text field elsewhere (SaaS, object
+        # stores, graph, time-series) keeps its review.
+        from services.numeric_fit import _EXACT_TEXT_DECIMAL_WIRES
+        from services.type_system import _normalize_dest_db
+
+        return _normalize_dest_db(dest_db or "") in _EXACT_TEXT_DECIMAL_WIRES
+    return False
 
 
 #: Engines whose existing-table column types are catalog DDL, not a profile.
