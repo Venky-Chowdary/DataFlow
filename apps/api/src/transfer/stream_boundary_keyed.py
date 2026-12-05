@@ -176,6 +176,11 @@ def source_key_texts(cfg: Any, headers: list[str], rows: list[list[Any]]) -> lis
         if idx is None:
             return None
         pos[col] = idx
+    from .engine_family import is_oracle_family
+
+    # Oracle stores '' as NULL: its stored copy is found by IS NULL.
+    nulls = (None, SQL_NULL_SENTINEL, "") if is_oracle_family(cfg.dest_bind_dialect or cfg.dest_type) else (
+        None, SQL_NULL_SENTINEL)
     out = []
     for row in rows:
         key = {}
@@ -183,7 +188,7 @@ def source_key_texts(cfg: Any, headers: list[str], rows: list[list[Any]]) -> lis
             # Exact key text: ``present_cell_text`` stripped ``'c '`` to ``'c'``,
             # so the destination lookup missed the stored copy and re-appended it.
             text = key_identity_text(row[i]) if i < len(row) else None
-            key[c] = None if text in (None, SQL_NULL_SENTINEL) else text
+            key[c] = None if text in nulls else text
         out.append(key)
     return out
 

@@ -101,3 +101,17 @@ def test_a_padded_key_at_the_mark_is_found_not_appended_again(drops, s, d, edit)
     else:
         assert second.success, second.error
         assert rows == [("a", 0), ("b", 1), ("c ", 2), ("d", 3), ("e", 4), ("f", 5), ("z", 7)], rows
+
+
+@pytest.mark.parametrize("dest,blank", [("postgresql", ""), ("mysql", ""), ("oracle", None)])
+def test_source_key_text_is_exact_and_oracle_reads_blank_as_null(dest, blank):
+    """No live engine: the key spelled for the destination lookup. ``''`` is a key
+    (the old strip made it NULL); Oracle stores ``''`` as NULL, so it stays None there."""
+    from types import SimpleNamespace
+
+    from src.transfer.stream_boundary_keyed import source_key_texts
+
+    cfg = SimpleNamespace(mappings=[{"source": "k", "target": "k"}], pk_target_cols=["k"],
+                          dest_bind_dialect=None, dest_type=dest)
+    rows = [["c "], [" c"], [""], ["__DF_SQL_NULL__"], [None]]
+    assert [k["k"] for k in source_key_texts(cfg, ["k"], rows)] == ["c ", " c", blank, None, None]
