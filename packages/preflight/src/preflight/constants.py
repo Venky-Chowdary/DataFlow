@@ -80,3 +80,23 @@ def object_store_put_creates_key(db_type: str | None) -> bool:
     """True when a missing destination object is created by PUT, not CREATE TABLE."""
     kind = (db_type or "").strip().lower().replace("-", "_").replace(" ", "_")
     return kind in _OBJECT_STORE_PUT_KINDS
+
+
+# Destinations whose write permission is not an SQL INSERT grant: their G2
+# remediation must name their own permission model (API key, ACL, role), never
+# "INSERT privilege" (DW-D445).
+_NON_SQL_WRITE_KINDS: frozenset[str] = frozenset(
+    {
+        "mongodb", "mongo", "documentdb", "cosmosdb", "firestore",
+        "dynamodb", "amazon_dynamodb", "redis", "valkey", "keydb", "dragonfly",
+        "elasticsearch", "opensearch", "kafka", "confluent_kafka", "amazon_msk",
+        "redpanda", "neo4j", "sftp", "iceberg", "apache_iceberg",
+        "qdrant", "weaviate", "pinecone", "milvus",
+    }
+)
+
+
+def non_sql_write_kind(db_type: str | None) -> bool:
+    """True when the destination's write permission is not an SQL grant."""
+    kind = (db_type or "").strip().lower().replace("-", "_").replace(" ", "_")
+    return kind in _NON_SQL_WRITE_KINDS or kind in _OBJECT_STORE_PUT_KINDS

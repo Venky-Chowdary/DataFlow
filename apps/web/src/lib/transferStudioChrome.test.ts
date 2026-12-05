@@ -188,6 +188,13 @@ describe("Transfer Studio chrome contracts", () => {
     assert.match(router, /shape_recipe: dict\[str, Any\] \| None = None/);
     assert.match(router, /image = shaped_preflight_image\(/);
     assert.match(router, /if image\.applied:/);
+    // A document recipe's drop_column also drops the reader's flattened
+    // children (D443): the preview names the saved source so the server reads
+    // the same lineage Validate and Execute do — and re-runs when it changes.
+    assert.match(cellBody, /source_connector_id: sourceKind === "database"/);
+    assert.match(cellBody, /source_table: sourceKind !== "database"/);
+    assert.match(deps, /sourceConnectorId, sourceCollection, sourceTable, sourceReadMode/);
+    assert.match(router, /assert_connector_accessible\(http_request, body\.source_connector_id\)/);
   });
 
   it("a refused row is not reported as an accounting defect", () => {

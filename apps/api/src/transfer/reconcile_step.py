@@ -1877,7 +1877,12 @@ def _transform_applied_proof_impl(
         _read_cols = list(
             (dest_summary.get("shape_proof") or {}).get("input_columns") or columns
         )
-        parsed = ShapeRecipe.parse(shape_recipe, source_columns=_read_cols)
+        parsed = ShapeRecipe.parse(
+            shape_recipe,
+            source_columns=_read_cols,
+            # The flattened children drop_column also removed (D443).
+            column_lineage=(dest_summary.get("shape_proof") or {}).get("column_lineage"),
+        )
         src_type = resolve_driver_type(source_endpoint.format or "")
         from services.shape_apply import is_typed_value_source as _itvs
 
@@ -3722,6 +3727,7 @@ def _noop_source_as_written(
             runner = build_shape_runner(
                 {"steps": list(steps)},
                 typed_values=str(src_type or "").lower() in TYPED_VALUE_SOURCES,
+                column_lineage=(dest_summary.get("shape_proof") or {}).get("column_lineage"),
             )
             shaped = runner.records(rows) if runner is not None else rows
             held = runner.drain() if runner is not None else []

@@ -202,7 +202,7 @@ def test_mongo_composite_cursor_query_shape():
         "connectors.mongodb_reader._connection_string", return_value="mongodb://localhost"
     ), patch(
         "connectors.mongodb_reader.expand_mongo_documents",
-        side_effect=lambda docs, cfg=None: docs,
+        side_effect=lambda docs, cfg=None, **_lineage: docs,
     ):
         batch = read_collection_cursor_batch(
             cfg={},

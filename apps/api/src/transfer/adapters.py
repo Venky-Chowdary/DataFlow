@@ -863,6 +863,10 @@ def _pack_source_read(
         total = getattr(batch, "total_rows", None) if batch is not None else None
         stamp_total["total_rows"] = int(total) if total is not None else None
         stamp_total["sample_rows"] = len(records)
+        # A document reader's flatten record over this read (D443).
+        record = (getattr(batch, "meta", None) or {}).get("flatten_record") if batch is not None else None
+        if isinstance(record, dict):
+            stamp_total["flatten_record"] = record
     return records, headers, schema
 
 

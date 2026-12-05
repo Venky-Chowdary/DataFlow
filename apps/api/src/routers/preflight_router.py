@@ -591,6 +591,8 @@ def _run_preflight_blocking(body: PreflightRequest, http_request: Request):
         body.source_type,
         source_connector_id=body.source_connector_id,
     )
+    from services.preflight_sample import source_flatten_record
+
     try:
         shaped_image = shaped_preflight_image(
             body.shape_recipe,
@@ -598,6 +600,15 @@ def _run_preflight_blocking(body: PreflightRequest, http_request: Request):
             column_types=source_column_types,
             sample_rows=body.sample_rows,
             typed_values=shape_typed,
+            # A dropped document field drops its flattened columns, from the
+            # source's own reader and connector config, as Execute does (D443).
+            flatten_record=source_flatten_record(
+                body.shape_recipe,
+                source_format=body.source_type or "",
+                source_connector_id=body.source_connector_id or "",
+                source_config=body.source_config if isinstance(body.source_config, dict) else None,
+                source_table=body.source_table or body.source_collection or "",
+            ),
         )
     except ShapePreflightRefused as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1156,20 +1167,40 @@ class CellPreviewRequest(BaseModel):
     # canonically (WIRE) when the operator declared no locale.
     source_kind: str = "file"
     source_type: str | None = None
+    # The source a document recipe's drop lineage is read from (D443), when sent.
+    source_connector_id: str | None = None
+    source_table: str | None = None
+    source_config: dict[str, Any] | None = None
     # Destination engine, so a VARCHAR(n) width counts units the way its writer does.
     dest_db: str = ""
 
 
 @router.post("/preview-cells")
-async def preview_quarantine_cells(body: CellPreviewRequest):
+async def preview_quarantine_cells(body: CellPreviewRequest, http_request: Request):
     """Cell-level quarantine/coerce preview before transfer run.
 
     The recipe travels with the request for the same reason it travels with
     ``/preflight/run``: Execute transforms on the read, so a cell preview that
     scans raw values reports findings on values no writer will ever bind —
     ``Invalid integer: '22.43'`` on a column the approved recipe rounds to 22.
+    A saved source connector is read with its stored credentials (the drop
+    lineage, D443): authorized against its own workspace first, as Validate.
     """
+    from fastapi.concurrency import run_in_threadpool
+
+    from services.preflight_sample import source_flatten_record
     from services.transform_engine import preview_quarantine_cells as _preview
+    from services.workspace_access import assert_connector_accessible
+
+    assert_connector_accessible(http_request, body.source_connector_id)
+    flatten_record = await run_in_threadpool(
+        source_flatten_record,
+        body.shape_recipe,
+        source_format=body.source_type or "",
+        source_connector_id=body.source_connector_id or "",
+        source_config=body.source_config,
+        source_table=body.source_table or "",
+    )
 
     try:
         from services.transform_engine import (
@@ -1196,6 +1227,7 @@ async def preview_quarantine_cells(body: CellPreviewRequest):
                     columns=headers,
                     column_types=column_types,
                     sample_rows=[dict(zip(headers, row)) for row in rows],
+                    flatten_record=flatten_record,
                 )
             except ShapePreflightRefused as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
