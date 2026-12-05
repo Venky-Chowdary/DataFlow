@@ -515,7 +515,14 @@ def test_live_oracle_binary_double_plans_one_verdict_and_lands(client, monkeypat
 
         assert ratio_verdict() == first
         h.stage_and_run(client, "start_transfer", args)
-        got = h.query("postgresql", f'SELECT count(*), sum(ratio) FROM "{dest_table}"')  # nosec B608
+        # The created column follows the source's case (D226): an Oracle RATIO
+        # lands as "RATIO" unless a case mapping says otherwise.
+        cols = {str(r[0]).lower(): str(r[0]) for r in h.query(
+            "postgresql",
+            f"SELECT column_name FROM information_schema.columns WHERE table_name = '{dest_table}'",  # nosec B608
+        )}
+        assert "ratio" in cols, cols
+        got = h.query("postgresql", f'SELECT count(*), sum("{cols["ratio"]}") FROM "{dest_table}"')  # nosec B608
         assert got[0][0] == 30
         assert abs(float(got[0][1]) - sum(i / 7 for i in range(1, 31))) < 1e-9
     finally:
