@@ -2055,13 +2055,26 @@ def stream_file_to_database(
     from services.file_pickup import file_upsert_rereads
 
     checksum_changed = bool(dest_summary.get("file_checksum_changed"))
-    if checksum_changed or file_upsert_rereads(
+    rereads = checksum_changed or file_upsert_rereads(
         sync_mode=effective_sync,
         duplicate_policy=decision.policy,
         already_loaded=bool(dest_summary.get("file_already_loaded")),
         has_key=bool(pk_target_cols),
         checksum_changed=checksum_changed,
-    ):
+    )
+    if rereads and incremental and watermark and not (write_mode == "upsert" or dest_key_addressed):
+        # Round 12: a grown file under an incremental write that inserts is the
+        # route's normal next run, not a correction to merge. Dropping the bound
+        # here re-appended every row the file still held after a no-op re-upload
+        # (the no-op recorded the file's digest), under a green "partial". An
+        # inserting write keeps its stored watermark, always.
+        rereads = False
+        dest_summary["file_change_reread"] = False
+        dest_summary["file_change_reread_declined"] = (
+            "the file changed since its last load, but this incremental write appends; it stays "
+            "bounded by the stored watermark so the rows already delivered are not appended again"
+        )
+    if rereads:
         # A corrected file keeps its name. The bookmark would report
         # completed / 0 rows. Re-read the bytes. Keyed upsert MERGEs them;
         # an explicit append inserts them. The first incremental load is
