@@ -3568,6 +3568,20 @@ def _filtered_reread_disagrees(
     return out
 
 
+def _note_filtered_reread(report: dict[str, Any], dest_summary: dict[str, Any], engine: str, ran: bool) -> None:
+    """Round 10 LOW: say whether the filtered re-read was checked against the destination."""
+    from .proof_source_reader import _declared_filter
+
+    if not _declared_filter(dest_summary):
+        return
+    report["filtered_reread"] = {"run": bool(ran), "engine": str(engine or "")}
+    if not ran:
+        report["filtered_reread_note"] = (
+            f"The rows the declared source filter keeps were not re-read from this {engine or 'source'} "
+            "source, so they were not checked against the destination."
+        )
+
+
 def _filter_pairs(dest_summary: dict[str, Any], mappings: list[dict] | None) -> list[tuple[str, str]]:
     """The declared filter's (source, destination) columns the mapping carries."""
     from services.row_filter import filter_columns
@@ -3857,11 +3871,6 @@ def _maybe_engine_profile_ladder(
 _VERIFY_READ_ENGINES = frozenset(
     {"sqlite", "mysql", "snowflake", "sqlserver", "mssql", "azure_sql", "postgresql", "redshift"}
 )
-
-
-#: Engines :func:`_read_verify_rows` reads (any other answers ``[]``).
-_VERIFY_READ_ENGINES = frozenset({"sqlite", "mysql", "snowflake", "sqlserver", "mssql", "azure_sql",
-                                  "postgresql", "redshift"})
 
 
 def _read_verify_rows(
@@ -4580,6 +4589,7 @@ def _maybe_attach_verification_ladder(
                 )
             except Exception as exc:
                 logging.getLogger(__name__).debug("ladder source load failed: %s", exc)
+            _note_filtered_reread(report, dest_summary, src_type, reread_read)
 
     if reread_read and target_rows and not source_rows:
         # MED-2: a filtered re-read that kept nothing beside landed rows.
