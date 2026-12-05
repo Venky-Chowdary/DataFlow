@@ -462,14 +462,24 @@ def test_live_oracle_binary_double_plans_one_verdict_and_lands(client, monkeypat
                 "dest_table": dest_table, "sync_mode": "full_refresh_overwrite"}
 
         def ratio_verdict() -> tuple:
+            # The plan publishes each column's type verdict in
+            # ``type_conversions`` (from_type, fidelity); its preview
+            # ``mappings`` carry only source/target/confidence/transform.
             ok, plan = h.mcp_call(client, "plan_transfer", args)
             assert ok, plan
-            ratio = next(m for m in plan["mappings"] if str(m.get("source")).upper() == "RATIO")
-            return (str(ratio.get("source_type")).upper(), ratio.get("conversion_class"),
-                    bool(ratio.get("requires_review")), plan.get("safe_to_start"))
+            ratio = next(
+                (c for c in plan.get("type_conversions") or []
+                 if str(c.get("source_column")).upper() == "RATIO"),
+                None,
+            )
+            assert ratio is not None, plan.get("type_conversions")
+            risky = {str(c.get("source_column")).upper() for c in plan.get("lossy_conversions") or []}
+            return (str(ratio.get("from_type")).upper(), ratio.get("fidelity"),
+                    ratio.get("confidence"), "RATIO" in risky, plan.get("safe_to_start"))
 
         first = ratio_verdict()
-        assert first[0] == "BINARY_DOUBLE" and first[1:3] == ("lossless", False), first
+        # QA's bad plans read RATIO as generic FLOAT, conf 0.7, needing approval.
+        assert first[0] == "BINARY_DOUBLE" and first[1] == "preserve" and first[3] is False, first
 
         # A slow / dropped first read: the native read is repeated, same verdict.
         real_once = ent._introspect_oracle_once
@@ -498,7 +508,8 @@ def test_live_oracle_binary_double_plans_one_verdict_and_lands(client, monkeypat
         monkeypatch.setattr(ent, "_introspect_oracle_once", cancelled)
         ok, refused = h.mcp_call(client, "plan_transfer", args)
         text = str(refused)
-        assert "could not be read natively" in text and "retry the plan" in text, refused
+        assert not ok, refused
+        assert "could not be read natively" in text and "retry the plan" in text.lower(), refused
         assert "Risk Contract" not in text
         monkeypatch.setattr(ent, "_introspect_oracle_once", real_once)
 
