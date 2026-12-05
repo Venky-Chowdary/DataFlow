@@ -12,7 +12,9 @@ the run landed.
 
 The reviewer's shapes (SQLite, ``REGION`` over ``region``) with the catalog
 lookup forced to fail, so the re-read reads the filter column by its declared
-spelling; and the same runs with the catalog answering stay green.
+spelling; and the same runs with the catalog answering stay green. Where the
+run also records the column it read (``source_filter_columns``, D442), that
+record is withheld from the re-read too, so it is wrong on either tree.
 """
 
 from __future__ import annotations
@@ -31,12 +33,20 @@ NOT_PROVEN = "the source re-read under the declared source filter"
 
 @pytest.fixture()
 def catalog_down(monkeypatch):
+    import src.transfer.proof_source_reader as psr
     import src.transfer.stream_boundary_read as sbr
 
     def boom(**_kw):
         raise RuntimeError("catalog down")
 
     monkeypatch.setattr(sbr, "catalog_column_names", boom)
+    resolve = psr._with_read_columns
+
+    def unresolved(dest_summary, catalog):
+        out = resolve(dest_summary, catalog)
+        return {k: v for k, v in out.items() if k != "source_filter_columns"} if isinstance(out, dict) else out
+
+    monkeypatch.setattr(psr, "_with_read_columns", unresolved)
 
 
 @pytest.mark.parametrize("mode", MODES)
