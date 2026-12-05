@@ -3662,7 +3662,14 @@ def _note_watermark_tie(report: dict[str, Any], dest_summary: dict[str, Any]) ->
         f" {tie['held']} row(s) at the stored watermark's own cursor value were {how}: "
         f"{tie.get('landed', 0)} delivered before, {tie.get('written', 0)} written by this run."
     )
-    if tie.get("redelivered"):
+    if tie.get("redelivered") and tie.get("reason") == "over_cap":
+        note += (
+            f" {tie['redelivered']} of them were delivered again: more rows share that cursor value than the "
+            "watermark keeps by key, they changed since the last run, and there is no destination to ask, so "
+            "which of them an earlier run delivered cannot be told; they may appear twice. A finer cursor "
+            "column (a timestamp) avoids this."
+        )
+    elif tie.get("redelivered"):
         note += (
             f" {tie['redelivered']} of them were delivered again: the stored watermark predates the exact "
             "keys it now keeps and there is no destination to ask, so which of them an earlier run "

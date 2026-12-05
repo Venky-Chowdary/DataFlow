@@ -7,6 +7,8 @@ Live: ``test_r12_file_tie_keys_live`` (file -> database), ``test_r12_batch_tie_k
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from services import watermark_tie_keys as wtk
@@ -35,8 +37,8 @@ def _rows(*rows):
     return [{"ts": t, "k": k, "k2": k2} for t, k, k2 in rows]
 
 
-def _judge(columns=("k",), ask=None):
-    return wtk.TieJudge(columns=list(columns), cursor_key=KEY, ask=ask)
+def _judge(columns=("k",), ask=None, seen=None):
+    return wtk.TieJudge(columns=list(columns), cursor_key=KEY, ask=ask, seen=seen)
 
 
 def _run(judge, rows, watermark=MARK, primary_key="k"):
@@ -160,7 +162,7 @@ def test_without_a_record_a_destination_is_asked_about_every_row_there(store):
     assert asked == [["c", "z", None]] and _keys(delta) == [("z",), (None,)]
 
 
-def test_above_the_cap_the_population_is_counted_and_a_changed_one_is_refused(monkeypatch, store):
+def test_above_the_cap_the_population_is_counted_and_a_changed_one_is_delivered_again(monkeypatch, store):
     monkeypatch.setattr(wtk, "CAP", 2)
     rows = _rows((V, "a", 1), (V, "b", 1), (V, "c", 1))
     judge = _judge()
@@ -169,8 +171,12 @@ def test_above_the_cap_the_population_is_counted_and_a_changed_one_is_refused(mo
     assert "keys" not in meta["tie_keys"] and meta["tie_keys"]["count"] == 3
     set_watermark(KEY, MARK, metadata=meta)
     assert _run(_judge(), rows) == []  # the same population: nothing new there
-    with pytest.raises(ValueError, match="cannot be asked which of them"):
-        _run(_judge(), rows + _rows((V, "d", 1)))
+    # Round 13: a changed population is delivered again (at least once, named), never a stop.
+    seen: dict = {}
+    grown = rows + _rows((V, "d", 1))
+    assert sorted(_keys(_run(_judge(seen=seen), grown))) == [("a",), ("b",), ("c",), ("d",)]
+    assert seen["watermark_tie"]["by"] == "redelivered" and seen["watermark_tie"]["reason"] == "over_cap"
+    assert seen["watermark_tie"]["redelivered"] == 4
     # A destination that can be asked answers instead.
     delta = _run(_judge(ask=lambda rs, wm: [i for i, r in enumerate(rs) if r["k"] == "d"]), rows + _rows((V, "d", 1)))
     assert _keys(delta) == [("d",)]
@@ -190,3 +196,23 @@ def test_the_mark_never_moves_below_the_stored_one():
     assert wtk.settled_mark(MARK, f"{V}{KEYSET_SEP}b") == MARK
     assert wtk.settled_mark(MARK, f"2026-11-01 10:03:00{KEYSET_SEP}a") == f"2026-11-01 10:03:00{KEYSET_SEP}a"
     assert wtk.settled_mark(None, MARK) == MARK and wtk.settled_mark(MARK, None) == MARK
+
+
+def test_wide_keys_are_kept_by_size_not_only_by_count(monkeypatch, store):
+    """Round 13: above the byte budget the record keeps the digest, however few the keys."""
+    wide = "w" * 4000
+    rows = [{"ts": V, "k": f"{wide}{i:04d}", "k2": f"{wide}{i:04d}", "x": 1} for i in range(300)]  # ~2.4 MB of keys
+    judge = wtk.TieJudge(columns=["k", "k2"], cursor_key=KEY)
+    _run(judge, rows, watermark=None)
+    meta = judge.metadata(MARK)
+    rec = meta["tie_keys"]
+    assert "keys" not in rec and rec["count"] == 300 and rec["digest"]
+    assert len(json.dumps(meta)) < 4096
+    narrow = wtk.TieJudge(columns=["k"], cursor_key=KEY)
+    _run(narrow, rows[:3], watermark=None)
+    assert "keys" in narrow.metadata(MARK)["tie_keys"]
+
+
+def test_the_byte_budget_counts_what_is_stored():
+    keys = ['["a"]', '["\u00e9"]']
+    assert wtk._serialized_size(keys) == sum(len(json.dumps(k, ensure_ascii=False).encode()) + 1 for k in keys)

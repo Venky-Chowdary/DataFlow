@@ -27,9 +27,14 @@ population at that cursor value instead. With no usable record (a bookmark
 written before this one, a different mark, a population over the cap that
 changed) a database destination is asked (``src.transfer.file_tie_rescue``:
 full key tuple, at the mark's cursor instant, a NULL key by ``IS NULL``).
-A route with no destination to ask (a file export) re-delivers the rows an
-older bookmark cannot place — at least once, named on the run — and refuses a
-changed population above the cap rather than guess.
+A route with no destination to ask (a file export) re-delivers the rows it
+cannot place — an older bookmark's, or a population above the cap that
+changed (round 13: refusing it stopped the stream for good) — at least once,
+named on the run, and the mark moves on as usual.
+
+The keys are also kept by size (round 13): above :data:`BYTE_BUDGET` bytes of
+serialized keys (wide composite keys) the record keeps the digest instead, so
+a watermark document stays far below MongoDB's 16 MB document limit.
 """
 
 from __future__ import annotations
@@ -40,6 +45,8 @@ from typing import Any, Callable, Iterable
 
 #: Most exact keys one watermark record keeps.
 CAP = 10_000
+#: Most bytes of serialized keys one watermark record keeps (about 1 MB).
+BYTE_BUDGET = 1_000_000
 FIELD = "tie_keys"
 #: Most keys one run names in its summary.
 _NAMED = 20
@@ -128,11 +135,23 @@ class TieJudge:
             write = sorted(set(self.ask(rows, watermark)))
             by = "destination"
         elif self.applies(watermark):
-            if population_digest(tokens) != str(self.record.get("digest")):
-                raise ValueError(_over_cap(len(rows), watermark, self.record))
-            write, by = [], "bookmark_digest"
+            if population_digest(tokens) == str(self.record.get("digest")):
+                write, by = [], "bookmark_digest"
+            else:
+                # Round 13: the population counted there changed and no
+                # destination can be asked which rows it holds. Deliver every
+                # row at that value again (at least once, named on the run)
+                # rather than stop the stream for good; the mark moves on.
+                write, by, redelivered = list(range(len(rows))), "redelivered", len(rows)
+                self.seen.setdefault("watermark_tie", {
+                    "held": 0, "landed": 0, "written": 0, "written_keys": [], "by": by,
+                })["reason"] = "over_cap"
         else:
             write, by, redelivered = self._older_bookmark(held, watermark)
+            if redelivered or by == "redelivered":
+                self.seen.setdefault("watermark_tie", {
+                    "held": 0, "landed": 0, "written": 0, "written_keys": [], "by": by,
+                })["reason"] = "older_bookmark"
         chosen = set(write)
         out = [rows[i] for i in write]
         landed = [r for i, r in enumerate(rows) if i not in chosen]
@@ -202,7 +221,7 @@ class TieJudge:
             keys = set(tokens)
         else:
             keys = tokens | set(self.keys or ())
-        if len(keys) <= CAP:
+        if len(keys) <= CAP and _serialized_size(keys) <= BYTE_BUDGET:
             return {FIELD: {**out, "count": len(keys), "keys": sorted(keys)}}
         # Every row at this cursor value was read this run (a file or a batch
         # reads whole), delivered or found delivered: the population is these.
@@ -269,11 +288,6 @@ def mark_to_store(judge: TieJudge | None, stored: Any, high: Any) -> tuple[Any, 
     return None, {}
 
 
-def _over_cap(n: int, watermark: Any, record: dict[str, Any]) -> str:
-    return (
-        f"{n} row(s) sit at the stored watermark's cursor value {cursor_part(watermark)!r}, and they are not "
-        f"the {record.get('count')} row(s) delivered there before. More than {CAP} rows share that value, more "
-        "than a bookmark keeps by key, and this destination cannot be asked which of them it holds, so this "
-        "run stops rather than skip or repeat any. Use a finer cursor column (a timestamp), or clear the "
-        "cursor and run a full refresh."
-    )
+def _serialized_size(keys: Iterable[str]) -> int:
+    """Bytes the keys take in the stored record (each a JSON string in a list)."""
+    return sum(len(json.dumps(k, ensure_ascii=False).encode("utf-8")) + 1 for k in keys)

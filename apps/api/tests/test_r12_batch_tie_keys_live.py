@@ -7,8 +7,9 @@ stripped tie part with no check at all: a new ``'b'`` below a stored ``'c'``,
 a new ``'c'`` against a landed ``' c'`` and a composite peer ``(c, 2)`` were
 each dropped and run 2 delivered nothing, green. The watermark record now
 keeps the exact key tuples; there is no destination to ask, so a bookmark
-written before it delivers what it cannot place again (named on the run) and
-a population above the cap that changed is refused.
+written before it delivers what it cannot place again (named on the run), and
+so does a population above the cap that changed (round 13: it was refused,
+which stopped the stream for good).
 """
 
 from __future__ import annotations
@@ -154,7 +155,7 @@ def test_an_older_bookmark_delivers_what_it_cannot_place_again_and_says_so(src):
     assert r4.success and delivered[-1] == [], (r4.error, delivered)
 
 
-def test_above_the_cap_a_changed_population_is_refused(src, monkeypatch):
+def test_above_the_cap_a_changed_population_is_delivered_again_and_named(src, monkeypatch):
     import services.watermark_tie_keys as wtk
 
     name, delivered = src
@@ -167,4 +168,11 @@ def test_above_the_cap_a_changed_population_is_refused(src, monkeypatch):
     assert r2.success and delivered[-1] == [], (r2.error, delivered)
     _insert(name, ("d", V, 4))
     r3 = _go(name, out, ("k",))
-    assert r3.success is False and "cannot be asked which of them" in str(r3.error), r3.error
+    # Round 13: at least once, named on the run — never a stop.
+    assert r3.success, r3.error
+    assert delivered[-1] == [("a", "1"), ("b", "2"), ("c", "3"), ("d", "4")], delivered
+    tie = (r3.reconciliation or {}).get("watermark_tie") or {}
+    assert tie.get("redelivered") == 4 and tie.get("reason") == "over_cap", r3.reconciliation
+    assert "more rows share that cursor value than the watermark keeps by key" in str((r3.reconciliation or {}).get("message"))
+    r4 = _go(name, out, ("k",))
+    assert r4.success and delivered[-1] == [], (r4.error, delivered)
