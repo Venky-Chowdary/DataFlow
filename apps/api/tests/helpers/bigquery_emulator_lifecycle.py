@@ -20,11 +20,18 @@ tables in the project, so the memory a module needs grows with the tables earlie
 modules left behind. Most BigQuery route tests do not drop what they write, and
 once a shard held enough of them a fresh process passed 2 GiB inside one module
 (PR #450 CI, api-tests 2/6: test_overwrite_all_quarantined_keeps_set_aside_destination
-failed twice on a DROP TABLE after the shards were re-balanced; it passed in
-shard 3 with fewer BigQuery modules before it). So after the restart the helper
-also drops the tables earlier modules left in the tests' dataset: each module
-starts with a fresh process and an empty catalog, and keeps its own tables
-across any mid-module restart.
+failed on a DROP TABLE after the shards were re-balanced). Dropping the leftover
+tables over the emulator's REST API does not work either: the listing and the
+DELETEs rebuild that same catalog, and once it is past the limit even a fresh
+process answers every call, "get projects" included, with the panic (PR #450 CI,
+f2b7ae7c0: 14 BigQuery modules errored after one cleanup hit it).
+
+So at each BigQuery module start the helper replaces the container: it reads the
+container's own image, command, ports and restart policy from ``docker inspect``,
+removes it, and runs it again. A new container has a new writable layer, so the
+``--database`` file starts empty and the emulator re-creates only the project and
+dataset its flags name. Within a module, ``--restart unless-stopped`` and the
+database file still carry the module's own tables across a crash.
 """
 
 from __future__ import annotations
@@ -35,7 +42,6 @@ import shutil
 import socket
 import subprocess
 import time
-import urllib.parse
 import urllib.request
 
 _ENV = "DATAFLOW_CI_BIGQUERY_CONTAINER"
@@ -74,7 +80,7 @@ def _port_open() -> bool:
 
 
 def before_test(nodeid: str) -> None:
-    """Restart the emulator when a new BigQuery test module starts (CI only)."""
+    """Give a new BigQuery test module a new, empty emulator (CI only)."""
     global _last_module
     container = os.getenv(_ENV, "").strip()
     if not container or not _wants_restart(nodeid):
@@ -85,22 +91,58 @@ def before_test(nodeid: str) -> None:
     _last_module = module
     if not shutil.which("docker") or not _port_open():
         return
-    _restart(container)
-    _drop_leftover_tables(container)
+    _replace(container)
 
 
-def _restart(container: str) -> None:
+def _docker(*argv: str) -> str:
     proc = subprocess.run(  # noqa: S603 - fixed argv, container name from CI config
-        ["docker", "restart", "--time", "5", container],
+        ["docker", *argv],
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=120,
         check=False,
     )
     if proc.returncode != 0:
-        raise RuntimeError(f"could not restart {container}: {proc.stderr.strip()[:300]}")
+        raise RuntimeError(f"docker {argv[0]} failed: {proc.stderr.strip()[:300]}")
+    return proc.stdout
+
+
+def run_argv(container: str, spec: dict) -> list[str]:
+    """The ``docker run`` argv that starts ``spec`` (one ``docker inspect`` entry) again."""
+    config = spec.get("Config") or {}
+    host = spec.get("HostConfig") or {}
+    argv = ["run", "-d", "--name", container]
+    policy = (host.get("RestartPolicy") or {}).get("Name") or ""
+    if policy and policy != "no":
+        argv += ["--restart", policy]
+    for port, binds in sorted((host.get("PortBindings") or {}).items()):
+        for bind in binds or []:
+            ip = bind.get("HostIp") or ""
+            published = f"{ip}:" if ip else ""
+            argv += ["-p", f"{published}{bind.get('HostPort') or ''}:{port.split('/', 1)[0]}"]
+    image = config.get("Image") or ""
+    if not image:
+        raise RuntimeError(f"docker inspect {container} names no image")
+    return [*argv, image, *(config.get("Cmd") or [])]
+
+
+def _replace(container: str) -> None:
+    try:
+        spec = json.loads(_docker("inspect", container))[0]
+        argv = run_argv(container, spec)
+        _docker("rm", "-f", container)
+        _docker(*argv)
+    except (RuntimeError, ValueError, IndexError, KeyError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(f"could not replace {container}: {exc}") from exc
     if not _serving(60):
-        raise RuntimeError(f"{container} did not serve the tests' dataset within 60 s of a restart")
+        raise RuntimeError(
+            f"{container} did not serve the tests' dataset within 60 s of being replaced"
+        )
+    if _call("GET", _TABLES_PATH + "?maxResults=1").get("tables"):
+        raise RuntimeError(
+            f"{container} was replaced but its dataset still lists tables; "
+            "the next BigQuery module would start on a grown catalog"
+        )
 
 
 def _call(method: str, path: str) -> dict:
@@ -108,37 +150,3 @@ def _call(method: str, path: str) -> dict:
     with urllib.request.urlopen(request, timeout=30) as resp:  # noqa: S310 - fixed loopback URL
         body = resp.read()
     return json.loads(body) if body else {}
-
-
-def _leftover_tables() -> list[str]:
-    names: list[str] = []
-    token = ""
-    while True:
-        query = {"maxResults": "1000"}
-        if token:
-            query["pageToken"] = token
-        page = _call("GET", _TABLES_PATH + "?" + urllib.parse.urlencode(query))
-        names += [str(t["tableReference"]["tableId"]) for t in page.get("tables") or []]
-        token = str(page.get("nextPageToken") or "")
-        if not token:
-            return names
-
-
-def _drop_leftover_tables(container: str) -> None:
-    """Empty the tests' dataset; one restart covers a DROP the emulator panics on."""
-    last = ""
-    for attempt in range(2):
-        try:
-            for name in _leftover_tables():
-                _call("DELETE", f"{_TABLES_PATH}/{urllib.parse.quote(name, safe='')}")
-            if not _leftover_tables():
-                return
-            last = "tables were still listed after they were dropped"
-        except (OSError, ValueError, KeyError) as exc:  # HTTPError/URLError are OSErrors
-            last = f"{type(exc).__name__}: {str(exc)[:200]}"
-        if attempt == 0:
-            _restart(container)
-    raise RuntimeError(
-        f"{container} kept tables from earlier test modules after a restart ({last}); "
-        "the next BigQuery module would start on a grown catalog"
-    )
