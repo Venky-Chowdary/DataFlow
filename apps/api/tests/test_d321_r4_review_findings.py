@@ -367,25 +367,31 @@ def test_a_client_that_goes_away_during_the_grace_still_abandons_and_interrupts(
 
 
 def test_the_pool_watcher_of_a_closed_loop_is_released():
-    """Probe N2."""
+    """Probe N2. Only the loops this test runs are counted (D321 r5): a loop
+    another test left behind (an AnyIO worker thread, a finished
+    run_in_threadpool task) is not this module's to release."""
+    import weakref
+
     from services import api_pool_health
 
-    api_pool_health._WATCHERS.clear()
-    gc.collect()
+    loops: list = []
+    watchers: list = []
 
     async def once():
         api_pool_health.health()
+        loop = asyncio.get_running_loop()
+        loops.append(weakref.ref(loop))
+        watchers.append(weakref.ref(api_pool_health._WATCHERS[loop]))
         await asyncio.sleep(0.05)
 
     for _ in range(25):
         asyncio.run(once())
     gc.collect()
-    watchers = [o for o in gc.get_objects() if type(o).__name__ == "_Watcher"]
-    loops = [o for o in gc.get_objects() if isinstance(o, asyncio.AbstractEventLoop) and o.is_closed()]
-    print(f"\nD321r4[4] _WATCHERS={len(api_pool_health._WATCHERS)} live watchers={len(watchers)} "
-          f"closed loops alive={len(loops)}")
-    assert len(api_pool_health._WATCHERS) == 0
-    assert not watchers and not loops
+    alive_loops = sum(1 for ref in loops if ref() is not None)
+    alive_watchers = sum(1 for ref in watchers if ref() is not None)
+    print(f"\nD321r4[4] of 25 loops run here: loops alive={alive_loops} watchers alive={alive_watchers}")
+    assert len(loops) == 25 and len(watchers) == 25
+    assert alive_loops == 0 and alive_watchers == 0, (alive_loops, alive_watchers)
 
 
 # -- 5. the MCP connector pool: one workspace cannot fill it ------------------
