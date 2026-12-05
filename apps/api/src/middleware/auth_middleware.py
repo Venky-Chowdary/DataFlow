@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from starlette.concurrency import run_in_threadpool
+from services.call_lanes import middleware_lane
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -467,7 +467,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
             # setting, and a stale copy means the middleware and the auth service
             # disagree about whether the request needs a token.
             if not _auth_service.auth_required():
-                if token and await run_in_threadpool(_attach_user_reason, request, token) is None:
+                if token and await middleware_lane.run_sync(_attach_user_reason, request, token) is None:
                     from services import audit_coverage
 
                     principal_context = audit_coverage
@@ -498,7 +498,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
                 # Public routes still attach identity when a Bearer token is present
                 # (MCP tools/call uses this; discovery works without a token).
                 # A session held by the workspace MFA policy is anonymous here.
-                if token and await run_in_threadpool(_attach_public_identity, request, token):
+                if token and await middleware_lane.run_sync(_attach_public_identity, request, token):
                     from services import audit_coverage
 
                     principal_context = audit_coverage
@@ -524,9 +524,9 @@ class AuthMiddleware(BaseHTTPMiddleware):
             reason_code = (
                 "missing_credentials"
                 if not (token or cookie_doc)
-                else await run_in_threadpool(_attach_user_reason, request, token)
+                else await middleware_lane.run_sync(_attach_user_reason, request, token)
                 if token
-                else await run_in_threadpool(_attach_cookie_user, request, cookie_doc)
+                else await middleware_lane.run_sync(_attach_cookie_user, request, cookie_doc)
             )
             if reason_code == "csrf_failed":
                 return JSONResponse(
@@ -592,7 +592,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
             from services.mfa_enforcement import gate as mfa_gate
 
             # It reads the tenant store (one lookup per membership): off the event loop.
-            held = await run_in_threadpool(
+            held = await middleware_lane.run_sync(
                 mfa_gate, request, token=token, cookie_doc=cookie_doc if not token else None
             )
             if held is not None:

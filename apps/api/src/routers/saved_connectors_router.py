@@ -27,8 +27,10 @@ from services.connector_store import (
     create_connector,
     delete_connector,
     get_connector,
+    attempt_stamp,
     list_connectors,
     mark_tested,
+    mark_tested_if_newer,
     mask_connector,
     update_connector,
 )
@@ -687,17 +689,65 @@ def revoke_boundary_duplicates(
 
 
 @router.post("/{connector_id}/test")
-def test_saved_connector(
+async def test_saved_connector(
     connector_id: str,
     request: Request,
     workspace_id: str = Header(default="", alias="X-Workspace-Id"),
 ):
+    """Probe a saved connector, on the connector lane under its own deadline.
+
+    As a plain ``def`` route the probe held a token of the thread pool the
+    middlewares and metadata routes share for as long as a silent host kept
+    it, with no deadline (D321). The workspace and access checks (404/403)
+    run first, off the loop: a caller who may not test the connector never
+    takes a lane slot. At the deadline (``DATAFLOW_SAVED_TEST_DEADLINE_SECONDS``,
+    50 s, under the web's 60 s) the answer is a failed test that names what
+    was waiting, and the failure is recorded (``last_test_ok`` false), so a
+    reload never shows a dead host green again (D321 round 3). A probe that
+    was writing its result at the deadline is waited for, so the answer and
+    the stored badge agree; a write still running after that wait is stamped
+    with the attempt's start and never overwrites the deadline's later record
+    (round 4). A full lane is a 503 with Retry-After.
+    """
+    from starlette.concurrency import run_in_threadpool
+
+    from services.connector_lane import run_connector_route
+    from src.ai.copilot.tool_deadline import saved_test_deadline_seconds
+
+    workspace_id, conn = await run_in_threadpool(
+        _authorized_test_target, connector_id, request, workspace_id
+    )
+
+    started = attempt_stamp()
+
+    async def _timed_out(message: str) -> dict[str, Any]:
+        # Off the loop: the store write may wait on MongoDB. Stamped now,
+        # after the attempt began: the attempt's own late write never wins.
+        stamp = attempt_stamp()
+        await run_in_threadpool(lambda: mark_tested_if_newer(connector_id, False, tested_at=stamp))
+        return {"success": False, "message": message, "last_test_ok": False, "auth_source": ""}
+
+    return await run_connector_route(
+        "test_saved_connector", lambda: _test_saved_connector(connector_id, conn, workspace_id, started),
+        seconds=saved_test_deadline_seconds(), on_timeout=_timed_out, what="Testing this connector",
+    )
+
+
+def _authorized_test_target(connector_id: str, request: Request, workspace_id: str) -> tuple[str, Any]:
+    """The connector this caller may test (404/403 otherwise): store reads, no dial."""
     workspace_id = _resolve_workspace(request, workspace_id)
     conn = get_connector(connector_id, workspace_id=workspace_id)
     if not conn or not _can_access_connector(request, conn):
         raise HTTPException(status_code=404, detail="Connector not found")
     require_admin_connector_access(request, conn.type)
+    return workspace_id, conn
 
+
+def _test_saved_connector(
+    connector_id: str, conn: Any, workspace_id: str, started: str
+) -> dict[str, Any]:
+    """Probe and record. ``started`` stamps the result: a write that lands
+    after the deadline's (later) failure record is refused by the store."""
     from services.connector_probe import probe_saved_connector
     from services.export_paths import connector_export_scope
 
@@ -713,12 +763,23 @@ def test_saved_connector(
             surface="saved_test",
         )
 
-    # Persist any auto-resolved auth fields (e.g., MongoDB authSource) so the
-    # saved connector works end-to-end without re-entering the connection string.
-    if ok and cfg.get("auth_source") and cfg.get("auth_source") != (conn.auth_source or ""):
-        update_connector(connector_id, {"auth_source": cfg.get("auth_source", "")}, workspace_id=workspace_id)
+    from src.ai.copilot.tool_deadline import committing
 
-    mark_tested(connector_id, ok)
+    with committing() as waited_for:
+        if not waited_for:
+            # The route already answered "failed" at the deadline and recorded
+            # it: a late failure may be stored again, a late success never
+            # turns the badge green behind that answer (D321 rounds 2 and 3).
+            if not ok:
+                mark_tested_if_newer(connector_id, False, tested_at=started)
+            return {"success": ok, "message": message, "last_test_ok": ok, "auth_source": ""}
+        # Persist any auto-resolved auth fields (e.g., MongoDB authSource) so the
+        # saved connector works end-to-end without re-entering the connection string.
+        if ok and cfg.get("auth_source") and cfg.get("auth_source") != (conn.auth_source or ""):
+            update_connector(connector_id, {"auth_source": cfg.get("auth_source", "")}, workspace_id=workspace_id)
+        # Compare-and-set: a write slower than the commit grace lands after
+        # the route recorded the failure it answered, and must not win (r4).
+        mark_tested_if_newer(connector_id, ok, tested_at=started)
     # Echo last_test_ok so the UI can patch the list immediately — never leave a
     # sticky "Test failed" badge after a green probe (Test-all vs individual drift).
     body: dict[str, Any] = {

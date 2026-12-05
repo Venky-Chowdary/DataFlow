@@ -6,8 +6,11 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { gatewayTimeoutCopy, operationName, supersedingPreflightRun } from "./api";
+import { apiErrorFrom, gatewayTimeoutCopy, operationName, supersedingPreflightRun } from "./api";
 import {
+  connectorLaneBusyCopy,
+  mapProbeFallbackNotes,
+  retryAfterSeconds,
   errorCodeOf,
   errorTitle,
   isCapacityError,
@@ -189,5 +192,69 @@ describe("D447: a Validate run replaced by a newer one is followed, not failed",
     assert.equal(supersedingPreflightRun({ status: "superseded" }), "");
     assert.equal(supersedingPreflightRun({ status: "failed" }), null);
     assert.equal(supersedingPreflightRun({ status: "running" }), null);
+  });
+});
+
+describe("D321: a connector-lane refusal says it is busy and when to retry", () => {
+  const busy = (message: string, headers: Record<string, string>, retry = 5) =>
+    new Response(
+      JSON.stringify({
+        error: { code: "CONNECTOR_LANE_BUSY", message, retry_after_sec: retry, scope: "workspace", retriable: true },
+      }),
+      { status: 503, headers: { "Content-Type": "application/json", ...headers } },
+    );
+
+  it("turns the API's vague wait into the seconds Retry-After asks for", async () => {
+    const err = await apiErrorFrom(
+      busy(
+        "Validate was not started: this workspace already has 6 calls waiting on connected systems, "
+          + "its share of this server. Nothing reached your system. Try again in a few seconds, "
+          + "or check the systems those calls are waiting on.",
+        { "Retry-After": "7" },
+      ),
+      "Validate failed",
+    );
+    assert.equal(err.status, 503);
+    assert.equal(err.code, "CONNECTOR_LANE_BUSY");
+    assert.match(err.message, /^Validate was not started: /);
+    assert.match(err.message, /Nothing reached your system\. Try again in 7 s, or check/);
+    assert.doesNotMatch(err.message, /a few seconds|connector lane|test_connector|preflight/i);
+  });
+
+  it("uses retry_after_sec when the header is not readable and appends the wait", async () => {
+    const err = await apiErrorFrom(
+      busy(
+        "Testing this connector was not started: your workspaces already have 6 calls past their deadline "
+          + "that are still waiting on connected systems. Nothing reached your system. Check the systems "
+          + "those calls are waiting on; Datawrap frees their workers as they end.",
+        {},
+        30,
+      ),
+      "Connection test failed",
+    );
+    assert.match(err.message, /as they end\. Try again in 30 s\.$/);
+  });
+
+  it("bounds the wait and has copy when the API sent no message", () => {
+    assert.equal(retryAfterSeconds("2"), 2);
+    assert.equal(retryAfterSeconds("0.2"), 1);
+    assert.equal(retryAfterSeconds("9999"), 300);
+    assert.equal(retryAfterSeconds("soon", { error: { retry_after_sec: 5 } }), 5);
+    assert.equal(retryAfterSeconds(null), 0);
+    assert.match(connectorLaneBusyCopy("", 5), /^Datawrap is busy .* Nothing reached your system\. Try again in 5 s\.$/);
+    assert.match(connectorLaneBusyCopy("", 0), /Try again shortly\.$/);
+  });
+});
+
+describe("D321: Map names the destination reads it had to do without", () => {
+  it("reads destination_probe_fallbacks messages", () => {
+    const message = "Map could not check this because this server was busy with other calls to connected systems: "
+      + "key columns come from the destination columns you supplied.";
+    assert.deepEqual(
+      mapProbeFallbackNotes({ destination_probe_fallbacks: [{ probe: "destination_keys", reason: "busy", message }] }),
+      [message],
+    );
+    assert.deepEqual(mapProbeFallbackNotes({ mappings: [] }), []);
+    assert.deepEqual(mapProbeFallbackNotes({ destination_probe_fallbacks: [{ probe: "x" }, null] }), []);
   });
 });

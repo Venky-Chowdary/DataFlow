@@ -1489,7 +1489,23 @@ async def query_schemas(
     if endpoint is None:
         raise HTTPException(status_code=404, detail="Connector not found")
 
-    ok, probe_message = await asyncio.to_thread(_schemas_probe, workspace_id, body.connector_id)
+    from services.connector_lane import run_connector_route
+
+    from src.ai.copilot.tool_deadline import deadline_seconds
+
+    def _probe_and_list() -> tuple[bool, str, Any]:
+        ok, probe_message = _schemas_probe(workspace_id, body.connector_id)
+        if not ok:
+            return ok, probe_message, None
+        return ok, probe_message, _in_connector_scope(body.connector_id, live_schema_names, endpoint)
+
+    # Both dial the connector: on the connector lane under the probe deadline,
+    # never on the default executor GET /jobs waits for, nor on the loop (D321).
+    ok, probe_message, live = await run_connector_route(
+        "query_schemas", _probe_and_list, seconds=deadline_seconds("test_connector"),
+        on_timeout=lambda message: (False, message, None),
+        what="Listing this connector's databases and schemas",
+    )
     if not ok:
         # ERR-25: a failed connection is not "connected" with a configured node.
         return QuerySchemasResult(
@@ -1500,7 +1516,6 @@ async def query_schemas(
             nodes=[],
             message=str(probe_message or ""),
         )
-    live = _in_connector_scope(body.connector_id, live_schema_names, endpoint)
     tree = build_catalog_tree(
         connector_type=str(getattr(endpoint, "format", "") or ""),
         database=body.database or str(getattr(endpoint, "database", "") or ""),

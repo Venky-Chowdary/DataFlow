@@ -166,6 +166,50 @@ Status codes you will meet: 400 (bad request), 401, 403, 404, 409 (conflict,
 for example a Trust Report that changed while you were acting on it), 422,
 429 (rate limited) and 503 (not ready).
 
+`503` `CONNECTOR_LANE_BUSY` is safe to retry. Calls that wait on your systems
+(Validate, introspect, connector tests, the query console's schema browse,
+replication-slot listing, a shape preview against a live destination) run on
+a bounded connector lane of their own. A call is refused at once instead of
+queuing when its workspace already has its share of those calls waiting
+(`error.scope` `workspace`), when the workspaces of its organization (or of
+the signed-in account, for a workspace without one) have theirs (`tenant`),
+or when every lane worker on the server is busy (`server`). A call past its
+deadline that is still waiting on a system keeps counting against its
+workspace's and organization's shares until it ends, so one organization
+never holds more lane workers than its share, live or stuck, and one
+unreachable system cannot use up the server. A workspace or organization
+holding several calls past their deadline starts no new call until they end.
+Once calls past their deadline hold half the server's spare lane workers,
+every organization's share shrinks to half of the workers the others leave
+free, never below a small floor, so an organization whose systems answer
+keeps being served while others' systems hang. Nothing reached your system,
+and `Retry-After` (also `error.retry_after_sec`) says when to try again: 5
+seconds, or 30 when the share is held by calls past their deadline.
+
+Deadlines on these routes: `POST /transfer/introspect` answers within
+`DATAFLOW_INTROSPECT_DEADLINE_SECONDS` (default 150) and a saved connector
+test within `DATAFLOW_SAVED_TEST_DEADLINE_SECONDS` (default 50), both below
+the web client's own wait. A connector test that reaches its deadline is
+recorded as failed (`last_test_ok` false); the probe still running behind it
+never overwrites that record. A Validate that reaches its deadline records a
+blocked run and no approval. A call that was already saving its result at the
+deadline is waited for (5 seconds), so the answer matches what was stored; a
+save still running after that wait is withdrawn when it ends (a Validate run
+saved that late reads as blocked, and its approval is removed).
+
+`POST /transfer/map` still answers when it cannot read the destination's key
+columns or session settings (lane busy, a 20 s timeout or an error): the
+response lists each read it did without under `destination_probe_fallbacks`
+(`probe`, `reason` `busy`, `timeout` or `error`, and a `message` saying what
+Map did instead).
+
+A replication-slot cleanup (`POST /ops/cdc-captures/cleanup`) that does not
+finish within its deadline answers 504 with an unknown outcome: some slots
+may already have been dropped. List the slots again, or repeat the request
+with `dry_run`, to see what is left. The audit log records a
+`cdc.capture.cleanup` event with outcome `unknown` at the deadline, and the
+real outcome (with `after_deadline: true`) when the cleanup ends.
+
 ## Pagination
 
 There is no single pagination scheme.

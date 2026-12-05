@@ -1402,18 +1402,28 @@ async def _cdc_resume_attach_refusal(xfer_req: Any) -> str:
     source = xfer_req.source
     if getattr(source, "kind", "") in {"file", "cloud"}:
         return ""
+    from services.connector_lane import run_connector_route
+
+    contracts = list(getattr(xfer_req, "stream_contracts", None) or [])
+    gate_kwargs = {
+        "source_type": cdc_source_type(source),
+        "source_config": resolve_connector_config(source),
+        "source_table": getattr(source, "table", "") or getattr(source, "collection", "") or "",
+        "catalog_primary_key_columns": None,
+        "mappings": getattr(xfer_req, "mappings", None),
+    }
+
+    def _slow(message: str) -> Any:
+        raise asyncio.TimeoutError(message)
+
     try:
-        gates = await asyncio.wait_for(
-            asyncio.to_thread(
-                _cdc_log_capture_gates,
-                list(getattr(xfer_req, "stream_contracts", None) or []),
-                source_type=cdc_source_type(source),
-                source_config=resolve_connector_config(source),
-                source_table=getattr(source, "table", "") or getattr(source, "collection", "") or "",
-                catalog_primary_key_columns=None,
-                mappings=getattr(xfer_req, "mappings", None),
-            ),
-            timeout=RESUME_ATTACH_DEADLINE_SECONDS,
+        # It probes the source's change log: on the connector lane, where a
+        # timed-out probe is counted and interrupted instead of keeping a
+        # default-executor thread GET /jobs needs (D321).
+        gates = await run_connector_route(
+            "cdc_resume_attach", lambda: _cdc_log_capture_gates(contracts, **gate_kwargs),
+            seconds=RESUME_ATTACH_DEADLINE_SECONDS, on_timeout=_slow,
+            what="Checking the source's change log before resuming",
         )
     except asyncio.TimeoutError:
         return (
@@ -2804,16 +2814,22 @@ async def replay_job_quarantine(job_id: str, body: QuarantineReplayRequest, requ
     if not parent_appends and dest.kind == "database" and dest.table:
         # A keyed replay merges on a UNIQUE index; over a table that already
         # repeats the key the engine cannot build it (QA C2: a raw 500).
-        from starlette.concurrency import run_in_threadpool
-
+        from services.connector_lane import run_connector_route
         from services.quarantine_dlq import replay_destination_duplicate_keys
 
-        dup_refusal = await run_in_threadpool(
-            replay_destination_duplicate_keys,
-            dest_cfg,
-            dest_kind=resolve_driver_type(str(dest_cfg.get("type") or dest.format or "")).lower(),
-            table=str(dest.table),
-            key_columns=list(conflict_columns),
+        from ..ai.copilot.tool_deadline import preflight_deadline_seconds
+
+        dup_kind = resolve_driver_type(str(dest_cfg.get("type") or dest.format or "")).lower()
+        # It queries the destination: on the connector lane, not the pool the
+        # middlewares share (D321). Past the deadline nothing is refused here;
+        # the writer's own failure is mapped (replay_unique_index_failure).
+        dup_refusal = await run_connector_route(
+            "replay_duplicate_keys",
+            lambda: replay_destination_duplicate_keys(
+                dest_cfg, dest_kind=dup_kind, table=str(dest.table), key_columns=list(conflict_columns),
+            ),
+            seconds=preflight_deadline_seconds(), on_timeout=lambda _message: None,
+            what="Checking the destination for duplicate keys before the replay",
         )
         if dup_refusal:
             raise HTTPException(status_code=409, detail=dup_refusal)

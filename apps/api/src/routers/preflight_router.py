@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
@@ -35,6 +36,7 @@ from ..services.preflight_service import (
 from ..transfer.connector_registry import run_probe
 from services.safe_errors import safe_http_exception
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/preflight", tags=["Preflight"])
 
 
@@ -313,21 +315,21 @@ async def run_preflight(body: PreflightRequest, http_request: Request):
     event loop, under the preflight deadline (QA round 11: an Ensembl MySQL
     Validate held the loop for more than five minutes). Past the deadline the
     answer is a blocked preflight that names what was still waiting.
-    """
-    import asyncio
 
+    They run on the connector lane (D321), never on the thread pool the
+    middlewares and metadata routes share: a Validate stuck on a silent host
+    used to keep its pool thread past the deadline, and 45 of them stalled
+    every route, ``/health`` included, for 17 s. At the deadline the lane
+    interrupts the Validate's connections and stops counting it against the
+    workspace; a full lane is a 503 with Retry-After at once.
+    """
     from starlette.concurrency import run_in_threadpool
 
-    from ..ai.copilot.tool_deadline import (
-        ANSWER_RESERVE_SECONDS,
-        _Progress,
-        deadline_scope,
-        deadline_timeout_message,
-        preflight_deadline_seconds,
-    )
+    from services.connector_lane import run_connector_route
+
+    from ..ai.copilot.tool_deadline import ANSWER_RESERVE_SECONDS, preflight_deadline_seconds
 
     seconds = preflight_deadline_seconds()
-    progress = _Progress(limit=seconds)
 
     def _bounded() -> Any:
         from services.catalog_statement_cap import (
@@ -335,21 +337,56 @@ async def run_preflight(body: PreflightRequest, http_request: Request):
             collect_budget_findings,
         )
 
-        with deadline_scope(seconds, progress), collect_budget_findings() as found:
-            result = _with_reference(attach_budget_findings(_run_preflight_blocking(body, http_request), found))
-        _record_validate_approval(body, result)
-        return result
+        from ..ai.copilot.tool_deadline import begin_commit, end_commit
 
-    work = asyncio.ensure_future(run_in_threadpool(_bounded))
-    try:
-        return await asyncio.wait_for(
-            asyncio.shield(work), timeout=seconds + ANSWER_RESERVE_SECONDS
-        )
-    except asyncio.TimeoutError:
+        result: Any = None
+        try:
+            with collect_budget_findings() as found:
+                result = _with_reference(
+                    attach_budget_findings(_run_preflight_blocking(body, http_request), found)
+                )
+            # Past the deadline the route already answered a blocked run: a
+            # late pass must not record an approval Execute would honour
+            # (D321 r2). The run save (_run_preflight_blocking) opened the
+            # commit, or it opens here; a route at its deadline waits for it
+            # to end below, so the answer, the stored run and the approval
+            # agree (D321 r3).
+            if begin_commit():
+                _record_validate_approval(body, result)
+            return result
+        finally:
+            if not end_commit():
+                # The grace ran out while this run was being saved: the route
+                # answered "blocked" without it. Withdraw what was stored, so
+                # no passing run or approval outlives that answer (D321 r4).
+                _withdraw_late_validate(result, seconds)
+
+    async def _refused(message: str) -> Any:
         # It records the refused run in the shared store: off the event loop.
-        return await run_in_threadpool(
-            _preflight_deadline_refusal, body, deadline_timeout_message("Preflight", seconds, progress), seconds
-        )
+        return await run_in_threadpool(_preflight_deadline_refusal, body, message, seconds)
+
+    return await run_connector_route(
+        "preflight", _bounded, seconds=seconds, reserve=ANSWER_RESERVE_SECONDS,
+        on_timeout=_refused, what="Validate",
+    )
+
+
+def _withdraw_late_validate(result: Any, seconds: float) -> None:
+    run_id = str(result.get("run_id") or "") if isinstance(result, dict) else ""
+    if not run_id:
+        return
+    from services.preflight_run_store import withdraw_preflight_run
+    from services.validate_approvals import revoke_validate_run
+
+    message = (
+        f"Validate answered at its {seconds:g}s deadline before this run was saved; "
+        "the run does not count. Run Validate again."
+    )
+    try:
+        revoke_validate_run(run_id)
+        withdraw_preflight_run(run_id, message)
+    except Exception:  # noqa: BLE001 - logged; Execute re-checks the binding
+        logger.error("Could not withdraw a Validate run saved after its deadline", exc_info=True)
 
 
 def _record_validate_approval(body: PreflightRequest, result: Any) -> None:
@@ -920,6 +957,14 @@ def _run_preflight_blocking(body: PreflightRequest, http_request: Request):
         ),
         validation_mode=body.validation_mode,
     )
+    from ..ai.copilot.tool_deadline import begin_commit
+
+    if not begin_commit():
+        # The route already answered (a blocked run at the deadline) and saved
+        # that run: this late result is nobody's, never a second run (D321 r2).
+        # Otherwise the commit stays open until the approval is recorded
+        # (run_preflight's _bounded ends it).
+        return gated
     from services.preflight_run_store import save_preflight_run
 
     dest_label = (

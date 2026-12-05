@@ -15,6 +15,11 @@ reset when it is checked back in, so a pooled session used later by a
 transfer job carries nothing of it. Raw driver connections are covered where
 they are opened (``connectors.write_resilience.apply_postgres_session_guards``,
 ``connectors.postgresql_conn``).
+
+A pooled connection belongs to the call that holds it, from checkout (or the
+pre-ping just before it) to checkin, and to no call while it sits in the
+pool: a call's deadline interrupts only the connections that call holds now
+(D321 round 2).
 """
 
 from __future__ import annotations
@@ -78,17 +83,15 @@ def _execute(dbapi_connection: Any, statement: str, *, outside_transaction: bool
 
 
 def _on_checkout(dbapi_connection: Any, record: Any, _proxy: Any) -> None:
-    from src.ai.copilot.tool_deadline import (
-        register_connection,
-        statement_timeout_seconds,
-    )
+    from src.ai.copilot.tool_deadline import statement_timeout_seconds
 
+    # Whoever checks a connection out holds it from now on: inside a tool
+    # call the call's deadline can end its blocked I/O if the call is
+    # abandoned (D281); outside one no call can. Checkin ends it (below).
+    _claim(dbapi_connection)
     seconds = statement_timeout_seconds()
     if seconds is None:
         return
-    # The call's deadline can end this connection's blocked I/O if the call
-    # is abandoned (D281); checkin takes it back out below.
-    register_connection(dbapi_connection)
     family = _family(dbapi_connection)
     millis = int(seconds * 1000)
     try:
@@ -169,11 +172,27 @@ def _on_connect(dbapi_connection: Any, _record: Any) -> None:
 
 
 def _on_checkin(dbapi_connection: Any, record: Any) -> None:
-    # The connection stays registered to the call that used it last: SQLAlchemy
-    # runs ``pool_pre_ping`` *before* the checkout event, so a ping on an idle
-    # pooled socket whose tunnel went silent would otherwise block with
-    # nothing registered (the original D281 shape). The next checkout moves
-    # ownership to its call; close/invalidate unregister it.
+    # Back in the pool, the connection belongs to no call: a call's deadline
+    # interrupts only what that call holds *now* (D321 round 2). It used to
+    # stay registered to the call that used it last, and when that call hung
+    # on its next step a transfer job that had checked the same pooled
+    # connection out in between lost its socket at the call's deadline
+    # ("SSL SYSCALL error: EOF detected"). The pre-ping SQLAlchemy runs
+    # before the checkout event is claimed by the pinging thread instead
+    # (_claim_pings), so a ping on a silent socket stays interruptible.
+    #
+    # The reset below still runs on the call's thread, on the call's socket:
+    # the connection leaves the call only after it, so a reset that hangs on
+    # a silent socket is still ended by the call's deadline (D321 round 3).
+    from src.ai.copilot.tool_deadline import unregister_connection
+
+    try:
+        _reset_budget(dbapi_connection, record)
+    finally:
+        unregister_connection(dbapi_connection)
+
+
+def _reset_budget(dbapi_connection: Any, record: Any) -> None:
     family = record.info.pop(_FLAG, None) if record is not None else None
     if not family or dbapi_connection is None:
         return
@@ -188,6 +207,46 @@ def _on_checkin(dbapi_connection: Any, record: Any) -> None:
             dbapi_connection.timeout = 0
     except Exception as exc:  # noqa: BLE001 - the pool invalidates a broken one
         logger.debug("statement budget not reset (%s): %s", family, exc)
+
+
+def _claim(dbapi_connection: Any) -> None:
+    """Give ``dbapi_connection`` to the thread about to use it.
+
+    Inside a tool call it registers with that call (its deadline may end the
+    connection's I/O); outside one (a transfer job, a scheduler) it leaves
+    every call's registry, so no call's deadline can touch it.
+    """
+    from src.ai.copilot.tool_deadline import claim_connection
+
+    if not claim_connection(dbapi_connection):
+        # An abandoned call was interrupting it as it was drawn: its socket
+        # may be shut. The pool invalidates it and draws another (D321 r4).
+        from sqlalchemy.exc import DisconnectionError
+
+        raise DisconnectionError("connection was interrupted by an abandoned call's deadline")
+
+
+def _claim_pings(dialect: Any) -> None:
+    """Make the dialect's pre-ping claim the connection it pings.
+
+    ``pool_pre_ping`` runs before the pool's ``checkout`` event, on a
+    connection that belongs to nobody since its checkin: a ping on a socket
+    whose tunnel went silent must still be interruptible by the deadline of
+    the call that is pinging (D281). ``do_ping`` is the dialect's public ping
+    hook; the wrapper is set once per dialect instance.
+    """
+    if "do_ping" in vars(dialect):
+        return
+    with _lock:
+        if "do_ping" in vars(dialect):
+            return
+        inner = dialect.do_ping
+
+        def do_ping(dbapi_connection: Any) -> bool:
+            _claim(dbapi_connection)
+            return inner(dbapi_connection)
+
+        dialect.do_ping = do_ping
 
 
 def _on_gone(dbapi_connection: Any, *_args: Any) -> None:
@@ -208,6 +267,7 @@ def _on_do_connect(dialect: Any, _record: Any, cargs: Any, cparams: Any) -> Any:
     dialect keeps SQLAlchemy's own path, including engine-level ``do_connect``
     hooks.
     """
+    _claim_pings(dialect)
     if getattr(dialect, "name", "") != "oracle":
         return None
     from connectors.tls_file_options import check_guarded_dial
