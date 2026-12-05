@@ -37,7 +37,7 @@ Python's ``repr`` of it, which the column's input function refuses.
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 _PG = {"postgresql", "postgres"}
@@ -195,8 +195,14 @@ def _cell(value: Any, sql_type: str = "") -> Any:
 
     if value is None or is_reader_null_cell(value):
         return None
+    if sql_type.endswith("[]"):
+        return _array_cell(value, sql_type[:-2])
     if isinstance(value, bool):
         return value
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        from psycopg2 import Binary
+
+        return Binary(bytes(value))
     return _text(value, sql_type)
 
 
@@ -217,7 +223,42 @@ def _text(value: Any, sql_type: str) -> Any:
         return value.replace(tzinfo=timezone.utc).isoformat()
     if isinstance(value, str):
         return value
+    if isinstance(value, (dict, list, tuple)):
+        import json
+
+        return json.dumps(value, default=str)  # a json / jsonb cell
+    if isinstance(value, timedelta):
+        return f"{value.total_seconds()} seconds"
     if hasattr(value, "isoformat"):
         return value.isoformat()
     return str(value)
 
+
+def _array_cell(value: Any, element_type: str) -> Any:
+    """An array cell as the array's own literal: a list, its JSON text, or the literal itself."""
+    if isinstance(value, str):
+        text = value.strip()
+        if not text.startswith("["):
+            return value  # already ``{...}``: the array input function reads it
+        import json
+
+        try:
+            value = json.loads(text)
+        except ValueError:
+            return value
+    if not isinstance(value, (list, tuple)):
+        return value
+    return _array_literal(value, element_type)
+
+
+def _array_literal(items: Any, element_type: str) -> str:
+    parts = []
+    for item in items:
+        if isinstance(item, (list, tuple)):
+            parts.append(_array_literal(item, element_type))
+        elif item is None:
+            parts.append("NULL")
+        else:
+            text = ("t" if item else "f") if isinstance(item, bool) else str(_text(item, element_type))
+            parts.append('"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"')
+    return "{" + ",".join(parts) + "}"
