@@ -561,6 +561,10 @@ def cursor_destination_reset_issue(
     """
     if scope is None or not scope.bounded or dest_rows is None or dest_rows > 0:
         return ""
+    if getattr(scope, "filtered_empty_ok", False) and dest_missing is not True:
+        # DW-D442 r9: the stream's row filter has kept no row yet; the marker
+        # holds only for this watermark, this filter and an existing empty table.
+        return ""
     if destination is not None:
         from services.append_continuity import destination_reset_accepted
 

@@ -37,7 +37,7 @@ from connectors.writer_common import (  # noqa: E402
 from services.keyset_pagination import header_column_index  # noqa: E402
 from services.column_digest import stamp_source as stamp_source_columns  # noqa: E402
 from services.keyed_write_witness import begin_keyed_write_witness  # noqa: E402
-from services.filter_column_presence import filter_matched_no_rows as _filter_matched_none, refuse_stream_filter_columns as _no_unread_filter  # noqa: E402,E501
+from services.filter_column_presence import filter_matched_no_rows as _filter_matched_none, incremental_pass_kept_none as _first_pass_kept_none, refuse_stream_filter_columns as _no_unread_filter  # noqa: E402,E501
 
 # Keep resilient batch/quarantine path importable for streaming callers.
 from services.bounded_collections import BoundedStrings
@@ -2883,7 +2883,7 @@ def _stream_database_transfer_impl(
                     )
                 state["conn"] = None
 
-    if run.cfg.incremental and incremental_pass_empty(run.tally) and not (filtered_on_read_total and not job_start_watermark):  # D442 r8: first pass, filter kept none
+    if run.cfg.incremental and incremental_pass_empty(run.tally) and not _first_pass_kept_none(run, filtered_on_read_total, job_start_watermark):  # D442
         run.cfg.ddl_log.append("INCREMENTAL — no new rows since last watermark")
         run.tally.dest_summary["sync_mode"] = run.cfg.effective_sync
         # No batch ran, so no writer summary named the table; the job record

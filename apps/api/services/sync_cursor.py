@@ -688,6 +688,9 @@ class IncrementalReadScope:
     #: This run's commit-safe window (services.commit_safe_window), attached by
     #: a read path that de-duplicates re-read rows. None = read from the mark.
     commit_safe: Any = None
+    #: DW-D442 r9: the empty destination is this stream's row filter's doing
+    #: (services.filtered_empty_mark), not a reset.
+    filtered_empty_ok: bool = False
 
     @property
     def read_watermark(self) -> str | None:

@@ -3863,11 +3863,19 @@ def _covered_keyed_noop_verify(
             columns=columns,
             postgres_default=True,
         )
-        src_rows = _read_verify_rows(
+        from .proof_source_reader import filtered_source_reread
+
+        # D442 r9: the rows the stream's row filter kept, never the raw table:
+        # a row the filter excluded on purpose is not "missing from the destination".
+        _src_table = str(source_endpoint.table or src_cfg.get("table") or "")
+        src_rows = filtered_source_reread(
+            dest_summary,
             src_type,
-            src_cfg,
-            table=str(source_endpoint.table or src_cfg.get("table") or ""),
-            columns=[source for source, _target in verify_pairs] or None,
+            [source for source, _target in verify_pairs] or None,
+            lambda cols: _read_verify_rows(src_type, src_cfg, table=_src_table, columns=cols),
+            read_where=lambda cols, where: _read_verify_rows(
+                src_type, src_cfg, table=_src_table, columns=cols, where=where
+            ),
         )
     except PopulationTooLarge as exc:
         return {
@@ -7376,18 +7384,11 @@ def _readback_reason(failure: str) -> str:
     return text.splitlines()[0][:300] if text else "the read failed"
 
 
-_NOOP_HEADLINE = "No new source rows since the last watermark"
-
-
 def _name_filter_matched_none(report: dict[str, Any], dest_summary: Any) -> dict[str, Any]:
-    """D442 r8: a pass whose row filter kept none of the rows it read is not
-    a quiet poll — say what happened instead of "no new source rows"."""
-    note = dest_summary.get("source_filter_matched_no_rows") if isinstance(dest_summary, dict) else None
-    msg = str(report.get("message") or "")
-    if not note or not msg.startswith(_NOOP_HEADLINE):
-        return report
-    _head, sep, rest = msg.partition("destination unchanged")
-    return {**report, "message": f"{note} Destination unchanged{rest}" if sep else str(note)}
+    """D442 r8/r9: say what a row filter that kept no row did, for every stream."""
+    from services.filter_column_presence import name_filter_matched_none
+
+    return name_filter_matched_none(report, dest_summary)
 
 
 def _run_reconciliation_impl(

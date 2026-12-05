@@ -125,6 +125,9 @@ def route_replay_identity(cfg: Any, catalog: tuple | None) -> str:
 def bind_commit_window(run: Any, scope: Any, catalog: tuple | None, contract: Any, table: str) -> Any:
     """Plan this run's window once and return the scope that reads through it."""
     cfg = run.cfg
+    from services.filtered_empty_mark import honour_filtered_empty
+
+    scope = honour_filtered_empty(run, scope)  # DW-D442 r9
     cfg.route_watermark = scope.watermark
     cfg.route_boundary_columns = dict(getattr(scope, "boundary_columns", None) or {})
     cfg.route_watermark_metadata = _stored_metadata(str(getattr(scope, "cursor_key", "") or ""))
@@ -504,6 +507,13 @@ def persist_batch_watermark(run: Any, cursor_key: str, running_cursor: Any, befo
 
 def persist_final_watermark(run: Any, cursor_key: str, running_cursor: Any, before: Any) -> None:
     """Store the run's high mark and, with it, the bound the run read under."""
+    from services.filtered_empty_mark import record_filtered_empty
+
+    _persist_final_watermark(run, cursor_key, running_cursor, before)
+    record_filtered_empty(run, cursor_key)  # DW-D442 r9: after the mark, never instead of it
+
+
+def _persist_final_watermark(run: Any, cursor_key: str, running_cursor: Any, before: Any) -> None:
     from services.sync_cursor import set_watermark
 
     _note_route_quarantine(run)

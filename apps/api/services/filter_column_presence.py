@@ -159,10 +159,12 @@ def _stream_header(source: Any, table: str) -> list[str] | None:
     """The column names one read of stream ``table`` returns (one row, no count).
 
     ``source`` is the endpoint bound to the stream, its CALL / SELECT patch
-    applied. A SELECT stream is peeked (at most one row, nothing spooled); a
-    procedure stream only through its declared result schema or a rolled-back
-    peek (:func:`services.procedure_source.read_callable_batch`), never a second
-    real CALL — when neither is possible :class:`StreamHeaderUnknown` is raised.
+    applied. A CALL / SELECT stream is not executed here
+    (:func:`services.callable_stream_columns.callable_columns_without_executing`):
+    a procedure's columns come from its declared result schema or the
+    PostgreSQL catalog — when neither can tell :class:`StreamHeaderUnknown` is
+    raised — and a SELECT on PostgreSQL is described with ``LIMIT 0``. A SELECT
+    on another engine is peeked (at most one row, nothing spooled).
     A table is read with the stream reader's own retry policy. Any other
     failure propagates: the caller refuses the stream by name.
     """
@@ -178,12 +180,17 @@ def _stream_header(source: Any, table: str) -> list[str] | None:
 
     cfg = resolve_connector_config(source)
     if is_callable_source(cfg):
-        try:
-            batch = read_callable_batch(cfg, peek=True, limit=1)
+        from services.callable_stream_columns import callable_columns_without_executing
+
+        try:  # round 9: not executed, not even under a rollback (nextval persists)
+            columns = callable_columns_without_executing(cfg)
         except ProcedureSourceError as exc:
             if source_read_mode_of(cfg) == "procedure":
                 raise StreamHeaderUnknown(str(exc)) from exc
             raise
+        if columns is not None:
+            return columns
+        batch = read_callable_batch(cfg, peek=True, limit=1)
     else:
         database = getattr(source, "database", None) or cfg.get("database") or ""
         batch, _ = _unwrap_read(_read_batch(resolve_driver_type(source.format or ""), cfg, table, None, 0, 1,
@@ -315,8 +322,8 @@ def filter_matched_no_rows(run: Any, filtered: int) -> bool:
     by the multi-stream rule (a failed stream undoes every table the run
     reached), nothing it wrote is kept. A single-table run never gets here
     with an overwrite: its Validate sample already refuses a filter that keeps
-    none of the rows it read. An incremental stream's watermark is put back to
-    its pre-run value (see below).
+    none of the rows it read. An incremental stream keeps its watermark (see
+    below).
     """
     cfg = getattr(run, "cfg", None)
     spec = getattr(cfg, "source_filter", None)
@@ -341,16 +348,73 @@ def filter_matched_no_rows(run: Any, filtered: int) -> bool:
             "0 rows written to it this run."
         )
         summary["rows_source_filtered"] = int(filtered)
-        if getattr(cfg, "incremental", False) and isinstance(summary.get("watermark_restore_point"), dict):
-            # The pages' watermark advance stood for rows the filter judged and
-            # kept none of. Left in place, the next run met a watermark over an
-            # empty destination and refused it as a reset. The mark goes back to
-            # its pre-run value (unset on a first run): the next run reads these
-            # rows again and judges them by the filter it has then.
-            from services.batch_undo import restore_route_watermark_after_undo
+    if getattr(cfg, "incremental", False):
+        # Round 9: the watermark the pages advanced over the rows the filter
+        # judged stays (putting it back re-read the whole table on every run);
+        # the route records that it has delivered nothing up to it.
+        from services.filtered_empty_mark import record_filtered_empty
 
-            restore_route_watermark_after_undo({**summary, "partial_batch_removed": True})
+        record_filtered_empty(run, str(getattr(cfg, "boundary_route_key", "") or ""), first_pass=True)
     return True
+
+
+def incremental_pass_kept_none(run: Any, filtered: int, start_watermark: Any) -> bool:
+    """True for an incremental first pass whose filter kept none of the rows it read.
+
+    That pass is written as a 0-row stream (:func:`filter_matched_no_rows`,
+    the table is created). A later pass that read rows and kept none is a
+    quiet poll, and says so in the filter's words (round 9: it said "No new
+    source rows" while the filter had rejected the new ones).
+    """
+    if int(filtered or 0) <= 0 or not getattr(getattr(run, "cfg", None), "source_filter", None):
+        return False
+    if start_watermark in (None, ""):
+        return True
+    summary = getattr(getattr(run, "tally", None), "dest_summary", None)
+    if isinstance(summary, dict):
+        from services.filter_destination_audit import filter_text
+
+        cfg = run.cfg
+        summary["source_filter_matched_no_rows"] = (
+            f"The row filter ({filter_text(cfg.source_filter)}) matched none of the {int(filtered)} row(s) "
+            f"this run read from {str(getattr(cfg, 'table', '') or '')!r} (its window starts at the "
+            "watermark): 0 rows written to it this run."
+        )
+    return False
+
+
+_NOOP_HEADLINE = "No new source rows since the last watermark"
+
+
+def name_filter_matched_none(report: dict[str, Any], dest_summary: Any) -> dict[str, Any]:
+    """The job's message when a row filter kept none of the rows a stream read.
+
+    A pass whose filter rejected every row it read is not a quiet poll: the
+    no-op headline ("No new source rows since the last watermark") is replaced
+    by the stream's own note (rounds 8-9). A multi-stream job's message was
+    the last stream's alone ("Destination unchanged at 0 row(s)" while another
+    stream wrote 3), so when any stream kept no row it opens with every
+    stream's outcome (round 9).
+    """
+    if not isinstance(report, dict) or not isinstance(dest_summary, dict):
+        return report
+    msg = str(report.get("message") or "")
+    note = dest_summary.get("source_filter_matched_no_rows")
+    if note and msg.startswith(_NOOP_HEADLINE):
+        _head, sep, rest = msg.partition("destination unchanged")
+        msg = f"{note} Destination unchanged{rest}" if sep else str(note)
+    streams = [s for s in (dest_summary.get("streams") or []) if isinstance(s, dict)]
+    if dest_summary.get("multi_stream") and len(streams) > 1 and any(
+        s.get("source_filter_matched_no_rows") for s in streams
+    ):
+        outcomes = "; ".join(
+            f"{s.get('name')!r} 0 rows (the row filter kept none of the rows it read)"
+            if s.get("source_filter_matched_no_rows")
+            else f"{s.get('name')!r} {int(s.get('records_processed') or 0):,} row(s) written"
+            for s in streams
+        )
+        msg = f"{len(streams)} streams: {outcomes}. Last stream: {msg}"
+    return report if msg == str(report.get("message") or "") else {**report, "message": msg}
 
 
 def refuse_missing_filter_columns(request: Any, job_id: str, mongo: Any, columns: Iterable[Any], fmt: str | None):
@@ -382,6 +446,8 @@ __all__ = [
     "absent_field_warning",
     "case_twin_columns",
     "filter_matched_no_rows",
+    "incremental_pass_kept_none",
+    "name_filter_matched_none",
     "catalog_is_complete",
     "columns_are_complete",
     "is_document_engine",

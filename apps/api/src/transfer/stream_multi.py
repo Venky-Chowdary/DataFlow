@@ -659,6 +659,8 @@ def run_non_cdc_multi_stream_sequential(
                     "columns_added_during_run": summary.get("columns_added_during_run"),
                     # D442 r8: 0 rows because the row filter kept none, said so.
                     "source_filter_matched_no_rows": summary.get("source_filter_matched_no_rows"),
+                    # D442 r9: a changed filter over a destination still empty read from the start.
+                    "filter_changed_reread": summary.get("filter_changed_reread"),
                 },
                 sync_mode=sync_mode,
                 source=source,
