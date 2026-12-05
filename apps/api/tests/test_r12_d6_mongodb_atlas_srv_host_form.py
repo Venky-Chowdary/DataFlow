@@ -149,6 +149,10 @@ def test_probe_dials_srv_and_a_timeout_names_the_fix(monkeypatch):
         dialled.append(conn_str)
         raise TimeoutError("No servers found yet, Timeout: 10.0s (ServerSelectionTimeoutError)")
 
+    # The probe opens its own client and closes it (D447: a cached one kept its
+    # monitor threads after Test connection); stub both factories so neither
+    # can dial a real server.
+    monkeypatch.setattr(common, "_new_mongo_client", fake_client)
     monkeypatch.setattr(common, "_mongo_client", fake_client)
     monkeypatch.setattr(
         "services.egress_guard.metadata_endpoint_refusal", lambda *a, **k: "", raising=False
