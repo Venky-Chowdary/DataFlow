@@ -912,6 +912,26 @@ def _save(data: dict[str, Any]) -> None:
     write_json_atomic(STORE_PATH, data, indent=2, default=json_default)
 
 
+class WatermarkNotRead(RuntimeError):
+    """MongoDB holds this route's watermarks and could not be asked for one (round 14).
+
+    A failed read used to fall back to the local file store, which holds no
+    mark or an older one wherever MongoDB is configured: the run then read from
+    that lagging mark and loaded rows a second time (or skipped them). Mirrors
+    :class:`WatermarkNotSaved`: the run stops and names the error.
+    """
+
+    def __init__(self, cursor_key: str, exc: BaseException) -> None:
+        detail = " ".join(str(exc).split())[:200]
+        super().__init__(
+            f"The incremental watermark for this route could not be read from MongoDB "
+            f"({type(exc).__name__}{': ' + detail if detail else ''}). It is not read from anywhere else: "
+            "MongoDB holds this route's watermarks, and a mark kept elsewhere may be older, so reading it "
+            "would load rows a second time or skip them. The run stops here; nothing was read or written."
+        )
+        self.cursor_key = cursor_key
+
+
 def _claim_legacy_owner(legacy_key: str, owner: str) -> bool:
     """CAS-claim an unscoped watermark for this destination only.
 
@@ -944,8 +964,9 @@ def _claim_legacy_owner(legacy_key: str, owner: str) -> bool:
                 return False
             meta = existing.get("metadata") if isinstance(existing.get("metadata"), dict) else {}
             return str(meta.get("route_owner") or "") == owner
-        except Exception:
+        except Exception as exc:
             _logger.exception("Mongo legacy cursor claim failed for %s", legacy_key)
+            raise WatermarkNotRead(legacy_key, exc) from exc
 
     with _CURSOR_LOCK, locked_update(STORE_PATH):
         data = _load()
@@ -1004,8 +1025,9 @@ def get_watermark_record(cursor_key: str) -> tuple[str | None, dict[str, Any]]:
                 meta = doc.get("metadata")
                 return str(doc["watermark"]), dict(meta) if isinstance(meta, dict) else {}
             return None, {}
-        except Exception:
+        except Exception as exc:
             _logger.exception("Mongo get_watermark failed for %s", cursor_key)
+            raise WatermarkNotRead(cursor_key, exc) from exc
 
     for entry in _load().get("cursors", []):
         if entry.get("key") == cursor_key:
@@ -1026,8 +1048,9 @@ def get_watermark(cursor_key: str) -> str | None:
             if doc and doc.get("watermark") is not None:
                 return str(doc["watermark"])
             return None
-        except Exception:
+        except Exception as exc:
             _logger.exception("Mongo get_watermark failed for %s", cursor_key)
+            raise WatermarkNotRead(cursor_key, exc) from exc
 
     for entry in _load().get("cursors", []):
         if entry.get("key") == cursor_key:

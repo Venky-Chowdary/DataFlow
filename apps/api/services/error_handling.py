@@ -720,6 +720,19 @@ def humanize_transfer_failure(
             "retriable": False,
             "confidence": "high",
         }
+    if type(error).__name__ in {"WatermarkNotRead", "WatermarkNotSaved"}:
+        # The route's own watermark store, never the source or destination
+        # connection: a timeout in its cause is not "check the host and port".
+        return {
+            "code": "watermark_store_unavailable",
+            "category": "runtime",
+            "title": "Incremental watermark store unavailable",
+            "message": raw,
+            "fix": "Check the MongoDB that holds this platform's watermarks, then run again.",
+            "raw": raw,
+            "retriable": False,
+            "confidence": "high",
+        }
     if "expected file not arrived" in text or type(error).__name__ == "FileNotArrived":
         return {
             "code": "expected_file_not_arrived",
