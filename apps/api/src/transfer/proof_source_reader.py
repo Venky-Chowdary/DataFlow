@@ -422,6 +422,48 @@ def _with_read_columns(dest_summary: dict[str, Any], catalog: Any) -> dict[str, 
     return {**dest_summary, "source_filter_columns": read_as}
 
 
+def filtered_reread_disagreement(
+    kept_rows: list[dict[str, Any]],
+    target_rows: list[dict[str, Any]],
+    *,
+    overwrite: bool,
+    key_cols: list[str],
+    key_of: Callable[[dict[str, Any], list[str]], Any],
+    held_out: set[Any],
+    landed: int,
+    expected_of: Callable[[int], int],
+) -> str:
+    """Why the filtered proof re-read cannot be the rows the run landed ("" when it can).
+
+    The ladder grades the destination against the rows this re-read keeps
+    (MED-2). A re-read that applied the filter to the wrong cells kept 0 or 6
+    rows against a destination of 2 or 3, the layers compared nothing and
+    the run was green. ``kept_rows`` / ``target_rows`` are the populations the
+    ladder compares (cursor window applied); ``held_out`` the keys the writer
+    quarantined; ``landed`` the rows the run reports writing;
+    ``expected_of(n)`` what ``n`` kept rows leave at the destination.
+    Overwrite: the destination is exactly the kept rows. Otherwise every kept
+    key is at the destination (keyless: no more kept rows than it holds), and
+    the re-read keeps at least the rows the run landed.
+    """
+    if key_cols:
+        kept = {key_of(r, key_cols) for r in kept_rows} - set(held_out) - {None}
+        have = {key_of(r, key_cols) for r in target_rows} - {None}
+        if overwrite and kept != have:
+            return f"keeps {len(kept)} key(s) where the overwritten destination holds {len(have)}"
+        missing = sorted(kept - have, key=str)
+        if missing:
+            named = ", ".join("/".join(map(str, k)) for k in missing[:5])
+            return f"keeps {len(missing)} key(s) the destination does not hold ({', '.join(key_cols)} = {named})"
+    else:
+        expected = expected_of(len(kept_rows))
+        if expected > len(target_rows) or (overwrite and expected != len(target_rows)):
+            return f"keeps {len(kept_rows)} row(s) where the destination holds {len(target_rows)}"
+    if len(kept_rows) < landed:
+        return f"keeps {len(kept_rows)} row(s) where this run landed {landed}"
+    return ""
+
+
 def filter_leak_keys(
     target_rows: list[dict[str, Any]],
     kept_rows: list[dict[str, Any]],

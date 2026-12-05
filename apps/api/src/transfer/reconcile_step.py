@@ -3480,6 +3480,52 @@ def _source_filter_leaks(
     return out
 
 
+def _filtered_reread_disagrees(
+    report: dict[str, Any], dest_summary: dict[str, Any], sync_mode: str, kept_rows: list[dict],
+    target_rows: list[dict], key_cols: list[str], *, current_col: str = "",
+) -> dict[str, Any] | None:
+    """MED-2: a failed report when the filtered proof re-read is not the landed rows.
+
+    Only for a re-read narrowed by the declared source filter; the counts are
+    the ones the ladder already holds (no new read).
+    """
+    if not report.get("source_filter_reread") or not (kept_rows or target_rows):
+        return None
+    from services.expected_rows import expected_destination_rows
+    from services.sync_cursor import is_overwrite_sync
+
+    from .proof_source_reader import filtered_reread_disagreement
+
+    terms = dict(
+        rejected_rows=int(report.get("rejected_rows") or 0),
+        coerced_null_rows=int(report.get("coerced_null_rows") or 0),
+        rows_skipped=int(report.get("rows_skipped") or 0),
+    )
+    read_terms = _read_side_row_terms(dest_summary)
+    landed = expected_destination_rows(_measured_count(report.get("source_rows"), 0), **terms, **read_terms)
+    read_terms["rows_source_filtered"] = 0  # the re-read is already filtered
+    held_out = {
+        k for k in (_rejected_key(d, key_cols) for d in dest_summary.get("rejected_details") or []
+                    if isinstance(d, dict)) if k is not None
+    } if key_cols else set()
+    why = filtered_reread_disagreement(
+        kept_rows, target_rows, key_cols=key_cols, key_of=_ladder_key, held_out=held_out, landed=landed,
+        overwrite=is_overwrite_sync(sync_mode) and not current_col
+        and sync_mode.lower() not in {"full_refresh_mirror", "mirror", "scd2"},
+        expected_of=lambda n: expected_destination_rows(n, **terms, **read_terms),
+    )
+    if not why:
+        return None
+    msg = (
+        f"Verification ladder failed: the source re-read under the declared source filter {why}, "
+        "so it is not the rows this run judged and nothing was compared against them. "
+        "The migration is not proven."
+    )
+    out = dict(report)
+    out.update(passed=False, message=msg, error=msg, filtered_reread_disagrees=why)
+    return out
+
+
 def _measured_count(measured: Any, fallback: int) -> int:
     """The measured count when one exists (including 0), else ``fallback``."""
     if isinstance(measured, bool):
@@ -4397,6 +4443,13 @@ def _maybe_attach_verification_ladder(
             except Exception as exc:
                 logging.getLogger(__name__).debug("ladder source load failed: %s", exc)
 
+    if source_reread and target_rows and not source_rows:
+        # MED-2: a filtered re-read that kept nothing beside landed rows.
+        _sm = str(dest_summary.get("sync_mode") or dest_summary.get("effective_sync_mode") or "")
+        disagree = _filtered_reread_disagrees(report, dest_summary, _sm, [], target_rows, key_cols,
+                                              current_col=current_col)
+        if disagree:
+            return _return(disagree, "filtered_reread_disagrees_with_destination")
     if not source_rows or not target_rows:
         # X-22: a covered source whose re-read attempted but came back empty
         # (driver threw, or zero rows) while the destination holds rows has no
@@ -4524,6 +4577,11 @@ def _maybe_attach_verification_ladder(
         source_rows = _as_written(source_rows)
         before_window_rows = _as_written(before_window_rows)
         after_window_rows = _as_written(after_window_rows)
+    disagree = source_reread and _filtered_reread_disagrees(
+        report, dest_summary, sync_mode, source_rows, target_rows, key_cols, current_col=current_col,
+    )
+    if disagree:
+        return _return(disagree, "filtered_reread_disagrees_with_destination")
     # X-OW1: a keyed run into an occupied destination is only comparable on
     # the written batch's keys — the destination legitimately holds rows this
     # run never wrote. Restrict the re-read population to the batch keys so
