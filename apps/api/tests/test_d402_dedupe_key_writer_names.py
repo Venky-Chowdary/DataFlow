@@ -139,9 +139,11 @@ def test_keep_last_overwrite_on_the_declared_key_lands_and_verifies(tmp_path: Pa
     dedupe = {"in_file_dedupe": "keep_last", "dedupe_key": header}
     mappings = []
     if renamed:
-        mappings = [{"source": header, "target": renamed},
-                    {"source": "Order Note", "target": "Order Note"},
-                    {"source": "amount", "target": "amount"}]
+        # A user-supplied rename is a confirmed mapping (confidence 1.0), as in
+        # the other D402 route tests; without it G4 blocks the run first.
+        mappings = [{"source": header, "target": renamed, "confidence": 1.0},
+                    {"source": "Order Note", "target": "Order Note", "confidence": 1.0},
+                    {"source": "amount", "target": "amount", "confidence": 1.0}]
     table = "d402n_" + uuid.uuid4().hex[:8]
     cfg = r.dest_config(kind)
     request = TransferRequest(
