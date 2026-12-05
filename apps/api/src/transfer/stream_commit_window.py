@@ -318,6 +318,8 @@ def _not_at_destination(
 
     from .adapters import resolve_dest_table
 
+    dest_key = _key_text_for(getattr(cfg, "dest_bind_dialect", None) or cfg.dest_type)
+    candidates = [(c, tuple(dest_key(p) for p in k)) for c, k in candidates]
     cursor_dest = _map_target(cfg.cursor_source_col, cfg.mappings)
     key_dest = [_map_target(k, cfg.mappings) for k in key]
     lookup = str(getattr(cfg, "replay_identity", "") or "") or key[0]
@@ -338,7 +340,7 @@ def _not_at_destination(
             key_values=chunk,
         ) or []:
             low = {str(k).lower(): v for k, v in row.items()}
-            ident = tuple(present_cell_text(low.get(c.lower())) for c in key_dest)
+            ident = tuple(dest_key(low.get(c.lower())) for c in key_dest)
             mark = present_cell_text(low.get(cursor_dest.lower()))
             if mark is not None and all(p is not None for p in ident):
                 held.setdefault(ident, []).append(mark)
@@ -347,6 +349,25 @@ def _not_at_destination(
         for cursor, ident in candidates
         if not any(compare_cursor_values(cursor, mark) == 0 for mark in held.get(tuple(ident), []))
     ]
+
+
+def _key_text_for(dialect: Any) -> Any:
+    """A key cell's exact text for a destination lookup (only NULL is no key).
+
+    Oracle stores ``''`` as NULL, so there a blank key is no key, as for the
+    tie-group lookup (``stream_boundary_keyed.source_key_texts``).
+    """
+    from services.value_serializer import SQL_NULL_SENTINEL, key_identity_text
+
+    from .engine_family import is_oracle_family
+
+    nulls = (None, SQL_NULL_SENTINEL, "") if is_oracle_family(dialect) else (None, SQL_NULL_SENTINEL)
+
+    def text(value: Any) -> str | None:
+        out = key_identity_text(value)
+        return None if out in nulls else out
+
+    return text
 
 
 def copy_declined_for_replay(cfg: Any) -> bool:
@@ -759,8 +780,11 @@ def replay_rows_already_landed(
         tie_cols = state["replay_tie_match"]
         seen: set = state["replay_seen"]
         wanted = []
+        dest_key = _key_text_for(dialect)
         for i in replay_idx:
-            key = present_cell_text(rows[i][kidx]) if kidx < len(rows[i]) else None
+            # Exact key text (round 10): ``present_cell_text`` stripped ``'c '``
+            # to ``'c'``, the lookup missed the stored copy and it was appended again.
+            key = dest_key(rows[i][kidx]) if kidx < len(rows[i]) else None
             if key is not None and key not in seen:
                 seen.add(key)
                 wanted.append(key)
