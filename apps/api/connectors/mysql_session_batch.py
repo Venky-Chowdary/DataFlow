@@ -29,6 +29,20 @@ STATE_SQL = (
 )
 
 
+#: Each guard's assignment as a fixed literal; every value is a bound parameter.
+_ASSIGNMENTS = {
+    "wait_timeout": "@@SESSION.wait_timeout = %s",
+    "interactive_timeout": "@@SESSION.interactive_timeout = %s",
+    "net_read_timeout": "@@SESSION.net_read_timeout = %s",
+    "net_write_timeout": "@@SESSION.net_write_timeout = %s",
+    "time_zone": "@@SESSION.time_zone = %s",
+    "lock_wait_timeout": "@@SESSION.lock_wait_timeout = %s",
+    "innodb_lock_wait_timeout": "@@SESSION.innodb_lock_wait_timeout = %s",
+    "sql_mode": "@@SESSION.sql_mode = %s",
+    "unique_checks": "@@SESSION.unique_checks = %s",
+}
+
+
 def apply_session_guards_batched(conn: Any, *, lock_s: int, net: int) -> bool:
     """Read the session once and set every guard once; ``False`` = not applied.
 
@@ -53,19 +67,19 @@ def apply_session_guards_batched(conn: Any, *, lock_s: int, net: int) -> bool:
             sql_mode, version, comment, unique_checks, fk_checks = row
             identity = remember_server_identity(conn, version, comment)
             assignments = [
-                ("@@SESSION.wait_timeout", 28800),
-                ("@@SESSION.interactive_timeout", 28800),
-                ("@@SESSION.net_read_timeout", int(net)),
-                ("@@SESSION.net_write_timeout", int(net)),
+                ("wait_timeout", 28800),
+                ("interactive_timeout", 28800),
+                ("net_read_timeout", int(net)),
+                ("net_write_timeout", int(net)),
                 # TIMESTAMP conversion is session-relative: the same UTC pin as
                 # services.timezone_policy.MYSQL_UTC_PIN_SQL.
-                ("@@SESSION.time_zone", MYSQL_SESSION_UTC),
-                ("@@SESSION.lock_wait_timeout", int(lock_s)),
-                ("@@SESSION.innodb_lock_wait_timeout", int(lock_s)),
+                ("time_zone", MYSQL_SESSION_UTC),
+                ("lock_wait_timeout", int(lock_s)),
+                ("innodb_lock_wait_timeout", int(lock_s)),
             ]
             new_mode = strict_sql_mode_for(str(sql_mode or ""), str(version or ""))
             if new_mode is not None:
-                assignments.append(("@@SESSION.sql_mode", new_mode))
+                assignments.append(("sql_mode", new_mode))
             # MariaDB 10.6+ (or a server that cannot be identified) must not
             # keep unique and FK checks both off: an insert into an empty
             # table would start the bulk insert mode that hangs under readers.
@@ -73,12 +87,9 @@ def apply_session_guards_batched(conn: Any, *, lock_s: int, net: int) -> bool:
                 unique_checks, fk_checks
             )
             if guard:
-                assignments.append(("@@SESSION.unique_checks", 1))
-            # Names are fixed constants; every value is a bound parameter.
-            cur.execute(
-                "SET " + ", ".join(f"{name} = %s" for name, _value in assignments),
-                tuple(value for _name, value in assignments),
-            )
+                assignments.append(("unique_checks", 1))
+            statement = "SET " + ", ".join(_ASSIGNMENTS[name] for name, _value in assignments)
+            cur.execute(statement, tuple(value for _name, value in assignments))
     except Exception as exc:  # noqa: BLE001 - nothing applied; the per-statement path decides
         logger.debug("batched MySQL session guards not applied: %s", exc)
         return False
