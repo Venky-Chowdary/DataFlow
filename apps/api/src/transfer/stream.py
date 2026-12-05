@@ -57,7 +57,7 @@ from services.source_reread import (
 )
 from services.primary_key import dest_is_key_addressed
 from services.duplicate_policy import copy_cannot_keep_stored_rows, merge_skipped_identity_keys, rows_without_kept_keys
-from services.millisecond_fit import merge_truncations as ms_totals
+from services.batch_tallies import merge_batch_tallies as ms_totals
 from services.row_conservation import (
     CENSUS_KEY,
     census_for_duplicate_policy,

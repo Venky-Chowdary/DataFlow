@@ -7602,6 +7602,12 @@ def _run_reconciliation_impl(
             table_name=table_name,
             engine=db_type,
         )
+        from connectors.vector_overwrite_set_aside import overwrite_emptied
+
+        if overwrite_emptied(endpoint, db_type, str(table_name or "")):
+            from services.row_conservation import VECTOR_EMPTIED_KEY
+
+            dest_summary[VECTOR_EMPTIED_KEY] = True
     from services.sync_cursor import normalize_sync_mode
 
     if normalize_sync_mode(

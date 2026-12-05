@@ -831,6 +831,10 @@ def _clear_destination_table(
     from connectors.table_manager import overwrite_clear_kind
 
     clear_kind = overwrite_clear_kind(db_type)
+    if db_type == "pgvector" and str(cfg.get("type") or "").lower() == "pgvector":
+        # D285: the document-layout writer commits per call, so an in-place
+        # empty cannot share its transaction: keep the rows aside (set-aside below).
+        clear_kind = "set_aside"
     if clear_kind == "rename_collection":
         from connectors.table_manager import retire_mongodb_overwrite
 
@@ -924,7 +928,15 @@ def _clear_destination_table(
             )
         except TableDropError as exc:
             logger.error("full_refresh set-aside failed for %s: %s", table_name, exc)
-            raise FullRefreshDropFailed(table_name, str(exc.cause), getattr(exc, "remedy", None)) from exc
+            from connectors.table_manager import OverwriteRefused
+
+            refused = isinstance(exc, OverwriteRefused)
+            raise FullRefreshDropFailed(
+                table_name,
+                str(exc) if refused else str(exc.cause),
+                getattr(exc, "remedy", None),
+                refused=refused,
+            ) from exc
         if backup:
             extra = dict(destination.extra or {})
             extra["overwrite_backup"] = backup

@@ -2723,6 +2723,9 @@ def stream_file_to_database(
                 replay_safety=replay_safety,
             )
         except WriteBatchBlocked as blocked:
+            for key in ("failed_batch_rolled_back", "failed_batch_not_written"):  # D285
+                if (blocked.dest_summary or {}).get(key):
+                    dest_summary[key] = True  # the writer undid the call, or never wrote it
             details = list(blocked.rejected_details or [])
             if details and job_id:
                 from services.quarantine_dlq import persist_rejected_rows
@@ -2933,10 +2936,11 @@ def stream_file_to_database(
             prior_precount = dest_summary.get(PRECOUNT_KEY)
             prior_key_addressed = dest_summary.get(KEY_ADDRESSED_KEY)
             prior_skipped = int(dest_summary.get("rows_skipped") or 0)
-            from services.millisecond_fit import merge_truncations
+            from services.batch_tallies import merge_batch_tallies
 
-            # Values a millisecond carrier truncated under the ack, run total (D148).
-            ms_truncated = merge_truncations(dest_summary, batch_summary)
+            # Run totals: values a millisecond carrier truncated under the ack
+            # (D148), the vector identity census (D285).
+            ms_truncated = merge_batch_tallies(dest_summary, batch_summary)
             dest_summary = dict(batch_summary)
             dest_summary.update(ms_truncated)
             # A SQL/document writer stamps the rows it *wrote* (target-named,

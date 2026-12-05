@@ -314,18 +314,42 @@ def _account_retained_append(
             rows_before=before,
             rows_committed=committed,
         )
+    settled = _failing_call_settled(dest_summary)
     out = (
         f"This run committed {committed:,} row(s) to '{table}' before it failed "
-        f"(the table held {before:,} row(s) before and holds {now:,} now). They "
-        "were left in place — deleting by a partial key list would not be a "
-        "rollback."
+        f"(the table held {before:,} row(s) before and holds {now:,} now). "
+        + (
+            # D285: the failing call left nothing; these are earlier batches'.
+            "They come from the batches before the failing one and were left in place."
+            if settled else
+            "They were left in place — deleting by a partial key list would not "
+            "be a rollback."
+        )
     )
     if recorded:
         out += (
             " The next append to this table is refused until that is settled, "
             "so those rows are not written a second time."
         )
-    return out
+    return f"{note} {out}" if settled else out
+
+
+def _failing_call_settled(dest_summary: dict[str, Any]) -> bool:
+    """D285: the writer undid its failing call, or that call never wrote."""
+    return bool(
+        dest_summary.get("failed_batch_rolled_back") or dest_summary.get("failed_batch_not_written")
+    )
+
+
+_NOT_WRITTEN_NOTE = (
+    "The failing batch wrote nothing, so there was nothing of it to undo."
+)
+
+
+_ROLLED_BACK_NOTE = (
+    "The failing batch was rolled back: the objects it replaced were put back "
+    "and the ones it added were removed."
+)
 
 
 def _decide(
@@ -396,6 +420,13 @@ def _decide(
             f"No row of this run was written; the destination still holds the "
             f"{before} row(s) it held before.",
         )
+    if before != 0 and dest_summary.get("failed_batch_rolled_back"):
+        # D285: the writer put back what its failing call replaced and removed
+        # what it added; the batches committed before it stay (D134).
+        return ("retained", _ROLLED_BACK_NOTE)
+    if before != 0 and dest_summary.get("failed_batch_not_written"):
+        # D285: the writer refused the call before its first write.
+        return ("retained", _NOT_WRITTEN_NOTE)
     if before != 0:
         if store and _mode_merges_append(mode):
             # An occupied object-store append rewrote the live object with

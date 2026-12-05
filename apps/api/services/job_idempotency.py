@@ -202,6 +202,14 @@ def destination_fingerprint(request: Any) -> str:
         return ""
     # Snowflake folds unquoted names, so ``orders`` and ``ORDERS`` are one table
     # (the same fold :func:`schedule_store.conflicting_dest_writers` applies).
+    if str(identity.get("format") or "").lower() == "weaviate":
+        # Weaviate names the class itself: ``my-docs`` and ``my_docs`` are both
+        # ``My_docs``, one class that two claims would let two runs overwrite (D285).
+        from connectors.weaviate_writer import _class_name
+
+        for field in ("table", "collection"):
+            if identity.get(field):
+                identity[field] = _class_name(identity[field])
     for field in ("table", "collection"):
         if identity.get(field):
             identity[field] = identity[field].casefold()

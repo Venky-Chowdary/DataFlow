@@ -1016,9 +1016,11 @@ def vectorize_records(
     # byte-identical. A single INSERT ... ON CONFLICT DO UPDATE refuses to touch
     # the same row twice ("cannot affect row a second time", QA MX2-17). Last
     # wins, matching the DO UPDATE semantics the statement encodes anyway.
+    # An unchanged-skip marker has no id: each one names its own document and
+    # is never collapsed (D285: all but the last were dropped from the census).
     seen_ids: dict[str, int] = {}
     for idx, row in enumerate(rows):
-        seen_ids[str(row.get("id") or "")] = idx
+        seen_ids[str(row.get("id") or f"\0{idx}")] = idx
     if len(seen_ids) < len(rows):
         keep = set(seen_ids.values())
         rows = [row for idx, row in enumerate(rows) if idx in keep]

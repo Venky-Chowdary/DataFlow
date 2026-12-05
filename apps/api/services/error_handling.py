@@ -87,9 +87,16 @@ class FullRefreshDropFailed(Exception):
     operator can reason about.
     """
 
-    def __init__(self, table_name: str, reason: str, remedy: str | None = None) -> None:
+    def __init__(
+        self, table_name: str, reason: str, remedy: str | None = None, *, refused: bool = False
+    ) -> None:
         self.table_name = table_name
         self.reason = reason
+        if refused:
+            # The overwrite was refused before anything changed, for a reason
+            # the message states in full (D285): no "grant DROP" advice.
+            super().__init__(reason)
+            return
         # A cause that names its own remedy (a leftover overwrite backup, D441)
         # must not be followed by one that would not help.
         tail = (

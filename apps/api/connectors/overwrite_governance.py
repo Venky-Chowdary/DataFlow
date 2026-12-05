@@ -536,4 +536,80 @@ def describe_overwrite_governance(db_type: str) -> dict[str, Any] | None:
             ],
             "requires_approval": False,
         }
-    return None
+    return _VECTOR_DISCLOSURES.get(dt)
+
+
+#: D285: what an overwrite of an existing vector index keeps, and what readers see.
+_VECTOR_COPY_NOTE = (
+    "The previous objects are copied aside through the connector before anything is "
+    "removed, so an index above the overwrite copy limit (250,000 objects unless your "
+    "administrator changed it) is refused at Validate and again before anything changes."
+)
+_VECTOR_DISCLOSURES: dict[str, dict[str, Any]] = {
+    "weaviate": {
+        "engine": "weaviate",
+        "mechanism": (
+            "The live class is kept: its objects, vectors and embedding fingerprint are copied "
+            "into a backup class, then the live class is emptied and loaded in place."
+        ),
+        "preserved": ["the class schema", "vectorizer and module settings", "vector index settings"],
+        "not_preserved": [],
+        "on_failure": (
+            "A failed or cancelled run empties the class and copies the backup's objects back "
+            "under their own ids, with their vectors, then drops the backup."
+        ),
+        "notes": [
+            "Readers of the class see it empty, then partly loaded, until the run ends.",
+            "A multi-tenant class is refused: its tenants cannot be kept aside.",
+            _VECTOR_COPY_NOTE,
+        ],
+        "requires_approval": False,
+    },
+    "qdrant": {
+        "engine": "qdrant",
+        "mechanism": (
+            "The collection is copied into a backup collection with the same configuration and "
+            "payload indexes; aliases that named it are moved onto the backup; then the "
+            "collection is dropped and re-created by the load."
+        ),
+        "preserved": [
+            "aliases", "HNSW, optimizer and quantization settings", "payload indexes",
+        ],
+        "not_preserved": [
+            "settings the load re-creates from this run's vectors (vector size and distance)",
+        ],
+        "on_failure": (
+            "A failed or cancelled run re-creates the collection from the backup (configuration, "
+            "payload indexes, points with their vectors) and moves the aliases back."
+        ),
+        "notes": [
+            "Readers that use an alias keep the previous points until the run commits. Readers "
+            "that use the collection's real name see it missing, then partly loaded.",
+            _VECTOR_COPY_NOTE,
+        ],
+        "requires_approval": False,
+    },
+    "pgvector": {
+        "engine": "pgvector",
+        "mechanism": (
+            "The live table is kept: one transaction copies its rows into a backup table and "
+            "empties it; the load then commits call by call."
+        ),
+        "preserved": [
+            "indexes, constraints, grants, policies, triggers, comment and owner",
+            "sequence positions",
+        ],
+        "not_preserved": [],
+        "on_failure": (
+            "A failed or cancelled run puts the rows back in one transaction without firing the "
+            "table's triggers, sets its sequences back and drops the backup."
+        ),
+        "notes": [
+            "Readers see the table empty, then filling, until the run ends.",
+            "Refused before anything changes: no CREATE privilege on the schema, row-level "
+            "security that hides rows from the connector's login, or triggers it cannot suspend.",
+            _VECTOR_COPY_NOTE,
+        ],
+        "requires_approval": False,
+    },
+}

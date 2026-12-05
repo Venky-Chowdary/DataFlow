@@ -60,11 +60,12 @@ from typing import Any
 
 from connectors.overwrite_set_aside_s3 import S3SetAside as _S3
 from connectors.table_manager import TableDropError
+from connectors.vector_overwrite_set_aside import VECTOR_HANDLERS, VECTOR_SET_ASIDE_ENGINES
 
 logger = logging.getLogger(__name__)
 
 #: Engines whose overwrite clear sets the previous generation aside.
-SET_ASIDE_ENGINES = frozenset({"snowflake", "bigquery", "elasticsearch", "s3"})
+SET_ASIDE_ENGINES = frozenset({"snowflake", "bigquery", "elasticsearch", "s3"}) | VECTOR_SET_ASIDE_ENGINES
 
 _SUFFIX = "__df_bak"
 
@@ -126,6 +127,37 @@ _AMBIGUOUS_HELP = {
     "s3": (
         "{backup} holds the export objects from before an earlier overwrite; {table} holds "
         "that run's export. Copy the objects back or delete the prefix, then run again."
+    ),
+    # D285: a vector backup next to its live object is never settled automatically.
+    "weaviate": (
+        "{backup} is the copy of class {table} an earlier overwrite took before it emptied "
+        "{table}{known}; that run did not finish settling it, so {table} may hold a partial "
+        "load. To keep {table} as it is: delete the class {backup}. To go back to the objects "
+        "from before that run: delete {table}'s objects, copy every object of {backup} except "
+        "the record object back into {table} with its id and vector, then delete {backup}. "
+        "Then run again."
+    ),
+    "qdrant": (
+        "{backup} is the copy of collection {table} an earlier overwrite took before it "
+        "replaced {table}; that run did not finish settling it, so {table} may hold a partial "
+        "load, and aliases that named {table} may still point at {backup}. To keep {table}: "
+        "move those aliases to {table}, then delete collection {backup}. To go back to the "
+        "points from before that run: delete collection {table}, create it with {backup}'s "
+        "configuration and payload indexes, copy {backup}'s points into it, move the aliases "
+        "back to {table}, then delete {backup}. Then run again."
+    ),
+    "pgvector": (
+        "{backup} holds the rows {table} had before an earlier overwrite; {table} holds what "
+        "that run left. To keep {table}: DROP TABLE {backup};  to go back to the rows from "
+        "before it, in one transaction: note each user trigger's firing mode (SELECT tgname, "
+        "tgenabled FROM pg_trigger WHERE tgrelid = '{table}'::regclass AND NOT tgisinternal); "
+        "ALTER TABLE {table} DISABLE TRIGGER USER; DELETE FROM {table}; INSERT INTO {table} "
+        "(<columns>) OVERRIDING SYSTEM VALUE SELECT <columns> FROM {backup}, listing every "
+        "column except generated ones; enable each trigger again in its mode (ALTER TABLE "
+        "{table} ENABLE [ALWAYS | REPLICA] TRIGGER <name>), and leave a trigger whose noted "
+        "mode was D disabled; for each entry under \"sequences\" "
+        "in the record (SELECT obj_description('{backup}'::regclass)) run SELECT "
+        "setval('<sequence>', <value>, <is_called>); DROP TABLE {backup}; COMMIT. Then run again."
     ),
 }
 
@@ -1135,4 +1167,6 @@ _HANDLERS: dict[str, Any] = {
     "bigquery": _BigQuery(),
     "elasticsearch": _Elasticsearch(),
     "s3": _S3(),
+    # Weaviate, Qdrant and pgvector documents (D285): connectors.vector_overwrite_set_aside.
+    **VECTOR_HANDLERS,
 }
