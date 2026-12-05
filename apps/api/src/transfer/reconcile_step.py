@@ -3481,10 +3481,16 @@ def _source_filter_leaks(
         kp = KeyPrint(pk, dest_type, key_types(dest_summary, mappings or []))
         src_by = {_ladder_key(r, [s for s, _ in pairs]): r for r in everything}
         dst_by = {_ladder_key(r, pk): r for r in target_rows}
-        kept_then = _kept_when_written(dest_summary, fpairs, src_type)
-        moved = [k for k in leaks if _left_filter(dst_by.get(k), src_by.get(k), fpairs, kp, kept_then)]
+        kept_then = _kept_when_written(
+            dest_summary, fpairs, src_type, (src_type, src_cfg, str(source_endpoint.table or src_cfg.get("table") or "")),
+        )
+        try:
+            moved = [k for k in leaks if _left_filter(dst_by.get(k), src_by.get(k), fpairs, kp, kept_then)]
+        finally:
+            kept_then.close()
         if moved:
             report["filtered_reread_drift"] = {"left_filter": len(moved)}
+            _note_kept_judge(report, kept_then)
         leaks = [k for k in leaks if k not in moved]
     if not leaks:
         return None
@@ -3544,14 +3550,20 @@ def _filtered_reread_disagrees(
         _wt = window.renamed(to_target)
         in_run = lambda r: _wt.position(r, tiebreak_at_max=False) == IN_WINDOW  # noqa: E731
     fpairs = _filter_pairs(dest_summary, mappings)
-    acct = account_filtered_reread(
-        kept_rows, target_rows, kp=kp, overwrite=overwrite,
-        own_rows=overwrite or dest_summary.get(PRECOUNT_KEY) == 0, landed=landed, held_out=held_out,
-        moved_rows=moved_rows or [], lookup=lookup, filter_pairs=fpairs,
-        in_run=in_run, kept_when_written=_kept_when_written(dest_summary, fpairs, src_type),
-    )
+    kept_then = _kept_when_written(dest_summary, fpairs, src_type, getattr(lookup, "source", None))
+    try:
+        acct = account_filtered_reread(
+            kept_rows, target_rows, kp=kp, overwrite=overwrite,
+            own_rows=overwrite or dest_summary.get(PRECOUNT_KEY) == 0, landed=landed, held_out=held_out,
+            moved_rows=moved_rows or [], lookup=lookup, filter_pairs=fpairs,
+            in_run=in_run, kept_when_written=kept_then,
+        )
+    finally:
+        if kept_then is not None:
+            kept_then.close()
     if acct.explained and any(acct.explained.values()):
         report["filtered_reread_drift"] = dict(acct.explained)
+        _note_kept_judge(report, kept_then)
     if not acct.kind:
         return None
     out = dict(report)
@@ -3683,20 +3695,34 @@ def _filter_pairs(dest_summary: dict[str, Any], mappings: list[dict] | None) -> 
     return out
 
 
-def _kept_when_written(dest_summary: dict[str, Any], fpairs: list[tuple[str, str]], engine: str) -> Any:
-    """``kept(dest_row)``: the declared filter passes the destination's copy of its cells (None: cannot tell)."""
-    if not fpairs:
-        return None
-    from .filtered_reread_account import _get
-    from .proof_source_reader import apply_declared_source_filter
+def _kept_when_written(
+    dest_summary: dict[str, Any], fpairs: list[tuple[str, str]], engine: str,
+    source: tuple[str, dict[str, Any], str] | None = None,
+) -> Any:
+    """``kept(dest_row)``: the declared filter passes the destination's copy of its cells (None: cannot tell).
 
-    def kept(row: dict[str, Any]) -> bool | None:
-        try:
-            return bool(apply_declared_source_filter([{s: _get(row, t) for s, t in fpairs}], dest_summary, engine=engine))
-        except Exception:  # noqa: BLE001 - cannot tell is never an explanation
-            return None
+    Round 12: judged by the source's own SQL where it has one
+    (:mod:`filter_kept_sql`), so a writer's misjudgement cannot vouch for itself.
+    """
+    from .filter_kept_sql import kept_when_written
 
-    return kept
+    return kept_when_written(dest_summary, fpairs, engine, source)
+
+
+def _note_kept_judge(report: dict[str, Any], kept: Any) -> None:
+    """Name who judged that an explained row's written copy passed the filter."""
+    drift = report.get("filtered_reread_drift")
+    if not isinstance(drift, dict) or not drift.get("left_filter") or kept is None:
+        return
+    drift["left_filter_judged_by"] = kept.by
+    if kept.by != "source_sql":
+        note = (
+            f" {drift['left_filter']} row(s) were explained as having left the declared filter after the write. "
+            "That their written copy passed the filter was judged by the writer's own filter evaluator (this "
+            "source takes no WHERE to ask instead), so a writer that misjudged those same cells would not be "
+            "caught here."
+        )
+        report["message"] = f"{str(report.get('message') or '').rstrip()}{note}".strip()
 
 
 def _reread_key_lookup(
@@ -3758,9 +3784,14 @@ def _reread_key_lookup(
         return apply_declared_source_filter(raw, dest_summary, engine=src_type)
 
     kp = KeyPrint(key_cols, dest_type, key_types(dest_summary, mappings or []))
-    return lambda wanted: source_key_states(
-        wanted, key_pairs=pairs, kp=kp, read_raw=read_raw, judge_kept=judge_kept, window=window,
-    )
+
+    def lookup(wanted: Any) -> Any:
+        return source_key_states(
+            wanted, key_pairs=pairs, kp=kp, read_raw=read_raw, judge_kept=judge_kept, window=window,
+        )
+
+    lookup.source = (src_type, src_cfg, table)  # type: ignore[attr-defined]  # round 12: who judges a written copy
+    return lookup
 
 
 def _measured_count(measured: Any, fallback: int) -> int:
