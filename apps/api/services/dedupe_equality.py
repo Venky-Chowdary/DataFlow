@@ -44,10 +44,10 @@ def equality_choice(*extras: Any) -> str:
     return ""
 
 
-def _target_names(keys: list[str], mappings: Any) -> list[str]:
+def _target_names(keys: list[str], mappings: Any, dest_type: str | None = None) -> list[str]:
     from services.dedupe_postwrite import _target_names as names
 
-    return names(keys, mappings)
+    return names(keys, mappings, dest_type)
 
 
 def _column_facts(conn: Any, kind: str, *, schema: str, table: str, columns: list[str],
@@ -216,7 +216,8 @@ def collapse_for_destination(
     ]
     try:
         asked = destination_key_groups(
-            destination, _target_names(keys, mappings), tuples, created_key=created_key
+            destination, _target_names(keys, mappings, str(getattr(destination, "format", "") or "")),
+            tuples, created_key=created_key,
         )
     except Exception as exc:  # noqa: BLE001 - the write must not guess the destination's equality
         raise DedupeEqualityRefused(
@@ -320,7 +321,9 @@ def refuse_dedupe_key_edit(sched: Any, new_key: Any) -> None:
         ) from exc
     if not key_sets:
         return
-    wanted = {t.lower() for t in _target_names(new.split(","), getattr(sched, "mappings", None))}
+    asked = [k.strip() for k in new.split(",")]
+    targets = _target_names(asked, getattr(sched, "mappings", None), str(getattr(conn, "type", "") or ""))
+    wanted = {t.lower() for t in targets}
     blocking = sorted({tuple(sorted(s)) for s in key_sets if not wanted <= s})
     if blocking:
         shown = ", ".join("(" + ", ".join(cols) + ")" for cols in blocking)

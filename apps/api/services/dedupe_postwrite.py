@@ -50,13 +50,53 @@ def requested_dedupe_keys(request: Any) -> list[str]:
     return declared_dedupe_columns(*extras)
 
 
-def _target_names(keys: list[str], mappings: Any) -> list[str]:
+def _target_names(keys: list[str], mappings: Any, dest_type: str | None = None) -> list[str]:
+    """The destination column each declared (source-side) key lands in.
+
+    A mapped key takes its target; an unmapped one keeps its source name. With
+    ``dest_type`` each name then follows that destination writer's identifier
+    rule, as Gate-8 reads it back: a CSV header ``Customer ID`` lands as
+    ``Customer_ID`` on a SQL table, so a check by the raw header could not run.
+    """
     by_source: dict[str, str] = {}
     for m in mappings or []:
-        if isinstance(m, dict) and m.get("source") and m.get("target"):
-            by_source.setdefault(str(m["source"]), str(m["target"]))
-            by_source.setdefault(str(m["source"]).lower(), str(m["target"]))
-    return [by_source.get(k) or by_source.get(k.lower()) or k for k in keys]
+        src = m.get("source") if isinstance(m, dict) else getattr(m, "source", None)
+        tgt = m.get("target") if isinstance(m, dict) else getattr(m, "target", None)
+        if src and tgt:
+            by_source.setdefault(str(src), str(tgt))
+            by_source.setdefault(str(src).lower(), str(tgt))
+    names = [by_source.get(k) or by_source.get(k.lower()) or k for k in keys]
+    if dest_type:
+        from connectors.destination_naming import target_identifier
+
+        ident = target_identifier(dest_type)
+        if ident is not None:
+            names = [ident(n) for n in names]
+    return names
+
+
+def _database_type(endpoint: Any) -> str | None:
+    """The writer family of a database destination (``None`` for files and objects)."""
+    if endpoint is None or str(getattr(endpoint, "kind", "database") or "database") != "database":
+        return None
+    return str(getattr(endpoint, "format", "") or "") or None
+
+
+def names_on_table(names: list[str], present: Any) -> list[str]:
+    """Each key name as the table spells it: exact, else the one case-insensitive match.
+
+    A name with no match, or two case-insensitive matches, stays as asked so the
+    check fails (and refuses) rather than grading another column.
+    """
+    have = [str(c) for c in present or ()]
+    out: list[str] = []
+    for name in names:
+        if name in have:
+            out.append(name)
+            continue
+        folded = [c for c in have if c.casefold() == name.casefold()]
+        out.append(folded[0] if len(folded) == 1 else name)
+    return out
 
 
 def stamp_dedupe_request(dest_summary: dict[str, Any], request: Any) -> None:
@@ -67,7 +107,8 @@ def stamp_dedupe_request(dest_summary: dict[str, Any], request: Any) -> None:
     from services.duplicate_policy import route_duplicate_options
 
     dest_summary[KEYS_SOURCE] = list(keys)
-    dest_summary[KEYS_TARGET] = _target_names(keys, getattr(request, "mappings", None))
+    dest_summary[KEYS_TARGET] = _target_names(
+        keys, getattr(request, "mappings", None), _database_type(getattr(request, "destination", None)))
     from services.dedupe_key_columns import NOTE_KEY
 
     dest_extra = dict(getattr(getattr(request, "destination", None), "extra", None) or {})
@@ -442,7 +483,7 @@ def pg_overwrite_dedupe_guard(destination: Any, table_name: str, schema: str, ma
 
         extra = dict(getattr(destination, "extra", None) or {})
         keys = parse_key(extra.get(RESOLVED_KEY)) or declared_dedupe_columns(extra)
-        names = _target_names(keys, mappings)
+        names = _target_names(keys, mappings, "postgresql")
         ref = sql.Identifier(schema or "public", table_name)
         exact = equality_choice(extra) != DESTINATION
         with conn.cursor() as cur:
@@ -454,6 +495,7 @@ def pg_overwrite_dedupe_guard(destination: Any, table_name: str, schema: str, ma
                                     "FROM pg_attribute WHERE attrelid = {}::regclass AND attnum > 0 "
                                     "AND NOT attisdropped").format(sql.Literal(ref.as_string(conn))))
                 kinds = {str(r[0]): ("text" if r[1] else str(r[2])) for r in cur.fetchall()}
+                names = names_on_table(names, kinds)
                 cols = [sql.Identifier(c) for c in names]
                 grouped = [_pg_group_expr(sql, c, kinds.get(n, ""), exact) for n, c in zip(names, cols)]
                 stmt = sql.SQL("SELECT {g} FROM {ref} WHERE {nn} GROUP BY {g} HAVING COUNT(*) > 1 LIMIT 3").format(
