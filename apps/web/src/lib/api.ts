@@ -3352,9 +3352,22 @@ export function validateTransportMessage(
   );
 }
 
+/**
+ * The run to keep polling when a newer Validate of the same plan replaced
+ * this one (the user clicked Validate again): the newer run's id, else null.
+ * "superseded" is not a failure — the newer run carries the verdict (D447).
+ */
+export function supersedingPreflightRun(data: {
+  status?: string;
+  superseded_by?: string;
+}): string | null {
+  if (data.status !== "superseded") return null;
+  return data.superseded_by || "";
+}
+
 async function pollPlanPreflight(
   planId: string,
-  runId: string,
+  firstRunId: string,
   onProgress?: (progress: {
     status?: string;
     elapsed_ms?: number;
@@ -3365,6 +3378,7 @@ async function pollPlanPreflight(
 ): Promise<Record<string, unknown>> {
   const deadline = Date.now() + PREFLIGHT_POLL_DEADLINE_MS;
   let lastError = "Validate is still running.";
+  let runId = firstRunId;
   while (Date.now() < deadline) {
     await sleep(PREFLIGHT_POLL_MS);
     const res = await apiFetch(
@@ -3389,7 +3403,15 @@ async function pollPlanPreflight(
       rows_scanned?: number;
       rows_estimate?: number;
       phase?: string;
+      superseded_by?: string;
     };
+    const newer = supersedingPreflightRun(data);
+    if (newer !== null) {
+      // Follow the newer run ("" polls the plan's latest run).
+      runId = newer;
+      lastError = "Validate is still running.";
+      continue;
+    }
     if (data.status === "running" || data.status === "queued") {
       onProgress?.({
         status: data.status,

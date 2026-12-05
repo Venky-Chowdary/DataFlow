@@ -455,6 +455,15 @@ TEMPLATES: dict[str, Template] = {
         "Try again. If it persists, contact support with the reference.",
         "retry", retriable=True,
     ),
+    # D447: Datawrap's own process ran out of threads / memory / open files.
+    # Never "The database said": nothing in the user's system was at fault.
+    "platform.resource_exhausted": Template(
+        "Datawrap out of capacity",
+        "Datawrap's server ran out of {resource} while running this step. This is a "
+        "Datawrap platform failure, not a problem with your database or its data.{ref}",
+        "Try again in a few minutes. If it happens again, contact support with the reference.",
+        "retry", retriable=True,
+    ),
     "unclassified": Template(
         "Cause not identified",
         "Datawrap couldn't identify the cause of this failure.{sentence}",
@@ -785,7 +794,9 @@ class ClassifiedError:
         return f"{self.message} {self.action.get('label', '')}".strip()
 
     def user_text(self, reference: str = "") -> str:
-        return f"{self.text} Reference: {reference}" if reference else self.text
+        if not reference or f"Reference: {reference}" in self.text:
+            return self.text
+        return f"{self.text} Reference: {reference}"
 
     def envelope(self, reference: str) -> dict[str, Any]:
         error: dict[str, Any] = {
@@ -859,6 +870,8 @@ def _render(code: str, *, engine: str, side: str, obj: dict[str, Any], sentence:
         side_on={"source": " on the source", "destination": " on the destination"}.get(side, ""),
         side_noun=_SIDE_NOUN.get(side, "database"),
         sentence=f" The database said: {sentence}" if sentence else "",
+        resource=str(obj.get("resource") or "worker threads"),
+        ref=f" Reference: {obj['reference']}" if obj.get("reference") else "",
     )
     message = tpl.message.format_map(values)
     label, ui = tpl.side_actions.get(side, (tpl.action, tpl.ui))
@@ -1215,6 +1228,16 @@ def classify(
     full_raw = str(exc) if not isinstance(exc, str) else exc
     matched_by = "typed"
     code, typed_obj = _typed(exc)
+    from services.platform_capacity import resource_failure
+
+    # Classifying reads text (a stored finding, a job's error) and must not
+    # record a failure now: only thread starts note one for /health (D447).
+    resource = resource_failure(exc)
+    if resource:
+        # Checked before any driver code or text rule (D447): a thread, memory
+        # or file-descriptor failure is Datawrap's, whatever raised it.
+        code = "platform.resource_exhausted"
+        typed_obj = {"resource": resource, "reference": new_reference()}
     if not code and drv_code:
         code = _structured(engine, drv_code)
         matched_by = "structured"

@@ -112,11 +112,9 @@ def billed_scan_opt_in_refusal(request: Any) -> str:
 
 
 def _mongo_duplicate_keys(cfg: dict[str, Any], table: str, keys: list[str]) -> int:
-    from connectors.mongodb_common import _mongo_client
+    from connectors.mongodb_common import mongo_client_lease
     from connectors.mongodb_reader import _connection_string
 
-    # The shared pooled client the read-back uses; it is not ours to close.
-    db = _mongo_client(_connection_string(cfg))[str(cfg.get("database") or "")]
     group = {"_id": {k: f"${k}" for k in keys}, "n": {"$sum": 1}}
     pipeline = [
         {"$match": {k: {"$ne": None} for k in keys}},
@@ -124,7 +122,11 @@ def _mongo_duplicate_keys(cfg: dict[str, Any], table: str, keys: list[str]) -> i
         {"$match": {"n": {"$gt": 1}}},
         {"$count": "dups"},
     ]
-    out = list(db[table].aggregate(pipeline, allowDiskUse=True))
+    # The shared pooled client, leased so the cache keeps it open for the
+    # aggregation (a full-collection $group can run for minutes; D447).
+    with mongo_client_lease(_connection_string(cfg)) as client:
+        db = client[str(cfg.get("database") or "")]
+        out = list(db[table].aggregate(pipeline, allowDiskUse=True))
     return int(out[0]["dups"]) if out else 0
 
 

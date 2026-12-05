@@ -18,7 +18,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from services.brand_env import getenv_brand
-from services import connector_executor
+from services import connector_executor, platform_capacity
 from services.connector_store import ConnectorRefused, ConnectorStoreError
 from services.control_plane_store import ControlPlaneUnavailable
 from services.transfer_plan_store import PlanStoreBusy, PlanStoreLockUnavailable, PlanStoreUnreadable
@@ -964,13 +964,23 @@ async def health_check():
     # whether a connector call can start at all (D281: "healthy and ready"
     # while every row read hung).
     pool = connector_executor.readiness()
+    # D447: threads, memory and open files of this process. "healthy" stood for
+    # eight hours while no thread could start; the exhausted resource is named.
+    # The public body carries the resource, a fixed sentence and the age only.
+    capacity = _capacity_with_claim_loop()
+    status = "misconfigured" if errors else "healthy" if capacity["ok"] else "degraded"
     return {
-        "status": "misconfigured" if errors else "healthy",
+        "status": status,
+        **({"detail": capacity["reason"]} if status == "degraded" else {}),
         "liveness": True,
         "version": "1.0.0",
         "commit": _BUILD_COMMIT,
-        "ready": bool(getattr(app.state, "ready", False)) and not errors and pool["ok"],
+        "ready": bool(getattr(app.state, "ready", False))
+        and not errors
+        and pool["ok"]
+        and capacity["ok"],
         "connector_pool": pool,
+        "platform_capacity": capacity,
         # Present only after proxy-write hardening is deployed. Use this to
         # confirm Railway is not still running a pre-fix API image.
         "features": {
@@ -978,6 +988,19 @@ async def health_check():
             "proxy_write_reconnect": True,
         },
     }
+
+
+def _capacity_with_claim_loop() -> dict:
+    """Process capacity plus the API claim loop (D447: it died silently)."""
+    from services.worker_fleet import claim_loop_health
+
+    capacity = platform_capacity.health()
+    loop = claim_loop_health()
+    capacity["claim_loop"] = loop
+    if not loop["ok"]:
+        capacity["ok"] = False
+        capacity["reason"] = "; ".join(r for r in (capacity["reason"], loop["reason"]) if r)
+    return capacity
 
 
 @app.get("/api/v1/health")
@@ -1004,6 +1027,10 @@ async def health_ready():
     if not pool["ok"] and payload.get("status") == "healthy":
         payload["status"] = "degraded"
         payload["detail"] = pool["reason"]
+    capacity = payload["platform_capacity"] = _capacity_with_claim_loop()
+    if not capacity["ok"] and payload.get("status") == "healthy":
+        payload["status"] = "degraded"
+        payload["detail"] = capacity["reason"]
     warm = bool(getattr(app.state, "ready", False))
     payload["ready"] = warm and payload.get("status") == "healthy"
     if not payload["ready"] and payload.get("status") == "healthy":

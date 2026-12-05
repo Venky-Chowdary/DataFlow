@@ -3280,6 +3280,17 @@ def prefer_bson_source_carrier(
 
 
 def _introspect_mongodb(**kwargs) -> dict[str, Any]:
+    # The client is closed on every outcome: one left open on a failed read
+    # kept its monitor threads until garbage collection found it (D447).
+    held: dict[str, Any] = {}
+    try:
+        return _introspect_mongodb_read(held, **kwargs)
+    finally:
+        if held.get("client") is not None:
+            held["client"].close()
+
+
+def _introspect_mongodb_read(held: dict[str, Any], **kwargs) -> dict[str, Any]:
     table = kwargs.get("table")
     try:
         from connectors.mongodb_common import normalize_mongodb_connection_string
@@ -3295,7 +3306,7 @@ def _introspect_mongodb(**kwargs) -> dict[str, Any]:
             ssl=bool(kwargs.get("ssl")),
             auth_source=kwargs.get("auth_source", ""),
         )
-        client = guarded_mongo_client(conn_str, serverSelectionTimeoutMS=10000)
+        client = held["client"] = guarded_mongo_client(conn_str, serverSelectionTimeoutMS=10000)
         db_name = kwargs.get("database") or "test"
         db = client[db_name]
         tables = db.list_collection_names()[:100]
@@ -3349,7 +3360,6 @@ def _introspect_mongodb(**kwargs) -> dict[str, Any]:
                     samples = columns[key].setdefault("samples", [])
                     if sample_text and len(samples) < 8 and sample_text not in samples:
                         samples.append(sample_text)
-        client.close()
         for col in columns.values():
             name = str(col.get("name") or "")
             if resolved.get(name):

@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { gatewayTimeoutCopy, operationName } from "./api";
+import { gatewayTimeoutCopy, operationName, supersedingPreflightRun } from "./api";
 import {
   errorCodeOf,
   errorTitle,
@@ -145,5 +145,49 @@ describe("502/504 names the caller's operation (ERR-36)", () => {
     assert.doesNotMatch(query, /Validate/);
     assert.match(query, /Query/);
     assert.equal(operationName("Failed to load jobs"), "load jobs");
+  });
+});
+
+describe("D447: a 503 whose outcome is unknown is not a retry", () => {
+  // The body capacity_response sends once the request reached its route
+  // (services/platform_capacity.py): one reference for body and envelope.
+  const OUTCOME_UNKNOWN = {
+    detail: "Datawrap ran out of memory on this server while handling this request. ...",
+    reason: "platform_capacity",
+    outcome: "unknown",
+    retriable: false,
+    reference: "a1b2c3d4e5f6",
+    error: {
+      code: "platform.resource_exhausted",
+      title: "Datawrap out of capacity",
+      message: "Datawrap ran out of memory on this server while handling this request.",
+      action: {
+        label: "Check whether the request took effect (reload it) before you repeat it. "
+          + "If it keeps happening, contact support with the reference.",
+        ui: "reload",
+        api: "",
+      },
+      object: {},
+      retriable: false,
+      reference: "a1b2c3d4e5f6",
+    },
+  };
+
+  it("reads a check-first action and the body's own reference, never Try again", () => {
+    const copy = readErrorEnvelope(OUTCOME_UNKNOWN);
+    assert.ok(copy);
+    assert.notEqual(copy.action?.ui, "retry");
+    assert.doesNotMatch(copy.action?.label ?? "", /try again/i);
+    assert.match(copy.action?.label ?? "", /took effect/);
+    assert.equal(copy.reference, OUTCOME_UNKNOWN.reference);
+  });
+});
+
+describe("D447: a Validate run replaced by a newer one is followed, not failed", () => {
+  it("names the newer run to poll", () => {
+    assert.equal(supersedingPreflightRun({ status: "superseded", superseded_by: "pf_new" }), "pf_new");
+    assert.equal(supersedingPreflightRun({ status: "superseded" }), "");
+    assert.equal(supersedingPreflightRun({ status: "failed" }), null);
+    assert.equal(supersedingPreflightRun({ status: "running" }), null);
   });
 });

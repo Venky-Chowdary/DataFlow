@@ -97,47 +97,66 @@ def resolve_export_target(connector_id: str, workspace_id: str, prefix: Any = ""
 PROBE_TIMEOUT_SECONDS = 15.0
 
 
-def probe_bucket(target: ExportTarget, *, timeout: float = PROBE_TIMEOUT_SECONDS) -> None:
+def probe_bucket(target: ExportTarget, *, timeout: float = PROBE_TIMEOUT_SECONDS) -> str:
     """Check the picked bucket answers before any row is read; ``ValueError`` in plain words.
 
     One ``HeadBucket``, bounded in time: a deleted bucket, revoked credentials
     or an endpoint that does not answer refuse the rehearsal up front instead
     of failing every table after its source was read.
+
+    Returns ``""`` when the bucket was checked, or a warning when Datawrap had
+    no slot to check it (earlier checks of slow systems still running, possibly
+    other tenants'): the rehearsal is not refused for that, it is unchecked.
     """
-    from concurrent.futures import ThreadPoolExecutor
-    from concurrent.futures import TimeoutError as FutureTimeout
+    from services.platform_capacity import BUSY, busy_reason, raise_unless_finished, run_bounded
 
     name = target.connector_name or target.connector_id
-    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="export-target-probe")
     try:
-        future = pool.submit(lambda: target_client(target).head_bucket(Bucket=target.bucket))
-        try:
-            future.result(timeout=timeout)
-        except FutureTimeout as exc:
-            raise ValueError(
+        # A pool per call left a thread behind for every silent endpoint (D447
+        # review); an abandoned probe is bounded per workspace instead.
+        result = run_bounded(
+            "export-target-probe", lambda: target_client(target).head_bucket(Bucket=target.bucket),
+            seconds=timeout, limit=2, scope=str(target.workspace_id or ""),
+        )
+        if result.why in BUSY:
+            return (
+                busy_reason(result.why, f"the check of bucket {target.bucket}")
+                .replace(" Try again in a minute.", "")
+                + " The rehearsal started without it; a bucket that does not answer fails its first table."
+            )
+        raise_unless_finished(
+            result,
+            what=f"the check of bucket {target.bucket}",
+            slow=(
                 f"The bucket {target.bucket} of {name} did not answer within {timeout:.0f} seconds. "
                 "Check the connection's endpoint, or pick another extract destination."
-            ) from exc
-        except ValueError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - the reason is named by its code, never a raw dump
-            code = str(getattr(exc, "response", {}).get("Error", {}).get("Code", "") or "")
-            if code in {"404", "NoSuchBucket", "NotFound"}:
-                raise ValueError(
-                    f"The bucket {target.bucket} of {name} was not found. Create it, or pick another "
-                    "extract destination."
-                ) from exc
-            if code in {"403", "AccessDenied", "Forbidden"}:
-                raise ValueError(
-                    f"{name} may not use the bucket {target.bucket} (access denied). Check the "
-                    "connection's credentials, or pick another extract destination."
-                ) from exc
+            ),
+        )
+    except TimeoutError as exc:
+        raise ValueError(str(exc)) from exc
+    except ValueError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - the reason is named by its code, never a raw dump
+        from services.platform_capacity import PlatformCapacityExhausted
+
+        if isinstance(exc, PlatformCapacityExhausted):
+            raise ValueError(str(exc)) from exc
+        code = str(getattr(exc, "response", {}).get("Error", {}).get("Code", "") or "")
+        if code in {"404", "NoSuchBucket", "NotFound"}:
             raise ValueError(
-                f"The bucket {target.bucket} of {name} could not be reached ({type(exc).__name__}). "
-                "Check the connection, or pick another extract destination."
+                f"The bucket {target.bucket} of {name} was not found. Create it, or pick another "
+                "extract destination."
             ) from exc
-    finally:
-        pool.shutdown(wait=False)
+        if code in {"403", "AccessDenied", "Forbidden"}:
+            raise ValueError(
+                f"{name} may not use the bucket {target.bucket} (access denied). Check the "
+                "connection's credentials, or pick another extract destination."
+            ) from exc
+        raise ValueError(
+            f"The bucket {target.bucket} of {name} could not be reached ({type(exc).__name__}). "
+            "Check the connection, or pick another extract destination."
+        ) from exc
+    return ""
 
 
 def destination_target_fields(destination: Any) -> tuple[str, str]:

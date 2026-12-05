@@ -200,6 +200,9 @@ class ConnectorExecutor:
         """
         key = workspace or _NO_WORKSPACE
         call = _Call(key, tool, label=label, interrupt=interrupt)
+        from services.platform_capacity import ensure_thread_capacity
+
+        ensure_thread_capacity(tool)
         with self._lock:
             stuck = self._stuck_message_locked(tool)
             if stuck:
@@ -222,7 +225,7 @@ class ConnectorExecutor:
             self._calls.add(call)
         ctx = contextvars.copy_context()
 
-        future = self._pool.submit(self._work(call, ctx, fn))
+        future = self._submit(call, tool, self._work(call, ctx, fn))
         try:
             return future.result(timeout=seconds)
         except concurrent.futures.TimeoutError:
@@ -345,6 +348,40 @@ class ConnectorExecutor:
         more = len(ordered) - limit
         return shown + (f"; +{more} more" if more > 0 else "")
 
+    def _submit(self, call: _Call, tool: str, work: Callable[[], Any]) -> concurrent.futures.Future:
+        """Queue ``work``; a worker thread that cannot start gives the slot back.
+
+        The call used to stay counted as in flight for its workspace, so six
+        of them refused every later call of that workspace until a restart
+        (D447). The error names Datawrap's capacity, not the source.
+
+        The pool queues the item before it tries to start a thread, so a
+        worker that frees up may take it anyway: the call is refused only when
+        it never started (it then never will); otherwise it runs, and the
+        caller waits on it as usual.
+        """
+        from services.platform_capacity import (
+            PlatformCapacityExhausted,
+            StartGate,
+            capacity_message,
+            note_spawn_failure,
+        )
+
+        gate = StartGate()
+        try:
+            return self._pool.submit(gate.wrap(work))
+        except RuntimeError as exc:
+            resource = note_spawn_failure(exc)
+            if not gate.refuse():
+                return gate.mirror
+            with self._lock:
+                self._calls.discard(call)
+            if not resource:
+                raise
+            raise PlatformCapacityExhausted(
+                capacity_message(tool, resource, str(exc)), resource=resource
+            ) from exc
+
     def _work(self, call: _Call, ctx: contextvars.Context, fn: Callable[[], Any]):
         def work() -> Any:
             with self._lock:
@@ -384,7 +421,7 @@ class ConnectorExecutor:
         call = _Call(_NO_WORKSPACE, tool, child=True, label=label, interrupt=interrupt)
         with self._lock:
             self._calls.add(call)
-        future = self._pool.submit(self._work(call, contextvars.copy_context(), fn))
+        future = self._submit(call, tool, self._work(call, contextvars.copy_context(), fn))
         with self._lock:
             self._spawned[future] = call
 

@@ -34,6 +34,10 @@ def worker_id() -> str:
     return f"{host}:{pid}:{token}"
 
 
+class LeaseStoreUnavailable(RuntimeError):
+    """The lease store could not answer a heartbeat: not a refusal, retry soon."""
+
+
 def requires_distributed_backend() -> bool:
     """True when memory lease fallback is forbidden (multi-replica / shared Mongo)."""
     store = getenv_brand("JOB_STORE", "").lower().strip()
@@ -300,26 +304,40 @@ class WorkerLeaseStore:
     def heartbeat(
         self, job_id: str, ttl_seconds: int = 60, fence: int | None = None
     ) -> bool:
-        """Extend the lease if this worker still owns it (same fence)."""
+        """Extend the lease if this worker still owns it (same fence).
+
+        ``False`` means only "refused": no lease of this worker and fence
+        matched. A store that could not answer (AutoReconnect, a step-down, a
+        socket timeout) raises :class:`LeaseStoreUnavailable` instead: that is
+        not a lost lease, and the heartbeat retries it until the TTL has passed
+        without a beat (D447 round 4: one transient error used to read as
+        "lease taken" and cancel the job).
+        """
         now = self._now()
         expires = now + timedelta(seconds=ttl_seconds)
         fence = fence if fence is not None else active_fence(job_id)
         coll = self._mongo_collection()
         if coll is not None:
+            filt: dict[str, Any] = {"_id": job_id, "worker_id": self.worker_id}
+            if fence is not None:
+                filt["fence"] = fence
             try:
-                filt: dict[str, Any] = {"_id": job_id, "worker_id": self.worker_id}
-                if fence is not None:
-                    filt["fence"] = fence
                 result = coll.find_one_and_update(
                     filt,
                     {"$set": {"expires_at": expires, "updated_at": now}},
                     return_document=True,
                 )
-                return result is not None
-            except Exception:
-                if requires_distributed_backend():
-                    return False
+            except Exception as exc:  # noqa: BLE001 - re-raised below unless the lease is local
+                if requires_distributed_backend() or not self._extend_memory(job_id, fence, now, expires):
+                    raise LeaseStoreUnavailable(
+                        f"lease store did not answer ({type(exc).__name__})"
+                    ) from exc
+                return True  # a lease this process took in memory while the store was down
+            return result is not None
 
+        return self._extend_memory(job_id, fence, now, expires)
+
+    def _extend_memory(self, job_id: str, fence: int | None, now: Any, expires: Any) -> bool:
         with self._lock:
             existing = self._memory.get(job_id)
             if (

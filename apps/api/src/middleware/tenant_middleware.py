@@ -139,7 +139,13 @@ class TenantMiddleware(BaseHTTPMiddleware):
             # it on the thread pool so a slow or unreachable database never
             # holds the event loop.
             tenant = await run_in_threadpool(resolve_tenant_from_host, host) if host else None
-        except Exception:  # noqa: BLE001 - the shared tenant store is configured but unreachable
+        except Exception as exc:  # noqa: BLE001 - the shared tenant store is configured but unreachable
+            from services.platform_capacity import capacity_response
+
+            # D448: no thread for the lookup is Datawrap's capacity, said so.
+            capacity = capacity_response(exc)
+            if capacity is not None:
+                return capacity
             # Without tenant settings the request cannot be attributed to a
             # tenant, so it is refused rather than served as if no tenant
             # policy existed (fail closed).

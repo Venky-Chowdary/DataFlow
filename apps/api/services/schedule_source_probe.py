@@ -41,6 +41,8 @@ SOURCE_TABLE_REQUIRED = "SOURCE_TABLE_REQUIRED"
 #: the create request for a driver's full connect timeout; past this the
 #: answer is "unknown" and the save goes ahead with a warning.
 PROBE_SECONDS = 8.0
+#: Source probes still running after their caller gave up (D447).
+PROBE_THREADS = 4
 
 #: Drivers ``destination_table_exists`` answers for (plus the generic_sql family).
 _PROBED_DRIVERS = frozenset(
@@ -119,6 +121,10 @@ def _sqlite_file_exists(cfg: dict[str, Any]) -> bool:
     return bool(path) and (path == ":memory:" or Path(path).is_file())
 
 
+#: Why the last probe on this thread had no answer (``run_bounded`` ``why``).
+_WHY = threading.local()
+
+
 def _bounded_exists(driver: str, cfg: dict[str, Any], schema: str, table: str) -> bool | None:
     from services.dest_precount import destination_table_exists
 
@@ -131,11 +137,28 @@ def _bounded_exists(driver: str, cfg: dict[str, Any], schema: str, table: str) -
             box["exists"] = None
 
     # The caller's workspace binding goes with the probe (follow-up review 5, H1).
-    worker = threading.Thread(target=contextvars.copy_context().run, args=(_run,), name="schedule-source-probe",
-                              daemon=True)
-    worker.start()
-    worker.join(PROBE_SECONDS)
-    return box.get("exists") if not worker.is_alive() else None
+    # Probes abandoned at the deadline are bounded (D447).
+    from services.platform_capacity import bounded_scope, run_bounded
+
+    ctx = contextvars.copy_context()
+    result = run_bounded("schedule-source-probe", lambda: ctx.run(_run), seconds=PROBE_SECONDS,
+                         limit=PROBE_THREADS, scope=bounded_scope())
+    _WHY.value = result.why
+    return box.get("exists") if result[0] else None
+
+
+def _unknown_reason(label: str) -> str:
+    """The true reason a probe has no answer (D447 review: not always "slow")."""
+    why = getattr(_WHY, "value", "")
+    if why in ("busy", "server_busy"):
+        where = "on this server" if why == "server_busy" else "in this workspace"
+        return (
+            f"Datawrap is still waiting on earlier checks of slow sources {where}, "
+            f"so connector '{label}' was not asked"
+        )
+    if why == "no_thread":
+        return f"Datawrap had no free worker thread to ask connector '{label}'"
+    return f"connector '{label}' did not answer within {int(PROBE_SECONDS)}s or has no metadata access"
 
 
 def probe_schedule_source(data: Mapping[str, Any]) -> SourceProbe:
@@ -196,9 +219,8 @@ def probe_schedule_source(data: Mapping[str, Any]) -> SourceProbe:
         table=shown,
         connector=label,
         detail=(
-            f"Could not verify that source table '{shown}' exists: connector "
-            f"'{label}' did not answer within {int(PROBE_SECONDS)}s or has no "
-            "metadata access. Saved anyway; the first run checks it."
+            f"Could not verify that source table '{shown}' exists: "
+            f"{_unknown_reason(label)}. Saved anyway; the first run checks it."
         ),
     )
 

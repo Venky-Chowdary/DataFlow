@@ -605,6 +605,76 @@ def _verification_interrupted(display: str, exc: BaseException, prev: dict[str, 
     return note
 
 
+def _platform_failure_rows_note(
+    display: str, exc: BaseException, prev: dict[str, Any], request: Any
+) -> str:
+    """D447 AC-4: a platform failure after rows landed says what the destination holds.
+
+    A Qdrant -> PostgreSQL run wrote all 29 rows, then failed on Datawrap's own
+    thread exhaustion with a message that never mentioned them. The number is
+    stated only on evidence: the destination counted after the failure
+    (``rows_committed_measured`` / ``destination_rows_by_run``, or counted here
+    the way a cancel is). The progress meter (``records_processed``) is rows
+    sent, not rows committed. A write that was rolled back or a destination
+    restored from its pre-run backup keeps nothing, and its own note says so.
+    """
+    from services.platform_capacity import resource_failure
+
+    if not resource_failure(exc):
+        return display
+    from .engine_finish import OVERWRITE_RESTORED_NOTE
+
+    dest = getattr(request, "destination", None)
+    name = str(getattr(dest, "table", "") or getattr(dest, "collection", "") or "").strip()
+    engine = str(getattr(dest, "format", "") or "").strip()
+    where = f" {name}" if name else ""
+    where += f" ({engine})" if engine else ""
+    undo_note = str(getattr(exc, "failed_batch_undo_note", "") or "")
+    restored = getattr(exc, "destination_restored", False) is True or OVERWRITE_RESTORED_NOTE in (
+        undo_note, display,
+    )
+    if isinstance(getattr(exc, "overwrite_restore", None), dict):
+        return display  # apply_to_job_failure states the restore outcome
+    if restored or getattr(exc, "write_rolled_back", None) is True:
+        # Nothing of this run stays; say what the undo did, never "stay there".
+        if undo_note:
+            return display if undo_note in display else f"{display} {undo_note}"
+        if restored:
+            return f"{display} {DESTINATION_RESTORED_NOTE}"
+        return f"{display} No row of this run is in the destination{where}: its write was rolled back."
+    rows = _counted_rows_of_run(exc, request)
+    if rows is None:
+        sent = [prev.get("records_processed"), getattr(exc, "rows_written", None)]
+        if not any(isinstance(c, int) and not isinstance(c, bool) and c > 0 for c in sent):
+            return display
+        return (
+            f"{display} Rows of this run may already be committed in the destination{where}; "
+            "how many could not be established (the destination was not counted after the "
+            "failure). Count it before re-running an append."
+        )
+    if rows == 0:
+        return f"{display} No row of this run is in the destination{where} (counted after the failure)."
+    return (
+        f"{display} {rows:,} row(s) this run had already committed are in the destination"
+        f"{where} (counted after the failure) and stay there."
+    )
+
+
+def _counted_rows_of_run(exc: BaseException, request: Any) -> int | None:
+    """Rows of this run the destination holds, counted; ``None`` when not established."""
+    for attr in ("rows_committed_measured", "destination_rows_by_run"):
+        value = getattr(exc, attr, None)
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            return value
+    if request is None:
+        return None
+    _measure_unmeasured_cancel(exc, request)
+    value = getattr(exc, "destination_rows_by_run", None)
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return None
+
+
 #: A failed write whose pre-run backup was restored (DATA-5).
 DESTINATION_RESTORED_NOTE = (
     "The destination was restored to its pre-run content from the backup taken before "
@@ -740,6 +810,8 @@ def _fail_runtime_job(
     display = str(exc) if cancelled else operator_msg
     if not cancelled and failed_at_phase in {"reconcile", "verify", "verifying", "validate_post_write"}:
         display = _verification_interrupted(display, exc, prev)
+    if not cancelled:
+        display = _platform_failure_rows_note(display, exc, prev, request)
     multi_undo = getattr(exc, "multi_stream_undo", None)
     if isinstance(multi_undo, list) and multi_undo:
         # C4: what the undo did to each table of a failed multi-table run is
