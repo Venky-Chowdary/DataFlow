@@ -213,8 +213,9 @@ def _sql_null_count(
         return _NullCount(1, exact=False,
                           how=f"the exact count did not finish within its step budget ({budget:g}s)")
     if total.error is not None:
-        reason = f"{type(total.error).__name__}: {str(total.error)[:160]}"
-        return _NullCount(1, exact=False, how=f"the exact count failed ({reason})")
+        from services.error_taxonomy import driver_sentence
+
+        return _NullCount(1, exact=False, how=f"the exact count failed ({driver_sentence(total.error, limit=160)})")
     return _NullCount(int(total.value or 0))
 
 
@@ -366,13 +367,19 @@ def probe_null_cursor_count(
             db_type=db_type,
         )
     except Exception as exc:  # noqa: BLE001 — a failed probe is unmeasured
-        from services.error_taxonomy import driver_sentence
+        return failed_probe(exc, cursor_column=col)
 
-        return NullCursorProbeResult(
-            status="error",
-            message=f"NULL-cursor probe failed: {driver_sentence(exc)}"[:400],
-            cursor_column=col,
-        )
+
+def failed_probe(exc: BaseException, *, cursor_column: str = "") -> NullCursorProbeResult:
+    """An unmeasured probe whose message is the driver's sentence: never the
+    SQL sent (``[SQL: ...]``), its parameters or a host."""
+    from services.error_taxonomy import driver_sentence
+
+    return NullCursorProbeResult(
+        status="error",
+        message=f"NULL-cursor probe failed: {driver_sentence(exc)}"[:400],
+        cursor_column=cursor_column,
+    )
 
 
 def null_cursor_gate_unmeasured(result: Any) -> bool:

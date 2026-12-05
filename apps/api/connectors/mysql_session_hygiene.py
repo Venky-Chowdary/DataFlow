@@ -107,7 +107,74 @@ def statement_body(sql: Any) -> str | None:
 
 _BOUNDABLE_VERB = re.compile(r"(?:select|with)\b")
 _UNBOUNDED_READ = re.compile(r"\bfor\s+update\b|:=|\binto\b", re.I)
-_WITH_WRITE = re.compile(r"^with\b.*\b(?:delete|update|insert|replace)\b", re.S)
+#: One token the CTE scan steps over whole: a quoted string or identifier, a
+#: comment, a word, or any other single character.
+_TOKEN = re.compile(
+    r"'(?:[^'\\]|\\.|'')*'|\"(?:[^\"\\]|\\.|\"\")*\"|`(?:[^`]|``)*`"
+    r"|/\*.*?\*/|--(?=\s|$)[^\n]*|#[^\n]*|[a-z_][a-z0-9_$]*|.",
+    re.S,
+)
+
+
+def _top_level(body: str, start: int) -> Any:
+    """``(kind, value)`` for each top-level item from ``start``: ``word``, ``,``,
+    ``()`` (a parenthesised group, with the first word inside it) or ``other``."""
+    depth, first = 0, None
+    for token in _TOKEN.finditer(body, start):
+        text = token.group()
+        if text.isspace() or text.startswith(("/*", "--", "#")):
+            continue
+        word = text[0].isalpha() or text[0] in "_`"
+        if text == "(":
+            first = None if depth == 0 else first
+            depth += 1
+        elif text == ")":
+            depth -= 1
+            if depth < 0:
+                return
+            if depth == 0:
+                yield "()", first
+        elif depth:
+            first = text if first is None and word else first
+        else:
+            yield ("word" if word else "," if text == "," else "other"), text
+
+
+def _with_main_verb(body: str) -> str | None:
+    """The verb of the statement a ``WITH`` list leads into (``select``,
+    ``delete``, ...); ``None`` when the list does not parse as one.
+
+    ``WITH [RECURSIVE] name [(cols)] AS (...) [, ...] <verb>``: each
+    parenthesised part is stepped over whole, strings, back-quoted names and
+    comments in it included, so a ``REPLACE()`` call or a table named
+    ``insert`` inside a CTE is not taken for the main statement.
+    """
+    items = _top_level(body, 4)
+    kind, value = next(items, (None, None))
+    if (kind, value) == ("word", "recursive"):
+        kind, value = next(items, (None, None))
+    while True:
+        if kind != "word":  # the CTE's name
+            return None
+        kind, value = next(items, (None, None))
+        if kind == "()":  # its column list
+            kind, value = next(items, (None, None))
+        if (kind, value) != ("word", "as"):
+            return None
+        kind, value = next(items, (None, None))
+        if kind != "()":  # its body
+            return None
+        kind, value = next(items, (None, None))
+        if kind != ",":
+            break
+        kind, value = next(items, (None, None))
+    # ``... ) SELECT`` or ``... ) (SELECT ...)``.
+    return value if kind in ("word", "()") else None
+
+
+def _with_writes(body: str) -> bool:
+    """A ``WITH`` statement whose main verb is anything but ``SELECT``."""
+    return body.startswith("with") and _with_main_verb(body) != "select"
 
 
 def is_boundable_read(sql: Any) -> bool:
@@ -122,7 +189,7 @@ def is_boundable_read(sql: Any) -> bool:
         body is not None
         and _BOUNDABLE_VERB.match(body) is not None
         and not _UNBOUNDED_READ.search(body)
-        and not _WITH_WRITE.match(body)
+        and not _with_writes(body)
     )
 
 
@@ -133,7 +200,7 @@ def is_plain_read(sql: Any) -> bool:
         return False
     if _TX.fullmatch(body):
         return True
-    if _READ_VERB.match(body) is None or _WITH_WRITE.match(body):
+    if _READ_VERB.match(body) is None or _with_writes(body):
         return False
     return not _SIDE_EFFECT.search(body) and _stateless_calls(body)
 

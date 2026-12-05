@@ -1255,11 +1255,13 @@ def probe_source_duplicate_keys_result(
                 cfg, db_type, table, pk_columns, limit=limit
             )
             if not complete:
+                from services.error_taxonomy import driver_sentence
+
                 return SourceDuplicateProbeResult(
                     findings=findings,
                     status="skipped_unsupported",
                     message=(
-                        f"{db_type} SQL uniqueness probe failed ({sql_exc}); "
+                        f"{db_type} SQL uniqueness probe failed ({driver_sentence(sql_exc)}); "
                         f"payload exceeds the {_PAYLOAD_SCAN_CAP:,}-row "
                         f"scan cap ({scanned:,} read); uniqueness on "
                         f"({pk_label}) is unproven for the remainder"

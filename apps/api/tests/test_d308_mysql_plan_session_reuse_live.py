@@ -738,6 +738,16 @@ def test_every_plain_read_is_bounded_whatever_ran_before_it(first):
         ("SELECT 1 INTO @a", False), ("SELECT @a := 1", False), ("SELECT * FROM t FOR UPDATE", False),
         ("WITH a AS (SELECT 1) DELETE FROM t", False), ("SHOW TABLES", False), ("UPDATE t SET a = 1", False),
         ("selectx", False),
+        # Review 5: the main statement after the CTE list decides, not a word inside a CTE.
+        ("WITH t AS (SELECT REPLACE(a, 'x', 'y') r FROM s) SELECT r FROM t", True),
+        ("WITH t AS (SELECT * FROM `insert`) SELECT * FROM t", True),
+        ("WITH a AS (SELECT ')' x), b AS (SELECT 2) SELECT * FROM a, b", True),
+        ("WITH a AS (SELECT 1 /* ) */) (SELECT * FROM a)", True),
+        ("WITH a AS (SELECT 1 -- )\n) DELETE FROM t", False),
+        ("WITH a AS (SELECT 1) UPDATE t SET x = 1", False),
+        ("WITH a AS (SELECT 1) INSERT INTO t SELECT * FROM a", False),
+        ("WITH a AS (SELECT 1) REPLACE INTO t SELECT * FROM a", False),
+        ("WITH a AS (SELECT 1", False), ("WITH a AS SELECT 1", False),  # unparsed: the safe side
     ],
 )
 def test_one_reading_of_a_statement_for_the_budget_and_the_session_hygiene(sql, boundable):
@@ -746,6 +756,8 @@ def test_one_reading_of_a_statement_for_the_budget_and_the_session_hygiene(sql, 
     assert is_boundable_read(sql) is boundable
     if boundable:  # every boundable read is a read to the session hygiene too
         assert is_plain_read(sql) is True
+    elif str(sql).upper().startswith("WITH"):  # a CTE leading into a write is no read
+        assert is_plain_read(sql) is False
 
 
 def test_a_mariadb_statement_time_limit_is_a_statement_timeout():

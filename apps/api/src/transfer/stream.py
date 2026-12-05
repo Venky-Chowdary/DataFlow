@@ -3715,7 +3715,7 @@ def _stream_database_transfer_impl(
 
 def _null_cursor_rows_skipped(src_cfg: Any, table: str, cursor_column: str) -> Any:
     """The NULL-cursor probe a ``cursor > watermark`` read is stamped with (D99, D423)."""
-    from services.null_cursor_probe import NullCursorProbeResult, probe_null_cursor_count
+    from services.null_cursor_probe import failed_probe, probe_null_cursor_count
 
     try:
         return probe_null_cursor_count(
@@ -3725,7 +3725,7 @@ def _null_cursor_rows_skipped(src_cfg: Any, table: str, cursor_column: str) -> A
             cursor_column=cursor_column,
         )
     except Exception as exc:  # noqa: BLE001 — unmeasured is stamped as unmeasured
-        return NullCursorProbeResult(status="error", message=f"NULL-cursor probe failed: {exc}"[:400])
+        return failed_probe(exc)  # the driver's sentence, never the SQL sent
 
 
 def _typed_value_source(fmt: str) -> bool:
