@@ -343,9 +343,11 @@ holds.
   file and update its rows by key. `full_refresh_overwrite` reloads it.
   `incremental_append` inserts, so it does not re-read rows at or below the
   saved watermark, and the run message says so.
-- **An identical file loaded again in an append mode** is now a measured
-  no-op, as the file ledger always intended. Before, the digest was not
-  recorded and the rows were appended again.
+- **An identical file loaded again into the same table** (in any mode except
+  `full_refresh_overwrite`) is now a measured no-op, as the file ledger always
+  intended, but only while that table still holds rows. Into a new, dropped
+  or emptied table the file loads again. Before, the digest was usually not
+  recorded, and an append loaded the rows a second time.
 - **Watermark store.** When MongoDB holds the watermarks:
   - If MongoDB refuses a watermark after the rows have landed, the run
     verifies them and ends as `completed_with_warnings`: "N row(s) were

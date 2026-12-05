@@ -1954,8 +1954,12 @@ def stream_file_to_database(
             dest_object=dest_table,
             destination=destination,
         )
+        # The ledger outlives the table and its key does not name a SQLite
+        # file: an identical file is a no-op only where its rows still are.
         if (
             not is_overwrite_sync(effective_sync)
+            and dest_summary.get("dest_table_existed_before") is not False
+            and (rows_before or 0) > 0
             and dest_summary.get("file_digest")
             and file_already_loaded(
                 str(dest_summary.get("file_route_key") or ""),
