@@ -506,7 +506,7 @@ def persist_batch_watermark(run: Any, cursor_key: str, running_cursor: Any, befo
     that dies half-way must be asked again from where the last complete read
     stood.
     """
-    from services.sync_cursor import set_watermark
+    from services.watermark_unsaved import save_after_rows
 
     _note_route_quarantine(run)
     cfg = run.cfg
@@ -514,18 +514,19 @@ def persist_batch_watermark(run: Any, cursor_key: str, running_cursor: Any, befo
     # A first read has no earlier bound: its own (captured before it read
     # anything) already holds for every row at or below a committed batch.
     horizon = (window.previous_bound or window.bound) if window is not None else None
-    set_watermark(
-        cursor_key, _never_behind(cfg, running_cursor),
-        metadata=_metadata(cfg, horizon, _never_behind(cfg, running_cursor)),
-    )
-    # D110 — batch undo restores the watermark to this pre-run value when it
-    # removes the rows this advance stood for.
-    run.tally.dest_summary.setdefault("watermark_restore_point", _restore_point(cfg, cursor_key, before))
+    # Round 14: a refused save is recorded and the run verifies what it wrote.
+    if save_after_rows(
+        run.tally.dest_summary, cursor_key, _never_behind(cfg, running_cursor),
+        metadata=_metadata(cfg, horizon, _never_behind(cfg, running_cursor)), before=before,
+    ):
+        # D110 — batch undo restores the watermark to this pre-run value when it
+        # removes the rows this advance stood for.
+        run.tally.dest_summary.setdefault("watermark_restore_point", _restore_point(cfg, cursor_key, before))
 
 
 def persist_final_watermark(run: Any, cursor_key: str, running_cursor: Any, before: Any) -> None:
     """Store the run's high mark and, with it, the bound the run read under."""
-    from services.sync_cursor import set_watermark
+    from services.watermark_unsaved import save_after_rows
 
     _note_route_quarantine(run)
     cfg = run.cfg
@@ -544,13 +545,15 @@ def persist_final_watermark(run: Any, cursor_key: str, running_cursor: Any, befo
         horizon and horizon != dict(window.previous_bound or {})
     ):
         return
-    set_watermark(cursor_key, str(final), metadata=_metadata(cfg, horizon, final))
-    run.tally.dest_summary.setdefault("watermark_restore_point", _restore_point(cfg, cursor_key, before))
+    if save_after_rows(
+        run.tally.dest_summary, cursor_key, str(final), metadata=_metadata(cfg, horizon, final), before=before,
+    ):
+        run.tally.dest_summary.setdefault("watermark_restore_point", _restore_point(cfg, cursor_key, before))
 
 
 def persist_copy_watermark(run: Any, cursor_key: str, high: str | None, before: Any) -> str | None:
-    """The COPY fast path's watermark write; returns the value now stored."""
-    from services.sync_cursor import set_watermark
+    """The COPY fast path's watermark write; returns the value now stored (None: refused)."""
+    from services.watermark_unsaved import save_after_rows
 
     _note_route_quarantine(run)
     cfg = run.cfg
@@ -566,7 +569,10 @@ def persist_copy_watermark(run: Any, cursor_key: str, high: str | None, before: 
         horizon and horizon != dict(window.previous_bound or {})
     ):
         return str(final)
-    set_watermark(cursor_key, str(final), metadata=_metadata(cfg, horizon, final))
+    if not save_after_rows(
+        run.tally.dest_summary, cursor_key, str(final), metadata=_metadata(cfg, horizon, final), before=before,
+    ):
+        return None
     if high:
         run.tally.dest_summary.setdefault(
             "watermark_restore_point", _restore_point(cfg, cursor_key, before)

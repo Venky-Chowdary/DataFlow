@@ -2929,7 +2929,7 @@ class UniversalTransferEngine:
 
             # Reconciliation passed: the delta is at rest, so the watermark may
             # move. Persisting it earlier would skip these rows after a failed run.
-            incremental_bound.commit(job_id=job_id)
+            incremental_bound.commit(job_id=job_id, summary=dest_summary)
 
             explanation = _build_explanation(
                 request,

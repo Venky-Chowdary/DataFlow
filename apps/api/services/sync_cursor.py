@@ -1113,9 +1113,13 @@ def set_watermark(cursor_key: str, watermark: str, *, metadata: dict[str, Any] |
     from services.cdc_ops_scope import stamp_owner
 
     metadata = stamp_owner(dict(metadata or {})) or None
+    _write_watermark(cursor_key, watermark, metadata)
     job_id = str((metadata or {}).get("job_id") or "").strip()
-    if job_id:
+    if job_id:  # only a mark that was saved is the job's (round 14)
         _stamp_job_watermark(job_id, cursor_key, watermark, str((metadata or {}).get("cursor_column") or ""))
+
+
+def _write_watermark(cursor_key: str, watermark: str, metadata: dict[str, Any] | None) -> None:
     coll = _mongo_cursors()
     if coll is not None:
         try:

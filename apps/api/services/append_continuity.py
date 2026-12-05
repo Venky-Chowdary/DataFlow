@@ -59,7 +59,7 @@ MISSING_RECOVERY_HINT = (
 CONTINUITY_ERROR_CODE = "DESTINATION_CONTINUITY"
 #: The one mismatch a later attempt can change: the catalog did not answer
 #: (a blip is not a drop, D266). Every other mismatch is deterministic.
-TRANSIENT_CONTINUITY_MISMATCHES = frozenset({"unreadable"})
+TRANSIENT_CONTINUITY_MISMATCHES = frozenset({"unreadable", "unsaved_watermark"})
 
 _FILE_ENGINES = frozenset({"sqlite", "duckdb"})
 #: Engines whose catalog the shared SQLAlchemy object-identity probe can read.
@@ -699,8 +699,14 @@ def check_before_write(
     mode = effective_sync_mode(request)
     if mode is None or not is_append_sync(mode):
         return None
+    from services.watermark_unsaved import complete_pending
+
     for target in resolve_targets(request):
         violation = _check_target(target, job_id=job_id)
+        if violation is None:
+            # The destination is what the last verified run left: save the
+            # mark that run could not (round 14) before this one reads.
+            violation = complete_pending(target, load_baseline(target.key))
         if violation is not None:
             return violation
     return None
@@ -806,13 +812,14 @@ def _record_once(pending: dict[str, Any], result: Any) -> None:
 @dataclass(frozen=True)
 class _Succeeded:
     success: bool = True
+    destination_summary: Any = None
 
 
-def record_before_success_status() -> None:
+def record_before_success_status(summary: Any = None) -> None:
     """Record the bound run's baseline; called just before the success write."""
     pending = _PENDING_BASELINE.get()
     if pending is not None:
-        _record_once(pending, _Succeeded())
+        _record_once(pending, _Succeeded(destination_summary=summary))
 
 
 def record_after_run_once(pending: dict[str, Any], result: Any) -> None:
@@ -825,11 +832,12 @@ def record_after_run(request: Any, job_id: str, result: Any) -> None:
     if not getattr(result, "success", False):
         return
     mode = effective_sync_mode(request)
+    summary = getattr(result, "destination_summary", None)
     for target in resolve_targets(request):
-        _record_target(target, mode, job_id)
+        _record_target(target, mode, job_id, summary=summary)
 
 
-def _record_target(target: ContinuityTarget, mode: str | None, job_id: str) -> None:
+def _record_target(target: ContinuityTarget, mode: str | None, job_id: str, *, summary: Any = None) -> None:
     from services.sync_cursor import is_append_sync, is_overwrite_sync, requires_upsert
 
     _clear_accepted_reset(target)
@@ -867,6 +875,25 @@ def _record_target(target: ContinuityTarget, mode: str | None, job_id: str) -> N
             "unreadable": True,
         }
     save_baseline(target.key, fp, job_id)
+    if is_append_sync(mode):
+        _record_unsaved_watermark(target, job_id, summary)
+
+
+def _record_unsaved_watermark(target: ContinuityTarget, job_id: str, summary: Any) -> None:
+    """This verified append's refused mark, for the next append to save first (round 14)."""
+    from services.watermark_unsaved import PENDING_PREFIX, pending_from
+
+    entry = pending_from(summary)
+    if entry is None:
+        clear_baseline(PENDING_PREFIX + target.key)
+        return
+    save_baseline(
+        PENDING_PREFIX + target.key,
+        {"rows": 0, "checksum": "unsaved-watermark", "algo": "marker"},
+        job_id,
+        extra={k: entry.get(k) for k in ("cursor_key", "watermark", "metadata", "stored")},
+    )
+    entry["next_run"] = "completes"
 
 
 #: An audited rebaseline that accepted a dropped or emptied destination. The

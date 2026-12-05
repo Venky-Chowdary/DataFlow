@@ -118,11 +118,13 @@ class BatchIncrementalBound:
             self.high_mark = mark
         return list(delta) if self.narrows_read else list(records)
 
-    def commit(self, *, job_id: str = "") -> None:
+    def commit(self, *, job_id: str = "", summary: dict[str, Any] | None = None) -> None:
         """Persist the watermark — only after the rows are proven at rest.
 
         The mark never moves below the stored one; a run that delivered new
-        keys at the stored mark's own cursor value rewrites it with them.
+        keys at the stored mark's own cursor value rewrites it with them. With
+        ``summary`` a refused save is recorded there (round 14): the delivered
+        rows stand, and the run says the mark was not saved.
         """
         if not self.active:
             return
@@ -134,7 +136,12 @@ class BatchIncrementalBound:
         metadata: dict[str, Any] = {"cursor_column": self.scope.cursor_column, **tie_meta}
         if job_id:
             metadata["job_id"] = job_id
-        set_watermark(self.scope.cursor_key, mark, metadata=metadata)
+        if summary is None:
+            set_watermark(self.scope.cursor_key, mark, metadata=metadata)
+            return
+        from services.watermark_unsaved import save_after_rows
+
+        save_after_rows(summary, self.scope.cursor_key, mark, metadata=metadata, before=self.scope.watermark)
 
     @property
     def tie_seen(self) -> dict[str, Any]:

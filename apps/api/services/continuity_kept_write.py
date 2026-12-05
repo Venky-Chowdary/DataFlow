@@ -92,6 +92,9 @@ def _defect(recon: dict[str, Any] | None, summary: dict[str, Any] | None = None)
     An allow-list: adoption needs positive proof from every check, so a check
     that is missing, unknown or failed is a reason to refuse.
     """
+    if isinstance(summary, dict) and summary.get("watermark_not_saved"):
+        # Adoption assumes the run's watermark stayed with its rows (round 14).
+        return "its watermark was not saved, so the next run would read its rows again"
     if not isinstance(recon, dict) or not recon:
         return _UNPROVEN + "its verification left no record"
     if recon.get("verification_unavailable") or recon.get("unproven"):

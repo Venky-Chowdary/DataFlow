@@ -1727,7 +1727,6 @@ def stream_file_to_database(
             resolve_effective_sync_mode,
             resolve_incremental_read_scope,
             resolve_sync_contract,
-            set_watermark,
         )
     except ImportError:
         from src.services.sync_cursor import (  # type: ignore[no-redef]
@@ -1740,7 +1739,6 @@ def stream_file_to_database(
             resolve_effective_sync_mode,
             resolve_incremental_read_scope,
             resolve_sync_contract,
-            set_watermark,
         )
     contract = resolve_sync_contract(stream_contracts)
     effective_sync = resolve_effective_sync_mode(
@@ -2256,9 +2254,14 @@ def stream_file_to_database(
                 # COPY high mark; its keys still rewrite the stored one.
                 mark, tie_meta = mark_to_store(tie_rescue, stored_mark, wm or None)
                 if mark:
-                    set_watermark(
+                    from services.watermark_unsaved import save_after_rows
+
+                    # Round 14: a refused save is recorded; the run verifies what landed.
+                    save_after_rows(
+                        dest_summary,
                         cursor_key,
                         mark,
+                        before=stored_mark,
                         metadata={
                             "job_id": job_id,
                             "sync_mode": effective_sync,
@@ -3509,9 +3512,14 @@ def stream_file_to_database(
 
     mark, tie_meta = mark_to_store(tie_rescue, stored_mark, running_cursor) if incremental else (None, {})
     if cursor_key and mark:
-        set_watermark(
+        from services.watermark_unsaved import save_after_rows
+
+        # Round 14: a refused save is recorded; the run verifies what landed.
+        save_after_rows(
+            dest_summary,
             cursor_key,
             mark,
+            before=stored_mark,
             metadata={
                 "job_id": job_id,
                 "sync_mode": effective_sync,

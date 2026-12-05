@@ -115,7 +115,7 @@ def _write_success_status(mongo: Any, job_id: str, status: str, **fields: Any) -
     from services.append_continuity import record_before_success_status
     from services.reversibility_enforce import record_on_success
 
-    record_before_success_status()
+    record_before_success_status(fields.get("destination_summary"))
     # Gate-8 compared the columns this run wrote: name the ones it left out.
     from services.column_coverage_report import stamp_column_coverage
 
@@ -141,6 +141,10 @@ def _write_success_status(mongo: Any, job_id: str, status: str, **fields: Any) -
         # D335: a route that accepted possible boundary duplicates never reads green;
         # nor does one whose added column was not measured on copied rows (D438).
         status = "completed_with_warnings"
+    from services.watermark_unsaved import apply_to_success
+
+    # Round 14: rows delivered, watermark refused — never a silent green.
+    status = apply_to_success(fields, status)
     written = mongo.update_job_status(job_id, status, **fields)
     if written is not False:
         return written
@@ -221,6 +225,12 @@ def _finish_verified_run(
     from services.job_status import terminal_status_for
 
     summary = dict(dest_summary or {})
+    from services.sync_cursor import WatermarkNotSaved
+
+    if isinstance(exc, WatermarkNotSaved):
+        from services.watermark_unsaved import record_refusal
+
+        record_refusal(summary, exc)  # the run says so; never a plain green
     warning = {
         "step": "post_commit",
         "error": f"{type(exc).__name__}: {exc}"[:500],
