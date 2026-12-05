@@ -490,7 +490,8 @@ _owners_changed = threading.Condition(_owners_lock)
 #: never wait on it (D321 r4); a checkout of one of these waits for that
 #: interrupt alone, and its pool then discards the connection.
 _interrupting: set[int] = set()
-#: Longest a checkout waits for an interrupt of the connection it drew.
+#: Longest a checkout waits for an interrupt of the connection it drew;
+#: inside a tool call, never past the call's own deadline.
 INTERRUPT_WAIT_SECONDS = 30.0
 
 
@@ -537,10 +538,14 @@ def _take_ownership(key: int, progress: _Progress | None) -> tuple[bool, _Progre
     """
     with _owners_changed:
         was_interrupted = key in _interrupting
-        if was_interrupted and not _owners_changed.wait_for(
-            lambda: key not in _interrupting, timeout=INTERRUPT_WAIT_SECONDS
-        ):
-            logger.warning("checkout waited %.0fs for a connection interrupt", INTERRUPT_WAIT_SECONDS)
+        if was_interrupted:
+            # The caller's own deadline bounds the wait (D321 r5): a lane call
+            # never waits past it for another call's interrupt. Either way
+            # the checkout then fails and its pool draws another connection.
+            left = remaining_seconds()
+            wait = INTERRUPT_WAIT_SECONDS if left is None else min(INTERRUPT_WAIT_SECONDS, left)
+            if not _owners_changed.wait_for(lambda: key not in _interrupting, timeout=wait):
+                logger.warning("checkout stopped waiting %.1fs for a connection interrupt", wait)
         previous = _owners.pop(key, None)
         if progress is not None:
             _owners[key] = progress
@@ -988,11 +993,16 @@ def run_with_deadline(
         with endpoint_session_scope():
             return fn()
 
+    from services.connector_lane import tenant_key_now
+
+    workspace = current_workspace_stamp(for_write=False)
     try:
         return get_executor().run(
             tool,
             work,
-            workspace=current_workspace_stamp(for_write=False),
+            workspace=workspace,
+            # Its pressure share is the organization's, as on the lane (D321 r5).
+            tenant=tenant_key_now(workspace),
             seconds=limit,
             describe_timeout=lambda: _timeout_message(tool, limit, progress),
             label=lambda: stuck_label(tool, progress),

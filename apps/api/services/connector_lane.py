@@ -187,21 +187,42 @@ async def _tenant_key(workspace: str) -> str:
     ``TENANT_CACHE_SECONDS``; the read runs on the middleware lane (a store
     read, like the auth middleware's), never on the event loop.
     """
+    org = _cached_org(workspace) if workspace else ""
+    if org is None:
+        from services.call_lanes import middleware_lane
+
+        org = _remember_org(workspace, await middleware_lane.run_sync(_org_of, workspace))
+    return _tenant_from(org, workspace)
+
+
+def tenant_key_now(workspace: str) -> str:
+    """:func:`_tenant_key` for a caller already on a worker thread.
+
+    The MCP connector pool keys its pressure share by organization the same
+    way (D321 r5): one organization's workspaces together, from the same
+    cache, so a lookup is one store read per workspace per cache period.
+    """
+    org = _cached_org(workspace) if workspace else ""
+    if org is None:
+        org = _remember_org(workspace, _org_of(workspace))
+    return _tenant_from(org, workspace)
+
+
+def _cached_org(workspace: str) -> str | None:
+    cached = _orgs.get(workspace)
+    return cached[0] if cached is not None and cached[1] > time.monotonic() else None
+
+
+def _remember_org(workspace: str, org: str) -> str:
+    if len(_orgs) >= _TENANT_CACHE_MAX:
+        _orgs.clear()
+    _orgs[workspace] = (org, time.monotonic() + TENANT_CACHE_SECONDS)
+    return org
+
+
+def _tenant_from(org: str, workspace: str) -> str:
     from services.workspace_filter import current_actor
 
-    org = ""
-    if workspace:
-        now = time.monotonic()
-        cached = _orgs.get(workspace)
-        if cached is not None and cached[1] > now:
-            org = cached[0]
-        else:
-            from services.call_lanes import middleware_lane
-
-            org = await middleware_lane.run_sync(_org_of, workspace)
-            if len(_orgs) >= _TENANT_CACHE_MAX:
-                _orgs.clear()
-            _orgs[workspace] = (org, now + TENANT_CACHE_SECONDS)
     if org:
         return f"org:{org}"
     actor = current_actor()

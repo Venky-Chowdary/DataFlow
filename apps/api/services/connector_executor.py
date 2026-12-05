@@ -22,10 +22,12 @@ D181: "limit 6 in flight" refused every call while abandoned calls sat in the
 slots). Abandoned workers themselves end on their own: every statement sent
 during a tool call carries the call's remaining budget as its server-side
 timeout (``tool_deadline.statement_timeout_seconds``). The exception (D321
-r4): once abandoned calls hold half the replacement workers, a workspace's
-stuck calls count against a share that shrinks to half of what other
-calls leave free (never below a floor), so one workspace retrying a dead host can no longer
-fill the pool and lock every other workspace out.
+r4): once abandoned calls hold half the replacement workers, the stuck
+calls of an organization (else the account, else the workspace: the MCP
+tools pass the same key as the lane, r5) count against a share that
+shrinks to half of what other calls leave free (never below a floor), so
+one organization retrying a dead host from any number of workspaces can no
+longer fill the pool and lock every other one out.
 
 ``abandoned`` / ``abandoned_total`` are the abandoned *calls* (a tool call
 that answered at its deadline) whose worker is still running (they return to 0
@@ -90,6 +92,30 @@ DEFAULT_WORKSPACE_MAX = 6
 DEFAULT_READY_MAX_AGE_SECONDS = 300.0
 #: How long an answer at the deadline waits for its call's interrupt to run.
 INTERRUPT_ANSWER_SECONDS = 1.0
+#: Threads that interrupt abandoned calls' connections, for every pool
+#: together, and how many interrupts may wait for one (D321 r5).
+INTERRUPT_WORKERS = 4
+INTERRUPT_QUEUE_MAX = 64
+_interrupt_lock = threading.Lock()
+_interrupt_executor: concurrent.futures.ThreadPoolExecutor | None = None
+_interrupts_pending = 0
+_interrupts_skipped = 0
+
+
+def _interrupt_pool() -> concurrent.futures.ThreadPoolExecutor:
+    global _interrupt_executor
+    with _interrupt_lock:
+        if _interrupt_executor is None:
+            _interrupt_executor = concurrent.futures.ThreadPoolExecutor(
+                max_workers=INTERRUPT_WORKERS, thread_name_prefix="connector-interrupt"
+            )
+        return _interrupt_executor
+
+
+def interrupt_numbers() -> dict[str, int]:
+    """Interrupts waiting for (or running on) the interrupt pool, and skipped ones."""
+    with _interrupt_lock:
+        return {"pending": _interrupts_pending, "skipped": _interrupts_skipped}
 _NO_WORKSPACE = "(none)"
 
 
@@ -562,21 +588,53 @@ class ConnectorExecutor:
         return True
 
     def _interrupt_soon(self, call: _Call) -> concurrent.futures.Future:
-        """Interrupt ``call`` on a thread of its own; the future ends with it.
+        """Interrupt ``call`` on the interrupt pool; the future ends with it.
 
         Not a pool worker (every one may be stuck) and not the event loop: a
-        driver's ``cancel()`` that blocks must stall neither (D321 r4).
+        driver's ``cancel()`` that blocks must stall neither (D321 r4). The
+        interrupt pool is small and fixed (D321 r5: one thread per missed
+        deadline peaked at 31): :data:`INTERRUPT_WORKERS` threads and at most
+        :data:`INTERRUPT_QUEUE_MAX` interrupts waiting. When it is full, or no
+        thread can start, the interrupt is skipped and recorded (D447): the
+        caller still answers at its deadline, and the connection ends with its
+        worker, whose pool invalidates it if it broke.
         """
-        done: concurrent.futures.Future = concurrent.futures.Future()
+        global _interrupts_pending, _interrupts_skipped
+        from services.platform_capacity import THREADS, StartGate, note_failure, note_spawn_failure
 
-        def run() -> None:
+        skipped: concurrent.futures.Future = concurrent.futures.Future()
+        skipped.set_result(False)
+        with _interrupt_lock:
+            full = _interrupts_pending >= INTERRUPT_QUEUE_MAX
+            if full:
+                _interrupts_skipped += 1
+            else:
+                _interrupts_pending += 1
+        if full:
+            note_failure(THREADS, f"{INTERRUPT_QUEUE_MAX} connection interrupts already waiting")
+            return skipped
+
+        def run() -> bool:
+            global _interrupts_pending
             try:
                 self._interrupt(call)
             finally:
-                done.set_result(None)
+                with _interrupt_lock:
+                    _interrupts_pending = max(0, _interrupts_pending - 1)
+            return True
 
-        threading.Thread(target=run, name=f"connector-interrupt-{call.tool}", daemon=True).start()
-        return done
+        gate = StartGate()
+        try:
+            return _interrupt_pool().submit(gate.wrap(run))
+        except RuntimeError as exc:
+            note_spawn_failure(exc)
+            if not gate.refuse():
+                return gate.mirror  # a worker that was free took it after all
+            with _interrupt_lock:
+                _interrupts_pending = max(0, _interrupts_pending - 1)
+                _interrupts_skipped += 1
+            logger.warning("connector call %s: its connections were not interrupted: %s", call.tool, exc)
+            return skipped
 
     @staticmethod
     def _timed_out(
@@ -934,6 +992,11 @@ def public_health() -> dict[str, Any]:
 
 def reset_for_tests() -> None:
     """Drop the executor so the next call re-reads the environment."""
-    global _executor
+    global _executor, _interrupt_executor, _interrupts_pending, _interrupts_skipped
     with _executor_lock:
         _executor = None
+    with _interrupt_lock:
+        old, _interrupt_executor = _interrupt_executor, None
+        _interrupts_pending = _interrupts_skipped = 0
+    if old is not None:
+        old.shutdown(wait=False)
