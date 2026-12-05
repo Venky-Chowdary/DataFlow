@@ -412,13 +412,18 @@ _EXITS_WITH_OWN_VERDICT = frozenset({
     "source_filter_kept_rows_sql_does_not",
     "filtered_reread_disagrees_with_destination",
 })
-#: Ladder exits taken after the destination population was read (round 10:
-#: they said "did not read the destination", which was false).
-_EXITS_AFTER_DEST_READ = frozenset({
-    "shaped_run_pinned_recipe",
+#: Ladder exits taken with the destination population in hand: the audit
+#: measures it there (round 10: they said "did not read the destination").
+#: ``filtered_reread_disagrees_with_destination`` is the incremental branch's
+#: MED-2 exit: its failure then also names a row this run wrote outside the filter.
+EXITS_MEASURED_AT_RETURN = frozenset({
     "source_population_exceeds_budget",
     "source_or_dest_population_empty",
+    "filtered_reread_disagrees_with_destination",
 })
+#: Ladder exits taken after the destination was read but not measured there: a
+#: shaped run's rows are not the values the filter judged.
+_EXITS_AFTER_DEST_READ = frozenset({"shaped_run_pinned_recipe", *EXITS_MEASURED_AT_RETURN})
 
 
 def note_not_run(report: dict[str, Any], dest_summary: Mapping[str, Any] | None, exit_reason: str) -> dict[str, Any]:
@@ -601,6 +606,6 @@ def filter_text(spec: Mapping[str, Any]) -> str:
 
 
 __all__ = [
-    "AUDIT_KEY", "attach", "audit_filtered_destination", "filter_text", "measure", "note_not_run",
+    "AUDIT_KEY", "EXITS_MEASURED_AT_RETURN", "attach", "audit_filtered_destination", "filter_text", "measure", "note_not_run",
     "rename_filter_columns", "rewritten_filter_columns",
 ]

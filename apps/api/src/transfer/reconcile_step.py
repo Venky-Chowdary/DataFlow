@@ -4245,10 +4245,19 @@ def _maybe_attach_verification_ladder(
         report_["ladder_declined_reason"] = reason
         if _report_is_count_proof_only(report_):
             report_["unproven"] = True
-        # DW-D442 rounds 3/10: a filtered run whose ladder stopped before its
-        # row-filter check says so, and whether it had read the destination.
-        from services.filter_destination_audit import note_not_run
+        # DW-D442 rounds 3/10: an exit taken with the destination read measures
+        # it; any other filtered exit says the audit did not run, and why.
+        from services.filter_destination_audit import AUDIT_KEY, EXITS_MEASURED_AT_RETURN, note_not_run
 
+        if reason in EXITS_MEASURED_AT_RETURN and AUDIT_KEY not in report_:
+            from services.filter_destination_audit import audit_filtered_destination
+
+            report_ = audit_filtered_destination(
+                report_, dest_summary=dest_summary, target_rows=target_rows, mappings=mappings,
+                target_cols=target_cols, key_cols=key_cols, dest_engine=dest_type, witness=witness,
+                sync_mode=str(dest_summary.get("sync_mode") or dest_summary.get("effective_sync_mode") or ""),
+                records=records, source_engine=resolve_driver_type(source_endpoint.format) if source_endpoint else "",
+            )
         return note_not_run(report_, dest_summary, reason)
 
     dest_type = resolve_driver_type(endpoint.format)

@@ -380,3 +380,29 @@ def test_a_filtered_run_over_a_domain_over_composite_function_stream_is_not_refu
         for sql in (f"DROP FUNCTION IF EXISTS {fn}()", f"DROP DOMAIN IF EXISTS {dom}", f"DROP TYPE IF EXISTS {typ}",
                     f"DROP TABLE IF EXISTS {other}"):
             _pg(cfg, sql)
+
+
+@pytest.mark.parametrize("mode", ["upsert", "full_refresh_append"])
+def test_an_exit_taken_with_the_destination_read_measures_it(tmp_path, monkeypatch, mode):
+    """The source re-read stops at its budget after the destination was read:
+    the run used to say "the ladder did not read the destination" and stay
+    green with a row (id 7) its filter excludes. It is measured there now."""
+    import src.transfer.proof_source_reader as psr
+    from services.verification_ladder import PopulationTooLarge
+    from tests.test_d442_review_round3 import _body, _client, _declare_not_apply, _run_doc
+    from tests.test_d442_review_round3 import _world as _r3_world
+
+    def over_budget(*_a, **_k):
+        raise PopulationTooLarge(50, 10)
+
+    monkeypatch.setattr(psr, "filtered_source_reread", over_budget)
+    src, dst, _dst_db = _r3_world(tmp_path, monkeypatch)
+    _declare_not_apply(monkeypatch)
+    sid = _client().post("/schedules/", json=_body(src, dst, "kv", sync_mode=mode)).json()["id"]
+    doc = _run_doc(sid)
+    rec = doc.get("reconciliation") or {}
+    assert rec.get("ladder_declined_reason") == "source_population_exceeds_budget", rec.get("ladder_declined_reason")
+    audit = rec.get("source_filter_audit") or {}
+    assert audit.get("measured") is True and audit.get("written_by_this_run") == 1, audit
+    assert doc.get("status") != "completed", "this run wrote id 7 outside its filter and is green"
+    assert not any("did not read the destination" in str(w) for w in rec.get("warnings") or [])
