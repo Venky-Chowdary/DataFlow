@@ -1170,14 +1170,20 @@ def _stash_file_reconcile_sample(
     pk_target_cols: list[str],
     cursor_type: str = "",
     tie_rescue: Any = None,
+    delta_sample: list[dict] | None = None,
 ) -> None:
     """Stash a bounded sample so append/incremental Gate-8 can key-align.
+
+    ``delta_sample``: the first rows the write's own bound kept. The peek is
+    the file's first rows; when the delta is all further down (a large file
+    that grew at its end) the bounded peek is empty, and Gate-8 refused a
+    correct append as "no source sample" (round 12).
 
     Incremental COPY returns count tokens, not a value digest. Without this
     stash Gate-8 refuses a correct load as ``no reconcile_sample``. The row
     path and the COPY fast path must share this helper.
     """
-    if dest_summary.get("reconcile_sample") or not sample_rows:
+    if dest_summary.get("reconcile_sample") or not (sample_rows or delta_sample):
         return
     from services.sync_cursor import cursor_value_coercer, records_after_watermark, watermark_tie_rescue
 
@@ -1195,6 +1201,8 @@ def _stash_file_reconcile_sample(
                 primary_key=cursor_pk_source,
                 coerce=cursor_value_coercer(cursor_type),
             )[0]
+    if not filtered_sample and delta_sample:
+        filtered_sample = list(delta_sample)
     dest_summary["reconcile_sample"] = (filtered_sample or [])[:50]
     if (
         len(pk_target_cols) == 1
@@ -2313,6 +2321,10 @@ def stream_file_to_database(
         )))
         dest_summary["in_file_dedupe"] = "keep_last"
 
+    # The first rows the bound keeps (round 12): the reconcile sample when the
+    # peek's rows are all behind the watermark. Raw parsed rows, as the peek's
+    # are; a recipe's rows are not these, so a shaped route keeps the peek.
+    delta_sample: list[dict] = []
     if incremental and cursor_source_col:
         from services.sync_cursor import cursor_value_coercer, watermark_tie_rescue
         from services.value_serializer import present_cell_text
@@ -2354,6 +2366,8 @@ def stream_file_to_database(
                     )
                 if not delta:
                     continue
+                if len(delta_sample) < 50:
+                    delta_sample.extend(delta[: 50 - len(delta_sample)])
                 cursor_headers = [
                     c for c in (cursor_source_col, cursor_pk_source) if c
                 ]
@@ -3560,6 +3574,7 @@ def stream_file_to_database(
         pk_target_cols=list(pk_target_cols or []),
         cursor_type=column_types.get(cursor_source_col, ""),
         tie_rescue=tie_rescue,
+        delta_sample=None if shape_runner is not None else delta_sample,
     )
     # Reader-side population for Gate-8. Never invent from written + held_out —
     # that circularly balances short reads and hides silent under-delivery. On a
