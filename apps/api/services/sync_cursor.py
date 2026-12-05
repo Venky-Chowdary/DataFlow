@@ -1358,8 +1358,9 @@ def row_after_watermark(
     if pk and pk != col:
         # The tie part is the key exactly (round 11): only NULL is no key, and
         # 'c ' is not 'c'. A stored mark's tie part is spelled as it always
-        # was, so a key it cannot tell from its padded twin is held at the tie,
-        # where ``records_after_watermark`` asks the destination about it.
+        # was; on the file and batch routes every row at the mark's cursor
+        # value is judged by its exact key tuple instead (round 12,
+        # ``records_after_watermark`` and ``services.watermark_tie_keys``).
         tie = key_identity_text(rec.get(pk) if isinstance(rec, dict) else None)
         candidate = f"{encode_keyset_bookmark([candidate])}{KEYSET_SEP}{tie or ''}"
     if watermark is None:
@@ -1463,8 +1464,9 @@ def records_after_watermark(
     delta: list[dict[str, Any]] = []
     unbounded = 0
     unparsed = 0
-    held: list[dict[str, Any]] = []
+    held: list[tuple[dict[str, Any], bool]] = []
     tied = _tie_test(col, watermark, primary_key, coerce)
+    judge = _TIE_RESCUE.get()
     for rec in records:
         verdict = row_after_watermark(
             rec, cursor_column, watermark, primary_key=primary_key, coerce=coerce
@@ -1475,25 +1477,31 @@ def records_after_watermark(
             else:
                 unparsed += 1
             continue
-        if verdict:
+        if judge is not None and tied is not None and tied(rec):
+            # Round 12: every row at the mark's own cursor value is judged by
+            # its exact key tuple (services.watermark_tie_keys), never by the
+            # mark's one-column, stripped tie part.
+            held.append((rec, bool(verdict)))
+        elif verdict:
             delta.append(rec)
-        elif tied is not None and tied(rec):
-            held.append(rec)
     if unparsed:
         _refuse_unparsed_cells(col, unparsed, getattr(coerce, "logical", "date"))
-    rescue = _TIE_RESCUE.get()
-    if held and rescue is not None:
-        delta.extend(rescue(held, primary_key))
+    if judge is not None:
+        write, landed = judge.judge(held, watermark) if held else ([], [])
+        delta.extend(write)
+        cursor_of = _cursor_text_of(col, coerce)
+        judge.observe(delta, cursor_of)
+        judge.observe(landed, cursor_of)
     return delta, unbounded
 
 
-#: ``rescue(held_rows, key_column) -> rows to write`` for the file routes: the
-#: rows a composite watermark holds at its own cursor value, answered by the
-#: destination (round 11). The tie part of a stored mark is a key spelled with
-#: its padding stripped (every mark written before, and the format it keeps),
-#: and a row tied at the mark's cursor that the file adds later sorts by key,
-#: not by arrival: holding every peer at or below the stored key lost ``'c '``
-#: against a stored ``'c'`` and a new ``'b'`` alike, with the run green.
+#: The route's :class:`services.watermark_tie_keys.TieJudge` (file and batch
+#: routes, round 12): it answers the rows at a composite watermark's own cursor
+#: value by their exact key tuple and collects the keys the next mark keeps.
+#: The tie part of a stored mark is one key column spelled stripped, and a row
+#: added later at the mark's cursor sorts by key, not by arrival: judging by it
+#: lost a composite peer, an edit moved onto the mark's cursor, ``'c '`` against
+#: ``'c'`` and a new ``'b'`` below ``'c'`` alike, with the run green.
 _TIE_RESCUE: ContextVar[Any] = ContextVar("watermark_tie_rescue", default=None)
 
 
@@ -1516,18 +1524,29 @@ def end_watermark_tie_rescue(token: Any) -> None:
     _TIE_RESCUE.reset(token)
 
 
+def _cursor_text_of(col: str, coerce: Any) -> Any:
+    """``cursor_of(rec)``: the row's cursor value as a watermark keeps it; None when unreadable."""
+    parse = getattr(coerce, "parse", None)
+
+    def cursor_of(rec: Any) -> str | None:
+        text = present_cell_text(rec.get(col) if isinstance(rec, dict) else None)
+        cand = None if text is None else parse(text) if parse is not None else coerce(text) if coerce is not None else text
+        return None if cand is None else encode_keyset_bookmark([cand])
+
+    return cursor_of
+
+
 def _tie_test(col: str, watermark: str | None, primary_key: str, coerce: Any) -> Any:
     """``tied(rec)``: the row's cursor equals a composite watermark's cursor part; None: no tie part."""
     pk = (primary_key or "").strip()
     if not col or not pk or pk == col or watermark in (None, "") or not _is_composite(str(watermark)):
         return None
     seed, _ = split_cursor_bookmark(str(watermark), has_tiebreak=True)
-    parse = getattr(coerce, "parse", None)
+    cursor_of = _cursor_text_of(col, coerce)
 
     def tied(rec: Any) -> bool:
-        text = present_cell_text(rec.get(col) if isinstance(rec, dict) else None)
-        cand = None if text is None else parse(text) if parse is not None else coerce(text) if coerce is not None else text
-        return cand is not None and compare_cursor_values(encode_keyset_bookmark([cand]), seed) == 0
+        cand = cursor_of(rec)
+        return cand is not None and compare_cursor_values(cand, seed) == 0
 
     return tied
 

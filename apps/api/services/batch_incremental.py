@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import os
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -25,6 +26,7 @@ from services.sync_cursor import (
     records_after_watermark,
     resolve_incremental_read_scope,
     set_watermark,
+    watermark_tie_rescue,
 )
 
 logger = logging.getLogger(__name__)
@@ -45,6 +47,10 @@ class BatchIncrementalBound:
     reads_cells_by_type: bool = False
     #: The request's date order ("" = settled from the read, as the write does).
     date_locale: str = ""
+    #: Round 12: judges the rows at the stored mark's own cursor value by the
+    #: exact keys the watermark record keeps (services.watermark_tie_keys).
+    #: None when the route declares no key to break a tie with.
+    tie_judge: Any = None
 
     @property
     def active(self) -> bool:
@@ -75,14 +81,15 @@ class BatchIncrementalBound:
                 infer_date_locale(records, columns)
             )
             coerce = cursor_value_coercer((column_types or {}).get(cursor), date_locale=order)
-        delta, unbounded = records_after_watermark(
-            records,
-            cursor,
-            self.scope.read_watermark,
-            primary_key=self.scope.primary_key,
-            coerce=coerce,
-            text_calendar_refusal=self.reads_cells_by_type,
-        )
+        with watermark_tie_rescue(self.tie_judge):
+            delta, unbounded = records_after_watermark(
+                records,
+                cursor,
+                self.scope.read_watermark,
+                primary_key=self.scope.primary_key,
+                coerce=coerce,
+                text_calendar_refusal=self.reads_cells_by_type,
+            )
         if unbounded:
             # A row with no cursor value can be proven neither new nor already
             # landed. Skipping loses data, sending duplicates it — refuse.
@@ -112,13 +119,27 @@ class BatchIncrementalBound:
         return list(delta) if self.narrows_read else list(records)
 
     def commit(self, *, job_id: str = "") -> None:
-        """Persist the watermark — only after the rows are proven at rest."""
-        if not self.active or not self.high_mark:
+        """Persist the watermark — only after the rows are proven at rest.
+
+        The mark never moves below the stored one; a run that delivered new
+        keys at the stored mark's own cursor value rewrites it with them.
+        """
+        if not self.active:
             return
-        metadata: dict[str, Any] = {"cursor_column": self.scope.cursor_column}
+        from services.watermark_tie_keys import mark_to_store
+
+        mark, tie_meta = mark_to_store(self.tie_judge, self.scope.watermark, self.high_mark)
+        if not mark:
+            return
+        metadata: dict[str, Any] = {"cursor_column": self.scope.cursor_column, **tie_meta}
         if job_id:
             metadata["job_id"] = job_id
-        set_watermark(self.scope.cursor_key, self.high_mark, metadata=metadata)
+        set_watermark(self.scope.cursor_key, mark, metadata=metadata)
+
+    @property
+    def tie_seen(self) -> dict[str, Any]:
+        """What the judge found at the stored mark's cursor value (``{}``: nothing)."""
+        return dict(getattr(self.tie_judge, "seen", None) or {})
 
 
 def _mark_text(value: Any, coerce: Any) -> str:
@@ -171,7 +192,23 @@ def bind_transfer_request(request: Any, source_format: str) -> BatchIncrementalB
     )
     bound.reads_cells_by_type = str(getattr(request.source, "kind", "") or "").lower() != "database"
     bound.date_locale = str(getattr(request, "date_locale", "") or "")
+    _BOUND_OF.set((request, bound))
     return bound
+
+
+#: The last bound resolved for a request in this context, so the proof can say
+#: what was found at the mark's cursor value (:func:`stamp_batch_tie`).
+_BOUND_OF: ContextVar[tuple[Any, Any] | None] = ContextVar("batch_incremental_bound", default=None)
+
+
+def stamp_batch_tie(dest_summary: dict[str, Any] | None, request: Any) -> None:
+    """Put the batch bound's ``watermark_tie`` record on the run's summary."""
+    held = _BOUND_OF.get()
+    if not isinstance(dest_summary, dict) or held is None or held[0] is not request:
+        return
+    seen = held[1].tie_seen
+    if seen.get("watermark_tie"):
+        dest_summary["watermark_tie"] = dict(seen["watermark_tie"])
 
 
 def bind_batch_incremental(
@@ -221,4 +258,12 @@ def bind_batch_incremental(
     from services.sync_cursor import normalize_sync_mode
 
     narrows = normalize_sync_mode(sync_mode, default="") != "scd2"
-    return BatchIncrementalBound(scope=scope, narrows_read=narrows)
+    judge = None
+    if scope.cursor_key and scope.cursor_column and scope.primary_key:
+        from services.sync_cursor import resolve_sync_contract
+        from services.watermark_tie_keys import TieJudge
+
+        contract = resolve_sync_contract(stream_contracts)
+        keys = [c for c in (contract.primary_key_columns() if contract else []) if c] or [scope.primary_key]
+        judge = TieJudge(columns=keys, cursor_key=scope.cursor_key)
+    return BatchIncrementalBound(scope=scope, narrows_read=narrows, tie_judge=judge)

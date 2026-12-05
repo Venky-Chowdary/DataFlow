@@ -84,8 +84,8 @@ def test_a_new_row_at_the_watermarks_cursor_value_is_written(dst, monkeypatch, v
     strip = {'"c"': "c", '"c "': "c ", '" c"': " c"}
     assert _rows(dst) == [("a", 1), (strip.get(first, first), 2), (strip.get(second, second), 3), ("n", 4)]
     tie = (r2.destination_summary or {}).get("watermark_tie") or {}
-    # The landed row is held and found; only a peer the stored key cannot place is asked about.
-    assert tie.get("landed") == 1 and tie.get("written") == (0 if variant == "higher_key" else 1), tie
+    # Round 12: every row at the mark's cursor value is judged by the exact keys the mark keeps.
+    assert tie.get("landed") == 1 and tie.get("written") == 1 and tie.get("by") == "bookmark_keys", tie
     # A third run of the same file writes nothing again (no row is re-read twice).
     r3 = _go(dst, [HEAD, A, f"{first},{TIE},2", f"{second},{TIE},3", "n,2026-11-01 10:03:00,4"],
              fast=fast, monkeypatch=monkeypatch)
@@ -104,25 +104,36 @@ def test_a_mark_stored_by_an_older_run_resumes_without_skipping(dst, monkeypatch
     key = (r1.destination_summary or {}).get("cursor_key")
     stored, meta = get_watermark_record(key)
     assert stored is not None and stored.endswith(f"{KEYSET_SEP}c"), repr(stored)  # stripped, as ever
-    set_watermark(key, f"{TIE}{KEYSET_SEP}c", metadata=meta)  # exactly what an older run stored
+    _as_older_bookmark(key, f"{TIE}{KEYSET_SEP}c")  # exactly what an older run stored
     twins = [t for t in ("c", " c", "c ") if t != landed]
     lines = [HEAD, A, f'"{landed}",{TIE},2'] + [f'"{t}",{TIE},{3 + i}' for i, t in enumerate(twins)]
     r2 = _go(dst, lines, monkeypatch=monkeypatch)
     assert r2.success, r2.error
     assert sorted(k for k, _ in _rows(dst)) == sorted(["a", landed, *twins])
+    assert ((r2.destination_summary or {}).get("watermark_tie") or {}).get("by") == "destination"
+
+
+def _as_older_bookmark(key, mark=None):
+    """Rewrite the stored mark as a run before round 12 left it: no exact tie keys."""
+    from services.sync_cursor import clear_watermark, get_watermark_record, set_watermark
+
+    stored, meta = get_watermark_record(key)
+    meta.pop("tie_keys", None)
+    clear_watermark(key)
+    set_watermark(key, mark or stored, metadata=meta)
 
 
 def test_a_destination_that_cannot_be_asked_stops_the_run(dst, monkeypatch):
-    import services.target_sample as ts
-    from services.reconciliation import TargetSampleUnavailable
+    import src.transfer.stream_boundary_read as sbr
 
     r1 = _go(dst, [HEAD, A, f"c,{TIE},2"], monkeypatch=monkeypatch)
     assert r1.success, r1.error
+    _as_older_bookmark((r1.destination_summary or {}).get("cursor_key"))
 
     def down(*a, **k):
-        raise TargetSampleUnavailable("down")
+        raise ConnectionError("down")
 
-    monkeypatch.setattr(ts, "read_target_sample", down)
+    monkeypatch.setattr(sbr, "read_candidates", down)
     r2 = _go(dst, [HEAD, A, f"c,{TIE},2", f"b,{TIE},3"], monkeypatch=monkeypatch)
     assert r2.success is False and "could not be asked of the destination" in str(r2.error), r2.error
     assert _rows(dst) == [("a", 1), ("c", 2)]

@@ -17,15 +17,17 @@ def _rows(*pairs):
 
 
 def _bound(rows, watermark=MARK, rescue=None):
+    from services.watermark_tie_keys import TieJudge
+
     asked: list = []
 
-    def answer(held, key):
-        asked.append(([r["k"] for r in held], key))
-        return [r for r in held if r["k"] != "c"]  # the destination holds 'c' only
+    def answer(held, mark):
+        asked.append(([r["k"] for r in held], mark))
+        return [i for i, r in enumerate(held) if r["k"] != "c"]  # the destination holds 'c' only
 
     if rescue is False:
         return records_after_watermark(rows, "ts", watermark, primary_key="k")[0], asked
-    with watermark_tie_rescue(rescue or answer):
+    with watermark_tie_rescue(rescue or TieJudge(columns=["k"], ask=answer)):
         return records_after_watermark(rows, "ts", watermark, primary_key="k")[0], asked
 
 
@@ -33,8 +35,9 @@ def test_only_the_peers_at_the_marks_cursor_value_are_asked_about():
     rows = _rows(("2026-11-01 10:01:00", "a"), (TIE, "c"), (TIE, "c "), (TIE, " c"), (TIE, "b"),
                  (TIE, "z"), ("2026-11-01 10:03:00", "n"))
     delta, asked = _bound(rows)
-    assert asked == [(["c", "c ", " c", "b"], "k")]
-    assert [r["k"] for r in delta] == ["z", "n", "c ", " c", "b"]
+    # Round 12: every row at the mark's cursor value is asked about, whatever its key sorts as.
+    assert asked == [(["c", "c ", " c", "b", "z"], MARK)]
+    assert [r["k"] for r in delta] == ["n", "c ", " c", "b", "z"]
 
 
 def test_without_an_answer_the_bound_is_what_it_was():

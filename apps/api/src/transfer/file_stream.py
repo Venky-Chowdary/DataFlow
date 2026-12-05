@@ -2008,6 +2008,7 @@ def stream_file_to_database(
     watermark: str | None = None
     cursor_pk_source = ""
     running_cursor: str | None = None
+    stored_mark: str | None = None
     if incremental and cursor_source_col:
         scope = resolve_incremental_read_scope(
             sync_mode=effective_sync,
@@ -2022,6 +2023,7 @@ def stream_file_to_database(
         )
         cursor_key = scope.cursor_key
         watermark = scope.read_watermark
+        stored_mark = scope.watermark
         cursor_pk_source = next(
             (
                 c
@@ -2082,17 +2084,19 @@ def stream_file_to_database(
         watermark = None
         incremental = False
         dest_summary["file_change_reread"] = True
-    # Round 11: rows held at the stored mark's own cursor value are asked of
-    # the destination, not judged by a key the mark stores stripped.
+    # Rounds 11, 12: the rows at the stored mark's own cursor value are judged
+    # by the exact key tuples the watermark record keeps (else the destination
+    # is asked), never by the mark's one-column, stripped tie part; the keys
+    # this run delivers there are kept for the next run.
     tie_seen: dict[str, Any] = {}
     tie_rescue = None
-    if incremental and watermark:
-        from .file_tie_rescue import destination_tie_rescue
+    if incremental and cursor_pk_source:
+        from .file_tie_rescue import destination_tie_judge
 
-        tie_rescue = destination_tie_rescue(
+        tie_rescue = destination_tie_judge(
             dest_type=dest_type, dest_cfg=dest_cfg, dest_table=dest_table,
-            dest_schema=str(getattr(destination, "schema", "") or dest_cfg.get("schema") or "public"),
-            mappings=mappings, dest_types=fingerprint_dest_types, seen=tie_seen,
+            mappings=mappings, dest_types=fingerprint_dest_types, seen=tie_seen, cursor_key=cursor_key,
+            key_columns=list(contract.primary_key_columns() if contract else []), cursor_column=cursor_source_col,
         )
 
     pk_for_copy = ""
@@ -2175,7 +2179,7 @@ def stream_file_to_database(
     if csv_fast is None and tie_rescue is not None:
         # A COPY that declined wrote nothing: the row path asks again from scratch.
         tie_seen.clear()
-        tie_rescue.written.clear()
+        tie_rescue.reset()
     if csv_fast is not None:
         rows_before_copy = dest_summary.get(PRECOUNT_KEY)
         rows_copied, copy_ddl, dest_summary, columns = csv_fast
@@ -2237,19 +2241,26 @@ def stream_file_to_database(
             if int(rows_copied or 0) == 0:
                 stamp_incremental_no_op(dest_summary)
                 dest_summary["watermark"] = watermark or ""
-            elif wm and cursor_key:
-                set_watermark(
-                    cursor_key,
-                    wm,
-                    metadata={
-                        "job_id": job_id,
-                        "sync_mode": effective_sync,
-                        "cursor_column": cursor_source_col,
-                        # The column a composite watermark is decodable on (QA ACC-02).
-                        "tiebreak_column": cursor_pk_source,
-                    },
-                )
-                dest_summary["watermark"] = wm
+            elif cursor_key and (wm or tie_rescue is not None):
+                from services.watermark_tie_keys import mark_to_store
+
+                # A delta of NULL-keyed rows at the mark's cursor value has no
+                # COPY high mark; its keys still rewrite the stored one.
+                mark, tie_meta = mark_to_store(tie_rescue, stored_mark, wm or None)
+                if mark:
+                    set_watermark(
+                        cursor_key,
+                        mark,
+                        metadata={
+                            "job_id": job_id,
+                            "sync_mode": effective_sync,
+                            "cursor_column": cursor_source_col,
+                            # The column a composite watermark is decodable on (QA ACC-02).
+                            "tiebreak_column": cursor_pk_source,
+                            **tie_meta,
+                        },
+                    )
+                dest_summary["watermark"] = mark or wm
         # COPY returns count tokens, not a value digest. Gate-8 refuses a
         # streaming append when no reconcile_sample was stashed. Overwrite
         # proves the whole table and must not switch to that sample: an empty
@@ -3480,15 +3491,13 @@ def stream_file_to_database(
     )
     dest_summary["phase_profile"] = phase_profile.snapshot()
 
-    if (
-        incremental
-        and cursor_key
-        and running_cursor
-        and running_cursor != watermark
-    ):
+    from services.watermark_tie_keys import mark_to_store
+
+    mark, tie_meta = mark_to_store(tie_rescue, stored_mark, running_cursor) if incremental else (None, {})
+    if cursor_key and mark:
         set_watermark(
             cursor_key,
-            running_cursor,
+            mark,
             metadata={
                 "job_id": job_id,
                 "sync_mode": effective_sync,
@@ -3497,9 +3506,11 @@ def stream_file_to_database(
                 "cursor_column": cursor_source_col,
                 # The column a composite watermark is decodable on (QA ACC-02).
                 "tiebreak_column": cursor_pk_source,
+                # Round 12: the exact keys delivered at the mark's cursor value.
+                **tie_meta,
             },
         )
-        dest_summary["incremental_watermark"] = running_cursor
+        dest_summary["incremental_watermark"] = running_cursor or mark
     dest_summary.update(tie_seen)
 
     dest_summary["checksum"] = final_checksum or last_checksum

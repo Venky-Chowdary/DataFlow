@@ -266,6 +266,9 @@ def stamp_run_proof_context(dest_summary: dict[str, Any] | None, request: Any) -
     from services.dedupe_postwrite import stamp_dedupe_request
 
     stamp_dedupe_request(dest_summary, request)  # D402: Gate-8 grades the dedupe ask
+    from services.batch_incremental import stamp_batch_tie
+
+    stamp_batch_tie(dest_summary, request)  # round 12: what the bound found at the mark's cursor value
     filt = getattr(request, "source_filter", None)
     if filt:
         dest_summary["source_filter"] = filt
@@ -3624,15 +3627,26 @@ def _note_filtered_reread_skipped(
 
 
 def _note_watermark_tie(report: dict[str, Any], dest_summary: dict[str, Any]) -> None:
-    """Round 11: what a file route found at its stored watermark's own cursor value."""
+    """Rounds 11, 12: what a file or batch route found at its stored watermark's own cursor value."""
     tie = dest_summary.get("watermark_tie") if isinstance(dest_summary, dict) else None
     if not isinstance(report, dict) or not isinstance(tie, dict) or not tie.get("held"):
         return
     report["watermark_tie"] = dict(tie)
+    how = {
+        "bookmark_keys": "checked against the exact keys the watermark keeps",
+        "bookmark_digest": "checked against the population the watermark counted there",
+        "destination": "looked up at the destination",
+    }.get(str(tie.get("by") or ""), "checked")
     note = (
-        f" {tie['held']} row(s) at the stored watermark's own cursor value were looked up at the "
-        f"destination: {tie.get('landed', 0)} already there, {tie.get('written', 0)} written by this run."
+        f" {tie['held']} row(s) at the stored watermark's own cursor value were {how}: "
+        f"{tie.get('landed', 0)} delivered before, {tie.get('written', 0)} written by this run."
     )
+    if tie.get("redelivered"):
+        note += (
+            f" {tie['redelivered']} of them were delivered again: the stored watermark predates the exact "
+            "keys it now keeps and there is no destination to ask, so which of them an earlier run "
+            "delivered cannot be told; they may appear twice. From this run on the watermark keeps the keys."
+        )
     report["message"] = f"{str(report.get('message') or '').rstrip()}{note}".strip()
 
 
