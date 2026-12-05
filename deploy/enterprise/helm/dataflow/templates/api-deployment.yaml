@@ -76,12 +76,18 @@ spec:
               port: http
             initialDelaySeconds: 10
             periodSeconds: 10
+          # D321: /health/ready answers from the event loop with no thread and
+          # no store read when the pod cannot serve, well inside 2 s. A probe
+          # that gets no answer in 2 s (a blocked event loop) fails; three
+          # failures in a row (15 s) take the pod out of rotation.
           readinessProbe:
             httpGet:
               path: {{ .Values.api.health.readinessPath }}
               port: http
             initialDelaySeconds: 5
             periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
           resources:
             {{- toYaml .Values.api.resources | nindent 12 }}
           securityContext:

@@ -287,6 +287,84 @@ def _pick_hash_key(columns: list[str], mappings: list[dict]) -> str:
     return columns[0] if columns else "id"
 
 
+#: DynamoDB Number (AWS developer guide, "Naming rules and data types" →
+#: Number): up to 38 significant digits; a magnitude from 1E-130 to
+#: 9.9999999999999999999999999999999999999E+125, or zero. Nothing else can be
+#: held as N, and storing it as S under a numeric column is a type change.
+_DYNAMO_N_MAX_DIGITS = 38
+_DYNAMO_N_MIN_ADJUSTED = -130
+_DYNAMO_N_MAX_ADJUSTED = 125
+#: Wire types that are a number on DynamoDB. ``N`` is the live carrier Map
+#: stamps from the destination; the rest are SQL spellings of a Map logical.
+_DYNAMO_NUMERIC_WIRE = frozenset({
+    "N", "DECIMAL", "NUMERIC", "NUMBER", "INTEGER", "BIGINT", "SMALLINT",
+    "TINYINT", "FLOAT", "DOUBLE", "REAL", "INT", "INT64", "FLOAT64",
+})
+
+
+class DynamoNumberRangeError(ValueError):
+    """A number DynamoDB's N cannot hold exactly (range or 38-digit precision)."""
+
+
+def dynamo_number(value: Decimal) -> Decimal:
+    """``value`` exactly as DynamoDB N holds it, else :class:`DynamoNumberRangeError`.
+
+    Only trailing zeros are dropped (``-2.5e100`` arrives as 101 plain digits;
+    boto3's serializer refused it as ``Rounded``). Nothing is rounded.
+    """
+    from decimal import Context
+
+    if not value.is_finite():
+        raise DynamoNumberRangeError(f"DynamoDB Number refused non-finite {value}")
+    if value.is_zero():
+        return Decimal(0)
+    if len(value.as_tuple().digits) > _DYNAMO_N_MAX_DIGITS:
+        value = value.normalize(Context(prec=len(value.as_tuple().digits)))
+    if len(value.as_tuple().digits) > _DYNAMO_N_MAX_DIGITS:
+        raise DynamoNumberRangeError(
+            f"DynamoDB Number refused {value}: more than {_DYNAMO_N_MAX_DIGITS} "
+            "significant digits (refuse rounding)"
+        )
+    if not _DYNAMO_N_MIN_ADJUSTED <= value.adjusted() <= _DYNAMO_N_MAX_ADJUSTED:
+        raise DynamoNumberRangeError(
+            f"DynamoDB Number refused {value}: outside the Number range "
+            "(magnitude 1E-130 to 9.99…E+125) — refuse storing it as text"
+        )
+    return value
+
+
+def is_dynamo_numeric_wire(wire_type: str) -> bool:
+    """True when a column's wire type is a DynamoDB number (N)."""
+    upper = str(wire_type or "").strip().upper()
+    if upper in _DYNAMO_NUMERIC_WIRE:
+        return True
+    base = upper.split("(", 1)[0].strip()
+    return base in _DYNAMO_NUMERIC_WIRE or base in {"DOUBLE PRECISION", "FLOAT4", "FLOAT8"}
+
+
+def dynamo_attr_off_type(attr: Any, column_type: str | None) -> bool:
+    """True when a stored attribute is not the type the writer must store.
+
+    A column the writer encodes as N (see ``_to_dynamo_value``) holds N or
+    NULL. Gate-8 compared deserialized values, so ``{'S': '1e+300'}`` under a
+    DOUBLE column read back equal to the source number and verified green.
+    """
+    if not isinstance(attr, dict) or len(attr) != 1:
+        return False
+    # The numeric family, not the exact spellings: S under NUMERIC(12,6) or
+    # DOUBLE PRECISION is as off-type as S under DOUBLE.
+    if not is_dynamo_numeric_wire(str(column_type or "")):
+        return False
+    return next(iter(attr)) not in {"N", "NULL"}
+
+
+def _to_dynamo_number(value: Any, ddl_type: str) -> Any:
+    from connectors.sql_bind import coerce_decimal_wire
+
+    parsed = coerce_decimal_wire(value, ddl_type=ddl_type)
+    return dynamo_number(parsed) if isinstance(parsed, Decimal) else parsed
+
+
 def _to_dynamo_value(value: Any, source_type: str) -> Any:
     """Convert transform-engine values to DynamoDB-serializable native types."""
     from services.value_serializer import absent_sql_bind
@@ -315,7 +393,7 @@ def _to_dynamo_value(value: Any, source_type: str) -> Any:
                     raise ValueError(
                         f"DynamoDB NS refused {x!r} — refuse silent Decimal invent"
                     )
-                out.add(parsed)
+                out.add(dynamo_number(parsed))
             return out
         if kind == "BS":
             from connectors.sql_bind import coerce_binary_wire
@@ -343,13 +421,10 @@ def _to_dynamo_value(value: Any, source_type: str) -> Any:
             )
         return coerced
     # Advertise numeric DDL as DynamoDB N — never silently store typed numbers as S.
-    if upper in {
-        "DECIMAL", "NUMERIC", "NUMBER", "INTEGER", "BIGINT", "SMALLINT",
-        "TINYINT", "FLOAT", "DOUBLE", "REAL", "INT", "INT64", "FLOAT64",
-    }:
-        from connectors.sql_bind import coerce_decimal_wire
-
-        return coerce_decimal_wire(value, ddl_type=upper)
+    # ``N`` is the live carrier: the transform hands an extreme-exponent double
+    # over as short scientific text ('1e+300'), which fell through to S (D139).
+    if upper in _DYNAMO_NUMERIC_WIRE:
+        return _to_dynamo_number(value, upper)
     if upper in {"JSON", "OBJECT", "ARRAY", "VARIANT", "SET"}:
         if isinstance(value, (dict, list, set)):
             return value
@@ -410,7 +485,78 @@ def _to_dynamo_value(value: Any, source_type: str) -> Any:
 
         # Fail-closed — never UTF-8-invent bytes (Airbyte/Fivetran class).
         return coerce_binary_wire(value)
+    if is_dynamo_numeric_wire(upper):
+        # A parameterized numeric spelling (NUMERIC(12,6), DOUBLE PRECISION,
+        # FLOAT8) is a number too. A float or Decimal skipped the range check
+        # and boto3 raised Overflow/TypeError mid-write (D139 review); numeric
+        # text is still a number, never an S attribute.
+        if not isinstance(value, str):
+            return _to_dynamo_number(value, upper)
+        from services.transform_engine import decimal_wire_value
+
+        if decimal_wire_value(value.strip()) is not None:
+            return _to_dynamo_number(value, upper)
     return value
+
+
+def _quarantine_unfit_dynamo_numbers(
+    mapped_rows: list,
+    target_cols: list[str],
+    target_types: list[str],
+    rejected_details: list[dict],
+    policy: str,
+    *,
+    key_cols: set[str],
+) -> list:
+    """Hold out rows whose numeric cell DynamoDB's N cannot hold (D139).
+
+    Runs before the strict check, like the decimal-fit matrix, so ``fail``
+    aborts before any item is written and ``quarantine`` holds the row out.
+    """
+    from connectors.writer_common import append_write_quarantine_detail
+    from services.value_serializer import is_missing_sentinel, is_reader_null_cell
+
+    cols = [
+        i for i, c in enumerate(target_cols)
+        if c not in key_cols and i < len(target_types) and is_dynamo_numeric_wire(target_types[i])
+    ]
+    if not cols:
+        return mapped_rows
+    out = []
+    for row_idx, row in enumerate(mapped_rows):
+        cells = list(row)
+        refused = None
+        for i in cols:
+            value = cells[i] if i < len(cells) else None
+            if value is None or is_missing_sentinel(value) or is_reader_null_cell(value):
+                continue
+            try:
+                _to_dynamo_value(value, target_types[i])
+            except ValueError as exc:
+                # DynamoNumberRangeError, or a value the declared numeric type
+                # refuses (NUMERIC(12,6) fit, a bool): held out before the
+                # first item is written, never raised from the middle of it.
+                refused = (i, value, str(exc))
+                break
+        if refused is None:
+            out.append(row)
+            continue
+        i, value, reason = refused
+        append_write_quarantine_detail(
+            rejected_details,
+            {
+                "row": row_idx + 1,
+                "column": target_cols[i],
+                "target": target_cols[i],
+                "value": str(value)[:120],
+                "reason": f"{reason} — quarantined",
+                "policy": "write_quarantine",
+                "chars": [],
+            },
+            mapped_row=cells,
+            target_cols=target_cols,
+        )
+    return out
 
 
 def _to_attr(value: Any, source_type: str) -> dict:
@@ -1162,6 +1308,9 @@ def write_mapped_rows(
         policy,
         dialect_label="DynamoDB",
         mappings=mappings,
+    )
+    mapped_rows = _quarantine_unfit_dynamo_numbers(
+        mapped_rows, target_cols, tgt_types, rejected_details, policy, key_cols=set(key_types),
     )
     _map_abort = reject_on_strict_policy(policy, rejected_details, "DynamoDB", errors)
     if _map_abort:

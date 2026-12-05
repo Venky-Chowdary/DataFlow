@@ -15,7 +15,13 @@ import { apiBearerToken, apiUnauthorizedEndsSession, clearSession, getSessionAct
 import { planWriteResponse, type PlanView } from "./planConcurrency";
 import { getActiveWorkspaceId } from "./workspace";
 import { permissionFromRefusal, refusalSentence } from "./permissionCopy";
-import { readErrorEnvelope, type ErrorCopy } from "./errorCopy";
+import {
+  CONNECTOR_LANE_BUSY,
+  connectorLaneBusyCopy,
+  readErrorEnvelope,
+  retryAfterSeconds,
+  type ErrorCopy,
+} from "./errorCopy";
 import { readOptionsPayload } from "./readOptions";
 import { neutralizeFormulaCell } from "./csvSafety";
 import type { RecipeBindingWire } from "./recipeBindingWire";
@@ -160,8 +166,10 @@ async function readApiRefusal(
   let permission = "";
   let role = "";
   let code = "";
+  let body: unknown = null;
   try {
     const data = await res.clone().json();
+    body = data;
     permission = typeof data?.required_permission === "string" ? data.required_permission : "";
     role = typeof data?.effective_role === "string" ? data.effective_role : "";
     // The taxonomy envelope (services/error_taxonomy.py): pages decide on the code.
@@ -188,6 +196,13 @@ async function readApiRefusal(
   // UX-1: the header-level workspace refusals name an HTTP header, not a next step.
   const workspaceCopy = workspaceRefusalCopy(detail);
   if (workspaceCopy) detail = workspaceCopy;
+  if (code === CONNECTOR_LANE_BUSY) {
+    // D321: nothing was started; say so and give the wait the server asked for.
+    detail = connectorLaneBusyCopy(
+      detail === fallback ? "" : detail,
+      retryAfterSeconds(res.headers?.get?.("Retry-After"), body),
+    );
+  }
   if (res.status === 502 || res.status === 504) {
     if (detail === fallback || /<html/i.test(detail)) {
       // ERR-36: name the operation the caller was running, not always Validate.
@@ -701,6 +716,9 @@ export async function previewQuarantineCells(payload: {
   /** Typed sources read their own numbers canonically — same owner as Validate/Execute. */
   source_kind?: string;
   source_type?: string;
+  /** The saved source a document recipe's drop lineage is read from (D443). */
+  source_connector_id?: string;
+  source_table?: string;
   /** Destination engine: VARCHAR(n) overflow is counted the way its writer counts. */
   dest_db?: string;
 }): Promise<CellPreviewResult> {
@@ -3352,9 +3370,22 @@ export function validateTransportMessage(
   );
 }
 
+/**
+ * The run to keep polling when a newer Validate of the same plan replaced
+ * this one (the user clicked Validate again): the newer run's id, else null.
+ * "superseded" is not a failure — the newer run carries the verdict (D447).
+ */
+export function supersedingPreflightRun(data: {
+  status?: string;
+  superseded_by?: string;
+}): string | null {
+  if (data.status !== "superseded") return null;
+  return data.superseded_by || "";
+}
+
 async function pollPlanPreflight(
   planId: string,
-  runId: string,
+  firstRunId: string,
   onProgress?: (progress: {
     status?: string;
     elapsed_ms?: number;
@@ -3365,6 +3396,7 @@ async function pollPlanPreflight(
 ): Promise<Record<string, unknown>> {
   const deadline = Date.now() + PREFLIGHT_POLL_DEADLINE_MS;
   let lastError = "Validate is still running.";
+  let runId = firstRunId;
   while (Date.now() < deadline) {
     await sleep(PREFLIGHT_POLL_MS);
     const res = await apiFetch(
@@ -3389,7 +3421,15 @@ async function pollPlanPreflight(
       rows_scanned?: number;
       rows_estimate?: number;
       phase?: string;
+      superseded_by?: string;
     };
+    const newer = supersedingPreflightRun(data);
+    if (newer !== null) {
+      // Follow the newer run ("" polls the plan's latest run).
+      runId = newer;
+      lastError = "Validate is still running.";
+      continue;
+    }
     if (data.status === "running" || data.status === "queued") {
       onProgress?.({
         status: data.status,
@@ -5904,6 +5944,7 @@ export async function resetContractBreaker(id: string): Promise<ContractBreaker>
 
 export interface ContinuityRebaselineResult {
   rebaseline_id: string;
+  released_schedules?: string[];
   table: string;
   previous: { rows?: number; checksum?: string; job_id?: string } | null;
   current: { rows?: number; checksum?: string } | null;

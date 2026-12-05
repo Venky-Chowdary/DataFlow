@@ -536,7 +536,7 @@ def _proof_mongo_source_batches(
     (Missing) and an explicit null both read back as NULL, the same as a SQL
     destination's read-back.
     """
-    from connectors.mongodb_common import _mongo_client
+    from connectors.mongodb_common import mongo_client_lease
     from connectors.mongodb_reader import _connection_string, _page_docs_to_batch
     from services.value_serializer import DF_MISSING_SENTINEL, SQL_NULL_SENTINEL
 
@@ -565,15 +565,18 @@ def _proof_mongo_source_batches(
     collection = str(
         source_endpoint.table or getattr(source_endpoint, "collection", "") or ""
     )
-    coll = _mongo_client(_connection_string(src_cfg))[database][collection]
-    docs: list[dict[str, Any]] = []
-    for doc in coll.find({}).sort("_id", 1).batch_size(page):
-        docs.append(doc)
-        if len(docs) >= page:
+    # Leased while the generator runs (closed or exhausted ends it): the cache
+    # must not close the client under a long source read-back (D447).
+    with mongo_client_lease(_connection_string(src_cfg)) as client:
+        coll = client[database][collection]
+        docs: list[dict[str, Any]] = []
+        for doc in coll.find({}).sort("_id", 1).batch_size(page):
+            docs.append(doc)
+            if len(docs) >= page:
+                yield _page(docs)
+                docs = []
+        if docs:
             yield _page(docs)
-            docs = []
-    if docs:
-        yield _page(docs)
 
 
 def _mongo_page_dicts(docs, cfg, read_cols, to_batch) -> list[dict[str, Any]]:  # type: ignore[no-untyped-def]
@@ -1874,7 +1877,12 @@ def _transform_applied_proof_impl(
         _read_cols = list(
             (dest_summary.get("shape_proof") or {}).get("input_columns") or columns
         )
-        parsed = ShapeRecipe.parse(shape_recipe, source_columns=_read_cols)
+        parsed = ShapeRecipe.parse(
+            shape_recipe,
+            source_columns=_read_cols,
+            # The flattened children drop_column also removed (D443).
+            column_lineage=(dest_summary.get("shape_proof") or {}).get("column_lineage"),
+        )
         src_type = resolve_driver_type(source_endpoint.format or "")
         from services.shape_apply import is_typed_value_source as _itvs
 
@@ -3719,6 +3727,7 @@ def _noop_source_as_written(
             runner = build_shape_runner(
                 {"steps": list(steps)},
                 typed_values=str(src_type or "").lower() in TYPED_VALUE_SOURCES,
+                column_lineage=(dest_summary.get("shape_proof") or {}).get("column_lineage"),
             )
             shaped = runner.records(rows) if runner is not None else rows
             held = runner.drain() if runner is not None else []
@@ -6612,7 +6621,8 @@ def _run_dedupe_gate_checks(
 
 
 def _apply_infile_dedupe_gate(
-    stamped: dict[str, Any], ctx: dict[str, Any], dest_summary: dict[str, Any]
+    stamped: dict[str, Any], ctx: dict[str, Any], dest_summary: dict[str, Any],
+    validation_mode: str = "",
 ) -> None:
     """D402: a requested dedupe must leave one row per key on the destination."""
     from services.dedupe_postwrite import apply_infile_dedupe_check, infile_dedupe_check
@@ -6629,7 +6639,7 @@ def _apply_infile_dedupe_gate(
         whole_table=is_overwrite_sync(sync_mode) or (isinstance(before, int) and before == 0),
         sql_dialect=_unique_check_dialect(str(ctx.get("engine") or "")),
     )
-    apply_infile_dedupe_check(stamped, check)
+    apply_infile_dedupe_check(stamped, check, validation_mode)
 
 
 def _dedupe_winner_ordering_check(
@@ -7336,7 +7346,7 @@ def _run_reconciliation_impl(
                     + (f" — {_prior}" if _prior else "")
                 )
         if infile_dedupe_ctx:
-            _apply_infile_dedupe_gate(stamped, infile_dedupe_ctx, dest_summary)
+            _apply_infile_dedupe_gate(stamped, infile_dedupe_ctx, dest_summary, validation_mode)
         # Property 5 — attach L1–L5 ladder when both populations are available.
         try:
             stamped = _maybe_attach_verification_ladder(
@@ -7592,6 +7602,12 @@ def _run_reconciliation_impl(
             table_name=table_name,
             engine=db_type,
         )
+        from connectors.vector_overwrite_set_aside import overwrite_emptied
+
+        if overwrite_emptied(endpoint, db_type, str(table_name or "")):
+            from services.row_conservation import VECTOR_EMPTIED_KEY
+
+            dest_summary[VECTOR_EMPTIED_KEY] = True
     from services.sync_cursor import normalize_sync_mode
 
     if normalize_sync_mode(

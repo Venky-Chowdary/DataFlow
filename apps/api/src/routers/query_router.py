@@ -1489,7 +1489,23 @@ async def query_schemas(
     if endpoint is None:
         raise HTTPException(status_code=404, detail="Connector not found")
 
-    ok, probe_message = await asyncio.to_thread(_schemas_probe, workspace_id, body.connector_id)
+    from services.connector_lane import run_connector_route
+
+    from src.ai.copilot.tool_deadline import deadline_seconds
+
+    def _probe_and_list() -> tuple[bool, str, Any]:
+        ok, probe_message = _schemas_probe(workspace_id, body.connector_id)
+        if not ok:
+            return ok, probe_message, None
+        return ok, probe_message, _in_connector_scope(body.connector_id, live_schema_names, endpoint)
+
+    # Both dial the connector: on the connector lane under the probe deadline,
+    # never on the default executor GET /jobs waits for, nor on the loop (D321).
+    ok, probe_message, live = await run_connector_route(
+        "query_schemas", _probe_and_list, seconds=deadline_seconds("test_connector"),
+        on_timeout=lambda message: (False, message, None),
+        what="Listing this connector's databases and schemas",
+    )
     if not ok:
         # ERR-25: a failed connection is not "connected" with a configured node.
         return QuerySchemasResult(
@@ -1500,7 +1516,6 @@ async def query_schemas(
             nodes=[],
             message=str(probe_message or ""),
         )
-    live = _in_connector_scope(body.connector_id, live_schema_names, endpoint)
     tree = build_catalog_tree(
         connector_type=str(getattr(endpoint, "format", "") or ""),
         database=body.database or str(getattr(endpoint, "database", "") or ""),
@@ -1701,6 +1716,7 @@ def _run_query(
     surface: str = "query",
     json_engine_text: bool = False,
     workspace_id: str = "",
+    plan_sample: bool = False,
 ):
     ctype = (connector.type or "").lower().strip()
     with connector_operation(
@@ -1726,7 +1742,9 @@ def _run_query(
                 )
             else:
                 # MySQL-wire family must use pymysql dialect (handled in generic_sql._DRIVERNAME_MAP).
-                result = _run_sql_query(connector, body, json_engine_text=json_engine_text)
+                result = _run_sql_query(
+                    connector, body, json_engine_text=json_engine_text, plan_sample=plan_sample
+                )
         except HTTPException as exc:
             if exc.status_code < 500:
                 op.failed(category="invalid_request", error=exc)
@@ -2136,6 +2154,7 @@ def _run_sql_query(
     apply_limit: bool = True,
     on_row=None,
     statement_timeout_seconds: float | None = None,
+    plan_sample: bool = False,
 ):
     """Run one read-only query; an Oracle ORA-01466 before any row is re-run.
 
@@ -2160,6 +2179,7 @@ def _run_sql_query(
                 apply_limit=apply_limit,
                 on_row=counting_on_row,
                 statement_timeout_seconds=statement_timeout_seconds,
+                plan_sample=plan_sample,
             )
         except Exception as exc:
             if attempt + 1 >= attempts or delivered[0] or not _oracle_definition_changed(exc):
@@ -2180,6 +2200,7 @@ def _run_sql_query_once(
     apply_limit: bool = True,
     on_row=None,
     statement_timeout_seconds: float | None = None,
+    plan_sample: bool = False,
 ):
     raw_query = body.query.strip()
     if not raw_query:
@@ -2268,6 +2289,13 @@ def _run_sql_query_once(
 
                 restore_json = exact_pg_json_numbers(conn)
 
+            if plan_sample and _is_sqlserver_dialect(dialect):
+                # The plan's own TOP-n sample reads DATETIME2(7) as Execute does
+                # (D372). Only that generated statement: a user's query, export
+                # or playground SQL is never rewritten.
+                from connectors.sqlserver_tick import seven_digit_sample_sql
+
+                clean_query = seven_digit_sample_sql(conn, clean_query, plan_sample=True)
             tz_positions: frozenset[int] = frozenset()
             if _is_oracle_connector(connector.type):
                 # python-oracledb reads TIMESTAMP WITH [LOCAL] TIME ZONE naive,

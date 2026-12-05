@@ -557,15 +557,17 @@ class AuditAccessMiddleware(BaseHTTPMiddleware):
     """Record sensitive-route metadata after the handler response is available."""
 
     async def dispatch(self, request: Request, call_next) -> Response:
-        from starlette.concurrency import run_in_threadpool
+        from services.call_lanes import middleware_lane
 
-        # The audit append can seal the chain tip in the shared anchor store: off the event loop.
+        # The audit append can seal the chain tip in the shared anchor store: off the
+        # event loop, on the middleware lane. On the shared pool every request, /health
+        # included, waited here behind route work on silent hosts (D321).
         try:
             response = await call_next(request)
         except Exception:
-            await run_in_threadpool(self._record, request, status=500)
+            await middleware_lane.run_sync(self._record, request, status=500)
             raise
-        await run_in_threadpool(self._record, request, status=response.status_code)
+        await middleware_lane.run_sync(self._record, request, status=response.status_code)
         return response
 
     @staticmethod

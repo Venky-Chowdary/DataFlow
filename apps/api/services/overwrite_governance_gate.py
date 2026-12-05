@@ -148,6 +148,11 @@ def build_overwrite_governance_gate(
     }
     kept = ", ".join(disclosure["preserved"])
     engine = disclosure["engine"]
+    if engine in _VECTOR_ENGINES:
+        return _vector_copy_gate(
+            engine, details, disclosure, dict(destination_config or {}), destination_table,
+            probe=probe, seconds=seconds,
+        )
     if engine == "elasticsearch":
         return {
             "id": GATE_ID,
@@ -229,6 +234,86 @@ def build_overwrite_governance_gate(
             "Grant the connector the IAM and row access policy permissions and re-validate",
             "Approve the disclosed loss (destination DDL approval) and re-validate",
         ],
+    }
+
+
+_VECTOR_ENGINES = frozenset({"weaviate", "qdrant", "pgvector"})
+
+
+def _vector_count(engine: str, cfg: dict[str, Any], table: str, seconds: float) -> dict[str, Any]:
+    """``{"ran", "count", "message"}``: the objects the overwrite would copy aside."""
+    from connectors.vector_overwrite_set_aside import VECTOR_HANDLERS
+    from src.ai.copilot.tool_deadline import bounded_step
+
+    try:
+        run = bounded_step(
+            f"counting the objects of destination {table}",
+            lambda: VECTOR_HANDLERS[engine].count(cfg, table),
+            seconds=seconds, conn=cfg, role="destination",
+        )
+        if run.error is not None:
+            raise run.error
+    except Exception as exc:  # noqa: BLE001 - unmeasured, reported as such
+        return {"ran": False, "count": None, "message": f"{exc}"[:300]}
+    if run.timed_out:
+        return {"ran": False, "count": None, "message": f"did not finish within {seconds:g}s"}
+    return {"ran": True, "count": run.value, "message": ""}
+
+
+def _vector_copy_gate(
+    engine: str, details: dict[str, Any], disclosure: dict[str, Any], cfg: dict[str, Any],
+    table: str, *, probe: Any, seconds: float,
+) -> dict[str, Any] | None:
+    """D285: a vector overwrite keeps a bounded copy; above the limit it is refused here."""
+    from connectors.vector_overwrite_set_aside import (
+        backup_max_objects,
+        overwrite_refusal_before_change,
+    )
+
+    if engine == "pgvector":
+        from services.pgvector_layout import apply_layout_to_cfg
+
+        if str(apply_layout_to_cfg(dict(cfg)).get("type") or "").lower() != "pgvector":
+            return None  # the table layout is a PostgreSQL overwrite: one transaction, no copy
+    measured = (probe or (lambda c, t: _vector_count(engine, c, t, seconds)))(cfg, table)
+    limit = backup_max_objects()
+    details.update(measurement=measured, copy_limit=limit, requires_approval=False)
+    count = measured.get("count")
+    if measured.get("ran") and isinstance(count, int) and count > limit:
+        return {
+            "id": GATE_ID,
+            "status": "block",
+            "message": overwrite_refusal_before_change(engine, table, count, limit),
+            "duration_ms": 0,
+            "details": details,
+            "suggested_actions": [
+                "Empty or delete the destination yourself, then re-validate",
+                "Ask your administrator to raise the overwrite copy limit",
+            ],
+        }
+    how = " ".join(disclosure.get("notes") or [])
+    if not measured.get("ran"):
+        return {
+            "id": GATE_ID,
+            "status": "warn",
+            "message": (
+                f"Overwrite of '{table}' keeps a copy of its objects until the run commits, but "
+                f"they could not be counted now ({measured.get('message') or 'unmeasured'}); the "
+                "run counts them again and refuses before anything changes if there are more "
+                f"than {limit:,}. {how}"
+            ),
+            "duration_ms": 0,
+            "details": details,
+        }
+    return {
+        "id": GATE_ID,
+        "status": "pass",
+        "message": (
+            f"Overwrite keeps a copy of '{table}' ({count or 0:,} object(s), limit {limit:,}) "
+            f"until the run commits; {disclosure['on_failure'][0].lower()}{disclosure['on_failure'][1:]} {how}"
+        ),
+        "duration_ms": 0,
+        "details": details,
     }
 
 

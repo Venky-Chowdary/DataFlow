@@ -920,8 +920,13 @@ def _exact_decimal_holds(observation: dict[str, Any], target_type: str, dest_db:
 
 
 #: Engines whose exact decimal is a native carrier with no ``(p,s)`` spelling,
-#: and the significant digits it keeps (Decimal128: 34; DynamoDB N: 38).
-_NATIVE_DECIMAL_DIGITS = {"mongodb": 34, "documentdb": 34, "cosmosdb": 34, "dynamodb": 38}
+#: and the significant digits it keeps (Decimal128: 34; DynamoDB N: 38). ``0``
+#: is unbounded: Kafka's ``decimal`` field is the cell's exact text on the JSON
+#: wire (``connectors.writer_common.to_json_value``, D203), so no digit is
+#: rounded and a CSV ``0.14285714285714285`` needs no review (D418).
+_NATIVE_DECIMAL_DIGITS = {
+    "mongodb": 34, "documentdb": 34, "cosmosdb": 34, "dynamodb": 38, "kafka": 0,
+}
 
 
 def _native_exact_decimal_carrier(target_type: str, dest_db: str) -> int | None:
@@ -960,7 +965,12 @@ def _native_exact_decimal_carrier(target_type: str, dest_db: str) -> int | None:
         return 0 if is_unlimited_string_carrier(target_type) or "(" not in target_type else None
     if "(" in carrier:
         return None  # a sized DECIMAL(p,s): the bounded check above decides
-    return _NATIVE_DECIMAL_DIGITS.get(db)
+    digits = _NATIVE_DECIMAL_DIGITS.get(db)
+    if digits == 0 and "(" in target_type:
+        # Kafka's bare ``decimal`` is unbounded text; a declared DECIMAL(5,2)
+        # field is held to its declaration by the bounded check.
+        return None
+    return digits
 
 
 def _binary64_carrier(target_type: str, dest_db: str) -> bool:

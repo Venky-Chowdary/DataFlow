@@ -933,6 +933,27 @@ def _quoted_series_labels(key: str) -> str:
     return _labels(**dict(part.split("=", 1) for part in key.split(",") if "=" in part))
 
 
+def _capacity_lines() -> list[str]:
+    """Connector pool, connector lane and API pool gauges (D321 round 2).
+
+    Saturation there is informational for readiness; these series are how an
+    operator alerts on it. Every tenant's calls: deployment-wide only.
+    """
+    import logging
+
+    from services import api_pool_health, connector_executor, connector_lane
+
+    try:
+        return (
+            connector_executor.get_executor().prometheus_lines("connector_pool")
+            + connector_lane.prometheus_lines()
+            + api_pool_health.prometheus_lines()
+        )
+    except Exception as exc:  # noqa: BLE001 - the exposition must still answer
+        logging.getLogger(__name__).debug("capacity series not rendered: %s", exc)
+        return []
+
+
 def prometheus_text(*, deployment_wide: bool = True, workspace_filter: WorkspaceFilter | None = None) -> str:
     """Render Prometheus exposition format (text/plain; version=0.0.4).
 
@@ -972,6 +993,7 @@ def prometheus_text(*, deployment_wide: bool = True, workspace_filter: Workspace
     if deployment_wide:
         lines += _http_lines()
         lines += _store_lines()
+        lines += _capacity_lines()
     else:
         lines.append("# Deployment-wide series (HTTP traffic, job gauges) are shown to platform administrators only.")
     lines.append("")

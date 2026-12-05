@@ -190,17 +190,33 @@ def probe_oracle_utc_pin(cfg: Mapping[str, Any]) -> tuple[bool, str]:
     return confirmed, reason
 
 
-def oracle_destination_scope(dest_db: Any, dest_cfg: Mapping[str, Any] | None) -> Any:
+def oracle_destination_scope(
+    dest_db: Any, dest_cfg: Mapping[str, Any] | None, *, probed: tuple[bool, str] | None = None
+) -> Any:
     """Bind the pin for an Oracle destination (probe once), else a no-op scope.
 
     An already bound pin (Execute binds it for the whole run) is kept, so the
-    gates inside a run judge the session the writer uses.
+    gates inside a run judge the session the writer uses. ``probed`` is a pin
+    :func:`probe_destination_pin` already read while the destination was being
+    read (D444): binding it opens no session.
     """
     if not is_oracle(dest_db) or oracle_pin_bound():
         return nullcontext()
     if not dest_cfg:
         return bind_oracle_utc_pin(*_UNCHECKED)
-    return bind_oracle_utc_pin(*probe_oracle_utc_pin(dest_cfg))
+    return bind_oracle_utc_pin(*(probed or probe_oracle_utc_pin(dest_cfg)))
+
+
+def probe_destination_pin(dest_db: Any, dest_cfg: Mapping[str, Any] | None) -> tuple[bool, str] | None:
+    """The Oracle destination session's pin, read now; ``None`` when there is none to read.
+
+    A plan read it inside its "mapping the source columns" step, which says it
+    waits on neither system: an Oracle login at tunnel latency was then billed
+    to Datawrap's own work (D444). The plan reads it with the destination.
+    """
+    if not is_oracle(dest_db) or oracle_pin_bound() or not dest_cfg:
+        return None
+    return probe_oracle_utc_pin(dest_cfg)
 
 
 # --------------------------------------------------------------------------- #

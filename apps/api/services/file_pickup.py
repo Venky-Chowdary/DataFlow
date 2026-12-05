@@ -374,9 +374,17 @@ def list_remote_files(src_type: str, cfg: dict, bucket: str, pattern: str) -> li
         if str(row.get("name") or "")
     ]
     if is_file_pattern(pattern):
-        return [item for item in files if matches_pattern(item.name, pattern)]
+        return [item for item in files if matches_pattern(item.name, pattern) and not overwrite_internal(item.name)]
     exact = [item for item in files if item.name == pattern or item.name.endswith("/" + pattern)]
     return exact
+
+
+def overwrite_internal(name: str) -> bool:
+    """An object an S3 overwrite keeps for itself: its backup prefix or a conditional-write probe.
+
+    A glob or prefix pickup never loads these as data (D441).
+    """
+    return ".__df_bak/" in name or ".__df_bak.probe-" in name
 
 
 def file_upsert_rereads(

@@ -97,7 +97,7 @@ def tracked_job_scope(request: Any, job_id: str, *, store: Callable[[], Any]) ->
             lambda: bounded_destination_schema_version(getattr(request, "destination", None)),
             job_id=str(job_id or ""),
         ), endpoint_session_scope(
-            engines=("sftp", "mysql", "mariadb")
+            engines=("sftp", "mysql", "mariadb"), share_reads=False
         ), transfer_job_scope(
             request, job_id, store=store
         ), export_job_scope(job_id, str(request.workspace_id or "")), bind_export_target(

@@ -25,6 +25,7 @@ from services.schedule_audit import (
     record_schedule_deleted,
     schedule_acknowledgment_fields,
 )
+from services.schedule_save_pool import run_schedule_save
 from services.schedule_store import (
     INTERVALS,
     SYNC_MODES,
@@ -764,8 +765,9 @@ async def gitops_apply_manifest(
 
     ws = resolve_write_workspace(request, workspace_id)
     try:
-        # Off the loop: the ownership check reads the connector and plan stores.
-        result = await asyncio.to_thread(
+        # Off the loop, on the save pool: the ownership check reads the connector
+        # and plan stores, and each schedule save may ask its source (D422).
+        result = await run_schedule_save(
             apply_manifest,
             payload,
             dry_run=dry_run,
@@ -1002,7 +1004,9 @@ async def create_pipeline_schedule(
         raise HTTPException(status_code=422, detail=reversible)
     try:
         payload.update(_acknowledgment_fields(request, payload))
-        sched = create_schedule(
+        # Off the event loop: the save may ask the source server (D422 review H2).
+        sched = await run_schedule_save(
+            create_schedule,
             payload,
             # Only an explicit enabled:true is a request to arm (QA SC7); an
             # omitted flag saves an unmapped schedule as a draft and says so.
@@ -1074,8 +1078,8 @@ async def patch_pipeline_schedule(
         reversible = schedule_reversibility_block({**existing.to_dict(), **data})
         if reversible:
             raise HTTPException(status_code=422, detail=reversible)
-        updated = update_schedule(
-            schedule_id, data, warnings=warnings, refuse_unrunnable_mappings=True
+        updated = await run_schedule_save(
+            update_schedule, schedule_id, data, warnings=warnings, refuse_unrunnable_mappings=True
         )
     except ApiError:
         raise
@@ -1184,8 +1188,9 @@ async def import_pipeline_schedule(
     from services.gitops_manifest import WorkspaceScopeError
 
     try:
-        # Off the loop: the ownership check reads the connector and plan stores.
-        result = await asyncio.to_thread(
+        # Off the loop, on the save pool: the ownership check reads the connector
+        # and plan stores, and each schedule save may ask its source (D422).
+        result = await run_schedule_save(
             apply_manifest,
             payload,
             dry_run=False,
@@ -1274,25 +1279,33 @@ def _flat_schema_map(raw: Any) -> dict[str, str]:
 
 
 def _probe_source_schema_timed(endpoint, seconds: float = 12.0) -> dict[str, Any]:
-    """Live introspect with a hard ceiling so Accept cannot spin on a warehouse."""
-    from concurrent.futures import ThreadPoolExecutor
-    from concurrent.futures import TimeoutError as FuturesTimeout
+    """Live introspect with a hard ceiling so Accept cannot spin on a warehouse.
 
-    from services.schedule_runner import probe_schedule_source_schema
-
+    The ceiling holds: ``with ThreadPoolExecutor`` waited for the probe on exit,
+    so a silent warehouse held the request well past 12 s, and every such
+    probe kept a thread (D447 review). A probe abandoned at the deadline is
+    bounded per workspace.
+    """
     import contextvars
 
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        # The request's workspace binding goes with the probe (follow-up review 5, H1).
-        future = pool.submit(contextvars.copy_context().run, probe_schedule_source_schema, endpoint)
-        try:
-            return future.result(timeout=seconds) or {}
-        except FuturesTimeout as exc:
-            raise TimeoutError(
-                "The source did not answer in time. Accept records the shape "
-                "this finding already compared — a sleeping warehouse cannot "
-                "block that."
-            ) from exc
+    from services.platform_capacity import bounded_scope, raise_unless_finished, run_bounded
+    from services.schedule_runner import probe_schedule_source_schema
+
+    # The request's workspace binding goes with the probe (follow-up review 5, H1).
+    ctx = contextvars.copy_context()
+    result = run_bounded(
+        "schedule-accept-probe", lambda: ctx.run(probe_schedule_source_schema, endpoint),
+        seconds=seconds, limit=2, scope=bounded_scope(),
+    )
+    return raise_unless_finished(
+        result,
+        what="this source schema check",
+        slow=(
+            "The source did not answer in time. Accept records the shape "
+            "this finding already compared — a sleeping warehouse cannot "
+            "block that."
+        ),
+    ) or {}
 
 
 @router.post("/{schedule_id}/accept-source-schema")
@@ -1385,7 +1398,8 @@ async def accept_source_schema(
     from services.schedule_store import has_open_approval
 
     had_open = has_open_approval(sched)
-    updated = update_schedule(
+    updated = await run_schedule_save(
+        update_schedule,
         schedule_id,
         {
             "source_schema": schema,
@@ -1399,7 +1413,8 @@ async def accept_source_schema(
 
     user = getattr(request.state, "user", None) or {}
     actor = str(user.get("email") or user.get("name") or "").strip() or "operator"
-    closed = resolve_plan_change(
+    closed = await run_schedule_save(
+        resolve_plan_change,
         schedule_id,
         actor=actor,
         reason="Accepted the source's current shape as this schedule's baseline.",
@@ -1646,7 +1661,9 @@ async def plan_schedule_mappings(
     if reversible:
         raise HTTPException(status_code=422, detail=reversible)
     try:
-        updated = update_schedule(schedule_id, planned, refuse_unrunnable_mappings=True)
+        updated = await run_schedule_save(
+            update_schedule, schedule_id, planned, refuse_unrunnable_mappings=True
+        )
     except ApiError:
         raise
     except PermissionError as exc:  # as PATCH: a refused write is 403, not 500
@@ -1986,7 +2003,9 @@ async def approve_schedule_finding(
         raise HTTPException(status_code=404, detail="Schedule not found")
     assert_resource_workspace(request, sched.workspace_id or "", write=True)
     try:
-        result = approve_request(
+        # Off the event loop: approving can re-arm a CDC route and ask its source (D422).
+        result = await run_schedule_save(
+            approve_request,
             schedule_id,
             approval_id,
             actor=actor,
@@ -2030,7 +2049,8 @@ async def reject_schedule_finding(
         raise HTTPException(status_code=404, detail="Schedule not found")
     assert_resource_workspace(request, sched.workspace_id or "", write=True)
     try:
-        result = reject_request(
+        result = await run_schedule_save(
+            reject_request,
             schedule_id,
             approval_id,
             actor=actor,
@@ -2064,7 +2084,8 @@ async def grant_schedule_authorization(
         raise HTTPException(status_code=404, detail="Schedule not found")
     assert_resource_workspace(request, sched.workspace_id or "", write=True)
     try:
-        result = set_standing_authorization(
+        result = await run_schedule_save(
+            set_standing_authorization,
             schedule_id,
             actor=actor,
             reason=payload.reason,
@@ -2102,7 +2123,9 @@ async def revoke_schedule_authorization(
         raise HTTPException(status_code=404, detail="Schedule not found")
     assert_resource_workspace(request, sched.workspace_id or "", write=True)
     try:
-        result = revoke_standing_authorization(schedule_id, actor=actor, reason=reason)
+        result = await run_schedule_save(
+            revoke_standing_authorization, schedule_id, actor=actor, reason=reason
+        )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     return {"success": True, "authorization": result["authorization"]}

@@ -15,6 +15,11 @@ reset when it is checked back in, so a pooled session used later by a
 transfer job carries nothing of it. Raw driver connections are covered where
 they are opened (``connectors.write_resilience.apply_postgres_session_guards``,
 ``connectors.postgresql_conn``).
+
+A pooled connection belongs to the call that holds it, from checkout (or the
+pre-ping just before it) to checkin, and to no call while it sits in the
+pool: a call's deadline interrupts only the connections that call holds now
+(D321 round 2).
 """
 
 from __future__ import annotations
@@ -39,6 +44,18 @@ def _family(dbapi_connection: Any) -> str:
     if module.startswith("pyodbc"):
         return "pyodbc"
     return ""
+
+
+def _is_mariadb(dbapi_connection: Any) -> bool:
+    """From the handshake PyMySQL kept (``5.5.5-10.11.14-MariaDB-...``): no round trip.
+
+    MariaDB behind a proxy that announces a MySQL version is taken for MySQL,
+    as before this check: its ``MAX_EXECUTION_TIME`` fails and is logged.
+    """
+    version = getattr(dbapi_connection, "server_version", "") or ""
+    if isinstance(version, (bytes, bytearray)):
+        version = bytes(version).decode("utf-8", "replace")
+    return "mariadb" in str(version).lower()
 
 
 def _execute(dbapi_connection: Any, statement: str, *, outside_transaction: bool = False) -> None:
@@ -66,17 +83,15 @@ def _execute(dbapi_connection: Any, statement: str, *, outside_transaction: bool
 
 
 def _on_checkout(dbapi_connection: Any, record: Any, _proxy: Any) -> None:
-    from src.ai.copilot.tool_deadline import (
-        register_connection,
-        statement_timeout_seconds,
-    )
+    from src.ai.copilot.tool_deadline import statement_timeout_seconds
 
+    # Whoever checks a connection out holds it from now on: inside a tool
+    # call the call's deadline can end its blocked I/O if the call is
+    # abandoned (D281); outside one no call can. Checkin ends it (below).
+    _claim(dbapi_connection)
     seconds = statement_timeout_seconds()
     if seconds is None:
         return
-    # The call's deadline can end this connection's blocked I/O if the call
-    # is abandoned (D281); checkin takes it back out below.
-    register_connection(dbapi_connection)
     family = _family(dbapi_connection)
     millis = int(seconds * 1000)
     try:
@@ -86,6 +101,12 @@ def _on_checkout(dbapi_connection: Any, record: Any, _proxy: Any) -> None:
                 f"SET statement_timeout = {millis}",
                 outside_transaction=True,
             )
+        elif family == "mysql" and _is_mariadb(dbapi_connection):
+            # MariaDB has no MAX_EXECUTION_TIME, and its max_statement_time
+            # also cuts DML and DDL (half-applied on Aria/MyISAM). Nothing is
+            # set on the session: each read carries the budget itself
+            # (``_bound_mariadb_read``).
+            return
         elif family == "mysql":
             _execute(dbapi_connection, f"SET SESSION MAX_EXECUTION_TIME = {millis}")
         elif family == "pyodbc":
@@ -96,6 +117,44 @@ def _on_checkout(dbapi_connection: Any, record: Any, _proxy: Any) -> None:
         record.info[_FLAG] = family
     except Exception as exc:  # noqa: BLE001 - a bound is best effort
         logger.debug("statement budget not applied (%s): %s", family, exc)
+
+
+def _bound_mariadb_read(
+    _conn: Any, cursor: Any, statement: str, parameters: Any, _context: Any, executemany: bool
+) -> tuple[str, Any]:
+    """A MariaDB read inside a tool call carries the call's budget, and only a read.
+
+    ``SET STATEMENT max_statement_time=N FOR SELECT ...`` bounds that one
+    statement on the server (D423: the NULL-cursor COUNT ran unbounded on
+    MariaDB) without leaving anything on the session, so a write, DDL or bulk
+    statement on the same or a later checkout never runs under a limit that
+    would cut it part-way. Every ``SELECT`` / ``WITH`` read is bounded,
+    whatever ran before it in its transaction; which statements count as
+    reads is ``mysql_session_hygiene.is_boundable_read`` (comments and a
+    leading ``(`` skipped; an executable ``/*! */`` comment, ``INTO``, ``:=``,
+    ``FOR UPDATE`` and ``WITH ... DELETE/UPDATE`` never bounded).
+
+    A read whose stored function writes (directly or through a view, an audit
+    function on MyISAM say) is bounded like any read: cut short, it may leave
+    some of those writes behind. It is not run read-only (review 4): MariaDB
+    applies ``SET STATEMENT tx_read_only=1`` only when the read opens the
+    transaction, and then the whole transaction stays read-only, so the
+    caller's own write after that read was refused (ERROR 1792); after any
+    earlier statement in the transaction the setting is ignored.
+    """
+    dbapi_connection = getattr(cursor, "connection", None)
+    if executemany or _family(dbapi_connection) != "mysql" or not _is_mariadb(dbapi_connection):
+        return statement, parameters
+    from connectors.mysql_session_hygiene import is_boundable_read
+
+    if not is_boundable_read(statement):
+        return statement, parameters
+    from src.ai.copilot.tool_deadline import statement_timeout_seconds
+
+    seconds = statement_timeout_seconds()
+    if seconds is None:
+        return statement, parameters
+    return f"SET STATEMENT max_statement_time={seconds:.3f} FOR {statement}", parameters
 
 
 def _on_connect(dbapi_connection: Any, _record: Any) -> None:
@@ -113,11 +172,27 @@ def _on_connect(dbapi_connection: Any, _record: Any) -> None:
 
 
 def _on_checkin(dbapi_connection: Any, record: Any) -> None:
-    # The connection stays registered to the call that used it last: SQLAlchemy
-    # runs ``pool_pre_ping`` *before* the checkout event, so a ping on an idle
-    # pooled socket whose tunnel went silent would otherwise block with
-    # nothing registered (the original D281 shape). The next checkout moves
-    # ownership to its call; close/invalidate unregister it.
+    # Back in the pool, the connection belongs to no call: a call's deadline
+    # interrupts only what that call holds *now* (D321 round 2). It used to
+    # stay registered to the call that used it last, and when that call hung
+    # on its next step a transfer job that had checked the same pooled
+    # connection out in between lost its socket at the call's deadline
+    # ("SSL SYSCALL error: EOF detected"). The pre-ping SQLAlchemy runs
+    # before the checkout event is claimed by the pinging thread instead
+    # (_claim_pings), so a ping on a silent socket stays interruptible.
+    #
+    # The reset below still runs on the call's thread, on the call's socket:
+    # the connection leaves the call only after it, so a reset that hangs on
+    # a silent socket is still ended by the call's deadline (D321 round 3).
+    from src.ai.copilot.tool_deadline import unregister_connection
+
+    try:
+        _reset_budget(dbapi_connection, record)
+    finally:
+        unregister_connection(dbapi_connection)
+
+
+def _reset_budget(dbapi_connection: Any, record: Any) -> None:
     family = record.info.pop(_FLAG, None) if record is not None else None
     if not family or dbapi_connection is None:
         return
@@ -132,6 +207,46 @@ def _on_checkin(dbapi_connection: Any, record: Any) -> None:
             dbapi_connection.timeout = 0
     except Exception as exc:  # noqa: BLE001 - the pool invalidates a broken one
         logger.debug("statement budget not reset (%s): %s", family, exc)
+
+
+def _claim(dbapi_connection: Any) -> None:
+    """Give ``dbapi_connection`` to the thread about to use it.
+
+    Inside a tool call it registers with that call (its deadline may end the
+    connection's I/O); outside one (a transfer job, a scheduler) it leaves
+    every call's registry, so no call's deadline can touch it.
+    """
+    from src.ai.copilot.tool_deadline import claim_connection
+
+    if not claim_connection(dbapi_connection):
+        # An abandoned call was interrupting it as it was drawn: its socket
+        # may be shut. The pool invalidates it and draws another (D321 r4).
+        from sqlalchemy.exc import DisconnectionError
+
+        raise DisconnectionError("connection was interrupted by an abandoned call's deadline")
+
+
+def _claim_pings(dialect: Any) -> None:
+    """Make the dialect's pre-ping claim the connection it pings.
+
+    ``pool_pre_ping`` runs before the pool's ``checkout`` event, on a
+    connection that belongs to nobody since its checkin: a ping on a socket
+    whose tunnel went silent must still be interruptible by the deadline of
+    the call that is pinging (D281). ``do_ping`` is the dialect's public ping
+    hook; the wrapper is set once per dialect instance.
+    """
+    if "do_ping" in vars(dialect):
+        return
+    with _lock:
+        if "do_ping" in vars(dialect):
+            return
+        inner = dialect.do_ping
+
+        def do_ping(dbapi_connection: Any) -> bool:
+            _claim(dbapi_connection)
+            return inner(dbapi_connection)
+
+        dialect.do_ping = do_ping
 
 
 def _on_gone(dbapi_connection: Any, *_args: Any) -> None:
@@ -152,6 +267,7 @@ def _on_do_connect(dialect: Any, _record: Any, cargs: Any, cparams: Any) -> Any:
     dialect keeps SQLAlchemy's own path, including engine-level ``do_connect``
     hooks.
     """
+    _claim_pings(dialect)
     if getattr(dialect, "name", "") != "oracle":
         return None
     from connectors.tls_file_options import check_guarded_dial
@@ -196,6 +312,7 @@ def install() -> None:
             return
         try:
             from sqlalchemy import event
+            from sqlalchemy.engine import Engine
             from sqlalchemy.engine.default import DefaultDialect
             from sqlalchemy.pool import Pool
         except ImportError:  # pragma: no cover - SQLAlchemy is a dependency
@@ -208,4 +325,5 @@ def install() -> None:
         event.listen(Pool, "close_detached", _on_gone)
         event.listen(Pool, "invalidate", _on_gone)
         event.listen(DefaultDialect, "do_connect", _on_do_connect)
+        event.listen(Engine, "before_cursor_execute", _bound_mariadb_read, retval=True)
         _installed = True

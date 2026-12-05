@@ -455,6 +455,15 @@ TEMPLATES: dict[str, Template] = {
         "Try again. If it persists, contact support with the reference.",
         "retry", retriable=True,
     ),
+    # D447: Datawrap's own process ran out of threads / memory / open files.
+    # Never "The database said": nothing in the user's system was at fault.
+    "platform.resource_exhausted": Template(
+        "Datawrap out of capacity",
+        "Datawrap's server ran out of {resource} while running this step. This is a "
+        "Datawrap platform failure, not a problem with your database or its data.{ref}",
+        "Try again in a few minutes. If it happens again, contact support with the reference.",
+        "retry", retriable=True,
+    ),
     "unclassified": Template(
         "Cause not identified",
         "Datawrap couldn't identify the cause of this failure.{sentence}",
@@ -602,6 +611,10 @@ _DUP_ENTRY = re.compile(r"Duplicate entry '[^']*'")
 _KEY_VALUE = re.compile(r"Key \(([^)]*)\)=\([^)]*\)")
 _WS = re.compile(r"\s+")
 _SENTENCE_MAX = 220
+#: Raw driver text read for a sentence (4x its limit, within these bounds);
+#: the rest could only be cut off afterwards.
+_RAW_SCAN_MIN = 8192
+_RAW_SCAN_MAX = 65536
 
 
 def _shorten(text: str, limit: int = _SENTENCE_MAX) -> str:
@@ -644,7 +657,11 @@ def _raw_driver_text_inner(exc: Any) -> str:
 
 def driver_sentence(exc: Any, *, limit: int = _SENTENCE_MAX) -> str:
     """The driver's own sentence, safe to show a user. Never SQL, values or hosts."""
-    text = _raw_driver_text(exc)
+    # Bound the work before any pattern runs: the scrubbing and redaction
+    # below are per-character, and a 1 MB driver message (a quarantined Kafka
+    # payload echoed into an error) took minutes to redact before it was cut
+    # to ``limit`` characters (D286 review).
+    text = _raw_driver_text(exc)[: min(max(4 * limit, _RAW_SCAN_MIN), _RAW_SCAN_MAX)]
     text = _BACKGROUND.sub(" ", text)
     text = _SQL_BLOCK.sub(" ", text)
     text = _PARAMS_BLOCK.sub(" ", text)
@@ -785,7 +802,9 @@ class ClassifiedError:
         return f"{self.message} {self.action.get('label', '')}".strip()
 
     def user_text(self, reference: str = "") -> str:
-        return f"{self.text} Reference: {reference}" if reference else self.text
+        if not reference or f"Reference: {reference}" in self.text:
+            return self.text
+        return f"{self.text} Reference: {reference}"
 
     def envelope(self, reference: str) -> dict[str, Any]:
         error: dict[str, Any] = {
@@ -859,6 +878,8 @@ def _render(code: str, *, engine: str, side: str, obj: dict[str, Any], sentence:
         side_on={"source": " on the source", "destination": " on the destination"}.get(side, ""),
         side_noun=_SIDE_NOUN.get(side, "database"),
         sentence=f" The database said: {sentence}" if sentence else "",
+        resource=str(obj.get("resource") or "worker threads"),
+        ref=f" Reference: {obj['reference']}" if obj.get("reference") else "",
     )
     message = tpl.message.format_map(values)
     label, ui = tpl.side_actions.get(side, (tpl.action, tpl.ui))
@@ -902,8 +923,8 @@ _MYSQL_CODES: dict[str, str] = {
     "1048": "value.not_null", "1364": "value.not_null", "1366": "value.type_mismatch",
     "1265": "value.type_mismatch", "1406": "value.too_long", "1264": "value.numeric_overflow",
     "3819": "value.check_violation", "1062": "value.duplicate_key", "1452": "value.fk_violation",
-    "1451": "value.fk_violation", "3024": "timeout.statement", "1205": "timeout.lock",
-    "1213": "timeout.deadlock", "1114": "capacity.table_full", "1040": "capacity.connection_limit",
+    "1451": "value.fk_violation", "3024": "timeout.statement", "1969": "timeout.statement",
+    "1205": "timeout.lock", "1213": "timeout.deadlock", "1114": "capacity.table_full", "1040": "capacity.connection_limit",
     "1203": "capacity.connection_limit", "2005": "network.dns_not_found",
     "2006": "network.connection_lost", "2013": "network.connection_lost",
 }
@@ -1215,6 +1236,16 @@ def classify(
     full_raw = str(exc) if not isinstance(exc, str) else exc
     matched_by = "typed"
     code, typed_obj = _typed(exc)
+    from services.platform_capacity import resource_failure
+
+    # Classifying reads text (a stored finding, a job's error) and must not
+    # record a failure now: only thread starts note one for /health (D447).
+    resource = resource_failure(exc)
+    if resource:
+        # Checked before any driver code or text rule (D447): a thread, memory
+        # or file-descriptor failure is Datawrap's, whatever raised it.
+        code = "platform.resource_exhausted"
+        typed_obj = {"resource": resource, "reference": new_reference()}
     if not code and drv_code:
         code = _structured(engine, drv_code)
         matched_by = "structured"

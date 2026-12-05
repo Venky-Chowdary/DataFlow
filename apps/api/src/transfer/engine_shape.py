@@ -8,7 +8,7 @@ of reading them as loss.
 
 from __future__ import annotations
 
-from typing import Any, Iterator, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 
 try:
     from services.shape_apply import (
@@ -34,8 +34,13 @@ def _open_shape_runner(
     request: TransferRequest,
     columns: list[str] | None,
     schema: dict[str, str] | None = None,
+    flatten_record: Mapping[str, Any] | None = None,
 ) -> "ShapeRunner | None":
     """The declared shaping recipe, refused unless it is the approved one.
+
+    ``flatten_record`` is a document reader's own record of the read it took
+    ``columns`` from (D443): a dropped field drops what was flattened out of a
+    real sub-document. Later pages fold in their own records as they are read.
 
     Shaping runs before mapping on purpose: Map decides carriers, narrowing risk
     contracts and the DDL identity from the columns and values it is shown, so a
@@ -46,7 +51,7 @@ def _open_shape_runner(
     from services.shape_apply import is_typed_value_source
 
     note_recipe_inputs(request, columns)
-    return build_shape_runner(
+    runner = build_shape_runner(
         getattr(request, "shape_recipe", None),
         source_columns=list(columns or []),
         source_types=dict(schema or getattr(request, "column_types", None) or {}),
@@ -61,6 +66,9 @@ def _open_shape_runner(
             str(getattr(getattr(request, "source", None), "format", "") or "")
         ),
     )
+    if runner is not None:
+        runner.observe_flatten_record(flatten_record)
+    return runner
 
 
 def _stamp_shape_evidence(

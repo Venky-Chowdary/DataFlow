@@ -127,6 +127,23 @@ def record_validate(
         logger.error("Could not record a Validate approval", exc_info=True)
 
 
+def revoke_validate_run(run_id: str) -> int:
+    """Remove the approvals one Validate run recorded (its answer did not use it, D321 r4)."""
+    rid = str(run_id or "")
+    if not rid:
+        return 0
+    coll = _collection()
+    if coll is not None:
+        return int(getattr(coll.delete_many({"run_id": rid}), "deleted_count", 0) or 0)
+    from services.metadata_backend import json_doc_transaction
+
+    with json_doc_transaction(_path(), {"rows": []}) as doc:
+        rows = doc.get("rows") or []
+        kept = [r for r in rows if str(r.get("run_id") or "") != rid]
+        doc["rows"] = kept
+    return len(rows) - len(kept)
+
+
 def approvals(*, workspace_id: str, plan_id: str = "", decision_hash: str = "") -> list[dict[str, Any]]:
     """Recorded approvals of one workspace, narrowed to a plan and/or a hash."""
     query: dict[str, Any] = {"workspace_id": str(workspace_id or "")}

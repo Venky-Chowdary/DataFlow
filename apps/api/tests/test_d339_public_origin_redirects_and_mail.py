@@ -118,6 +118,17 @@ def test_failure_mail_points_retry_at_the_job_page_not_a_bearer_only_api_url(sta
     assert "Retry/resume: https://app.example/jobs/job-123" in payload["text"]
 
 
+def test_a_run_completed_with_warnings_is_amber_with_nothing_to_retry():
+    """It finished and its data landed (job_status.COMPLETED_STATUSES): not red,
+    and no "Retry/resume" for a run that succeeded with a warning to read."""
+    payload = _payload("completed_with_warnings")
+    assert payload["color"] == "ffc107", payload["color"]
+    assert payload["retry_url"] == "" and "Retry" not in payload["text"]
+    assert "Job details: https://app.example/jobs/job-123" in payload["text"]
+    assert _payload("failed")["color"] == "dc3545"
+    assert _payload("completed")["color"] == "28a745"
+
+
 def test_a_run_without_a_job_has_no_empty_job_id_line_or_job_link():
     payload = _payload("failed", job_id="")
     lines = payload["text"].splitlines()

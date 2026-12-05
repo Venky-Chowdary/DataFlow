@@ -18,7 +18,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from services.brand_env import getenv_brand
-from services import connector_executor
+from services import api_pool_health, connector_executor, connector_lane, platform_capacity
 from services.connector_store import ConnectorRefused, ConnectorStoreError
 from services.control_plane_store import ControlPlaneUnavailable
 from services.transfer_plan_store import PlanStoreBusy, PlanStoreLockUnavailable, PlanStoreUnreadable
@@ -815,12 +815,14 @@ async def _add_timing_header_response(request: Request, call_next):
     named_admin = False
     if request.method != "GET" and path.startswith("/api/v1/"):
         try:
-            from starlette.concurrency import run_in_threadpool
-
             from services.admin_audit import record_unhandled_admin_change
+            from services.call_lanes import middleware_lane
 
-            # An audit append can seal the chain tip in the shared anchor store: off the event loop.
-            named_admin = await run_in_threadpool(record_unhandled_admin_change, request, response.status_code)
+            # An audit append can seal the chain tip in the shared anchor store: off the
+            # event loop, on the middleware lane (never behind route work, D321).
+            named_admin = await middleware_lane.run_sync(
+                record_unhandled_admin_change, request, response.status_code
+            )
         except Exception as exc:
             logging.getLogger(__name__).warning("Admin audit suppressed: %s", exc, exc_info=exc)
     if (
@@ -845,9 +847,9 @@ async def _add_timing_header_response(request: Request, call_next):
                 details["correlation_id_rejected"] = True
             if getattr(request.state, "workspace_header_rejected", False):
                 details["workspace_header_rejected"] = True
-            from starlette.concurrency import run_in_threadpool
+            from services.call_lanes import middleware_lane
 
-            await run_in_threadpool(
+            await middleware_lane.run_sync(
                 append_audit_event,
                 action=f"http.{request.method.lower()}",
                 resource=path,
@@ -959,18 +961,19 @@ async def health_check():
     other route stays closed until they are fixed.
     """
     errors = list(getattr(app.state, "config_errors", None) or [])
-    # Cheap in-memory counters (D181): liveness stays liveness, but the
-    # numbers show a pool held by stuck connector calls, and ``ready`` says
-    # whether a connector call can start at all (D281: "healthy and ready"
-    # while every row read hung).
-    pool = connector_executor.readiness()
+    state = _health_state()
+    status = "misconfigured" if errors else "degraded" if state["degraded"] else "healthy"
     return {
-        "status": "misconfigured" if errors else "healthy",
+        "status": status,
+        **({"detail": "; ".join(state["degraded"])} if status == "degraded" else {}),
         "liveness": True,
         "version": "1.0.0",
         "commit": _BUILD_COMMIT,
-        "ready": bool(getattr(app.state, "ready", False)) and not errors and pool["ok"],
-        "connector_pool": pool,
+        "ready": bool(getattr(app.state, "ready", False)) and not errors and state["serving"],
+        "connector_pool": state["connector_pool"],
+        "connector_lane": state["connector_lane"],
+        "api_pool": state["api_pool"],
+        "platform_capacity": state["platform_capacity"],
         # Present only after proxy-write hardening is deployed. Use this to
         # confirm Railway is not still running a pre-fix API image.
         "features": {
@@ -978,6 +981,62 @@ async def health_check():
             "proxy_write_reconnect": True,
         },
     }
+
+
+def _health_state() -> dict:
+    """What the health routes report, in counts, booleans and fixed sentences.
+
+    The bodies are public: no workspace id, host, port or step of a customer's
+    call (D321 round 2); the detail of a stuck call goes to the server log.
+
+    ``serving`` is what readiness may fail on, and only server-wide conditions
+    that a restart or another pod can fix are in it:
+
+    * D447 platform capacity: this process cannot start a thread, is near its
+      memory or file limits, or its claim loop died;
+    * D321 sustained API-pool starvation: ``/api/v1`` requests have got no
+      thread for ``DATAFLOW_API_POOL_NOT_READY_SECONDS`` (hysteresis to
+      recover), never a momentary burst.
+
+    The connector pool and the connector lane only mark the pod "degraded"
+    (D281 AC-3: black-hole calls in flight leave ``/api/v1/health`` ready).
+    Their saturation comes from customers' systems: one tenant's dead tunnel,
+    retried across pods, would otherwise take every pod out of rotation, an
+    outage for every tenant, while the per-workspace and per-tenant shares
+    already refuse the calls that would pile up.
+    """
+    pool = connector_executor.public_health()
+    capacity = _capacity_with_claim_loop()
+    api_pool = api_pool_health.health()
+    lane = connector_lane.public_health()
+    degraded = [capacity["reason"]] if not capacity["ok"] else []
+    if not api_pool["ok"]:
+        degraded.append(api_pool["reason"])
+    if not pool["ok"]:
+        degraded.append(pool["reason"])
+    if not lane["ok"]:
+        degraded.append(lane["reason"])
+    return {
+        "degraded": [r for r in degraded if r],
+        "serving": bool(capacity["ok"]) and bool(api_pool["ready"]),
+        "connector_pool": pool,
+        "connector_lane": lane,
+        "api_pool": api_pool,
+        "platform_capacity": capacity,
+    }
+
+
+def _capacity_with_claim_loop() -> dict:
+    """Process capacity plus the API claim loop (D447: it died silently)."""
+    from services.worker_fleet import claim_loop_health
+
+    capacity = platform_capacity.health()
+    loop = claim_loop_health()
+    capacity["claim_loop"] = loop
+    if not loop["ok"]:
+        capacity["ok"] = False
+        capacity["reason"] = "; ".join(r for r in (capacity["reason"], loop["reason"]) if r)
+    return capacity
 
 
 @app.get("/api/v1/health")
@@ -992,20 +1051,42 @@ async def health_ready():
 
     Returns 503 Service Unavailable until warm-up completes and all
     dependency checks report healthy so Railway does not route traffic
-    to a pod that cannot accept transfer jobs.
+    to a pod that cannot accept transfer jobs. After that it fails only on
+    server-wide conditions another pod or a restart can fix: the process is
+    out of threads, memory or files (D447), or ``/api/v1`` requests have got
+    no thread for ``DATAFLOW_API_POOL_NOT_READY_SECONDS`` (D321). A saturated
+    connector pool or lane is "degraded" but stays ready (D281 AC-3).
     """
     # Off the event loop and shared between close probes (M-8): the checks
-    # open a database connection and touch the data directory.
-    from starlette.concurrency import run_in_threadpool
+    # open a database connection and touch the data directory. They run on the
+    # middleware lane, never behind route work on the shared pool (D321).
+    from services.call_lanes import middleware_lane
 
-    payload = await run_in_threadpool(health_service.cached_health)
-    pool = connector_executor.readiness()
-    payload["connector_pool"] = pool
-    if not pool["ok"] and payload.get("status") == "healthy":
+    state = _health_state()
+    if not state["serving"]:
+        # The answer is already 503 (API pool starved, or out of threads):
+        # say so at once. Waiting for the dependency checks first made a
+        # starved pod's probe as slow as its MongoDB round trip, past the
+        # probe's timeout (D321 round 3: 2.5 s under load).
+        payload = {
+            "status": "degraded",
+            "ready": False,
+            "detail": "; ".join(state["degraded"]),
+            "dependencies": "not checked: this pod cannot serve requests now",
+        }
+        for key in ("connector_pool", "connector_lane", "api_pool", "platform_capacity"):
+            payload[key] = state[key]
+        return JSONResponse(content=payload, status_code=503)
+    payload = await middleware_lane.run_sync(health_service.cached_health)
+    for key in ("connector_pool", "connector_lane", "api_pool", "platform_capacity"):
+        payload[key] = state[key]
+    dependencies_ok = payload.get("status") == "healthy"
+    if dependencies_ok and state["degraded"]:
+        # Informational (connector pool / lane) or the reason readiness fails.
         payload["status"] = "degraded"
-        payload["detail"] = pool["reason"]
+        payload["detail"] = "; ".join(state["degraded"])
     warm = bool(getattr(app.state, "ready", False))
-    payload["ready"] = warm and payload.get("status") == "healthy"
+    payload["ready"] = warm and dependencies_ok and state["serving"]
     if not payload["ready"] and payload.get("status") == "healthy":
         payload["status"] = "starting"
     status_code = 200 if payload["ready"] else 503
@@ -1234,9 +1315,18 @@ async def shared_doc_conflict_handler(request: Request, exc: SharedDocConflict):
 
 @app.exception_handler(RequestValidationError)
 async def request_validation_handler(request: Request, exc: RequestValidationError):
-    """422 without the submitted values (SEC-8): no password, no 10 MB echo."""
+    """422 without the submitted values (SEC-8): no password, no 10 MB echo.
+
+    A custom validator's text can quote the value it refused ("Invalid
+    interval '<value>'"), so that value is cut from ``msg`` too.
+    """
+    from services.refusal_cause import without_submitted_value
+
     errors = [
-        {key: value for key, value in dict(err).items() if key not in ("input", "ctx", "url")}
+        {
+            **{key: value for key, value in dict(err).items() if key not in ("input", "ctx", "url")},
+            "msg": without_submitted_value(str(err.get("msg") or ""), err.get("input")),
+        }
         for err in exc.errors()
     ]
     return JSONResponse(status_code=422, content={"detail": jsonable_encoder(errors)})

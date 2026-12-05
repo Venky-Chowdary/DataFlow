@@ -112,6 +112,8 @@ class RunConfig:
     #: A multi-table run's per-table verdict when the table took a server copy.
     coverage_record: Any = None
     ddl_log: Any = None
+    #: Why a resume starts over instead of at its checkpoint (F1), for the log.
+    resume_note: str = ""
     _RECONCILE_SAMPLE_CAP: Any = None
     # The run's uniform random Gate-8 draw (services.gate8_uniform_sample.new_draw).
     _RECONCILE_SAMPLE_DRAW: Any = None
@@ -128,6 +130,10 @@ class ReadCursors:
     keyset_after: Any = None
     keyset_run_seed: Any = None
     kafka_cursor: Any = None
+    #: Read position after each prepared, not yet applied page (D286 review).
+    kafka_page_cursors: dict = field(default_factory=dict)
+    # The last applied page after which no recipe step held a row (F1).
+    resume_point_page: int | None = None
     ddb_cursor: Any = None
     ddb_total: Any = None
     es_search_after: Any = None

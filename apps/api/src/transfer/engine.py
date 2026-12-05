@@ -852,12 +852,10 @@ class UniversalTransferEngine:
         Auto-created destination shells with zero durable writes are rolled
         back on failure (audit §2.3 orphan DDL).
         """
-        from services.auto_create_lifecycle import (
-            bind_auto_create_job,
-            clear_auto_create_job,
-            mark_auto_create_committed,
-            rollback_uncommitted_auto_creates,
-        )
+        from connectors.write_resilience import discard_precommit_checks
+        from services.auto_create_lifecycle import bind_auto_create_job
+
+        from .engine_job_shell import settle_auto_create
 
         from services.oracle_session_scope import oracle_run_scope
         from services.source_engine_scope import bind_source_engine
@@ -973,48 +971,9 @@ class UniversalTransferEngine:
             set_cancel_probe(None)
             set_progress_meter(None)
             end_run_attempt()
+            discard_precommit_checks(job_id, job_done=True)  # a COPY/failed load ran no finish
         record_after_run_once(pending_baseline, result)
-        try:
-            written = int(
-                getattr(result, "rows_written", 0)
-                or getattr(result, "records_transferred", 0)
-                or 0
-            )
-            if getattr(result, "success", False) and written > 0:
-                mark_auto_create_committed(job_id)
-                clear_auto_create_job(job_id)
-            elif not getattr(result, "success", False) and written == 0:
-                # D102/D42: a cancelled run whose chunks already committed to
-                # the auto-created table must keep it — dropping it deletes
-                # the committed prefix while the job report says the rows
-                # landed, and the write ledger would skip them on resume
-                # (silent data loss).
-                _cancelled_with_rows = False
-                try:
-                    _job = _job_store().get_job(job_id) or {}
-                    _cancelled_with_rows = (
-                        _job.get("cancel_requested")
-                        or str(_job.get("status") or "") == "cancelled"
-                    ) and int(_job.get("records_processed") or 0) > 0
-                except Exception:  # noqa: BLE001 - a store miss keeps the safe rollback
-                    _cancelled_with_rows = False
-                if _cancelled_with_rows:
-                    mark_auto_create_committed(job_id)
-                    clear_auto_create_job(job_id)
-                    dropped = []
-                else:
-                    dropped = rollback_uncommitted_auto_creates(job_id)
-                if dropped:
-                    details = dict(getattr(result, "error_details", None) or {})
-                    details["auto_create_rolled_back"] = dropped
-                    try:
-                        result.error_details = details
-                    except Exception:
-                        pass
-            else:
-                clear_auto_create_job(job_id)
-        except Exception:
-            logger.debug("auto_create finalize failed", exc_info=True)
+        settle_auto_create(job_id, result, job_store=_job_store)
         lifecycle_events.emit_run_finished(logger, fields, started, result)
         return result
 
@@ -1023,39 +982,10 @@ class UniversalTransferEngine:
     ) -> TransferResult:
         """Core transfer engine body (see :meth:`execute_tracked`)."""
         self._resolve_saved_connectors(request)
-        from services.duplicate_policy import stamp_route_duplicate_options
+        from .engine_job_shell import open_job_shell
 
-        stamp_route_duplicate_options(request)  # whether or not Validate runs
-        # Programmatic callers (tests/CLI/fleet) may pass a job_id that is not yet
-        # in the store. Mint a pending shell so checkpoint persistence cannot
-        # fail-closed solely because the document is missing.
-        try:
-            mongo_boot = get_mongodb_service()
-            if not mongo_boot.get_job(job_id):
-                mongo_boot.create_transfer_job(
-                    {
-                        "_id": job_id,
-                        "status": "pending",
-                        "message": "Execute started (job shell)",
-                    }
-                )
-            elif resume:
-                # Resume is the one sanctioned exit from a terminal status, and
-                # it belongs here rather than only in the HTTP router: every
-                # resume caller (fleet worker, scheduler retry, CLI) otherwise
-                # aborts at its first checkpoint save, which the job store
-                # rejects as a terminal-status regression — after the writer has
-                # already committed rows.
-                mongo_boot.clear_job_cancel(job_id)
-                mongo_boot.update_job_status(
-                    job_id,
-                    "running",
-                    phase="resuming",
-                    message="Resume from last committed checkpoint",
-                    allow_terminal_exit=True,
-                )
-        except Exception:
-            logger.debug("job shell bootstrap skipped for %s", job_id, exc_info=True)
+        if refused := open_job_shell(request, job_id, resume=resume, job_store=_job_store):
+            return refused  # D402: a declared dedupe key is never written unhonoured
         # Staging can set the ack on the request, the job root, or both.
         # Execute uses whichever survived (R10-001).
         try:
@@ -1732,7 +1662,7 @@ class UniversalTransferEngine:
             if request.source_filter:
                 records = apply_row_filter(records, request.source_filter, engine=src_fmt)
             from services.duplicate_policy import keep_last_records
-            records = keep_last_records(request, records)
+            records = keep_last_records(request, records, schema)
             # The batch path reads the source whole, so an incremental mode has
             # to be bounded here or it re-delivers rows already at rest.
             try:
@@ -1767,7 +1697,9 @@ class UniversalTransferEngine:
                     schema,
                 )
             _settle_locales(request, records, columns)
-            shape_runner = _open_shape_runner(request, columns, schema)
+            shape_runner = _open_shape_runner(
+                request, columns, schema, source_stamp.get("flatten_record")
+            )
             if shape_runner is not None:
                 records, columns, schema = _shape_materialized_read(
                     shape_runner, records, columns, schema
@@ -3089,7 +3021,7 @@ class UniversalTransferEngine:
                 mapping_proof=_mapping_proof_for_request(request),
             )
         except WriteBatchBlocked as blocked:
-            blocked.destination_restored = _settle_overwrite_backup(request.destination, restore=True)
+            blocked.destination_restored = _settle_blocked_write(request, blocked)
             dest_summary = {
                 **(blocked.dest_summary or {}),
                 "rejected_details": list(blocked.rejected_details),
@@ -3202,11 +3134,13 @@ class UniversalTransferEngine:
             sdk_state = (
                 getattr(checkpoint, "cursor_value", None) if sdk_source else None
             )
+            flatten_record: dict = {}
             peeked = peek_declared_source(
                 request.source,
                 request.stream_contracts,
                 sdk_state=sdk_state,
                 include_batch=sdk_source,
+                flatten_record=flatten_record,
             )
             if sdk_source:
                 columns, schema, total_rows, sample_rows, initial_batch = peeked
@@ -3255,7 +3189,7 @@ class UniversalTransferEngine:
             from services.execute_shape_route import open_execute_shape
 
             shape_plan = open_execute_shape(
-                request, columns, job_id=job_id, schema=schema
+                request, columns, job_id=job_id, schema=schema, flatten_record=flatten_record
             )
             if shape_plan.failure is not None:
                 return shape_plan.failure
@@ -3767,6 +3701,9 @@ class UniversalTransferEngine:
                         phase="writing",
                         message="Connecting to destination and creating table…",
                     )
+                else:  # resumed: no clear, but its COPY swap still runs the check (D402)
+                    _engine_module.register_overwrite_dedupe_guard(
+                        request.destination, mappings=mappings, job_id=job_id)
 
             effective_sync = resolve_effective_sync_mode(
                 request.sync_mode,
@@ -4298,7 +4235,7 @@ class UniversalTransferEngine:
                 mapping_proof=_mapping_proof_for_request(request),
             )
         except WriteBatchBlocked as blocked:
-            blocked.destination_restored = _settle_overwrite_backup(request.destination, restore=True)
+            blocked.destination_restored = _settle_blocked_write(request, blocked)
             dest_summary = {
                 **(blocked.dest_summary or {}),
                 "rejected_details": list(blocked.rejected_details),
@@ -4887,6 +4824,9 @@ class UniversalTransferEngine:
                         phase="writing",
                         message="Connecting to destination and creating table…",
                     )
+                else:  # resumed: no clear, but its COPY swap still runs the check (D402)
+                    _engine_module.register_overwrite_dedupe_guard(
+                        request.destination, mappings=mappings, job_id=job_id)
 
             rows_written, ddl_log, dest_summary, _ = stream_file_to_database(
                 content,
@@ -5135,7 +5075,7 @@ class UniversalTransferEngine:
                 mapping_proof=_mapping_proof_for_request(request),
             )
         except WriteBatchBlocked as blocked:
-            blocked.destination_restored = _settle_overwrite_backup(request.destination, restore=True)
+            blocked.destination_restored = _settle_blocked_write(request, blocked)
             dest_summary = {
                 **(blocked.dest_summary or {}),
                 "rejected_details": list(blocked.rejected_details),
@@ -5385,6 +5325,10 @@ class UniversalTransferEngine:
                 # read; do not turn it into a retried source error here.
                 cursor_column = ""
                 cursor_after = None
+            from services.keep_last_objects import read_keep_last_objects
+
+            if (whole := read_keep_last_objects(request, source_stamp)) is not None:  # D402 M1
+                return whole
             return read_source_database(
                 request.source,
                 cursor_column=cursor_column,
@@ -5464,6 +5408,7 @@ _EXTRACTED_ENGINE_EXPORTS = {
     "_destination_schema_probe": "engine_destination",
     "_connect_destination": "engine_destination",
     "_drop_destination_table": "engine_destination",
+    "register_overwrite_dedupe_guard": "engine_destination",
     "_note_failed_batch_undo": "engine_destination",
     "_pin_overwrite_rows_before": "engine_destination",
     "_remember_preserved_columns": "engine_destination",
@@ -5496,7 +5441,7 @@ from src.transfer.engine_finish import (  # noqa: E402,F401 - re-export
     _progress_write_or_cancel,
     _write_success_status,
     _finish_verified_run,
-    _settle_backup_after_error,
+    _settle_backup_after_error, _settle_blocked_write,
     _settle_overwrite_backup,
 )
 

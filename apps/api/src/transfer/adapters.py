@@ -334,7 +334,7 @@ def probe_mongodb(cfg: dict[str, Any]) -> tuple[bool, str]:
     callers persist it and later paths agree.
     """
     from connectors.mongodb_common import (
-        _mongo_client,
+        _new_mongo_client,
         explicit_mongodb_auth_source,
         replica_set_members_unreachable,
     )
@@ -353,7 +353,7 @@ def probe_mongodb(cfg: dict[str, Any]) -> tuple[bool, str]:
         conn_str, client = "", None
         try:
             conn_str = mongodb_connection_string({**cfg, "auth_source": auth_source})
-            client = _mongo_client(conn_str)
+            client = _new_mongo_client(conn_str)  # its own, closed below: a cached one kept threads (D447)
             client.admin.command("ping")
             cfg["auth_source"] = auth_source
             return True, f"MongoDB reachable (authSource={auth_source})"
@@ -364,6 +364,9 @@ def probe_mongodb(cfg: dict[str, Any]) -> tuple[bool, str]:
             if members:
                 return False, members
             last_error = str(exc)
+        finally:
+            if client is not None:
+                client.close()
     return False, last_error
 
 
@@ -860,6 +863,10 @@ def _pack_source_read(
         total = getattr(batch, "total_rows", None) if batch is not None else None
         stamp_total["total_rows"] = int(total) if total is not None else None
         stamp_total["sample_rows"] = len(records)
+        # A document reader's flatten record over this read (D443).
+        record = (getattr(batch, "meta", None) or {}).get("flatten_record") if batch is not None else None
+        if isinstance(record, dict):
+            stamp_total["flatten_record"] = record
     return records, headers, schema
 
 

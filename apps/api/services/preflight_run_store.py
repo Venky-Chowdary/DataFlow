@@ -77,6 +77,41 @@ def save_preflight_run(
     return enriched
 
 
+def withdraw_preflight_run(run_id: str, message: str) -> bool:
+    """Turn a stored run into a blocked one: its Validate answered without it.
+
+    A Validate whose save outlived the deadline's grace was answered
+    "blocked" (and that run saved): the late run must not read as passed
+    (D321 r4). True when the run was found.
+    """
+    rid = str(run_id or "")
+
+    def change(row: dict[str, Any]) -> dict[str, Any]:
+        blocker = {"id": "preflight_deadline", "message": message, "fix": None}
+        return {**row, "passed": False, "superseded": True,
+                "blockers": [blocker, *(row.get("blockers") or [])][:12]}
+
+    coll = _LOG.backend()
+    if coll is not None:
+        return _LOG.update(coll, rid, change) is not None
+    found = False
+    with _LOCK:
+        if not STORE_PATH.exists():
+            return False
+        lines = [ln for ln in STORE_PATH.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        for i, line in enumerate(lines):
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if str(row.get("run_id")) == rid:
+                lines[i] = json.dumps(change(row), default=json_default)
+                found = True
+        if found:
+            STORE_PATH.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return found
+
+
 def _route_types(route: dict[str, Any] | str | None) -> tuple[str | None, str | None]:
     """Source/dest connector types from a router dict or Pilot's ``"src->dst"``."""
     if isinstance(route, dict):

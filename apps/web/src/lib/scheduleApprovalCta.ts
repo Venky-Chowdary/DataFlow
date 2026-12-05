@@ -92,15 +92,17 @@ export function inboxRouteEnd(item: ScheduleApprovalInboxItem, side: "source" | 
   const table = (side === "source" ? item.source_table : item.dest_table) ?? raw.table;
   const id = connector?.id || raw.id;
   const deleted = Boolean(connector?.deleted);
+  // The API's own words win: it knows a deleted connection from an unreadable store.
+  const apiLabel = String((side === "source" ? item.source_label : item.destination_label) ?? "").trim();
   const name = deleted
     ? "Connection deleted"
     : connector?.name || (connector ? "Unnamed connection" : "");
   if (!connector) {
     // An API without connector names: the table alone is still a word, the id stays on hover.
-    return { label: table || "—", title: id ? `Connector id ${id}` : "", type: "", deleted: false };
+    return { label: apiLabel || table || "—", title: id ? `Connector id ${id}` : "", type: "", deleted: false };
   }
   return {
-    label: [name, table].filter(Boolean).join(" · "),
+    label: apiLabel || [name, table].filter(Boolean).join(" · "),
     title: `${deleted ? "Deleted connector" : connector.name || "Connector"} — id ${id}${table ? ` · table ${table}` : ""}`,
     type: connector.type || "",
     deleted,

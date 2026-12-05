@@ -44,10 +44,10 @@ def equality_choice(*extras: Any) -> str:
     return ""
 
 
-def _target_names(keys: list[str], mappings: Any) -> list[str]:
+def _target_names(keys: list[str], mappings: Any, dest_type: str | None = None) -> list[str]:
     from services.dedupe_postwrite import _target_names as names
 
-    return names(keys, mappings)
+    return names(keys, mappings, dest_type)
 
 
 def _column_facts(conn: Any, kind: str, *, schema: str, table: str, columns: list[str],
@@ -196,12 +196,16 @@ def collapse_for_destination(
     mappings: Any = None,
     extras: tuple = (),
     created_key: bool = False,
+    canon_cols: Any = None,
 ) -> list[dict]:
-    """keep_last under the equality the operator chose; refuse an ambiguous file."""
+    """keep_last under the equality the operator chose; refuse an ambiguous file.
+
+    ``canon_cols``: key columns compared as numbers (``services.dedupe_key_columns``).
+    """
     from services.duplicate_policy import collapse_keep_last
     from services.value_serializer import is_reader_null_cell
 
-    collapsed, _ = collapse_keep_last(list(rows), keys)
+    collapsed, _ = collapse_keep_last(list(rows), keys, canon_cols=canon_cols)
     if destination is None or str(getattr(destination, "kind", "database") or "") != "database":
         return collapsed  # a file export holds what it is sent: exact text is its equality
     choice = equality_choice(*extras)
@@ -212,7 +216,8 @@ def collapse_for_destination(
     ]
     try:
         asked = destination_key_groups(
-            destination, _target_names(keys, mappings), tuples, created_key=created_key
+            destination, _target_names(keys, mappings, str(getattr(destination, "format", "") or "")),
+            tuples, created_key=created_key,
         )
     except Exception as exc:  # noqa: BLE001 - the write must not guess the destination's equality
         raise DedupeEqualityRefused(
@@ -230,9 +235,14 @@ def collapse_for_destination(
     if not groups:
         return collapsed
     if choice == DESTINATION:
+        from services.dedupe_key_columns import canonical_key_value
+
+        numeric = set(canon_cols or ())
+
         def _rep(row: dict) -> tuple:
             key = tuple(row.get(k) for k in keys)
-            return mapping.get(key, key)
+            rep = mapping.get(key, key)
+            return tuple(canonical_key_value(v) if k in numeric else v for k, v in zip(keys, rep))
 
         return collapse_keep_last(list(rows), keys, key_fn=_rep)[0]
     if choice == EXACT and not covered:
@@ -311,7 +321,9 @@ def refuse_dedupe_key_edit(sched: Any, new_key: Any) -> None:
         ) from exc
     if not key_sets:
         return
-    wanted = {t.lower() for t in _target_names(new.split(","), getattr(sched, "mappings", None))}
+    asked = [k.strip() for k in new.split(",")]
+    targets = _target_names(asked, getattr(sched, "mappings", None), str(getattr(conn, "type", "") or ""))
+    wanted = {t.lower() for t in targets}
     blocking = sorted({tuple(sorted(s)) for s in key_sets if not wanted <= s})
     if blocking:
         shown = ", ".join("(" + ", ".join(cols) + ")" for cols in blocking)

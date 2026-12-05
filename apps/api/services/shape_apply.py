@@ -91,7 +91,7 @@ class ShapeRunner:
         source was probed with spreadsheet semantics ('' read as NULL) and the
         prediction disagreed with what was written.
         """
-        return ShapeRunner(
+        forked = ShapeRunner(
             self.recipe,
             sample_limit=self._sample_limit,
             workspace_id=self.workspace_id,
@@ -100,6 +100,17 @@ class ShapeRunner:
             run_started_at=(self.run_clock or {}).get("started_at", ""),
             run_clock_source=(self.run_clock or {}).get("source", "run"),
         )
+        # The proof's re-read drops what the write pass dropped (D443).
+        forked.observe_flatten_record(self._engine.flatten_record())
+        return forked
+
+    def observe_flatten_record(self, record: Mapping[str, Any] | None) -> None:
+        """Fold a document reader's flatten record into the drops (D443)."""
+        self._engine.observe_flatten_record(record)
+
+    def implicit_drops(self) -> tuple[str, ...]:
+        """Flattened children a ``drop_column`` of their field removes."""
+        return tuple(self._engine.descendant_lineage())
 
     def _apply(self, fn):
         from services.shape_expr import _BLANK_AS_NULL
@@ -261,6 +272,13 @@ class ShapeRunner:
             "output_columns": list(self.recipe.output_columns),
             "effect": effect.to_dict(),
             "balanced": effect.balanced,
+            # The flattened columns drop_column also removed (D443): the proof
+            # re-parses with them so it compares the column set it wrote.
+            **(
+                {"column_lineage": lineage}
+                if (lineage := self._engine.descendant_lineage())
+                else {}
+            ),
         }
 
 
@@ -329,8 +347,12 @@ def build_shape_runner(
     sample_limit: int = 25,
     workspace_id: str = "",
     typed_values: bool = False,
+    column_lineage: Mapping[str, str] | None = None,
 ) -> ShapeRunner | None:
     """Parse a recipe payload into a runner, or ``None`` when there is nothing to do.
+
+    ``column_lineage`` — a flattening document source's ``{child: parent}``:
+    ``drop_column`` on a parent drops every child (D443).
 
     ``approved_hash`` is the row-recipe identity Validate approved. When it is
     given and the parsed recipe hashes to anything else, this raises instead of
@@ -345,7 +367,10 @@ def build_shape_runner(
     if contract:
         raise ShapeError(contract)
     recipe = ShapeRecipe.parse(
-        payload, source_columns=source_columns, source_types=source_types
+        payload,
+        source_columns=source_columns,
+        source_types=source_types,
+        column_lineage=column_lineage,
     )
     _runner_typed = typed_values
     blocked = block_message(recipe.set_graph)

@@ -178,7 +178,7 @@ def _reset_for_reuse(conn: Any) -> None:
 
     conn.rollback()
     conn.cursor_factory = None
-    conn.autocommit = True
-    with conn.cursor() as cur:
-        cur.execute("RESET ALL")
-    apply_postgres_session_guards(conn)
+    # RESET ALL travels with the guards: one round trip per reuse (D423). A
+    # session that cannot be reset is not handed out; the scope replaces it.
+    if not apply_postgres_session_guards(conn, reset_first=True):
+        raise RuntimeError("the pooled PostgreSQL session could not be reset for reuse")

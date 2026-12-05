@@ -86,8 +86,11 @@ class PolicyValueError(ValueError):
         self.value = value
         self.allowed = sorted(values)
         self.aliases = dict(sorted(aliases.items()))
+        # A word is named back; anything else (an object, a list) is only typed,
+        # so a value pasted in the wrong field is never echoed (SEC-8).
+        shown = repr(value) if isinstance(value, str) else f"(a {type(value).__name__}, not a word)"
         message = (
-            f"Invalid {field} {value!r}. Allowed values: {', '.join(self.allowed)}."
+            f"Invalid {field} {shown}. Allowed values: {', '.join(self.allowed)}."
         )
         if self.aliases:
             message += " Also accepted: " + ", ".join(

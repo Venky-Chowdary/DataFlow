@@ -889,7 +889,7 @@ _OWN_LOGGER_NAMESPACES = ("services", "src", "connectors", "preflight")
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_runtest_setup(item):
-    """CI: a fresh BigQuery emulator process per BigQuery test module (go-googlesql#10)."""
+    """CI: a new, empty BigQuery emulator container per BigQuery test module (go-googlesql#10)."""
     from tests.helpers.bigquery_emulator_lifecycle import before_test
 
     before_test(item.nodeid)

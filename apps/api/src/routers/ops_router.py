@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from fastapi import APIRouter, Header, HTTPException, Query, Request
 from pydantic import BaseModel, Field
+from services.connector_lane import ConnectorLaneBusy
 from services.safe_errors import classified_http_exception
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/ops", tags=["Ops"])
 
@@ -320,16 +324,20 @@ async def get_cdc_captures(
     audited): only when it is on does the scheduler drop a source-table-gone
     slot by itself after the grace period. Off, it warns and alerts.
     """
-    import asyncio
-
     from services.cdc_capture_inventory import inventory_pg_captures
 
     connector, ws, unrestricted = _capture_connector(request, connector_id, workspace_id, write=False)
     try:
-        return await asyncio.to_thread(
-            inventory_pg_captures, connector.to_dict(), connector_id=connector_id,
-            workspace_id=ws, unrestricted=unrestricted,
+        # It reads the source's catalog: on the connector lane, under the probe
+        # deadline, never on the default executor metadata routes need (D321).
+        return await _on_connector_lane(
+            "cdc_captures", lambda: inventory_pg_captures(
+                connector.to_dict(), connector_id=connector_id,
+                workspace_id=ws, unrestricted=unrestricted,
+            ), "Listing this source's replication slots",
         )
+    except (HTTPException, ConnectorLaneBusy):
+        raise
     except Exception as exc:  # noqa: BLE001 - name the source failure, never a 500
         raise classified_http_exception(exc, side="source", phase="read", status_code=502, event="ops.get_cdc_captures.failed") from exc
 
@@ -355,42 +363,99 @@ async def post_cdc_captures_cleanup(
     Only slots Datawrap created, with no reader attached, that no live CDC
     schedule uses or whose source table is gone, are dropped. Audited.
     """
-    import asyncio
-
     from services.audit_coverage import record_security_event
     from services.cdc_capture_inventory import cleanup_pg_captures
+
+    from src.ai.copilot.tool_deadline import call_abandoned
 
     connector, ws, unrestricted = _capture_connector(
         request, body.connector_id, workspace_id, write=True
     )
-    try:
-        result = await asyncio.to_thread(
-            cleanup_pg_captures,
-            connector.to_dict(),
-            connector_id=body.connector_id,
-            workspace_id=ws,
-            unrestricted=unrestricted,
-            slot_names=body.slot_names,
-            publication_names=body.publication_names,
-            include_unregistered=body.include_unregistered,
-            dry_run=body.dry_run,
-        )
-    except Exception as exc:  # noqa: BLE001 - name the source failure, never a 500
-        raise classified_http_exception(exc, side="source", phase="ddl", status_code=502, event="ops.post_cdc_captures_cleanup.failed") from exc
-    if not body.dry_run:
+    reason = (body.reason or "").strip() or None
+
+    def _audit(outcome: str, **details: Any) -> None:
         record_security_event(
             "cdc.capture.cleanup",
-            outcome="succeeded" if result["dropped"] else "skipped",
+            outcome=outcome,
             request=request,
             resource=f"connector:{body.connector_id}",
-            details={
-                "connector_id": body.connector_id,
-                "dropped": result["dropped"],
-                "results": result["results"],
-                "reason": (body.reason or "").strip() or None,
-            },
+            details={"connector_id": body.connector_id, "reason": reason, **details},
         )
-    return result
+
+    def _cleanup() -> dict[str, Any]:
+        try:
+            result = cleanup_pg_captures(
+                connector.to_dict(),
+                connector_id=body.connector_id,
+                workspace_id=ws,
+                unrestricted=unrestricted,
+                slot_names=body.slot_names,
+                publication_names=body.publication_names,
+                include_unregistered=body.include_unregistered,
+                dry_run=body.dry_run,
+            )
+        except Exception as exc:
+            if not body.dry_run:
+                # Drops sent before the failure may have run: audited as failed.
+                _audit("failed", error=type(exc).__name__, after_deadline=call_abandoned())
+            raise
+        if not body.dry_run:
+            # Audited here, in the worker, as the drops finish: also when the
+            # route already answered at its deadline (D321 r2: a cleanup past
+            # its deadline dropped slots without an audit record).
+            _audit(
+                "succeeded" if result["dropped"] else "skipped",
+                dropped=result["dropped"],
+                results=result["results"],
+                after_deadline=call_abandoned(),
+            )
+        return result
+
+    async def _unknown(message: str) -> Any:
+        from starlette.concurrency import run_in_threadpool
+
+        logger.warning("CDC capture cleanup passed its deadline: %s", message)
+        if body.dry_run:
+            raise HTTPException(status_code=504, detail=message)
+        await run_in_threadpool(
+            _audit, "unknown", requested_slots=list(body.slot_names),
+            requested_publications=list(body.publication_names),
+        )
+        raise HTTPException(status_code=504, detail=(
+            f"Replication slot cleanup did not finish within {seconds:g}s, so its outcome is "
+            "unknown: some of the requested slots or publications may already have been "
+            "dropped on the source. List the replication slots again, or repeat the request "
+            "with dry_run, to see what is left. The audit log records what was dropped when "
+            "the cleanup ends."
+        ))
+
+    from services.connector_lane import run_connector_route
+    from src.ai.copilot.tool_deadline import deadline_seconds
+
+    seconds = deadline_seconds("test_connector")
+    try:
+        # On the connector lane under the probe deadline (D321).
+        return await run_connector_route(
+            "cdc_captures_cleanup", _cleanup, seconds=seconds, on_timeout=_unknown,
+            what="Replication slot cleanup",
+        )
+    except (HTTPException, ConnectorLaneBusy):
+        raise
+    except Exception as exc:  # noqa: BLE001 - name the source failure, never a 500
+        raise classified_http_exception(exc, side="source", phase="ddl", status_code=502, event="ops.post_cdc_captures_cleanup.failed") from exc
+
+
+async def _on_connector_lane(tool: str, fn: Any, what: str) -> Any:
+    """Run a source read on the connector lane (D321); 504 past its deadline."""
+    from services.connector_lane import run_connector_route
+    from src.ai.copilot.tool_deadline import deadline_seconds
+
+    def _timed_out(message: str) -> Any:
+        raise HTTPException(status_code=504, detail=message)
+
+    return await run_connector_route(
+        tool, fn, seconds=deadline_seconds("test_connector"), on_timeout=_timed_out, what=what
+    )
 
 
 class SourceHaProbeBody(BaseModel):

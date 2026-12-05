@@ -125,3 +125,79 @@ def test_file_decimal_with_one_three_digit_group_stays_ambiguous_under_auto(clie
     )
     raws = sorted(c["raw"] for c in _findings(res.json()))
     assert raws == ["12,3x"], raws
+
+
+# ── D443: the drop lineage is read from the named source, after authorization ──
+
+_DROP = {"steps": [{"op": "drop_column", "column": "payload"}]}
+_DOC_BODY = {
+    "headers": ["_id", "payload", "payload_k"],
+    "sample_rows": [["1", '{"k": "x"}', "x"]],
+    "mappings": [
+        {"source": "_id", "target": "_id"},
+        {"source": "payload_k", "target": "payload_k", "target_type": "INTEGER"},
+    ],
+    "shape_recipe": _DROP,
+    "source_kind": "database",
+    "source_type": "mongodb",
+    "source_table": "orders",
+}
+
+
+class _Scope:
+    def allows(self, workspace_id: str) -> bool:
+        return workspace_id == "ws-mine"
+
+    def can_write(self, workspace_id: str) -> bool:
+        return workspace_id == "ws-mine"
+
+
+@pytest.fixture
+def source_world(monkeypatch):
+    import services.connector_store as connector_store
+    import services.preflight_sample as preflight_sample
+
+    owners = {"conn-mine": "ws-mine", "conn-theirs": "ws-theirs"}
+    monkeypatch.setattr("services.workspace_access.resolve_tenant_scope", lambda _req: _Scope())
+    monkeypatch.setattr(
+        connector_store, "connector_owner_workspace", lambda cid: (cid in owners, owners.get(cid, ""))
+    )
+    reads: list[dict] = []
+
+    def _record(recipe, **kwargs):
+        reads.append(kwargs)
+        if not (kwargs["source_connector_id"] or kwargs["source_config"]):
+            return None  # as the real reader: no source named, nothing read
+        return {"lineage": {"payload_k": "payload"}, "fields": ["_id", "payload"]}
+
+    monkeypatch.setattr(preflight_sample, "source_flatten_record", _record)
+    return reads
+
+
+def test_another_workspaces_source_connector_is_not_read(client, source_world) -> None:
+    """Review round 3: preview-cells reads the saved source with its stored
+    credentials, so it is authorized like /preflight/run — 404, nothing read."""
+    res = client.post(
+        "/api/v1/preflight/preview-cells", json={**_DOC_BODY, "source_connector_id": "conn-theirs"}
+    )
+    assert res.status_code == 404, res.text
+    assert source_world == []
+
+
+def test_the_named_source_lineage_drops_the_flattened_children(client, source_world) -> None:
+    res = client.post(
+        "/api/v1/preflight/preview-cells", json={**_DOC_BODY, "source_connector_id": "conn-mine"}
+    )
+    assert res.status_code == 200, res.text
+    assert source_world[0] == {
+        "source_format": "mongodb",
+        "source_connector_id": "conn-mine",
+        "source_config": None,
+        "source_table": "orders",
+    }
+    # payload_k was flattened out of the dropped sub-document: Execute never
+    # writes it, so its 'x' is no INTEGER finding. Without the source named,
+    # nothing tells the preview so and the raw cell is scored.
+    assert not [c for c in _findings(res.json()) if c.get("source") == "payload_k"], res.json()
+    unnamed = client.post("/api/v1/preflight/preview-cells", json=_DOC_BODY)
+    assert [c for c in _findings(unnamed.json()) if c.get("source") == "payload_k"], unnamed.json()

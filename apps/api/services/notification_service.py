@@ -611,12 +611,18 @@ def build_job_payload(
     # D405: an e-mail or webhook is read outside the workspace; no statement,
     # bound value or driver dump goes into it.
     error = redact_driver_text(str(error or ""))
+    from services.job_status import COMPLETED_WITH_WARNINGS
+
     succeeded = status in ("completed", "success")
-    color = "28a745" if succeeded else "ffc107" if status in ("partial", "failed_with_quarantine", "completed_with_quarantine") else "dc3545"
+    # Finished, data landed, with a warning to read (job_status.COMPLETED_STATUSES):
+    # amber, and nothing to retry.
+    warned = status == COMPLETED_WITH_WARNINGS
+    amber = warned or status in ("partial", "failed_with_quarantine", "completed_with_quarantine")
+    color = "28a745" if succeeded else "ffc107" if amber else "dc3545"
     title = f"Datawrap transfer {status}: {source} → {destination}"
     web_base = (web_url or "").rstrip("/")
     job_url = f"{web_base}/jobs/{job_id}" if web_base and job_id else ""
-    retry_page = "" if succeeded else job_url
+    retry_page = "" if succeeded or warned else job_url
     text_lines = [f"Job ID: {job_id}"] if job_id else []
     text_lines += [
         f"Status: {status}",

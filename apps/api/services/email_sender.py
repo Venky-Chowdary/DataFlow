@@ -72,6 +72,17 @@ class EmailProviderError(EmailSendError):
         self.status = int(status or 0)
 
 
+class EmailNotConfigured(EmailProviderError):
+    """The driver has nothing to send with (no SMTP host, no API key, an
+    unknown provider). Retrying cannot help, so it is never retryable: the
+    row fails at once instead of three backoffs later (D103 AC-2)."""
+
+    code = "email_not_configured"
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, retryable=False)
+
+
 def describe_send_failure(exc: BaseException) -> dict[str, Any]:
     """What an operator needs to know about a failed send, safe to store.
 
@@ -123,9 +134,8 @@ class ResendEmailSender:
     def send(self, email: OutboundEmail) -> dict[str, Any]:
         api_key = (getenv_brand("RESEND_API_KEY") or "").strip()
         if not api_key:
-            raise EmailProviderError(
-                "Resend API key not configured (DATAWRAP_RESEND_API_KEY)",
-                retryable=False,
+            raise EmailNotConfigured(
+                "Resend API key not configured (DATAWRAP_RESEND_API_KEY)"
             )
         payload: dict[str, Any] = {
             "from": _email_from(),
@@ -233,7 +243,17 @@ class SmtpEmailSender:
         )
         if result.get("ok"):
             return {"ok": True, "provider": self.name}
+        error = str(result.get("error") or "")
+        if error.startswith(_SMTP_CONFIG_ERRORS):
+            # No host (or a refused one) is configuration, not a transient
+            # transport failure: retrying it only delayed the honest answer.
+            raise EmailNotConfigured(f"{error} (DATAWRAP_SMTP_HOST)")
         raise EmailProviderError("SMTP send failed", retryable=True)
+
+
+#: ``notification_service._smpt_send`` errors that mean the SMTP transport is
+#: not configured to send at all.
+_SMTP_CONFIG_ERRORS = ("SMTP host not configured", "SMTP host is not allowed")
 
 
 class ConsoleEmailSender:
@@ -292,9 +312,8 @@ def get_email_sender() -> EmailSender:
     elif provider == "console":
         _SENDER = ConsoleEmailSender()
     else:
-        raise EmailProviderError(
-            f"unknown DATAWRAP_EMAIL_PROVIDER {provider!r} (resend|smtp|console)",
-            retryable=False,
+        raise EmailNotConfigured(
+            f"unknown DATAWRAP_EMAIL_PROVIDER {provider!r} (resend|smtp|console)"
         )
     return _SENDER
 

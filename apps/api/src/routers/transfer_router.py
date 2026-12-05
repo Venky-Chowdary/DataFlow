@@ -453,6 +453,11 @@ class ExecuteTransferRequest(PolicyFieldsModel):
     transform_recipe_params: dict = Field(default_factory=dict)
     # Set-graph identity. Empty matches a recipe with no set nodes.
     approved_set_hash: str = ""
+    # One row per key (D402): a file overwrite keeps the last row of the key;
+    # a route that cannot honour it is a 422, never a run that ignores it.
+    dedupe_key: str = Field("", max_length=512)
+    dedupe_key_equality: str = ""
+    in_file_dedupe: str = ""
 
     @field_validator("destination")
     @classmethod
@@ -628,7 +633,22 @@ async def introspect_endpoint_route(request: AnalyzeRequest, http_request: Reque
 
     # Snowflake / warehouse introspect is seconds of network. Running it on the
     # event loop freezes /health (nginx 504) while Destination is still open.
-    return await asyncio.to_thread(_probe)
+    # On the default executor with no deadline, a dozen of them against a
+    # silent host took every thread GET /jobs needs (D321): it runs on the
+    # connector lane under its own deadline instead, 150 s by default
+    # (DATAFLOW_INTROSPECT_DEADLINE_SECONDS): a Snowflake cold start takes one
+    # to two minutes and the web waits 180 s, so the server answers first.
+    from services.connector_lane import run_connector_route
+
+    from ..ai.copilot.tool_deadline import introspect_deadline_seconds
+
+    def _timed_out(message: str) -> Any:
+        raise HTTPException(status_code=504, detail=message)
+
+    return await run_connector_route(
+        "introspect_endpoints", _probe, seconds=introspect_deadline_seconds(),
+        on_timeout=_timed_out, what="Reading the source and destination schemas",
+    )
 
 
 @router.post("/map")
@@ -676,6 +696,11 @@ async def map_columns_route(body: MapColumnsRequest, request: Request):
     )
     from services.key_column_guard import with_key_flags
 
+    # What Map could not read from the destination and fell back from: the
+    # answer says so instead of falling back silently (D321 r2).
+    # Kept on the request so the probes' (body, request) signature stays put.
+    fallbacks: list[dict[str, str]] = []
+    request.state.map_probe_fallbacks = fallbacks
     key_columns, key_source = await _map_key_columns(body, request)
     target_schemas = with_key_flags(target_schemas, {"primary_key_columns": key_columns})
 
@@ -752,6 +777,7 @@ async def map_columns_route(body: MapColumnsRequest, request: Request):
         # client's list checked against the target columns).
         "target_key_columns": key_columns,
         "target_key_columns_source": key_source,
+        "destination_probe_fallbacks": fallbacks,
         "destination_table_exists": body.destination_table_exists,
         "plan_summary": result.get("plan_summary", {}),
         "mapping_proof": result.get("mapping_proof", {}),
@@ -801,6 +827,29 @@ def _record_plan_suggestions(request: Request, plan_id: str, result: Any) -> Non
         logging.getLogger(__name__).warning("plan model suggestions not recorded: %s", type(exc).__name__)
 
 
+def _probe_fallback(probe: str, exc: BaseException | None, consequence: str) -> dict[str, str]:
+    """One plain-language note for a destination read Map had to do without."""
+    from services.connector_lane import ConnectorLaneBusy
+
+    if isinstance(exc, ConnectorLaneBusy):
+        why = "this server was busy with other calls to connected systems"
+        reason = "busy"
+    elif isinstance(exc, TimeoutError):
+        why = "the destination did not answer in time"
+        reason = "timeout"
+    else:
+        why = "the destination could not be read"
+        reason = "error"
+    return {"probe": probe, "reason": reason, "message": f"Map could not check this because {why}: {consequence}"}
+
+
+def _note_fallback(request: Request, note: dict[str, str]) -> None:
+    """Add a probe fallback to the Map answer being built for ``request``."""
+    notes = getattr(getattr(request, "state", None), "map_probe_fallbacks", None)
+    if isinstance(notes, list):
+        notes.append(note)
+
+
 async def _map_oracle_session(body: MapColumnsRequest, request: Request) -> Any:
     """Map grades an Oracle zone pair on the destination's session, as Validate does.
 
@@ -826,10 +875,23 @@ async def _map_oracle_session(body: MapColumnsRequest, request: Request) -> Any:
         cfg = probe_config_from_endpoint(body.destination_db_type, endpoint)
         return oracle_destination_scope(body.destination_db_type, cfg)
 
+    from services.connector_lane import run_connector_route
+
+    unconfirmed = oracle_destination_scope(body.destination_db_type, None)
+    consequence = "the Oracle session's time zone stays unconfirmed, so zone-sensitive pairs are graded without it."
+
+    def _slow(message: str) -> Any:
+        raise TimeoutError(message)
+
     try:
-        return await asyncio.wait_for(asyncio.to_thread(_scope), MAP_KEY_PROBE_TIMEOUT_S)
-    except Exception:  # noqa: BLE001 - unresolvable or slow: the pin stays unconfirmed
-        return oracle_destination_scope(body.destination_db_type, None)
+        # A timed-out probe used to stay on the default executor, uncounted (D321).
+        return await run_connector_route(
+            "map_destination_scope", _scope, seconds=MAP_KEY_PROBE_TIMEOUT_S,
+            on_timeout=_slow, what="Checking the destination's Oracle session",
+        )
+    except Exception as exc:  # noqa: BLE001 - unresolvable, slow or lane full: the pin stays unconfirmed
+        _note_fallback(request, _probe_fallback("destination_session", exc, consequence))
+        return unconfirmed
 
 
 async def _map_key_columns(body: MapColumnsRequest, request: Request) -> tuple[list[str], str]:
@@ -845,15 +907,29 @@ async def _map_key_columns(body: MapColumnsRequest, request: Request) -> tuple[l
 
         endpoint = EndpointConfig.from_dict(dest.kind, dest.model_dump(by_alias=True))
         endpoint.extra = {**(endpoint.extra or {}), "introspect_purpose": "destination"}
+        from services.connector_lane import run_connector_route
+
+        def _slow(message: str) -> Any:
+            raise TimeoutError(message)
+
         try:
-            catalog = await asyncio.wait_for(
-                asyncio.to_thread(introspect_endpoint, endpoint), MAP_KEY_PROBE_TIMEOUT_S
+            # On the connector lane: a timed-out read used to stay on the default
+            # executor, uncounted, holding a thread GET /jobs needs (D321).
+            catalog = await run_connector_route(
+                "map_key_columns", lambda: introspect_endpoint(endpoint),
+                seconds=MAP_KEY_PROBE_TIMEOUT_S, on_timeout=_slow,
+                what="Reading the destination's key columns",
             )
         except Exception as exc:  # an unreadable catalog falls back to the checked list
             logging.getLogger(__name__).warning(
                 "Map could not read the destination keys; using checked client keys: %s", exc
             )
             catalog = None
+            _note_fallback(request, _probe_fallback(
+                "destination_keys", exc,
+                "Map protected the key columns you listed that exist in the target, not the "
+                "destination's own primary key.",
+            ))
     return resolve_map_key_columns(
         body.target_key_columns, target_columns=body.target_columns, catalog=catalog
     )
@@ -1540,6 +1616,16 @@ async def execute_transfer_json(
         backfill_new_fields=request_obj.backfill_new_fields,
         schema_policy=request_obj.schema_policy,
     )
+    from services.execute_dedupe import apply_execute_dedupe
+
+    try:
+        dedupe_disclosure = await asyncio.to_thread(
+            apply_execute_dedupe, request_obj, dedupe_key=body.dedupe_key,
+            dedupe_key_equality=body.dedupe_key_equality, in_file_dedupe=body.in_file_dedupe,
+            workspace_id=workspace_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     from services.dedupe_postwrite import billed_scan_opt_in_refusal
 
     opt_in_refusal = billed_scan_opt_in_refusal(request_obj)
@@ -1693,6 +1779,7 @@ async def execute_transfer_json(
                 if queued
                 else "Transfer started — stream progress at /connectors/jobs/{job_id}/stream"
             ),
+            **({"dedupe": dedupe_disclosure} if dedupe_disclosure else {}),
         }
 
     from services.exit_job_guard import refuse_synchronous_run
@@ -1722,6 +1809,7 @@ async def execute_transfer_json(
         "explanation": getattr(result, "explanation", "") or "",
         "mapping_proof": getattr(result, "mapping_proof", None) or {},
         "row_accounting": getattr(result, "row_accounting", None) or {},
+        **({"dedupe": dedupe_disclosure} if dedupe_disclosure else {}),
     }
 
 
@@ -1858,6 +1946,9 @@ async def run_universal_transfer(
     require_reversibility: str = Form("false"),
     risk_acceptance: str = Form(""),
     risk_acceptance_json: str = Form(""),
+    dedupe_key: str = Form(""),
+    dedupe_key_equality: str = Form(""),
+    in_file_dedupe: str = Form(""),
     request: Request = None,
     workspace_id: str = Header(default="", alias="X-Workspace-Id"),
     idempotency_key: str = Header(default="", alias="Idempotency-Key"),
@@ -2326,6 +2417,16 @@ async def run_universal_transfer(
             public_message="Could not compile the saved transform recipe.",
             status_code=400,
         ) from exc
+    from services.execute_dedupe import apply_execute_dedupe
+
+    try:  # D402: the form's dedupe_key is honoured as /execute honours it
+        dedupe_disclosure = await asyncio.to_thread(
+            apply_execute_dedupe, request_obj, dedupe_key=dedupe_key,
+            dedupe_key_equality=dedupe_key_equality, in_file_dedupe=in_file_dedupe,
+            workspace_id=workspace_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     engine = get_transfer_engine()
     try:
@@ -2406,6 +2507,7 @@ async def run_universal_transfer(
                 if queued
                 else "Transfer started — stream progress at /connectors/jobs/{job_id}/stream"
             ),
+            **({"dedupe": dedupe_disclosure} if dedupe_disclosure else {}),
         }
 
     from services.exit_job_guard import refuse_synchronous_run
@@ -2441,6 +2543,7 @@ async def run_universal_transfer(
         "explanation": result.explanation,
         "mapping_proof": result.mapping_proof or {},
         "row_accounting": getattr(result, "row_accounting", None) or {},
+        **({"dedupe": dedupe_disclosure} if dedupe_disclosure else {}),
     }
 
 

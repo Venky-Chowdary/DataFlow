@@ -87,13 +87,25 @@ class FullRefreshDropFailed(Exception):
     operator can reason about.
     """
 
-    def __init__(self, table_name: str, reason: str) -> None:
+    def __init__(
+        self, table_name: str, reason: str, remedy: str | None = None, *, refused: bool = False
+    ) -> None:
         self.table_name = table_name
         self.reason = reason
-        super().__init__(
-            f"full_refresh could not clear destination table '{table_name}': {reason}. "
+        if refused:
+            # The overwrite was refused before anything changed, for a reason
+            # the message states in full (D285): no "grant DROP" advice.
+            super().__init__(reason)
+            return
+        # A cause that names its own remedy (a leftover overwrite backup, D441)
+        # must not be followed by one that would not help.
+        tail = (
             "Refusing to append onto rows that should have been replaced. "
             "Grant DROP/DELETE on the destination, or switch the sync mode to append."
+            if remedy is None else remedy
+        )
+        super().__init__(
+            f"full_refresh could not clear destination table '{table_name}': {reason}. {tail}".rstrip()
         )
 
 
@@ -694,6 +706,14 @@ def humanize_transfer_failure(
     """
     raw = format_raw_failure(error)
     text = raw.lower()
+    from services.platform_capacity import resource_failure
+
+    if resource_failure(error):
+        # D447: Datawrap's own process ran out of threads / memory / files.
+        # Decided before every driver rule: never "The database said".
+        from services.error_taxonomy import classify as _classify
+
+        return _taxonomy_failure(_classify(error, side=side, phase=phase, engine=engine), raw)
     # X-49: a SQL Server self-signed cert failure can arrive wrapped in any
     # error type (e.g. FullRefreshDropFailed) — classify it before the
     # generic branches so the user gets the cert fix, not a lock/grant guess

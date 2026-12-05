@@ -1515,11 +1515,29 @@ def test_too_deep_is_reported_once_and_nothing_below_is_placed():
 
 
 def _timed(fn) -> float:
+    """Wall time of ``fn`` alone, without another test's garbage-collection pause.
+
+    A full (generation-2) collection walks every object the process holds, so
+    its pause grows with whatever earlier tests in the same pytest process left
+    behind. Late in a CI shard one landed inside a 1000-deep validation that
+    takes ~0.02 s and made it 1.9 s. These bounds measure the validator's own
+    growth (M3 was cubic: ~4 s at 1,000, ~30 s at 2,000), so the heap is
+    collected before the clock starts and the collector is paused only for
+    the timed call. The bounds themselves are unchanged.
+    """
+    import gc
     import time
 
-    start = time.perf_counter()
-    fn()
-    return time.perf_counter() - start
+    gc.collect()
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        start = time.perf_counter()
+        fn()
+        return time.perf_counter() - start
+    finally:
+        if enabled:
+            gc.enable()
 
 
 def test_a_deep_chain_validates_quickly():

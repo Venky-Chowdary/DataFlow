@@ -69,6 +69,7 @@ def shaped_preflight_image(
     column_types: Mapping[str, str],
     sample_rows: Sequence[Mapping[str, Any]] | None,
     typed_values: bool = False,
+    flatten_record: Mapping[str, Any] | None = None,
 ) -> ShapedPreflightImage:
     """Apply an approved recipe to the Validate image, or pass it through.
 
@@ -80,6 +81,10 @@ def shaped_preflight_image(
     runner carries: a database's '' and whitespace are stored values, a
     file's empty cell is NULL. Judging a database sample under file rules
     predicted values the write never produced.
+
+    ``flatten_record`` is a document source's own reader record
+    (``services.preflight_sample.source_flatten_record``): a dropped field
+    drops the columns flattened out of a real sub-document, as at Execute.
     """
     declared = [str(c) for c in columns]
     declared_types = {str(k): str(v) for k, v in (column_types or {}).items()}
@@ -92,8 +97,16 @@ def shaped_preflight_image(
         sample_rows=None if sample_rows is None else rows,
     )
 
+    record = flatten_record if isinstance(flatten_record, Mapping) else {}
     try:
-        recipe = ShapeRecipe.parse(recipe_payload, source_columns=declared or None)
+        recipe = ShapeRecipe.parse(
+            recipe_payload,
+            source_columns=declared or None,
+            # A dropped document field drops its flattened columns (D443): the
+            # plan shows the column set Execute writes.
+            column_lineage=record.get("lineage"),
+            document_fields=record.get("fields"),
+        )
     except ShapeError as exc:
         raise ShapePreflightRefused(
             f"The approved transform recipe cannot run against this source: {exc}"

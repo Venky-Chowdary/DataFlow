@@ -330,6 +330,8 @@ def read_table_batch(
     on this page into headers so sparse attributes are never silently dropped.
     """
     from services.json_intelligence import (
+        FLATTEN_RECORD_KEY,
+        document_flatten_record,
         expand_dynamo_documents,
         mongo_flatten_enabled,
     )
@@ -354,9 +356,13 @@ def read_table_batch(
     records = [_item_to_record(it) for it in items]
 
     do_expand = mongo_flatten_enabled(cfg) if expand_nested is None else bool(expand_nested)
+    flatten_record = None
     if do_expand and records:
         # Flatten nested M leaves (keep parent blob) — same contract as Mongo.
-        records = expand_dynamo_documents(records, cfg=cfg)
+        fields = {k for rec in records for k in rec}
+        lineage: dict[str, str] = {}
+        records = expand_dynamo_documents(records, cfg=cfg, lineage=lineage)
+        flatten_record = document_flatten_record(fields, lineage)
 
     page_keys: list[str] = []
     seen_page: set[str] = set()
@@ -406,6 +412,8 @@ def read_table_batch(
     # DescribeTable.ItemCount is approximate — never use it as a hard Scan bound.
     # LastEvaluatedKey is the sole completion authority for multi-page reads.
     meta: dict[str, Any] = {"native_types": native_types}
+    if flatten_record is not None:
+        meta[FLATTEN_RECORD_KEY] = flatten_record
     if approx is not None:
         meta["approx_item_count"] = int(approx)
     batch = ReadBatch(
@@ -426,6 +434,7 @@ def read_all_paginated(cfg: dict[str, Any], table: str, limit: int = 100_000) ->
     offset = 0
     total_estimate: int | None = None
     native_acc: dict[str, dict[str, int]] = {}
+    flatten_records: list[Any] = []
 
     while len(all_rows) < limit:
         batch, next_key = read_table_batch(
@@ -456,6 +465,7 @@ def read_all_paginated(cfg: dict[str, Any], table: str, limit: int = 100_000) ->
                 all_rows.append([row[batch_index[h]] if h in batch_index and batch_index[h] < len(row) else "" for h in headers])
 
             meta = getattr(batch, "meta", None) or {}
+            flatten_records.append(meta.get("flatten_record"))
             for name, lt in (meta.get("native_types") or {}).items():
                 votes = native_acc.setdefault(name, {})
                 votes[lt] = votes.get(lt, 0) + 1
@@ -465,11 +475,17 @@ def read_all_paginated(cfg: dict[str, Any], table: str, limit: int = 100_000) ->
             break
 
     native_types = {h: widen_logical_votes(votes) for h, votes in native_acc.items()}
+    from services.json_intelligence import merge_flatten_records
+
+    out_meta: dict[str, Any] = {"native_types": native_types}
+    merged = merge_flatten_records(*flatten_records)
+    if merged is not None:
+        out_meta["flatten_record"] = merged
     out = ReadBatch(
         headers=headers,
         rows=all_rows,
         offset=0,
         total_rows=max(len(all_rows), total_estimate or len(all_rows)),
-        meta={"native_types": native_types},
+        meta=out_meta,
     )
     return out

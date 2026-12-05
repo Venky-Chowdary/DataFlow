@@ -73,6 +73,45 @@ been run against real Snowflake or BigQuery accounts: fakesnow has no
 roles, grants, policies, tags or `SWAP`, and the BigQuery emulator has no
 IAM or row access policies.
 
+Vector destinations (D285). A failed or cancelled overwrite of an existing
+Weaviate class, Qdrant collection or pgvector table (document layout) puts the
+previous objects back; a committed one drops the copy. Validate shows the same
+gate:
+
+| Destination | How the overwrite runs | Kept | Not kept / caveats |
+|---|---|---|---|
+| Weaviate | The live class is kept: its objects (with vectors) and embedding fingerprint are copied through the connector into the backup class `<Class>__df_bak`, checked against a content digest, then the live class is emptied and loaded in place. | Class schema, vectorizer and module settings, vector index settings. | Readers of the class see it empty, then partly loaded, until the run ends. A multi-tenant class is refused. A failed run empties the class and copies the backup's objects back under their own ids. |
+| Qdrant | The collection is copied into `<collection>__df_bak` with its configuration and payload indexes; aliases that named it move to the backup; the collection is dropped and the load re-creates it. On success the new collection gets the previous HNSW, optimizer and quantization settings, payload indexes and aliases. | Aliases, HNSW / optimizer / quantization settings, payload indexes. | Readers through an alias keep the previous points until the run commits; readers of the collection's real name see it missing, then partly loaded. Vector size and distance come from this run's vectors. |
+| pgvector (document layout) | One transaction copies the rows into `<table>__df_bak` and empties the live table (`TRUNCATE`, sequences continue); the load commits call by call. | Indexes, constraints, grants, row-level security policies, triggers, comment, owner, sequence positions. | Readers see the table empty, then filling. Refused before any change without CREATE on the schema, when row-level security hides rows from the connector's login, or when the table has triggers the login cannot suspend. A failed run puts the rows back in one transaction without firing the table's triggers and sets the sequences back. The table layout is a PostgreSQL overwrite: one transaction, no copy. |
+
+The copy goes through the connector, so it is bounded: a destination holding
+more objects than the overwrite copy limit is refused at Validate and again
+before anything changes. The limit is 250,000 objects; an administrator sets
+another with `DATAFLOW_VECTOR_OVERWRITE_BACKUP_MAX_OBJECTS` (`0` refuses every
+occupied destination). A backup name that is already taken by an object
+Datawrap did not make is refused, never dropped; a backup held by a run that
+is still writing is refused, and so is one whose owning run cannot be
+confirmed finished because the job store cannot be read. A complete backup
+left by an earlier run is never settled automatically — not next to the live
+object, and not when the live object is gone either (it may have been removed
+on purpose — or, for Qdrant, an earlier overwrite died after dropping it — so
+its old content is never brought back unasked). The error says what to run to
+keep things as they are or to go back, as for the warehouse engines above. A
+pgvector restore enables each suspended trigger again in the firing mode it
+had (`ENABLE`, `ENABLE ALWAYS`, `ENABLE REPLICA`); a trigger that was disabled
+stays disabled. A Weaviate batch whose pre-images could not be read is not
+written at all, and the error says the class was left as it was.
+
+An append or upsert into these destinations takes no copy. The batches
+committed before a failure stay, and an incremental route's watermark only
+moves past committed batches. Weaviate makes each batch all or nothing: a
+failing batch's replaced objects are put back and its added ones removed
+(the record of what a batch replaced is kept in memory, so a process that
+dies inside a batch leaves that batch as written; the watermark never moved
+past it, and the next run sends those rows again under the same ids).
+pgvector commits each batch in one transaction. A failing Qdrant batch can
+still leave the points it upserted before the failure.
+
 Append and continuity: Gate-8 verifies the rows a run wrote, so rows from
 earlier runs are outside its scope. To cover that gap, after each successful
 run the engine stores a fingerprint of the whole destination table. Before the
@@ -168,6 +207,14 @@ inserts, updates and deletes.
   does not fall back to polling, because polling would stop carrying deletes
   without saying so. If the server was never configured to emit a log, the
   run may fall back to query-based capture with the loss declared.
+- **Saving a CDC schedule** asks the source the same change-log question
+  that Validate asks. The save is refused only when the server was reached,
+  accepted the sign-in, and reports that its change log is off (for example
+  `wal_level=replica`, the binlog off, CDC and change tracking off on SQL
+  Server), or that a MongoDB collection has no pre-images for a business key.
+  Anything else saves, and the first run asks again: a host that is down, a
+  refused sign-in, a missing replication privilege, a missing driver, or no
+  answer within 8 seconds.
 - **Schema changes** on the source can pause CDC for review. See
   [../operate/runbooks.md](../operate/runbooks.md).
 - A MongoDB delete names only the document id. When the pipeline's key is a

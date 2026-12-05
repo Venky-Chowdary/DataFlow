@@ -315,3 +315,24 @@ test("an inbox item from an API without names still hides the raw id", async () 
   assert.equal(end.label, "r72_up_src2");
   assert.match(end.title, /c81fd66d/);
 });
+
+test("the API's route labels are what the row shows; source/destination stay raw (D435 round 78)", async () => {
+  const { inboxRouteEnd } = await import("./scheduleApprovalCta");
+  const item = parkedOnDns({
+    source_label: "QAR72-MY · r72_up_src2",
+    destination_label: "QAR72-ORA · R72_UP_ORA2",
+    route: "QAR72-MY · r72_up_src2 → QAR72-ORA · R72_UP_ORA2",
+  });
+  assert.equal(inboxRouteEnd(item, "source").label, "QAR72-MY · r72_up_src2");
+  assert.equal(inboxRouteEnd(item, "destination").label, "QAR72-ORA · R72_UP_ORA2");
+  assert.match(inboxRouteEnd(item, "source").title, /c81fd66d/);
+  // The store could not be read: the API says so, and the row keeps its words.
+  const unread = parkedOnDns({
+    source_connector: { id: "c81fd66d-be79-4cf2-8720-5987b9e26069", name: "", type: "", deleted: false },
+    source_label: "Connection name unavailable · r72_up_src2",
+  });
+  assert.equal(inboxRouteEnd(unread, "source").label, "Connection name unavailable · r72_up_src2");
+  const bare = inboxRouteEnd({ ...item, source_connector: undefined, source_label: undefined, source_table: undefined }, "source");
+  assert.equal(bare.label, "r72_up_src2");
+  assert.match(bare.title, /c81fd66d/);
+});

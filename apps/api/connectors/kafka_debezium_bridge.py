@@ -7,6 +7,7 @@ This module is a thin bridge — not required for native PG/MySQL/Mongo CDC.
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 from dataclasses import dataclass, field
@@ -82,6 +83,7 @@ def kafka_value_to_row(
         return None
     from connectors.confluent_schema_registry import (
         SchemaRegistryError,
+        UndecodableKafkaValue,
         decode_kafka_value,
     )
 
@@ -91,6 +93,10 @@ def kafka_value_to_row(
         raise
     except Exception:
         parsed = val
+    if isinstance(parsed, UndecodableKafkaValue):
+        # The raw payload is kept exactly, base64-encoded and labelled as such.
+        raw = {"_kafka_value": base64.b64encode(parsed).decode("ascii"), "_kafka_value_encoding": "base64"}
+        return _kafka_row(raw, meta=meta, poison=parsed.reason)
     change = parse_debezium_envelope(parsed if isinstance(parsed, (dict, str)) else None)
     if change is not None:
         return _kafka_row(debezium_to_row(change), meta=meta)
@@ -130,11 +136,22 @@ WRITTEN_IMAGE_FLAG = "_df_kafka_written_image"
 def kafka_message_meta(msg: Any, *, written_image: bool = False) -> dict[str, Any]:
     """Broker coordinates of one consumed message, for :func:`kafka_value_to_row`."""
     key = msg.key
+    key_encoding = ""
+    if isinstance(key, (bytes, bytearray)):
+        try:
+            key = bytes(key).decode("utf-8")
+        except UnicodeDecodeError:
+            # Never decode lossily (U+FFFD): two distinct keys would land as
+            # one. The exact bytes ride as base64, labelled, and the record
+            # is quarantined (see _kafka_row).
+            key = base64.b64encode(bytes(key)).decode("ascii")
+            key_encoding = "base64"
     return {
         "topic": msg.topic,
         "partition": int(msg.partition),
         "offset": int(msg.offset),
-        "key": key.decode("utf-8", "replace") if isinstance(key, (bytes, bytearray)) else key,
+        "key": key,
+        **({"key_encoding": key_encoding} if key_encoding else {}),
         **({WRITTEN_IMAGE_FLAG: True} if written_image else {}),
     }
 
@@ -166,6 +183,11 @@ def _kafka_row(
         # must not depend on whether the producer set one.
         if _k in meta and not body_lineage:
             row[_col] = meta[_k]
+    if meta.get("key_encoding") and not body_lineage:
+        # A non-UTF-8 key has no faithful text form for the key column. The
+        # record is poison: quarantined with the key's exact bytes (base64).
+        row["_kafka_key_encoding"] = meta["key_encoding"]
+        poison = poison or "non-UTF-8 Kafka key"
     if poison:
         row["_kafka_poison"] = poison
     return row

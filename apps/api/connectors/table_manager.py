@@ -90,6 +90,18 @@ class TableRestoreRefused(TableDropError):
         self.reason = reason
 
 
+class OverwriteRefused(TableDropError):
+    """The overwrite was refused before anything was changed; the message is the operator's."""
+
+    def __init__(self, table_name: str, reason: str) -> None:
+        super().__init__(table_name, RuntimeError(reason))
+        self.reason = reason
+        self.args = (reason,)
+
+    def __str__(self) -> str:
+        return self.reason
+
+
 class DestinationDeleteError(RuntimeError):
     """A destination DELETE by primary key was attempted and failed.
 

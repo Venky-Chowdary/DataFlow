@@ -186,6 +186,13 @@ KIND_MIRROR = "mirror"
 KIND_VECTOR = "vector"
 KIND_SCD2 = "scd2"
 KIND_JOB = "job_rollup"
+# D285: an overwrite set the index's previous identities aside and emptied it
+# before its first write (a failed run puts them back), so the identities read
+# back afterwards are this run's alone: dest-before is 0 for the identity close.
+VECTOR_EMPTIED_KEY = "vector_overwrite_emptied"
+#: Destination summary (run totals): documents of this run the index did not
+#: hold before, and ones it already held (replaced or unchanged) — D285.
+VECTOR_CENSUS_KEYS = ("vector_identities_added", "vector_identities_present")
 # Preflight refused the load after the source was counted and before any
 # destination write. Dest COUNT(*) was not taken. That is a measured read
 # with a refused write — not KIND_UNMEASURED, and not a balance failure.
@@ -1545,6 +1552,8 @@ def extract_vector_payload(dest: Mapping[str, Any] | None) -> dict[str, Any]:
         if isinstance(proof, dict) and proof.get("passed") is True
         else {}
     )
+    # D285: the writer's per-call identity census (documents added / already held).
+    proven.update({k: data[k] for k in VECTOR_CENSUS_KEYS if isinstance(data.get(k), int)})
     nested = data.get("vector")
     if isinstance(nested, dict) and (
         nested.get("identity_rows") is not None
@@ -1607,6 +1616,8 @@ def _account_vector(
     is not source identity. Writer chunk-upsert ack never closes.
     """
     payload = dict(vector or {})
+    if payload.get(VECTOR_EMPTIED_KEY) is True:
+        dest_count_before = 0
     identity = dest_count
     physical = _as_optional_int(payload.get("vector_rows"))
     base = dict(
@@ -1677,6 +1688,14 @@ def _account_vector(
             ),
             writer_ack_delta=(int(identity) - ack) if ack is not None else None,
         )
+    added = _as_optional_int(payload.get(VECTOR_CENSUS_KEYS[0]))
+    present = _as_optional_int(payload.get(VECTOR_CENSUS_KEYS[1]))
+    if dest_count_before > 0 and added is not None and present is not None:
+        return _account_vector_census(
+            base, read=read, identity=int(identity), before=int(dest_count_before),
+            added=added, present=present, held_out=quarantined + skipped + removed,
+            ack=ack, removal_note=removal_note,
+        )
     if dest_count_before > 0:
         return ConservationLedger(
             **base,
@@ -1735,6 +1754,45 @@ def _account_vector(
         rows_written_source=DEST_IDENTITY_READBACK,
         note=note,
         writer_ack_delta=ack_delta,
+    )
+
+
+def _account_vector_census(
+    base: dict[str, Any], *, read: int, identity: int, before: int, added: int, present: int,
+    held_out: int, ack: int | None, removal_note: str,
+) -> ConservationLedger:
+    """Close an append into an occupied index with the writer's identity census (D285).
+
+    Before each call wrote, the writer read which of its documents the index
+    already held. Every row read is then a document added, a document already
+    held (replaced or unchanged), or held out; and the index's identity count
+    grew by exactly the documents added. Either side failing to close is
+    unaccounted, never assumed.
+    """
+    unaccounted = read - (added + present + held_out)
+    drift = (identity - before) - added
+    if unaccounted == 0 and drift:
+        unaccounted = -drift  # identities the run says it added are missing (or extra)
+    if unaccounted == 0:
+        note = (
+            f"Vector identity closed: {added} document(s) added and {present} already held "
+            f"(the writer's census) equal rows read minus hold-outs; COUNT(DISTINCT source_id) "
+            f"grew from {before} to {identity}, by the {added} added."
+        )
+    else:
+        note = (
+            f"Vector identity census does not close: {read} row(s) read, {added} added, "
+            f"{present} already held, {held_out} held out; COUNT(DISTINCT source_id) went "
+            f"from {before} to {identity}. Treat as potential silent loss."
+        )
+    return ConservationLedger(
+        **base,
+        rows_written=added + present,
+        unaccounted=unaccounted,
+        balanced=unaccounted == 0,
+        rows_written_source=DEST_IDENTITY_READBACK,
+        note=note + removal_note,
+        writer_ack_delta=(identity - ack) if ack is not None else None,
     )
 
 
@@ -2600,6 +2658,10 @@ def account_job(job: Mapping[str, Any]) -> ConservationLedger:
         vector = extract_vector_payload(recon)
     elif "value_proven_rows" in (recon_vector := extract_vector_payload(recon)):
         vector = {**vector, "value_proven_rows": recon_vector["value_proven_rows"]}
+    if vector and dest.get(VECTOR_EMPTIED_KEY) is True:
+        vector = {**vector, VECTOR_EMPTIED_KEY: True}
+    if vector:  # the census rides the destination summary even when recon holds the counts
+        vector = {**vector, **{k: dest[k] for k in VECTOR_CENSUS_KEYS if isinstance(dest.get(k), int)}}
     keyset = dict(extract_keyset_payload(dest))
     for field, value in extract_keyset_payload(recon).items():
         if value is not None or field not in keyset:

@@ -6,7 +6,11 @@ import tempfile
 import time
 from typing import Any, Callable
 
-from preflight.constants import is_schemaless_dest, object_store_put_creates_key
+from preflight.constants import (
+    is_schemaless_dest,
+    non_sql_write_kind,
+    object_store_put_creates_key,
+)
 from preflight.models import (
     ColumnSchema,
     GateId,
@@ -67,6 +71,22 @@ def _plan_keeps_last(ctx: Any) -> bool:
         )
     except Exception:
         return token.strip().lower().replace("-", "_") == "keep_last"
+
+
+def _dedupe_key_targets(ctx: Any) -> list[str]:
+    """The declared dedupe key as the mapped rows name it (target columns), or []."""
+    plan = getattr(ctx, "plan", None)
+    raw = str(getattr(plan, "dedupe_key", "") or "")
+    keys = [part.strip() for part in raw.replace(";", ",").split(",") if part.strip()]
+    if not keys:
+        return []
+    by_source: dict[str, str] = {}
+    for m in getattr(plan, "mappings", None) or []:
+        src, tgt = str(getattr(m, "source", "") or ""), str(getattr(m, "target", "") or "")
+        if src and tgt:
+            by_source.setdefault(src, tgt)
+            by_source.setdefault(src.lower(), tgt)
+    return [by_source.get(k) or by_source.get(k.lower()) or k for k in keys]
 
 
 def _file_groups(rows: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
@@ -412,6 +432,33 @@ def gate_g1_source(ctx: PreflightContext) -> GateResult:
     )
 
 
+def write_refusal_reasons(probe: dict) -> list[dict]:
+    """Every named reason the destination refuses the write, in check order.
+
+    ``status: denied`` + ``detail`` is the privilege probe's own (engine-specific)
+    refusal; ``write_refusals`` are other checks (embedding provider, …) that
+    refuse the write while the privileges may be fine. ``write_refusal`` (one
+    dict) is the earlier single-reason spelling.
+    """
+    out: list[dict] = []
+    seen: set[str] = set()
+
+    def add(check: str, detail: object) -> None:
+        text = str(detail or "").strip()
+        if text and text not in seen:
+            seen.add(text)
+            out.append({"check": check, "detail": text})
+
+    if str(probe.get("status") or "").strip() == "denied":
+        add(str(probe.get("method") or "privilege"), probe.get("detail"))
+    listed = probe.get("write_refusals")
+    single = probe.get("write_refusal")
+    for item in [*(listed if isinstance(listed, list) else []), single]:
+        if isinstance(item, dict):
+            add(str(item.get("check") or "write"), item.get("detail"))
+    return out
+
+
 def gate_g2_destination(ctx: PreflightContext) -> GateResult:
     start = time.perf_counter()
     dest = ctx.plan.destination
@@ -470,15 +517,41 @@ def gate_g2_destination(ctx: PreflightContext) -> GateResult:
             _with_scope(details, evidence_scope(kind="destination_connectivity", coverage="n/a")),
         )
 
-    if not dest.can_write:
-        # Prefer probe.detail (engine-specific privilege) over generic SQL wording.
-        if probe.get("detail") and probe.get("status") == "denied":
-            return _block(
-                GateId.G2_DESTINATION,
-                str(probe["detail"]),
-                start,
-                _with_scope(details, evidence_scope(kind="destination_connectivity", coverage="n/a")),
-            )
+    can_write = bool(dest.can_write)
+    # DW-D445: a check outside the privilege probe (vector embedding provider)
+    # used to flip can_write and surface as "INSERT privilege denied" while the
+    # probe itself said can_write=true. Every check that refuses the write names
+    # itself, and the gate lists them all — a pgvector type or read-only key
+    # denial is never hidden behind the first refusal found (review L3).
+    refusals = write_refusal_reasons(probe)
+    if refusals:
+        details["can_write"] = False
+        details["write_refusals"] = refusals
+        message = refusals[0]["detail"]
+        if len(refusals) > 1:
+            message += " Also: " + " Also: ".join(r["detail"] for r in refusals[1:])
+        return _block(
+            GateId.G2_DESTINATION,
+            message,
+            start,
+            _with_scope(details, evidence_scope(kind="destination_connectivity", coverage="n/a")),
+        )
+    # Fail closed: a writable probe never overrides can_write=False (review M2).
+    # When nothing named why, say that the verdicts disagree instead of
+    # inventing a privilege the probe did not report missing.
+    if not can_write and status == "ok" and probe.get("can_write") is True:
+        dest_kind = str(getattr(dest, "db_type", "") or getattr(dest, "kind", "") or "destination")
+        return _block(
+            GateId.G2_DESTINATION,
+            f"Write not proven: the {dest_kind} privilege probe reports the destination "
+            "writable, but a later destination check refused the write without naming "
+            "a reason. Datawrap does not write on a contradicted check — re-run Validate; "
+            "if it repeats, report it with this job.",
+            start,
+            _with_scope(details, evidence_scope(kind="destination_connectivity", coverage="n/a")),
+        )
+
+    if not can_write:
         if dest.table_exists is False and not dest.can_create_table:
             return _block(
                 GateId.G2_DESTINATION,
@@ -492,6 +565,15 @@ def gate_g2_destination(ctx: PreflightContext) -> GateResult:
                 GateId.G2_DESTINATION,
                 "Destination table existence unknown — cannot prove CREATE or INSERT "
                 "privileges. Re-check table/schema name and credentials.",
+                start,
+                _with_scope(details, evidence_scope(kind="destination_connectivity", coverage="n/a")),
+            )
+        dest_kind = str(getattr(dest, "db_type", "") or getattr(dest, "kind", "") or "")
+        if non_sql_write_kind(dest_kind):
+            return _block(
+                GateId.G2_DESTINATION,
+                "Insufficient write permissions (connected, but the credentials "
+                f"lack write access to this {dest_kind} destination)",
                 start,
                 _with_scope(details, evidence_scope(kind="destination_connectivity", coverage="n/a")),
             )
@@ -513,7 +595,7 @@ def gate_g2_destination(ctx: PreflightContext) -> GateResult:
         getattr(dest, "db_type", "") or getattr(dest, "kind", "")
     )
     if dest.table_exists is False and not dest.can_create_table and not (
-        object_put and dest.can_write
+        object_put and can_write
     ):
         return _block(
             GateId.G2_DESTINATION,
@@ -536,7 +618,7 @@ def gate_g2_destination(ctx: PreflightContext) -> GateResult:
     create_note = ""
     if dest.table_exists is False and dest.can_create_table:
         create_note = "; CREATE table allowed"
-    elif dest.table_exists is False and object_put and dest.can_write:
+    elif dest.table_exists is False and object_put and can_write:
         create_note = "; missing object is created by PUT"
     elif dest.table_exists is True:
         create_note = "; target table exists"
@@ -3787,13 +3869,17 @@ def gate_g8_reconciliation(ctx: PreflightContext) -> GateResult:
         # A changelog topic repeating a key is otherwise blocked here as soon
         # as the destination table exists (D89).
         constraint_rows = mapped_rows
-        if pk_target and _plan_keeps_last(ctx):
+        # keep_last collapses on the declared dedupe key first (an overwrite has
+        # no pk_target): re-running a file overwrite into the table its first run
+        # keyed was refused for the very duplicates it collapses (D367/D402).
+        collapse_on = _dedupe_key_targets(ctx) or ([pk_target] if pk_target else [])
+        if collapse_on and _plan_keeps_last(ctx):
             from services.duplicate_policy import collapse_keep_last
 
             constraint_rows = [
                 row
                 for group in _file_groups(mapped_rows)
-                for row in collapse_keep_last(group, [pk_target])[0]
+                for row in collapse_keep_last(group, collapse_on)[0]
             ]
         composite_issues = _check_destination_unique_constraints(
             mapping_dicts,

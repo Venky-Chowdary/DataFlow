@@ -1673,16 +1673,18 @@ def summarize_reject_findings(
     correct action (fix the mapping, widen the destination, allow quarantine)
     is obvious from the run itself.
     """
+    from connectors.reject_row_ref import mask_reason, reject_row_ref
+
     seen: list[str] = []
     for d in rejected_details or []:
         # ``target`` is the table/index the writer refused into; ``column`` is
         # the cell. Preferring the table named the whole sink on every finding
         # and left the operator to guess which column was bad.
         col = str(d.get("column") or d.get("target") or "").strip()
-        reason = " ".join(str(d.get("reason") or "").split())[:180]
+        reason = " ".join(mask_reason(d.get("reason")).split())[:180]  # PII values masked (D286)
         if not col and not reason:
             continue
-        row = d.get("row")
+        row = reject_row_ref(d.get("row"))
         where = f"{col} (row {row})" if col and row else col or f"row {row}"
         entry = f"{where}: {reason}" if reason else where
         if entry not in seen:

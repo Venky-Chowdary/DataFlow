@@ -347,6 +347,8 @@ def _enforce_decision_artifact_once(
         destination_table_exists=destination_table_exists,
         dest_column_names=dest_names,
         source_column_names=source_names,
+        # DW-D344: per-column source types, so a propagate add is proven additive.
+        source_column_types=source_column_types if isinstance(source_column_types, dict) else None,
         approved_ddl_identity_hash=approved_ddl_identity_hash,
         schema_policy=schema_policy,
         live_column_types=destination_column_types if isinstance(destination_column_types, dict) else None,
