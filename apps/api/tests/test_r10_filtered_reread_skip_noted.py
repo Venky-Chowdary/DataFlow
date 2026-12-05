@@ -5,6 +5,11 @@ ladder re-reads. For any other source (a file here; Oracle, MongoDB, BigQuery
 alike) the check was skipped silently. The reconciliation now records
 ``filtered_reread: {"run": false, "engine": ...}`` with a one-line note, and
 ``{"run": true, ...}`` when it ran.
+
+Round 11: every filtered run where it did not run says so, with a reason —
+also a ladder that compared buffered records, a procedure / query source, and
+a ladder that stopped first (whose ``ladder_declined_reason`` the note repeats,
+never contradicts).
 """
 
 from __future__ import annotations
@@ -40,7 +45,9 @@ def test_a_file_source_notes_that_the_filtered_reread_did_not_run(tmp_path):
     res = UniversalTransferEngine().execute_tracked(request, "r10n" + uuid.uuid4().hex[:16])
     assert res.success, res.error
     rec = res.reconciliation or {}
-    assert rec.get("filtered_reread") == {"run": False, "engine": "csv"}, rec.get("filtered_reread")
+    assert rec.get("filtered_reread") == {"run": False, "engine": "csv", "reason": "engine_not_reread"}, rec.get(
+        "filtered_reread"
+    )
     assert "were not checked against the destination" in str(rec.get("filtered_reread_note")), rec
 
 
@@ -52,3 +59,48 @@ def test_a_sql_source_notes_that_the_filtered_reread_ran(tmp_path, job_store, re
     rec = res.reconciliation or {}
     assert rec.get("filtered_reread") == {"run": True, "engine": "sqlite"}, rec.get("filtered_reread")
     assert not rec.get("filtered_reread_note")
+
+
+def _skipped(report, *, endpoint, records=None):
+    from src.transfer.reconcile_step import _note_filtered_reread_skipped
+
+    out = dict(report)
+    _note_filtered_reread_skipped(out, {"source_filter": {"column": "qty", "op": "gt", "value": 1}}, endpoint, records)
+    return out
+
+
+def _pg(**extra):
+    from src.transfer.models import EndpointConfig
+
+    return EndpointConfig(kind="database", format="postgresql", table="t", extra=extra)
+
+
+def test_a_ladder_that_compared_buffered_records_notes_the_reread_did_not_run():
+    out = _skipped({}, endpoint=_pg(), records=[{"qty": 5}])
+    assert out["filtered_reread"] == {"run": False, "engine": "postgresql", "reason": "buffered_records"}
+    assert "compared the rows this run read and filtered itself" in out["filtered_reread_note"]
+
+
+def test_a_procedure_source_notes_the_reread_did_not_run():
+    out = _skipped({}, endpoint=_pg(source_read_mode="procedure", source_procedure="CALL p()"))
+    assert out["filtered_reread"]["reason"] == "callable_source", out
+    assert "a procedure source cannot be re-read" in out["filtered_reread_note"]
+
+
+def test_a_declined_ladder_note_repeats_its_reason():
+    out = _skipped({"ladder_declined_reason": "population_exceeds_ladder_budget"}, endpoint=_pg(), records=[{"qty": 5}])
+    assert out["filtered_reread"]["reason"] == "population_exceeds_ladder_budget"
+    assert "stopped first: population_exceeds_ladder_budget" in out["filtered_reread_note"]
+
+
+def test_a_reread_that_ran_is_left_as_it_was():
+    out = _skipped({"filtered_reread": {"run": True, "engine": "postgresql"}}, endpoint=_pg(), records=[{"qty": 5}])
+    assert out["filtered_reread"] == {"run": True, "engine": "postgresql"} and "filtered_reread_note" not in out
+
+
+def test_an_unfiltered_run_gets_no_note():
+    from src.transfer.reconcile_step import _note_filtered_reread_skipped
+
+    out: dict = {}
+    _note_filtered_reread_skipped(out, {}, _pg(), [{"qty": 5}])
+    assert out == {}

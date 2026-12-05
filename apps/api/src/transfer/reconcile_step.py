@@ -3571,18 +3571,56 @@ def _filtered_reread_disagrees(
     return out
 
 
-def _note_filtered_reread(report: dict[str, Any], dest_summary: dict[str, Any], engine: str, ran: bool) -> None:
-    """Round 10 LOW: say whether the filtered re-read was checked against the destination."""
+def _note_filtered_reread(
+    report: dict[str, Any], dest_summary: dict[str, Any], engine: str, ran: bool, reason: str = ""
+) -> None:
+    """Round 10/11 LOW: say whether the filtered re-read was checked against the destination."""
     from .proof_source_reader import _declared_filter
 
     if not _declared_filter(dest_summary):
         return
     report["filtered_reread"] = {"run": bool(ran), "engine": str(engine or "")}
-    if not ran:
-        report["filtered_reread_note"] = (
-            f"The rows the declared source filter keeps were not re-read from this {engine or 'source'} "
-            "source, so they were not checked against the destination."
-        )
+    if ran:
+        return
+    reason = reason or ("reread_failed" if str(engine).lower() in _VERIFY_READ_ENGINES else "engine_not_reread")
+    report["filtered_reread"]["reason"] = reason
+    why = {
+        "engine_not_reread": f"this {engine or 'source'} source is not one the verification re-reads",
+        "reread_failed": f"the {engine or 'source'} source could not be re-read",
+        "buffered_records": "the verification compared the rows this run read and filtered itself",
+        "callable_source": "a procedure source cannot be re-read",
+        "no_source_endpoint": "the run has no source the verification can re-read",
+        "ladder_not_run": "the verification ladder did not run",
+    }.get(reason, f"the verification ladder stopped first: {reason}")
+    report["filtered_reread_note"] = (
+        f"The rows the declared source filter keeps were not re-read from the source ({why}), "
+        "so they were not checked against the destination."
+    )
+
+
+def _note_filtered_reread_skipped(
+    report: dict[str, Any], dest_summary: dict[str, Any], source_endpoint: EndpointConfig | None,
+    records: list[dict] | None,
+) -> None:
+    """Round 11 LOW: every filtered run says when the filtered re-read did not run, and why."""
+    if not isinstance(report, dict) or "filtered_reread" in report:
+        return
+    from services.procedure_source import is_callable_source
+
+    from .connector_capabilities import resolve_driver_type
+
+    engine = resolve_driver_type(source_endpoint.format) if source_endpoint is not None else ""
+    reason = str(report.get("ladder_declined_reason") or "")
+    if not reason:
+        if source_endpoint is None:
+            reason = "no_source_endpoint"
+        elif is_callable_source(source_endpoint):
+            reason = "callable_source"
+        elif records:
+            reason = "buffered_records"
+        else:
+            reason = "ladder_not_run"
+    _note_filtered_reread(report, dest_summary, engine, False, reason)
 
 
 def _note_watermark_tie(report: dict[str, Any], dest_summary: dict[str, Any]) -> None:
@@ -7904,6 +7942,7 @@ def _run_reconciliation_impl(
             logging.getLogger(__name__).warning(
                 "verification ladder skipped: %s", exc, exc_info=exc
             )
+        _note_filtered_reread_skipped(stamped, dest_summary, source_endpoint, records)
         _note_watermark_tie(stamped, dest_summary)
         if physical_state:
             stamped["physical_state"] = dict(physical_state)
