@@ -122,3 +122,52 @@ def test_masking_a_megabyte_reason_is_bounded(shape):
     assert time.perf_counter() - start < 1.0
     assert len(out) <= 3 * ref_mod._REASON_SCAN_MAX  # a mask can be longer than its value
     assert "123-45-6789" not in out and "ann.lee" not in out
+
+
+# ------------------------------------------------------------- r6 low items
+
+
+@pytest.mark.parametrize("reason,secret", [
+    ("Out of range value for column 123456789", "123456789"),  # (a) "column" names no position
+    ("value 123 45 6789 does not match type INT", "123 45 6789"),  # (b) spaced SSN
+    ("Invalid integer: 'DE89370400440532013000'", "DE89370400440532013000"),  # (c) IBAN, compact
+    ("account DE89 3704 0044 0532 0130 00 AND more", "DE89 3704 0044 0532 0130 00"),  # (c) grouped
+    ("Invalid integer: GB82WEST12345698765432", "GB82WEST12345698765432"),  # (c) letters inside
+    ("Invalid integer: '用户@例子.广告'", "用户@例子.广告"),  # (d) non-Latin email
+    ("value ann@bücher.de rejected", "ann@bücher.de"),  # (d)
+    ("Invalid integer: 'ünal.öz@örnek.com.tr'", "ünal.öz@örnek.com.tr"),  # (d)
+])
+def test_r6_reason_gaps_are_masked(reason, secret):
+    out = mask_reason(reason)
+    assert secret not in out, out
+
+
+def test_r6_a_masked_non_latin_email_keeps_the_email_shape():
+    assert mask_reason("value 用户@例子.广告 rejected") == "value 用***@例***.广告 rejected"
+
+
+@pytest.mark.parametrize("text", [
+    "Invalid integer: 'DE00370400440532013000'",  # IBAN shape, mod-97 fails: a code
+    "Invalid value 'AB12CDEFGHIJKLMNOP' for 'sku'",
+    "Invalid integer: 'SKU-2024-000123'",
+    "batch GB82 3 of 4",
+    "Out of range value for column 'qty' at row 123456789",
+])
+def test_r6_ordinary_codes_and_positions_stay_readable(text):
+    assert mask_reason(text) == text
+
+
+@pytest.mark.parametrize("shape", ["a.", "a@", "@a.", "1 ", "1.", "DE89 ", "123 45 ", "a.b@"])
+def test_r6_the_span_scan_is_linear(shape):
+    """Not just bounded by the window: the scan itself grows linearly."""
+    small = shape * (20_000 // len(shape))
+    large = shape * (200_000 // len(shape))
+    t_small = min(_timed(ref_mod._sensitive_spans, small) for _ in range(3))
+    t_large = _timed(ref_mod._sensitive_spans, large)
+    assert t_large < 30 * t_small + 0.05, (shape, t_small, t_large)
+
+
+def _timed(fn, arg):
+    start = time.perf_counter()
+    fn(arg)
+    return time.perf_counter() - start

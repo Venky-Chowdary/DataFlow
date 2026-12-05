@@ -14,7 +14,7 @@ an empty buffer. Reviewer repro on bb2345703, upsert on ``id`` into MariaDB,
 The resume point now moves only with a page after which nothing is held
 (``stream_resume_point._hold_resume_point``), and a Kafka checkpoint that
 counted rows but holds no consumer position re-reads from the group's
-committed offsets (``_kafka_resume_point``). Every case resumes with zero rows
+committed offsets (``_checkpoint_resume_point``). Every case resumes with zero rows
 lost: SQLite and MariaDB sources, Kafka, a MariaDB and a SQLite destination,
 a legacy Kafka checkpoint, an incremental run's next fresh run (route
 watermark), and the parallel worker pool.
@@ -356,3 +356,58 @@ def test_a_held_page_saves_no_resume_point_and_says_why():
     assert "(page 2)" in run.tally.dest_summary["resume_point_note"]
     assert _hold_resume_point(run, 4, 0, None) is False
     assert "resume_point_note" not in run.tally.dest_summary and run.cur.resume_point_page == 4
+
+
+def test_a_legacy_sql_checkpoint_past_held_rows_restarts_from_the_first_row(
+    tmp_path, mongo, mariadb_table, crash
+):
+    """r6: a SQL-source checkpoint an earlier build saved while rows were held
+    (offset 6, chunk 2, nothing written) resumed at row 7 — ids 1-6 never came
+    back (027602463 failed it at Gate-8 with ids 7-18 written). It now restarts
+    from the first row, as the resume contract allows for an upsert, and says so."""
+    source = _sqlite_source(tmp_path)
+    dest = EndpointConfig(**_MYSQL, table=mariadb_table)
+    job_id = uuid.uuid4().hex[:24]
+    crash["calls"] = 2  # die on the first page: nothing written, nothing saved
+    first = UniversalTransferEngine().execute_tracked(_sql_request(source, dest), job_id)
+    assert first.success is False
+    legacy = dict(mongo.jobs[job_id].get("checkpoint") or {})
+    legacy.update({"job_id": job_id, "offset": 6, "chunk_index": 2, "rows_processed": 0, "cursor_value": "6",
+                   "status": "running", "phase": "writing", "source_type": "sqlite", "dest_type": "mysql"})
+    mongo.jobs[job_id]["checkpoint"] = legacy
+    crash["down"] = False
+    resumed = UniversalTransferEngine().execute_tracked(_sql_request(source, dest), job_id, resume=True)
+    after = _mariadb_ids(mariadb_table)
+    assert _ALL <= set(after), f"lost after resume: {sorted(_ALL - set(after))}"
+    assert resumed.success is True, resumed.error
+    assert after == sorted(_ALL | {100})
+    assert any("restarts from the first row" in str(n) for n in (resumed.ddl_executed or [])), resumed.ddl_executed
+
+
+def test_a_legacy_checkpoint_resume_is_refused_where_a_restart_could_duplicate():
+    """Unit: an append whose job already committed rows cannot restart from
+    zero; the resume is refused with the reason, never resumed past held rows."""
+    from types import SimpleNamespace
+
+    from services.checkpoint_service import Checkpoint
+    from src.transfer.stream_resume_point import _checkpoint_resume_point
+
+    def run(**overrides):
+        cfg = {"src_type": "sqlite", "shape_runner": object(), "write_mode": "insert",
+               "effective_sync": "full_refresh_append", "resume_note": "", **overrides}
+        return SimpleNamespace(cfg=SimpleNamespace(**cfg))
+
+    jobs = {"j1": {"records_processed": 5}}
+    service = SimpleNamespace(_mongo=lambda: SimpleNamespace(get_job=jobs.get))
+    legacy = Checkpoint(job_id="j1", offset=6, chunk_index=2, rows_processed=0)
+    with pytest.raises(ValueError, match="Resume refused: the saved checkpoint is past 6 source row"):
+        _checkpoint_resume_point(run(), legacy, service)
+    # Accounted rows (written, rejected or removed): a real resume point, kept.
+    kept = Checkpoint(job_id="j1", offset=6, chunk_index=2, rows_processed=0, rejected_rows=6)
+    assert _checkpoint_resume_point(run(), kept, service) is kept
+    # No recipe: nothing can have been held.
+    assert _checkpoint_resume_point(run(shape_runner=None), legacy, service) is legacy
+    # A job that committed nothing may restart from zero even as an append.
+    jobs["j1"] = {"records_processed": 0}
+    fresh = _checkpoint_resume_point(run(), legacy, service)
+    assert fresh is not legacy and not fresh.offset and not fresh.chunk_index

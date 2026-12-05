@@ -9,10 +9,19 @@ Masking rule (D286 review, N2):
   snowflake-style key). 9-15 digits can be an SSN (9), a national phone (10)
   or an E.164 number (up to 15): masked. A value any PII detector recognises
   (email, SSN, card, IP, phone) and every non-integer id are masked.
-* A writer's reason is scanned as a whole for emails, SSNs, Luhn-valid card
-  numbers, IPv4/IPv6 addresses, formatted phones and bare 9-15 digit runs
-  (unless a position word names them: ``row 123456789``), quoted or not. Type
-  and column names and other text stay readable.
+* A writer's reason is scanned as a whole for emails (any script: ``用户@例子.广告``),
+  SSNs (``123-45-6789``, ``123 45 6789``), Luhn-valid card numbers, IBANs
+  (country code + check digits that pass mod-97), IPv4/IPv6 addresses,
+  formatted phones and bare 9-15 digit runs (unless a position word names
+  them: ``row 123456789``), quoted or not. Type and column names and other
+  text stay readable. The scan is linear in the text and reads at most
+  ``_REASON_SCAN_MAX`` characters of it.
+
+So a 9-15 digit key (an order id, an epoch in milliseconds) reads as masked in
+a reason and an id; the hash is the same for the same value everywhere in a
+deployment, so messages about one row still match, and the real value stays in
+the quarantine ledger (docs/use/verification.md, "Masked values in reject
+messages").
 
 A masked value keeps a hint and a keyed hash: an email its first letters and
 top-level domain (``a***@e***.com``), anything else its first character
@@ -46,10 +55,18 @@ _INTEGER = re.compile(r"-?\d{1,19}")
 _REASON_SCAN_MAX = 2000
 #: Bare digit runs that may be an SSN, a phone or an E.164 number.
 _BARE_DIGITS = re.compile(r"(?<![\w.])\d{9,15}(?![\w]|\.\d)")
+#: SSN printed with spaces (``123 45 6789``); the dashed form is a PII pattern.
+_SSN_SPACED = re.compile(r"(?<![\w.])\d{3} \d{2} \d{4}(?![\w]|\.\d)")
+#: IBAN candidate: country code, check digits, 11-30 alphanumerics (spaces
+#: between groups allowed). Only a candidate that passes mod-97 is masked.
+_IBAN = re.compile(r"(?<![A-Za-z0-9])[A-Z]{2}\d{2}(?: ?[A-Z0-9]){11,30}(?![A-Za-z0-9])")
+#: Characters around an ``@``: a local part (``\w`` is any script) and a domain.
+_LOCAL_CHARS = frozenset(".%+-")
+_DOMAIN_CHARS = frozenset(".-")
 _IPV6 = re.compile(r"(?<![\w:.])[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?![\w:])")
 #: Words before a number that make it a position, not a value.
 _POSITION_BEFORE = re.compile(
-    r"(?:row|rows|line|offset|position|index|partition|page|batch|chunk|column)\s*[#:=]?\s*$",
+    r"(?:row|rows|line|offset|position|index|partition|page|batch|chunk)\s*[#:=]?\s*$",
     re.IGNORECASE,
 )
 _MASK_KEY_INFO = b"datawrap-reject-value-mask/v1"
@@ -96,7 +113,7 @@ def mask_value(value: Any, *, row_number: bool = False) -> str:
     category = _pii_category(probe)
     if not category and _INTEGER.fullmatch(probe) and (row_number or not _identifier_digits(probe)):
         return text
-    if category == "email":
+    if category == "email" or _is_email(probe):
         local, _, domain = probe.partition("@")
         host, _, tld = domain.rpartition(".")
         return f"{local[:1]}***@{host[:1]}***.{tld}"
@@ -113,20 +130,87 @@ def _reason_window(text: str) -> str:
     return head[:cut] + " …" if cut > 0 else "…"
 
 
+def _is_email(text: str) -> bool:
+    """``local@domain.tld`` in any script: a unicode local part and domain, and
+    a top-level domain of two or more letters (``ann@bücher.de``, ``用户@例子.广告``)."""
+    local, at, domain = text.partition("@")
+    host, dot, tld = domain.rpartition(".")
+    return bool(at and local and host and dot and len(tld) >= 2 and tld.isalpha()
+                and all(c.isalnum() or c == "_" or c in _LOCAL_CHARS for c in local)
+                and all(c.isalnum() or c == "_" or c in _DOMAIN_CHARS for c in host))
+
+
+def _email_spans(text: str) -> list[tuple[int, int]]:
+    """Every email in ``text``, found from its ``@`` outwards: linear (a regex
+    that starts a local part at every word boundary is quadratic on ``a.a.a…``)."""
+    spans: list[tuple[int, int]] = []
+    floor = 0
+    at = text.find("@")
+    while at != -1:
+        start = at
+        while start > floor and (text[start - 1].isalnum() or text[start - 1] in "_.%+-"):
+            start -= 1
+        end = at + 1
+        while end < len(text) and (text[end].isalnum() or text[end] in "_.-"):
+            end += 1
+        token = text[start:end].strip(".-")
+        lead = start + text[start:end].index(token) if token else start
+        if token and _is_email(token):
+            spans.append((lead, lead + len(token)))
+        floor = at + 1
+        at = text.find("@", at + 1)
+    return spans
+
+
+def _iban_valid(compact: str) -> bool:
+    if not 15 <= len(compact) <= 34:
+        return False
+    moved = compact[4:] + compact[:4]
+    return int("".join(str(int(c, 36)) for c in moved)) % 97 == 1
+
+
+def _iban_span(match: re.Match[str]) -> tuple[int, int] | None:
+    """The longest prefix of the candidate that is a valid IBAN (a greedy match
+    can run into the next word: ``DE89 3704 0044 0532 0130 00 AND``)."""
+    raw = match.group(0)
+    for cut in range(len(raw), 14, -1):
+        if raw[cut - 1] != " " and _iban_valid(raw[:cut].replace(" ", "")):
+            return match.start(), match.start() + cut
+    return None
+
+
+def _decimal_context(text: str, start: int, end: int) -> bool:
+    """The match is only the digits of a decimal literal (``12345.6789``);
+    bounded look-around keeps the scan linear."""
+    from services.pii_guard import _is_decimal_literal
+
+    lo, hi = max(0, start - 32), min(len(text), end + 32)
+    while start > lo and (text[start - 1].isdigit() or text[start - 1] in ".-+"):
+        start -= 1
+    while end < hi and (text[end].isdigit() or text[end] in ".eE-+"):
+        end += 1
+    token = text[start:end].strip(".-+")
+    return "." in token and _is_decimal_literal(token)
+
+
 def _sensitive_spans(text: str) -> list[tuple[int, int]]:
     """Spans of ``text`` that hold a PII value (validated, not just shaped)."""
-    from services.pii_guard import PII_PATTERNS, _inside_decimal_literal
+    from services.pii_guard import PII_PATTERNS
 
-    spans: list[tuple[int, int]] = []
+    spans = _email_spans(text)
     for label, pattern in PII_PATTERNS.items():
+        if label == "email":
+            continue  # _email_spans: any script, and linear
         for match in pattern.finditer(text):
-            if label != "email" and _inside_decimal_literal(match):
+            if label != "ip_address" and _decimal_context(text, *match.span()):
                 continue
             if _pii_category(match.group(0)):
                 spans.append(match.span())
     for match in _IPV6.finditer(text):
         if match.group(0).count(":") >= 2 and _pii_category(match.group(0)) == "ip_address":
             spans.append(match.span())
+    spans.extend(m.span() for m in _SSN_SPACED.finditer(text))
+    spans.extend(span for span in map(_iban_span, _IBAN.finditer(text)) if span)
     for match in _BARE_DIGITS.finditer(text):
         if not _POSITION_BEFORE.search(text[max(0, match.start() - 16):match.start()]):
             spans.append(match.span())
@@ -145,7 +229,7 @@ def mask_reason(reason: Any) -> str:
     (see the module docstring). Bounded: at most ``_REASON_SCAN_MAX``
     characters are scanned, so a megabyte reason costs what 2 KB does."""
     text = _reason_window(str(reason or ""))
-    if not any(ch.isdigit() or ch == "@" or ch == ":" for ch in text):
+    if not any(ch.isdigit() or ch == "@" for ch in text):
         return text
     out: list[str] = []
     last = 0
