@@ -343,12 +343,28 @@ def test_a_filter_name_two_case_twins_match_is_refused_at_save(world):
     assert "Code (matches CODE, code)" in resp.text
 
 
-def test_mariadb_mappings_saved_in_another_case_than_the_ddl_bind_the_filter(world):
+@pytest.mark.parametrize("catalog", ["answered", "unanswered"])
+def test_mariadb_mappings_saved_in_another_case_than_the_ddl_bind_the_filter(world, monkeypatch, catalog):
     """Review round 5: mappings ``ID``/``CODE`` over a MariaDB table declared ``id``/``code``
     made ``Code`` look like two twin columns (422). One column spelled twice is one
-    column: the filter binds to the DDL's ``code`` and the run copies its rows."""
+    column: the filter binds to the DDL's ``code`` and the run copies its rows.
+
+    Which spelling is saved depends on whether the save's catalog probe answered
+    within ``PROBE_SECONDS`` (8 s): bound to ``code`` when it did, kept as ``Code``
+    when it did not, and the run then binds it by its unique fold. The live
+    MariaDB schema is shared (10k+ tables on the workstation's ``dataflow``),
+    where MariaDB's information_schema key and check reads alone took ~4 s idle and
+    over 8 s under a loaded suite, so each outcome is pinned rather than raced:
+    ``answered`` gives the probe the time a crowded schema takes; ``unanswered``
+    is a source that did not answer."""
+    import services.upsert_key_door as door
+
     if not mysql_up():
         pytest.skip("live MySQL/MariaDB not available")
+    if catalog == "answered":
+        monkeypatch.setattr(door, "PROBE_SECONDS", 120.0)
+    else:
+        monkeypatch.setattr(door, "read_source_catalog", lambda *a, **k: None)
     cfg, tag, _src_table, dropped = world
     src_t, dst_t = f"d442_myc_src_{tag}", f"d442_myc_dst_{tag}"
     dropped += [("my", src_t), ("pg", dst_t)]
@@ -365,7 +381,8 @@ def test_mariadb_mappings_saved_in_another_case_than_the_ddl_bind_the_filter(wor
             "mappings": maps, "source_filter": {"column": "Code", "op": "eq", "value": "x"}}
     resp = _client().post("/schedules/", json=body)
     assert resp.status_code == 201, resp.text
-    assert resp.json()["source_filter"] == {"column": "code", "op": "eq", "value": "x"}
+    saved = "code" if catalog == "answered" else "Code"
+    assert resp.json()["source_filter"] == {"column": saved, "op": "eq", "value": "x"}
     doc = _run(resp.json()["id"])
     assert sorted(r[0] for r in _pg(cfg, f'SELECT id FROM "{dst_t}"')) == [1, 2, 3, 4]
     audit = (doc.get("reconciliation") or {}).get("source_filter_audit") or {}
