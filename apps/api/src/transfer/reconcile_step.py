@@ -3734,6 +3734,11 @@ _VERIFY_READ_ENGINES = frozenset(
 )
 
 
+#: Engines :func:`_read_verify_rows` reads (any other answers ``[]``).
+_VERIFY_READ_ENGINES = frozenset({"sqlite", "mysql", "snowflake", "sqlserver", "mssql", "azure_sql",
+                                  "postgresql", "redshift"})
+
+
 def _read_verify_rows(
     db_type: str,
     cfg: dict[str, Any],
@@ -4406,6 +4411,7 @@ def _maybe_attach_verification_ladder(
             "shaped_run_pinned_recipe",
         )
     source_reread = False
+    reread_read = False  # MED-2: the filtered re-read returned a population it read
     # D123/D132 — a source re-read is the pre-image. When the mapping renames
     # or transforms a cell, the re-read must be read by *source* name and run
     # through the writer's own mapping (below) before any layer compares it.
@@ -4435,6 +4441,8 @@ def _maybe_attach_verification_ladder(
                     report=report,
                     catalog=lambda: catalog_column_names(dialect=src_type, cfg=src_cfg, table=_src_table),
                 )
+                # ``_read_verify_rows`` answers [] for an engine it cannot read.
+                reread_read = str(src_type).lower() in _VERIFY_READ_ENGINES
             except PopulationTooLarge as exc:
                 return _return(
                     _ladder_declined(report, exc.rows_read, exc.budget),
@@ -4443,7 +4451,7 @@ def _maybe_attach_verification_ladder(
             except Exception as exc:
                 logging.getLogger(__name__).debug("ladder source load failed: %s", exc)
 
-    if source_reread and target_rows and not source_rows:
+    if reread_read and target_rows and not source_rows:
         # MED-2: a filtered re-read that kept nothing beside landed rows.
         _sm = str(dest_summary.get("sync_mode") or dest_summary.get("effective_sync_mode") or "")
         disagree = _filtered_reread_disagrees(report, dest_summary, _sm, [], target_rows, key_cols,
@@ -4577,7 +4585,7 @@ def _maybe_attach_verification_ladder(
         source_rows = _as_written(source_rows)
         before_window_rows = _as_written(before_window_rows)
         after_window_rows = _as_written(after_window_rows)
-    disagree = source_reread and _filtered_reread_disagrees(
+    disagree = reread_read and _filtered_reread_disagrees(
         report, dest_summary, sync_mode, source_rows, target_rows, key_cols, current_col=current_col,
     )
     if disagree:
