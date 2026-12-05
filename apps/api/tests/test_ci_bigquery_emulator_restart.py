@@ -27,7 +27,70 @@ def docker(monkeypatch):
     monkeypatch.setattr(life, "_port_open", lambda: True)
     monkeypatch.setattr(life, "_serving", lambda _t: True)
     monkeypatch.setattr(life.subprocess, "run", run)
+    monkeypatch.setattr(life, "_call", lambda method, path: {})
     return calls
+
+
+class _Emulator:
+    """The emulator's tables API: list (paged) and delete, with optional panics."""
+
+    def __init__(self, tables, page=1000, panics=0):
+        self.tables = list(tables)
+        self.page = page
+        self.panics = panics
+        self.deleted: list[str] = []
+
+    def __call__(self, method, path):
+        from urllib.parse import parse_qs, unquote, urlsplit
+
+        parts = urlsplit(path)
+        assert parts.path.startswith(life._TABLES_PATH), path
+        if method == "GET":
+            start = int(parse_qs(parts.query).get("pageToken", ["0"])[0])
+            page = {"tables": [{"tableReference": {"tableId": t}} for t in self.tables[start:start + self.page]]}
+            if start + self.page < len(self.tables):
+                page["nextPageToken"] = str(start + self.page)
+            return page
+        assert method == "DELETE", method
+        if self.panics:
+            self.panics -= 1
+            raise OSError("HTTP Error 500: googlesqlite: panic runtime error: slice bounds out of range")
+        name = unquote(parts.path.rsplit("/", 1)[1])
+        self.tables.remove(name)
+        self.deleted.append(name)
+        return {}
+
+
+def test_each_bigquery_module_starts_on_an_empty_dataset(docker, monkeypatch):
+    """PR #450: a fresh process still rebuilt the catalog of every table earlier modules left."""
+    monkeypatch.setenv("DATAFLOW_CI_BIGQUERY_CONTAINER", "dataflow-bigquery-emulator")
+    emulator = _Emulator([f"left_{i}" for i in range(5)] + ["odd name/1"], page=2)
+    monkeypatch.setattr(life, "_call", emulator)
+    life.before_test("tests/test_a.py::test_to_bigquery")
+    assert emulator.tables == []
+    assert sorted(emulator.deleted) == sorted([f"left_{i}" for i in range(5)] + ["odd name/1"])
+    assert len(docker) == 1
+
+    # Within the module nothing is dropped: its own tables survive between its tests.
+    emulator.tables = ["mine"]
+    life.before_test("tests/test_a.py::test_to_bigquery_again")
+    assert emulator.tables == ["mine"]
+
+
+def test_a_drop_the_emulator_panics_on_gets_one_restart(docker, monkeypatch):
+    monkeypatch.setenv("DATAFLOW_CI_BIGQUERY_CONTAINER", "dataflow-bigquery-emulator")
+    emulator = _Emulator(["a", "b"], panics=1)
+    monkeypatch.setattr(life, "_call", emulator)
+    life.before_test("tests/test_a.py::test_to_bigquery")
+    assert emulator.tables == []
+    assert len(docker) == 2
+
+
+def test_tables_that_will_not_drop_fail_loudly(docker, monkeypatch):
+    monkeypatch.setenv("DATAFLOW_CI_BIGQUERY_CONTAINER", "dataflow-bigquery-emulator")
+    monkeypatch.setattr(life, "_call", _Emulator(["a"], panics=99))
+    with pytest.raises(RuntimeError, match="kept tables from earlier test modules after a restart"):
+        life.before_test("tests/test_a.py::test_to_bigquery")
 
 
 def test_nothing_restarts_unless_ci_names_the_container(docker, monkeypatch):
