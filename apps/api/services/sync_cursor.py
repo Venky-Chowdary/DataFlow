@@ -1053,6 +1053,24 @@ def _stamp_job_watermark(job_id: str, cursor_key: str, watermark: str, cursor_co
         _logger.exception("Could not stamp watermark on job %s", job_id)
 
 
+class WatermarkNotSaved(RuntimeError):
+    """MongoDB holds this route's watermarks and refused the new one (round 13).
+
+    The write used to fall back to the local file store while every read kept
+    asking MongoDB, so later runs read the older mark there (a document over
+    MongoDB's 16 MB limit did exactly that). The run stops instead.
+    """
+
+    def __init__(self, cursor_key: str, exc: BaseException) -> None:
+        super().__init__(
+            f"The incremental watermark for this route could not be saved to MongoDB ({type(exc).__name__}). "
+            "It is not written anywhere else: MongoDB is where every run reads it, and a copy elsewhere would "
+            "leave later runs reading the older mark. The run stops here; the next run reads again from the "
+            "stored mark."
+        )
+        self.cursor_key = cursor_key
+
+
 def set_watermark(cursor_key: str, watermark: str, *, metadata: dict[str, Any] | None = None) -> None:
     """Persist watermark with CAS semantics when Mongo is available.
 
@@ -1095,8 +1113,9 @@ def set_watermark(cursor_key: str, watermark: str, *, metadata: dict[str, Any] |
                 upsert=True,
             )
             return
-        except Exception:
-            _logger.exception("Mongo set_watermark failed for %s; falling back to file", cursor_key)
+        except Exception as exc:
+            _logger.exception("Mongo set_watermark failed for %s", cursor_key)
+            raise WatermarkNotSaved(cursor_key, exc) from exc
 
     with locked_update(STORE_PATH):  # one load-modify-write at a time
         data = _load()
