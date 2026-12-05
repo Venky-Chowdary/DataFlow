@@ -3484,14 +3484,23 @@ def _source_filter_leaks(
         kept_then = _kept_when_written(
             dest_summary, fpairs, src_type, (src_type, src_cfg, str(source_endpoint.table or src_cfg.get("table") or "")),
         )
+        moved, unjudged = [], []
         try:
-            moved = [k for k in leaks if _left_filter(dst_by.get(k), src_by.get(k), fpairs, kp, kept_then)]
+            for k in leaks:
+                before = kept_then.raised
+                if _left_filter(dst_by.get(k), src_by.get(k), fpairs, kp, kept_then):
+                    moved.append(k)
+                elif kept_then.raised > before:  # round 13: the source could not judge its copy
+                    unjudged.append(k)
         finally:
             kept_then.close()
         if moved:
             report["filtered_reread_drift"] = {"left_filter": len(moved)}
             _note_kept_judge(report, kept_then)
         leaks = [k for k in leaks if k not in moved]
+        if leaks and len(unjudged) == len(leaks):  # a leak shown with unchanged cells still fails
+            return _kept_judge_unproven(report, kept_then, len(leaks))
+        leaks = [k for k in leaks if k not in unjudged]  # the failure names only the leaks it showed
     if not leaks:
         return None
     named = ", ".join("/".join(map(str, k)) for k in leaks[:5])
@@ -3709,6 +3718,19 @@ def _kept_when_written(
     return kept_when_written(dest_summary, fpairs, engine, source)
 
 
+def _kept_judge_unproven(report: dict[str, Any], kept: Any, rows: int) -> dict[str, Any]:
+    """Round 13: the source could not judge a written copy — unproven, never a writer leak."""
+    msg = (
+        "Verification ladder could not prove this run: the source could not judge the written copy of "
+        f"{rows or 'some'} row(s) the declared filter no longer keeps (its check raised "
+        f"{kept.error or 'an error'}), so whether they left the filter after the write or were written "
+        "against it cannot be told. Nothing was shown wrong; the migration is not proven."
+    )
+    out = dict(report)
+    out.update(passed=False, unproven=True, message=msg, error=msg, filter_kept_judge_failed=int(kept.raised))
+    return out
+
+
 def _note_kept_judge(report: dict[str, Any], kept: Any) -> None:
     """Name who judged that an explained row's written copy passed the filter."""
     drift = report.get("filtered_reread_drift")
@@ -3718,9 +3740,9 @@ def _note_kept_judge(report: dict[str, Any], kept: Any) -> None:
     if kept.by != "source_sql":
         note = (
             f" {drift['left_filter']} row(s) were explained as having left the declared filter after the write. "
-            "That their written copy passed the filter was judged by the writer's own filter evaluator (this "
-            "source takes no WHERE to ask instead), so a writer that misjudged those same cells would not be "
-            "caught here."
+            "That their written copy passed the filter was judged by the writer's own filter evaluator (only a "
+            "PostgreSQL source is asked to judge it; this source, Redshift included, is not), so a writer that "
+            "misjudged those same cells would not be caught here."
         )
         report["message"] = f"{str(report.get('message') or '').rstrip()}{note}".strip()
 
