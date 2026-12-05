@@ -105,6 +105,16 @@ def _pg() -> tuple[dict[str, Any], Callable[[str], Any], Callable[[str], int]]:
 
 
 def _maria() -> tuple[dict[str, Any], Callable[[str], Any], Callable[[str], int]]:
+    """MariaDB only: the zero-date leg, whose IS NULL behaviour was measured on MariaDB."""
+    return _mysql_family(require_mariadb=True)
+
+
+def _mysql_family(
+    *, require_mariadb: bool = False
+) -> tuple[dict[str, Any], Callable[[str], Any], Callable[[str], int]]:
+    """A MySQL-family source: MySQL 8 in CI, MariaDB locally. The probe's bound
+    is the server's own (MAX_EXECUTION_TIME on MySQL, max_statement_time on
+    MariaDB), so both must pass the same legs."""
     from tests.helpers.live_env import mysql_creds, mysql_up
 
     if not mysql_up():
@@ -124,7 +134,7 @@ def _maria() -> tuple[dict[str, Any], Callable[[str], Any], Callable[[str], int]
             conn.close()
 
     version = str(run("SELECT VERSION()")[0][0])
-    if "mariadb" not in version.lower():
+    if require_mariadb and "mariadb" not in version.lower():
         pytest.skip(f"not MariaDB ({version})")
 
     def running(marker: str) -> int:
@@ -139,8 +149,8 @@ def _maria() -> tuple[dict[str, Any], Callable[[str], Any], Callable[[str], int]
     return cfg, run, running
 
 
-_ENGINES = {"postgresql": _pg, "mariadb": _maria}
-_TS = {"postgresql": "timestamp", "mariadb": "DATETIME"}
+_ENGINES = {"postgresql": _pg, "mysql": _mysql_family}
+_TS = {"postgresql": "timestamp", "mysql": "DATETIME"}
 
 
 def _seed(kind: str, run: Callable[[str], Any], table: str, *, not_null: bool, nulls: int) -> None:
@@ -174,7 +184,7 @@ def _gate(cfg: dict[str, Any], table: str, *, nullable: bool = True, mode: str =
     )
 
 
-@pytest.fixture(params=["postgresql", "mariadb"])
+@pytest.fixture(params=["postgresql", "mysql"])
 def engine(request):
     cfg, run, running = _ENGINES[request.param]()
     made: list[str] = []

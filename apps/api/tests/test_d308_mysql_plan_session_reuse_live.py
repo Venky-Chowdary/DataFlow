@@ -1,4 +1,4 @@
-"""D308 — a MySQL-source plan reuses its sessions and logs in cheaply (live MariaDB).
+"""D308 — a MySQL-source plan reuses its sessions and logs in cheaply (live MySQL family).
 
 QA: a MySQL-source plan opened 23-27 fresh MySQL connections in 45 s, and
 ``test_connector`` took 23 s for MySQL against 3-5 s for PostgreSQL and SQL
@@ -36,7 +36,8 @@ from typing import Any
 import pytest
 
 
-def _maria() -> dict[str, Any]:
+def _server() -> tuple[dict[str, Any], bool]:
+    """The live MySQL-family server's credentials, and whether it is MariaDB."""
     from tests.helpers.live_env import mysql_creds, mysql_up
 
     if not mysql_up():
@@ -47,11 +48,32 @@ def _maria() -> dict[str, Any]:
     conn = pymysql.connect(host=c["host"], port=int(c["port"]), user=c["username"],
                            password=c["password"], database=c["database"])
     try:
-        if "mariadb" not in str(conn.get_server_info()).lower():
-            pytest.skip("not MariaDB")
+        return c, "mariadb" in str(conn.get_server_info()).lower()
     finally:
         conn.close()
+
+
+def _maria() -> dict[str, Any]:
+    """MariaDB-only legs: SET STATEMENT max_statement_time, the SEQUENCE engine,
+    Aria, BEGIN NOT ATOMIC, ``tx_isolation`` and ``/*M! */`` comments."""
+    c, is_maria = _server()
+    if not is_maria:
+        pytest.skip("not MariaDB")
     return c
+
+
+def _mysql_family() -> dict[str, Any]:
+    """Legs every MySQL-family server must pass (MySQL 8 in CI, MariaDB locally):
+    session reuse, login cost, the session guards and their values."""
+    return _server()[0]
+
+
+#: The tool call's statement budget on MySQL 8 (``services.statement_budget``):
+#: ``SET SESSION MAX_EXECUTION_TIME`` on checkout and its reset on checkin.
+#: MariaDB bounds each read in-statement instead, so it sends none. The login
+#: cost D308 measured is the rest.
+def _login_cost(commands: list[str]) -> list[str]:
+    return [s for s in commands if not s.upper().startswith("SET SESSION MAX_EXECUTION_TIME")]
 
 
 def _raw(c: dict[str, Any]):
@@ -98,7 +120,7 @@ class _Wire:
 def test_login_guards_cost_two_round_trips_and_guard_the_session(monkeypatch):
     from connectors.write_resilience import apply_mysql_session_guards
 
-    c = _maria()
+    c = _mysql_family()
     conn = _raw(c)
     try:
         wire = _Wire(monkeypatch)
@@ -232,7 +254,7 @@ def _pg():
 
 @pytest.mark.parametrize("mode", ["full_refresh_overwrite", "incremental_append"])
 def test_a_mysql_source_plan_logs_in_at_most_twice(monkeypatch, tmp_path, mode):
-    c = _maria()
+    c = _mysql_family()
     p = _pg()
     from services import connector_executor, connector_store, engine_pool
     from src.ai.copilot.transfer_tools import plan_transfer
@@ -265,13 +287,14 @@ def test_a_mysql_source_plan_logs_in_at_most_twice(monkeypatch, tmp_path, mode):
                             sync_mode=mode, primary_key="id", **kw)
         assert res.success, res.error
         sessions = collections.Counter(cid for cid, _s in wire.commands)
-        setup = [s for _c, s in wire.commands if s.startswith("SET ") or "@@" in s or "VERSION()" in s]
-        detail = (wire.logins, len(sessions), len(wire.commands), len(setup))
+        cost = _login_cost([s for _c, s in wire.commands])
+        setup = [s for s in cost if s.startswith("SET ") or "@@" in s or "VERSION()" in s]
+        detail = (wire.logins, len(sessions), len(cost), len(setup))
         print(f"\n{mode}: logins={detail[0]} sessions={detail[1]} commands={detail[2]} setup={detail[3]}")
         # Before: 4 logins, 162 commands (86 of them session setup).
         assert wire.logins <= 2, detail
         assert len(sessions) <= 2, detail
-        assert len(wire.commands) <= 100, detail
+        assert len(cost) <= 100, detail
         assert len(setup) <= 30, (detail, setup)
     finally:
         with conn.cursor() as cur:
@@ -288,7 +311,7 @@ def test_a_mysql_source_plan_logs_in_at_most_twice(monkeypatch, tmp_path, mode):
 
 
 def test_mysql_test_connector_costs_what_postgresql_does(monkeypatch, tmp_path):
-    c = _maria()
+    c = _mysql_family()
     from services import connector_store, engine_pool
     from src.ai.copilot.tools import get_pilot_tools
 
@@ -302,7 +325,7 @@ def test_mysql_test_connector_costs_what_postgresql_does(monkeypatch, tmp_path):
     wire = _Wire(monkeypatch)
     res = get_pilot_tools().execute("test_connector", {"connector_id": saved.id})
     assert res.success and res.output.get("ok"), (res.error, res.output)
-    sent = [s for _c, s in wire.commands]
+    sent = _login_cost([s for _c, s in wire.commands])
     print(f"\ntest_connector: logins={wire.logins} commands={len(sent)}")
     # Before: 18 commands (15 of them session setup) after one login; a
     # PostgreSQL test_connector is 16 requests including its login.
@@ -369,20 +392,26 @@ def test_state_left_by_one_borrower_never_reaches_the_next(monkeypatch, first, s
     from connectors.mysql_conn import get_connection
     from services.endpoint_session import endpoint_session_scope
 
-    c = _maria()
+    c, is_maria = _server()
+    # The same leaks on either server, spelled in its own variables: MariaDB's
+    # max_statement_time (s) / tx_isolation, MySQL 8's max_execution_time (ms) /
+    # transaction_isolation.
+    budget, iso = (("max_statement_time", "0.5"), "tx_isolation") if is_maria else (
+        ("max_execution_time", "500"), "transaction_isolation")
+    state_sql = _STATE.replace("max_statement_time", budget[0]).replace("tx_isolation", iso)
     wire = _Wire(monkeypatch)
     with endpoint_session_scope():  # a tool call's scope: these purposes share one login
         a = get_connection(purpose=first, **_kw(c))
         with a.cursor() as cur:
-            cur.execute("SET SESSION max_statement_time = 0.5, sql_mode = 'ANSI_QUOTES', "
+            cur.execute(f"SET SESSION {budget[0]} = {budget[1]}, sql_mode = 'ANSI_QUOTES', "
                         "foreign_key_checks = 0, unique_checks = 0, "
-                        "tx_isolation = 'READ-UNCOMMITTED', character_set_client = 'latin1'")
+                        f"{iso} = 'READ-UNCOMMITTED', character_set_client = 'latin1'")
             cur.execute("SET @d308_uservar = 'tenantA-secret'")
             cur.execute("CREATE TEMPORARY TABLE IF NOT EXISTS d308_tmp (x int)")
         a.close()
         b = get_connection(purpose=second, **_kw(c))
         with b.cursor() as cur:
-            cur.execute(_STATE)
+            cur.execute(state_sql)
             state = cur.fetchone()
             try:
                 cur.execute("SELECT COUNT(*) FROM d308_tmp")
@@ -469,7 +498,7 @@ def test_an_untouched_read_session_is_handed_on_without_setup(monkeypatch):
     from connectors.mysql_conn import get_connection
     from services.endpoint_session import endpoint_session_scope
 
-    c = _maria()
+    c = _mysql_family()
     wire = _Wire(monkeypatch)
     with endpoint_session_scope():
         a = get_connection(purpose="read", **_kw(c))
@@ -490,7 +519,7 @@ def test_a_wrong_password_is_never_served_a_session_opened_with_the_right_one():
     from connectors.mysql_conn import get_connection
     from services.endpoint_session import endpoint_session_scope
 
-    c = _maria()
+    c = _mysql_family()
     with endpoint_session_scope():
         a = get_connection(purpose="introspect", **_kw(c))
         a.close()
@@ -509,7 +538,7 @@ def test_a_transfer_jobs_row_reads_keep_their_own_sessions(monkeypatch):
     from connectors.mysql_conn import get_connection
     from services.endpoint_session import endpoint_session_scope
 
-    c = _maria()
+    c = _mysql_family()
     wire = _Wire(monkeypatch)
     # src.transfer.job_scope: a job shares its SFTP/MySQL catalog logins, not its reads.
     with endpoint_session_scope(engines=("sftp", "mysql", "mariadb"), share_reads=False):
@@ -635,7 +664,7 @@ def test_a_bounded_read_leaves_its_transaction_writable():
     """Review 4 (E1): ``SET STATEMENT tx_read_only=1`` on the read that opened an
     InnoDB transaction made the whole transaction read-only, so the caller's
     own write after it was refused (ERROR 1792)."""
-    c = _maria()
+    c = _mysql_family()
     import sqlalchemy as sa
 
     from src.ai.copilot.tool_deadline import deadline_scope
