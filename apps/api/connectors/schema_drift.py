@@ -560,6 +560,29 @@ def _sanitize_ddl_type(type_name: str) -> str:
     return text
 
 
+def _pg_widen_collation(dialect: str, new_type: str) -> tuple[str, str]:
+    """``(' COLLATE "name"', base type)`` for a PostgreSQL widen; else ``("", new_type)``.
+
+    The type sanitizer refuses a quote, and the dialect translation dropped the
+    clause, so a widened ``VARCHAR(10) COLLATE "en-x-icu"`` fell back to the
+    database default collation (PR #448 review). The name is checked and
+    emitted double-quoted on its own.
+    """
+    if dialect not in {"postgresql", "postgres", "cockroachdb", "yugabyte",
+                       "timescale", "supabase", "neon"}:
+        return "", new_type
+    from connectors.column_widen_restore import _PG_COLLATION_NAME
+    from services.decision_kernel.carrier_equality import split_text_attributes
+
+    attrs = split_text_attributes(new_type)
+    if not attrs.collation:
+        return "", new_type
+    if not _PG_COLLATION_NAME.fullmatch(attrs.collation):
+        raise ValueError(f"DDL collation has invalid characters: {attrs.collation!r}")
+    # Splitting the clause off must never launder what is left of the type.
+    return f' COLLATE "{attrs.collation}"', _sanitize_ddl_type(attrs.base)
+
+
 def _build_widen_ddl(
     dialect: str,
     schema: str | None,
@@ -580,6 +603,7 @@ def _build_widen_ddl(
     ``DECIMAL`` synonym).
     """
     dialect = (dialect or "").lower()
+    collate_sql, new_type = _pg_widen_collation(dialect, new_type)
     new_type = _sanitize_ddl_type(materialize_widen_type(dialect, new_type))
     if character_ddl_is_unsized(new_type):
         raise ValueError(
@@ -616,7 +640,10 @@ def _build_widen_ddl(
         if old_logical != new_logical:
             # Cross-logical casts need an explicit cast; include the length in the cast.
             using = f" USING {col_q}::{new_type}"
-        return f"ALTER TABLE {table_ref} ALTER COLUMN {col_q} TYPE {new_type}{using}"
+        return (
+            f"ALTER TABLE {table_ref} ALTER COLUMN {col_q} TYPE {new_type}"
+            f"{collate_sql}{using}"
+        )
 
     if dialect in ("mysql", "mariadb"):
         # MySQL MODIFY replaces the whole column. Restate nullability and the

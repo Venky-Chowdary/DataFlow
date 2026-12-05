@@ -15,6 +15,11 @@ from typing import Any, Callable, Mapping
 from services.decision_kernel.ddl import approved_mapping_ddl_fingerprint
 from contextlib import nullcontext
 
+from services.decision_kernel.additive_source import (
+    additive_source_candidates,
+    dest_fingerprint_before_propagation,
+    propagated_dest_columns,
+)
 from services.decision_kernel.legacy_rules import legacy_plan_rules
 from services.decision_kernel.models import (
     AssignmentStrategy,
@@ -290,19 +295,202 @@ def _datawrap_owned_columns(sync_mode: str = "", *, surrogate_approved: bool = F
     return frozenset(c.lower() for c in owned)
 
 
-def _catalog_token(type_sql: str, dest_db: str) -> str:
-    """Planned or catalog spelling, folded the way introspection reports it.
+def _carrier_tokens(planned: str, dest_db: str) -> frozenset[str]:
+    """Every token the column ``planned`` (destination DDL) introspects as.
 
-    ``catalog_read_back`` is the dialect's own canonicaliser (``timestamp with
-    time zone`` is ``TIMESTAMPTZ``, ``decimal(10, 2)`` is ``DECIMAL(10,2)``,
-    ``tinyint(1)`` is ``BOOLEAN``); widths and scales stay.
+    ``catalog_read_backs`` is the dialect's own canonicaliser: introspection
+    reports a logical spelling, not the CREATE spelling (``DATETIME(6)`` reads
+    back as ``TIMESTAMP_NTZ(6)``, ``decimal(10, 2)`` as ``DECIMAL(10,2)``,
+    ``tinyint(1)`` as ``BOOLEAN``); widths and scales stay. The
+    CHARACTER SET and COLLATE clauses are taken off here and judged by
+    :func:`_same_carrier` (``carrier_equality``): MySQL read a collated
+    ``VARCHAR(10) COLLATE utf8mb4_bin`` back as ``TEXT``, so Datawrap's own
+    column looked like dest drift (DW-D344), and dropping the clause outright
+    let a latin1 or case-folding column pass as the plan (PR #448 review).
     """
-    text = str(type_sql or "")
-    if dest_db:
-        from services.schema_introspect import catalog_read_back
+    from services.decision_kernel.carrier_equality import split_text_attributes
 
-        text = catalog_read_back(dest_db, text) or text
-    return _ddl_compare_token(text)
+    base = split_text_attributes(planned).base
+    raw = _ddl_compare_token(base)
+    if not dest_db or not base.strip():
+        return frozenset({raw})
+    tokens = {
+        _ddl_compare_token(split_text_attributes(back).base)
+        for back in _introspected_spellings(dest_db, base, catalog_defaults=True)
+    }
+    # The planned spelling counts as itself only where the catalog reads it
+    # back unchanged. Elsewhere introspection spells another column so
+    # (Oracle's DATE introspects as ``TIMESTAMP``, the plan's TIMESTAMP as
+    # ``TIMESTAMP_NTZ``): matching the raw spelling would pass that one.
+    if not tokens or raw in tokens:
+        tokens.add(raw)
+    return frozenset(tokens)
+
+
+def _same_carrier(planned: str, live: str, dest_db: str) -> bool:
+    """Same base type, and the live column keeps the plan's charset and equality.
+
+    An introspected ``live`` spelling is never read back through the catalog
+    a second time (:func:`_live_tokens`): the read-back is not idempotent
+    (MySQL reads its own ``TIMESTAMP_NTZ(6)`` as ``TIMESTAMPTZ``), so a
+    re-read refused Datawrap's own ``DATETIME(6)`` and could match an
+    outsider's column to the plan (PR #448 round-3 review HIGH 1, MED 3).
+    """
+    from services.decision_kernel.carrier_equality import text_attributes_match
+
+    return bool(_live_tokens(live, dest_db) & _carrier_tokens(planned, dest_db)) and (
+        text_attributes_match(planned, live, dest_db)
+    )
+
+
+def _live_tokens(live: str, dest_db: str) -> frozenset[str]:
+    """The tokens a live column map entry can stand for.
+
+    A live map speaks either introspection's logical spelling (compared as
+    spelled) or the catalog's own DDL spelling (``timestamp with time zone``,
+    ``numeric(10, 2)``), which reads back once. Only a spelling the engine
+    itself can declare is read back: MySQL has no ``TIMESTAMP_NTZ``, so its
+    introspected ``TIMESTAMP_NTZ(6)`` is never re-read as ``TIMESTAMPTZ``.
+    """
+    from services.decision_kernel.carrier_equality import split_text_attributes
+
+    base = split_text_attributes(live).base
+    tokens = {_ddl_compare_token(base)}
+    if dest_db and base.strip():
+        from connectors.schema_drift import _dialect_type_vocabulary
+
+        name = re.split(r"\(", base, maxsplit=1)[0].strip().upper()
+        vocabulary = _dialect_type_vocabulary((dest_db or "").strip().lower())
+        if (name in vocabulary or name.split(" ", 1)[0] in vocabulary) and not (
+            _bare_oracle_timestamp(base, dest_db)
+        ):
+            tokens.update(
+                _ddl_compare_token(split_text_attributes(back).base)
+                for back in _introspected_spellings(dest_db, base, catalog_defaults=False)
+            )
+    return frozenset(tokens)
+
+
+def _bare_oracle_timestamp(type_sql: str, dest_db: str) -> bool:
+    """An Oracle ``TIMESTAMP`` with no scale: only a DATE introspects so.
+
+    Oracle introspection always stitches DATA_SCALE onto a TIMESTAMP column
+    (``TIMESTAMP_NTZ(6)``), so a bare live ``TIMESTAMP`` is a DATE, which
+    drops fractional seconds (PR #448 round-4 review MED 2).
+    """
+    from services.dest_dialect_facts import _normalize_dest_db
+
+    return _normalize_dest_db(dest_db) == "oracle" and (
+        re.sub(r"\s+", " ", str(type_sql or "")).strip().upper() == "TIMESTAMP"
+    )
+
+
+def _introspected_spellings(
+    dest_db: str, ddl: str, *, catalog_defaults: bool,
+) -> tuple[str, ...]:
+    """How introspection reports a column declared ``ddl`` on ``dest_db``.
+
+    The catalog states what a bare declaration leaves implicit, and the
+    introspection reader stitches it on, so that is what a live column reads
+    as (PR #448 round-4 review): Oracle NUMBER(p) is NUMBER(p,0) and a bare
+    TIMESTAMP carries scale 6; SQL Server's bare DATETIME2 / DATETIMEOFFSET /
+    TIME are precision 7; Snowflake's bare TIMESTAMP_* are precision 9.
+    ``catalog_defaults`` applies those defaults (a planned declaration); a
+    live spelling is read as given. Snowflake keeps the precision the plain
+    read-back drops, as its reader does with DATETIME_PRECISION.
+    """
+    from services.dest_dialect_facts import _normalize_dest_db
+    from services.schema_introspect import catalog_read_backs
+
+    db = _normalize_dest_db(dest_db)
+    text = re.sub(r"\s+", " ", str(ddl or "")).strip()
+    spellings: list[str] = []
+    for declared in _with_catalog_defaults(db, text) if catalog_defaults else (text,):
+        m = re.fullmatch(r"(?i)(TIMESTAMP(?:_NTZ|_LTZ|_TZ)?)\s*\(\s*(\d)\s*\)", declared)
+        if db == "snowflake" and m:
+            from services.schema_introspect import _sf_to_logical
+
+            spellings.append(_sf_to_logical(m.group(1).upper(), datetime_precision=int(m.group(2))))
+            continue
+        spellings.extend(b for b in catalog_read_backs(dest_db, declared) if str(b or "").strip())
+    return tuple(spellings)
+
+
+def _with_catalog_defaults(db: str, text: str) -> tuple[str, ...]:
+    """``text`` with the precision, scale or unit its engine's catalog reports for it."""
+    if db == "oracle":
+        from services.schema_introspect_enterprise import _oracle_apply_timestamp_scale
+
+        m = re.fullmatch(r"(?i)NUMBER\s*\(\s*(\d+)\s*\)", text)
+        if m:
+            return (f"NUMBER({m.group(1)},0)",)
+        m = re.fullmatch(r"(?i)(N?VARCHAR2|N?CHAR)\s*\(\s*(\d+)\s*\)", text)
+        if m:
+            # The length unit follows NLS_LENGTH_SEMANTICS, which the reader
+            # then states (``VARCHAR(32 BYTE)``); either is the declared column.
+            return (text, *(f"{m.group(1)}({m.group(2)} {unit})" for unit in ("BYTE", "CHAR")))
+        return (_oracle_apply_timestamp_scale(text, 6),)
+    if db == "sqlserver" and re.fullmatch(r"(?i)DATETIME2|DATETIMEOFFSET|TIME", text):
+        return (f"{text}(7)",)
+    if db == "snowflake" and re.fullmatch(r"(?i)TIMESTAMP(?:_NTZ|_LTZ|_TZ)?", text):
+        return (f"{text}(9)",)
+    return (text,)
+
+
+#: Fractional-second precision and time-zone handling ride on the spelling's
+#: engine, so a temporal source spelling never matches by its neutral token.
+_TEMPORAL_TOKEN = re.compile(r"^(?:TIME|DATETIME|SMALLDATETIME)")
+
+
+def _propagated_carrier_holds(
+    source_type: str, live_type: str, dest_db: str, source_db: str = "",
+) -> bool:
+    """True when ``live_type`` is the column propagate creates for ``source_type``.
+
+    Either spelling the add can take, in the same charset and equality
+    (``carrier_equality``): the source's own type emitted verbatim, matched
+    only by its dialect-neutral token (``INT4`` lands as ``INT``), or the
+    create-new carrier Map invents for it, which is real destination DDL and
+    so is read through the destination catalog (and may be widened). The
+    source spelling is never read through the destination's catalog: its
+    mappers do not know source spellings and fall back to TEXT (PR #448
+    delta review D-1). A column of that name an outsider created, or retyped
+    after the add, is not Datawrap's (PR #448 re-review MED 1).
+    """
+    if not str(source_type or "").strip() or not str(live_type or "").strip():
+        return False
+    from services.create_width_adopt import _decimal_digits, _is_widening
+    from services.decision_kernel.carrier_equality import (
+        split_text_attributes,
+        text_attributes_match,
+    )
+    from services.decision_kernel.type_invent import create_new_mapping_target_type
+
+    source_type, live_type = str(source_type), str(live_type)
+    source_base = split_text_attributes(source_type).base
+    have = _ddl_compare_token(split_text_attributes(live_type).base)
+    # A bare NUMERIC means something different on each engine (unbounded on
+    # PostgreSQL, DECIMAL(10,0) on MySQL): only the invented carrier speaks.
+    # A bare TIMESTAMP_NTZ is DATETIME(6) as propagate creates it, not an
+    # outsider's DATETIME (fsp 0) or a session-zone MySQL TIMESTAMP (round-3
+    # review MED 2): temporal types match only through the carrier below.
+    source_token = _ddl_compare_token(source_base)
+    bare_decimal = _decimal_digits(source_base, "") is None
+    if not bare_decimal and not _TEMPORAL_TOKEN.match(source_token) and (
+        source_token == have
+    ) and text_attributes_match(source_type, live_type, dest_db):
+        return True
+    invented = create_new_mapping_target_type(source_type, dest_db, source_db=source_db)
+    if not invented:
+        return False
+    if _same_carrier(invented, live_type, dest_db):
+        return True
+    if not text_attributes_match(invented, live_type, dest_db):
+        return False
+    spellings = (invented, *_introspected_spellings(
+        dest_db, split_text_attributes(invented).base, catalog_defaults=True,
+    ))
+    return any(_is_widening(want, live_type, dest_db) for want in spellings if want)
 
 
 def planned_ddl_matches_live(
@@ -322,20 +510,20 @@ def planned_ddl_matches_live(
     if not planned or not live:
         return False
     want = {
-        str(name).strip().lower(): _catalog_token(typ, dest_db)
+        str(name).strip().lower(): str(typ)
         for name, typ in planned.items()
         if str(name).strip()
     }
     owned = owned_columns
     have = {
-        str(name).strip().lower(): _catalog_token(typ, dest_db)
+        str(name).strip().lower(): str(typ)
         for name, typ in live.items()
         if str(name).strip() and (str(name).strip().lower() not in owned
                                   or str(name).strip().lower() in want)
     }
     if not want or set(want) != set(have):
         return False
-    return all(want[name] == have[name] for name in want)
+    return all(_same_carrier(want[name], have[name], dest_db) for name in want)
 
 
 def live_widened_columns(
@@ -365,9 +553,14 @@ def live_widened_columns(
     from services.create_width_adopt import _is_widening
 
     widened: set[str] = set()
+    from services.decision_kernel.carrier_equality import text_attributes_match
+
     for name, typ in want.items():
-        if _catalog_token(typ, dest_db) == _catalog_token(have[name], dest_db):
+        if _same_carrier(typ, have[name], dest_db):
             continue
+        # A wider column in another charset or collation is not this plan.
+        if not text_attributes_match(typ, have[name], dest_db):
+            return None
         if not _is_widening(typ, have[name], dest_db):
             return None
         widened.add(name)
@@ -518,8 +711,12 @@ def create_new_validate_holds_after_dest_exists(
     reference: DecisionArtifact | None = None,
     recorded_keys: Any = None,
     require_record: bool = False,
+    additive_source_fingerprints: tuple[str, ...] = (),
 ) -> tuple[bool, str]:
     """True when a create-new Validate stamp remains the Map contract after dest exists.
+
+    ``additive_source_fingerprints``: the source as it was before columns
+    propagate adds (``additive_source``), proven by the caller.
 
     Dest appearing after the operator's first write is not dest schema drift and
     must not invent create-new. G13 (unaccounted source) and G14 (dest-only
@@ -556,7 +753,7 @@ def create_new_validate_holds_after_dest_exists(
     # fingerprint still has to match that fingerprint — "" is an extra
     # candidate, not a substitute for a drifted one.
     source_fps: list[str] = []
-    for fp in ((source_fingerprint or "").strip(), ""):
+    for fp in ((source_fingerprint or "").strip(), "", *additive_source_fingerprints):
         if fp not in source_fps:
             source_fps.append(fp)
     matched = False
@@ -630,6 +827,7 @@ def enforce_decision_artifact(
     destination_table_exists: bool | None = None,
     dest_column_names: list[str] | None = None,
     source_column_names: list[str] | None = None,
+    source_column_types: Mapping[str, str] | None = None,
     column_nullability: dict[str, bool] | None = None,
     column_defaults: dict[str, str] | None = None,
     identity_columns: list[str] | None = None,
@@ -669,24 +867,31 @@ def enforce_decision_artifact(
             return looked_up[stamp]
         return read
 
-    def _live_drifted(planned: Mapping[str, str] | None, *, allow_widening: bool = False) -> bool:
+    def _live_drifted(
+        planned: Mapping[str, str] | None,
+        *,
+        allow_widening: bool = False,
+        also_owned: frozenset[str] = frozenset(),
+    ) -> bool:
         """The live table is not the DDL this create-new plan would make (review 3 item 2).
 
         Datawrap's own bookkeeping columns for this plan and the catalog's
         spelling of a planned type are not drift; a narrowed or changed type
         and any other extra column are. ``allow_widening`` (the stamp-only
         path, as before review 3): a live column wider in the same type family
-        passes and is logged.
+        passes and is logged. ``also_owned``: source columns propagate already
+        added to the destination (DW-D344).
         """
         if not (destination_table_exists is True and live_column_types and planned):
             return False
+        mine = owned | also_owned
         if planned_ddl_matches_live(planned, live_column_types, dest_db=dest_db,
-                                    owned_columns=owned):
+                                    owned_columns=mine):
             return False
         if not allow_widening:
             return True
         widened = live_widened_columns(planned, live_column_types, dest_db=dest_db,
-                                       owned_columns=owned)
+                                       owned_columns=mine)
         if widened is None:
             return True
         logger.info("Decision Artifact: live columns wider than planned, in the same "
@@ -699,6 +904,7 @@ def enforce_decision_artifact(
     def _dest_exists_hold(
         stamp: str,
         reference: DecisionArtifact | None = None,
+        additive_fps: tuple[str, ...] = (),
     ) -> tuple[bool, str]:
         return create_new_validate_holds_after_dest_exists(
             mappings=mappings,
@@ -723,6 +929,55 @@ def enforce_decision_artifact(
             schema_policy=schema_policy,
             recorded_keys=_recorded(stamp),
             require_record=require,
+            additive_source_fingerprints=additive_fps,
+        )
+
+    additive_memo: list[list[tuple[str, frozenset[str]]]] = []
+
+    def _additive() -> list[tuple[str, frozenset[str]]]:
+        """The source before propagate's add, when that is the only source change (D344).
+
+        Never without the live destination: the add is judged against the
+        table it lands in (PR #448 review MED 3).
+        """
+        if not additive_memo:
+            known = destination_table_exists is True and bool(live_column_types)
+            additive_memo.append(additive_source_candidates(
+                mappings=mappings,
+                source_column_types=source_column_types,
+                source_fingerprint=source_fingerprint,
+                schema_policy=schema_policy,
+            ) if known else [])
+        return additive_memo[0]
+
+    def _propagated(added: frozenset[str]) -> frozenset[str] | None:
+        """The added columns already on the destination, each as propagate made it.
+
+        None when one is not: a column of that name someone else created, or
+        retyped after the add. Checked on every run, not only the first.
+        """
+        present = propagated_dest_columns(added, live_column_types)
+        live = {str(k).strip().casefold(): str(v) for k, v in (live_column_types or {}).items()}
+        src = {str(k).strip().casefold(): str(v) for k, v in (source_column_types or {}).items()}
+        for col in present:
+            if not _propagated_carrier_holds(src.get(col, ""), live.get(col, ""), dest_db,
+                                             (source_db or "").strip().lower()):
+                return None
+        return present
+
+    def _additive_refusal(planned: Mapping[str, str], propagated: frozenset[str]) -> str:
+        """'' when the destination is still the plan, plus what propagate added."""
+        if _live_drifted(planned, allow_widening=True, also_owned=propagated):
+            return drift_msg
+        return dest_exists_shape_error(
+            mappings=mappings,
+            dest_column_names=dest_column_names,
+            source_column_names=source_column_names,
+            column_nullability=column_nullability,
+            column_defaults=column_defaults,
+            identity_columns=identity_columns,
+            generated_columns=generated_columns,
+            schema_policy=schema_policy,
         )
 
     if artifact_payload:
@@ -785,11 +1040,42 @@ def enforce_decision_artifact(
             )
             if key_reason:
                 return (f"Decision Artifact refused: {key_reason}", None)
-            if dest_fp and supplied.dest_fingerprint != dest_fp:
-                if _live_drifted(dict(supplied.ddl.column_ddl or {})):
+            planned_ddl = dict(supplied.ddl.column_ddl or {})
+            # DW-D344: the only source change is columns propagate adds, proven
+            # against the stamp's own source fingerprint (PR #448 review HIGH 2).
+            added: frozenset[str] | None = None
+            if (
+                supplied.source_fingerprint
+                and src_fp
+                and supplied.source_fingerprint != src_fp
+            ):
+                added = next(
+                    (cols for fp, cols in _additive() if fp == supplied.source_fingerprint),
+                    None,
+                )
+            propagated: frozenset[str] = frozenset()
+            if added:
+                on_carrier = _propagated(added)
+                if on_carrier is None:
+                    return (drift_msg, None)
+                propagated = on_carrier
+            dest_fp_cmp: str | None = dest_fp
+            if propagated:
+                # A previous run already added them to the destination.
+                dest_fp_cmp = dest_fingerprint_before_propagation(
+                    dest_fingerprint=dest_fp, live_column_types=live_column_types,
+                    propagated=propagated, sync_mode=sync_mode,
+                )
+                if dest_fp_cmp is None:
+                    added, propagated, dest_fp_cmp = None, frozenset(), dest_fp
+            if dest_fp_cmp and supplied.dest_fingerprint != dest_fp_cmp:
+                if _live_drifted(planned_ddl, also_owned=propagated):
                     return (drift_msg, None)
                 if not supplied.dest_fingerprint:
-                    holds, hold_err = _dest_exists_hold(supplied.content_hash, supplied)
+                    holds, hold_err = _dest_exists_hold(
+                        supplied.content_hash, supplied,
+                        (supplied.source_fingerprint,) if added is not None else (),
+                    )
                     if holds:
                         return (None, supplied)
                     if hold_err:
@@ -801,6 +1087,7 @@ def enforce_decision_artifact(
                     src_fp
                     and supplied.source_fingerprint
                     and supplied.source_fingerprint != src_fp
+                    and added is None
                 ):
                     return (
                         "Decision Artifact source schema drifted since Validate — "
@@ -835,7 +1122,9 @@ def enforce_decision_artifact(
                         "refuse write.",
                         None,
                     )
-                source_same = (supplied.source_fingerprint or "") == (src_fp or "")
+                source_same = (supplied.source_fingerprint or "") == (src_fp or "") or (
+                    added is not None
+                )
                 mode_same = (not sync_mode) or _sync_modes_same(
                     sync_mode, supplied.sync_mode or sync_mode
                 )
@@ -868,7 +1157,7 @@ def enforce_decision_artifact(
                         generated_columns=generated_columns,
                         schema_policy=schema_policy,
                         dest_db=dest_db,
-                        owned_columns=owned,
+                        owned_columns=owned | propagated,
                     )
                     if shape_err:
                         return (shape_err, None)
@@ -880,11 +1169,15 @@ def enforce_decision_artifact(
                     None,
                 )
             if src_fp and supplied.source_fingerprint != src_fp:
-                return (
-                    "Decision Artifact source schema drifted since Validate — "
-                    "re-run Validate before Execute.",
-                    None,
-                )
+                if added is None:
+                    return (
+                        "Decision Artifact source schema drifted since Validate — "
+                        "re-run Validate before Execute.",
+                        None,
+                    )
+                refusal = _additive_refusal(planned_ddl, propagated)
+                if refusal:
+                    return (refusal, None)
             if approved and not decision_stamps_match(
                 approved, supplied, recorded_keys=_recorded(approved), require_record=require,
             ):
@@ -915,14 +1208,14 @@ def enforce_decision_artifact(
         if rid and rid not in route_candidates:
             route_candidates.append(rid)
 
-    def _rebuild(rid: str, dest_fp: str) -> DecisionArtifact:
+    def _rebuild(rid: str, dest_fp: str, source_fp: str | None = None) -> DecisionArtifact:
         return build_artifact_from_mappings(
             mappings,
             dest_db=dest_engine,
             source_db=(source_db or "").strip().lower(),
             tenant_id=tenant_id or "anonymous",
             route_id=rid,
-            source_fingerprint=src_fp,
+            source_fingerprint=src_fp if source_fp is None else source_fp,
             dest_fingerprint=dest_fp,
             sync_mode=sync_mode,
             error_policy=error_policy,
@@ -958,7 +1251,35 @@ def enforce_decision_artifact(
                 key_reason = key_reason or why
         if key_reason:
             return (f"Decision Artifact refused: {key_reason}", None)
-        if _live_drifted(dict(current.ddl.column_ddl or {}), allow_widening=True):
+        planned_now = dict(current.ddl.column_ddl or {})
+        # DW-D344: a schedule beat sends the hash alone. The approval was taken
+        # over the source before propagate's add (and, once a run added them,
+        # the destination without those columns).
+        for pre_fp, added in _additive():
+            on_carrier = _propagated(added)
+            if on_carrier is None:
+                continue
+            propagated = on_carrier
+            pre_dest = dest_fingerprint_before_propagation(
+                dest_fingerprint=dest_fp_now, live_column_types=live_column_types,
+                propagated=propagated, sync_mode=sync_mode,
+            )
+            if pre_dest is None:
+                continue
+            for rid in route_candidates:
+                candidate = _rebuild(rid, pre_dest, pre_fp)
+                if not stamp_refusal(approved, candidate, recorded_keys=recorded,
+                                     require_record=require):
+                    refusal = _additive_refusal(planned_now, propagated)
+                    return (refusal, None) if refusal else (None, candidate)
+            if _live_drifted(planned_now, allow_widening=True, also_owned=propagated):
+                continue
+            holds, hold_err = _dest_exists_hold(approved, additive_fps=(pre_fp,))
+            if holds:
+                return (None, current)
+            if hold_err:
+                return (hold_err, None)
+        if _live_drifted(planned_now, allow_widening=True):
             # Review 3 item 2: the create-new hold below judges the mapped
             # shape only; a live table that is not the planned DDL is drift.
             return (drift_msg, None)
