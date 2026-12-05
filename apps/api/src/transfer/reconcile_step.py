@@ -3585,6 +3585,19 @@ def _note_filtered_reread(report: dict[str, Any], dest_summary: dict[str, Any], 
         )
 
 
+def _note_watermark_tie(report: dict[str, Any], dest_summary: dict[str, Any]) -> None:
+    """Round 11: what a file route found at its stored watermark's own cursor value."""
+    tie = dest_summary.get("watermark_tie") if isinstance(dest_summary, dict) else None
+    if not isinstance(report, dict) or not isinstance(tie, dict) or not tie.get("held"):
+        return
+    report["watermark_tie"] = dict(tie)
+    note = (
+        f" {tie['held']} row(s) at the stored watermark's own cursor value were looked up at the "
+        f"destination: {tie.get('landed', 0)} already there, {tie.get('written', 0)} written by this run."
+    )
+    report["message"] = f"{str(report.get('message') or '').rstrip()}{note}".strip()
+
+
 #: Mapping transforms that write a filter cell as the source holds it (a typed
 #: cast is rendered alike by the destination-typed fingerprint).
 _CARRYING = {"", "none", "identity", "passthrough", "string", "varchar", "text"}
@@ -7891,6 +7904,7 @@ def _run_reconciliation_impl(
             logging.getLogger(__name__).warning(
                 "verification ladder skipped: %s", exc, exc_info=exc
             )
+        _note_watermark_tie(stamped, dest_summary)
         if physical_state:
             stamped["physical_state"] = dict(physical_state)
         stamped = _apply_n5_gate8_extensions(stamped, n5_ctx)

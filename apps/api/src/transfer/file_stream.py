@@ -1169,6 +1169,7 @@ def _stash_file_reconcile_sample(
     cursor_pk_source: str,
     pk_target_cols: list[str],
     cursor_type: str = "",
+    tie_rescue: Any = None,
 ) -> None:
     """Stash a bounded sample so append/incremental Gate-8 can key-align.
 
@@ -1178,19 +1179,22 @@ def _stash_file_reconcile_sample(
     """
     if dest_summary.get("reconcile_sample") or not sample_rows:
         return
-    from services.sync_cursor import cursor_value_coercer, records_after_watermark
+    from services.sync_cursor import cursor_value_coercer, records_after_watermark, watermark_tie_rescue
+
+    from .file_tie_rescue import replay_tie_rescue
 
     filtered_sample = sample_rows
     if source_filter:
         filtered_sample = apply_row_filter(sample_rows, source_filter)
     if incremental and cursor_key:
-        filtered_sample = records_after_watermark(
-            list(filtered_sample or []),
-            cursor_source_col,
-            watermark,
-            primary_key=cursor_pk_source,
-            coerce=cursor_value_coercer(cursor_type),
-        )[0]
+        with watermark_tie_rescue(replay_tie_rescue(tie_rescue)):
+            filtered_sample = records_after_watermark(
+                list(filtered_sample or []),
+                cursor_source_col,
+                watermark,
+                primary_key=cursor_pk_source,
+                coerce=cursor_value_coercer(cursor_type),
+            )[0]
     dest_summary["reconcile_sample"] = (filtered_sample or [])[:50]
     if (
         len(pk_target_cols) == 1
@@ -1233,6 +1237,7 @@ def fingerprint_parsed_file(
     workspace_id: str = "",
     keep_last_key: list[str] | None = None,
     destination: Any = None,
+    tie_rescue: Any = None,
 ) -> tuple[FingerprintAccumulator, int]:
     """Second parse of a file the writer already consumed.
 
@@ -1258,20 +1263,24 @@ def fingerprint_parsed_file(
             mappings=mappings, extras=(route,),
         )
     if incremental and cursor_source_col:
-        from services.sync_cursor import cursor_value_coercer, records_after_watermark
+        from services.sync_cursor import cursor_value_coercer, records_after_watermark, watermark_tie_rescue
 
-        # The same reading of a cell as the write's bound (review H-1).
+        from .file_tie_rescue import replay_tie_rescue
+
+        # The same reading of a cell as the write's bound (review H-1), and the
+        # same held rows at the mark's tie (round 11: replayed, not asked again).
         coerce = cursor_value_coercer(column_types.get(cursor_source_col))
-        full_iter = (
-            records_after_watermark(
-                list(batch or []),
-                cursor_source_col,
-                watermark,
-                primary_key=cursor_pk_source,
-                coerce=coerce,
-            )[0]
-            for batch in full_iter
-        )
+        replay = replay_tie_rescue(tie_rescue)
+
+        def _bounded(batches: Any) -> Any:
+            for batch in batches:
+                with watermark_tie_rescue(replay):
+                    out = records_after_watermark(
+                        list(batch or []), cursor_source_col, watermark, primary_key=cursor_pk_source, coerce=coerce,
+                    )[0]
+                yield out
+
+        full_iter = _bounded(full_iter)
     if shape_recipe is not None:
         from services.shape_apply import ShapeRunner
 
@@ -2060,6 +2069,18 @@ def stream_file_to_database(
         watermark = None
         incremental = False
         dest_summary["file_change_reread"] = True
+    # Round 11: rows held at the stored mark's own cursor value are asked of
+    # the destination, not judged by a key the mark stores stripped.
+    tie_seen: dict[str, Any] = {}
+    tie_rescue = None
+    if incremental and watermark:
+        from .file_tie_rescue import destination_tie_rescue
+
+        tie_rescue = destination_tie_rescue(
+            dest_type=dest_type, dest_cfg=dest_cfg, dest_table=dest_table,
+            dest_schema=str(getattr(destination, "schema", "") or dest_cfg.get("schema") or "public"),
+            mappings=mappings, dest_types=fingerprint_dest_types, seen=tie_seen,
+        )
 
     pk_for_copy = ""
     if contract:
@@ -2096,6 +2117,9 @@ def stream_file_to_database(
         and (getattr(destination, "extra", None) or {}).get("in_file_dedupe")
         or ""
     ).strip().lower().replace("-", "_")
+    from services.sync_cursor import begin_watermark_tie_rescue, end_watermark_tie_rescue
+
+    tie_token = begin_watermark_tie_rescue(tie_rescue)
     try:
         # An insert-mode COPY lands every source row. Incremental deduped COPY
         # already merges on the key, so only a keyed policy on an insert sync
@@ -2134,9 +2158,15 @@ def stream_file_to_database(
         )
     finally:
         reset_copy_decline_capture(copy_decline_token)
+        end_watermark_tie_rescue(tie_token)
+    if csv_fast is None and tie_rescue is not None:
+        # A COPY that declined wrote nothing: the row path asks again from scratch.
+        tie_seen.clear()
+        tie_rescue.written.clear()
     if csv_fast is not None:
         rows_before_copy = dest_summary.get(PRECOUNT_KEY)
         rows_copied, copy_ddl, dest_summary, columns = csv_fast
+        dest_summary.update(tie_seen)
         dest_summary["copy_fast_path"] = "used"
         if rows_before_copy is not None:
             dest_summary.setdefault(PRECOUNT_KEY, int(rows_before_copy))
@@ -2172,6 +2202,7 @@ def stream_file_to_database(
             cursor_pk_source=cursor_pk_source,
             shape_recipe=getattr(shape_runner, "recipe", None) if shape_runner is not None else None,
             workspace_id=getattr(shape_runner, "workspace_id", ""),
+            tie_rescue=tie_rescue,
         )
         if dest_summary.get("source_independently_reread") is True or isinstance(
             dest_summary.get("identity_alignment"), dict
@@ -2224,6 +2255,7 @@ def stream_file_to_database(
                 cursor_pk_source=cursor_pk_source,
                 pk_target_cols=[pk_for_copy] if pk_for_copy else [],
                 cursor_type=column_types.get(cursor_source_col, ""),
+                tie_rescue=tie_rescue,
             )
         # Same digest-basis stamp as the write loop — the copy path's write
         # pass fingerprinted on this basis and Gate-8 must read back on it.
@@ -2258,7 +2290,7 @@ def stream_file_to_database(
         dest_summary["in_file_dedupe"] = "keep_last"
 
     if incremental and cursor_source_col:
-        from services.sync_cursor import cursor_value_coercer
+        from services.sync_cursor import cursor_value_coercer, watermark_tie_rescue
         from services.value_serializer import present_cell_text
 
         # The watermark keeps the cell as its column's type reads it (a COPY's
@@ -2276,14 +2308,15 @@ def stream_file_to_database(
         def _bounded_batches(batches):
             nonlocal running_cursor
             for raw in batches:
-                delta, unbounded = records_after_watermark(
-                    list(raw or []),
-                    cursor_source_col,
-                    watermark,
-                    primary_key=cursor_pk_source,
-                    coerce=cursor_coerce,
-                    text_calendar_refusal=True,
-                )
+                with watermark_tie_rescue(tie_rescue):
+                    delta, unbounded = records_after_watermark(
+                        list(raw or []),
+                        cursor_source_col,
+                        watermark,
+                        primary_key=cursor_pk_source,
+                        coerce=cursor_coerce,
+                        text_calendar_refusal=True,
+                    )
                 if unbounded:
                     # A row with no cursor value cannot be proven new or already
                     # at rest. Skipping it loses data and sending it duplicates
@@ -3360,6 +3393,7 @@ def stream_file_to_database(
                 workspace_id=getattr(shape_runner, "workspace_id", ""),
                 keep_last_key=keep_last_key,
                 destination=destination,
+                tie_rescue=tie_rescue,
             )
         except Exception:
             if partial_write_pass:
@@ -3453,6 +3487,7 @@ def stream_file_to_database(
             },
         )
         dest_summary["incremental_watermark"] = running_cursor
+    dest_summary.update(tie_seen)
 
     dest_summary["checksum"] = final_checksum or last_checksum
     # A checksum with no mode is the write-pass digest. Do not overwrite
@@ -3500,6 +3535,7 @@ def stream_file_to_database(
         cursor_pk_source=cursor_pk_source,
         pk_target_cols=list(pk_target_cols or []),
         cursor_type=column_types.get(cursor_source_col, ""),
+        tie_rescue=tie_rescue,
     )
     # Reader-side population for Gate-8. Never invent from written + held_out —
     # that circularly balances short reads and hides silent under-delivery. On a

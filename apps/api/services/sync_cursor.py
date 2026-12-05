@@ -11,6 +11,8 @@ import json
 import logging
 import threading
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from collections.abc import Mapping
@@ -25,7 +27,7 @@ from services.keyset_pagination import (
     split_cursor_bookmark,
 )
 from services.platform_config import data_dir
-from services.value_serializer import json_default, present_cell_text
+from services.value_serializer import json_default, key_identity_text, present_cell_text
 
 _logger = logging.getLogger(__name__)
 
@@ -1354,9 +1356,12 @@ def row_after_watermark(
     if candidate is None:
         return None
     if pk and pk != col:
-        candidate = encode_keyset_bookmark(
-            [candidate, present_cell_text(rec.get(pk) if isinstance(rec, dict) else None) or ""]
-        )
+        # The tie part is the key exactly (round 11): only NULL is no key, and
+        # 'c ' is not 'c'. A stored mark's tie part is spelled as it always
+        # was, so a key it cannot tell from its padded twin is held at the tie,
+        # where ``records_after_watermark`` asks the destination about it.
+        tie = key_identity_text(rec.get(pk) if isinstance(rec, dict) else None)
+        candidate = f"{encode_keyset_bookmark([candidate])}{KEYSET_SEP}{tie or ''}"
     if watermark is None:
         return True
     return compare_cursor_values(candidate, watermark) > 0
@@ -1458,6 +1463,8 @@ def records_after_watermark(
     delta: list[dict[str, Any]] = []
     unbounded = 0
     unparsed = 0
+    held: list[dict[str, Any]] = []
+    tied = _tie_test(col, watermark, primary_key, coerce)
     for rec in records:
         verdict = row_after_watermark(
             rec, cursor_column, watermark, primary_key=primary_key, coerce=coerce
@@ -1470,9 +1477,59 @@ def records_after_watermark(
             continue
         if verdict:
             delta.append(rec)
+        elif tied is not None and tied(rec):
+            held.append(rec)
     if unparsed:
         _refuse_unparsed_cells(col, unparsed, getattr(coerce, "logical", "date"))
+    rescue = _TIE_RESCUE.get()
+    if held and rescue is not None:
+        delta.extend(rescue(held, primary_key))
     return delta, unbounded
+
+
+#: ``rescue(held_rows, key_column) -> rows to write`` for the file routes: the
+#: rows a composite watermark holds at its own cursor value, answered by the
+#: destination (round 11). The tie part of a stored mark is a key spelled with
+#: its padding stripped (every mark written before, and the format it keeps),
+#: and a row tied at the mark's cursor that the file adds later sorts by key,
+#: not by arrival: holding every peer at or below the stored key lost ``'c '``
+#: against a stored ``'c'`` and a new ``'b'`` alike, with the run green.
+_TIE_RESCUE: ContextVar[Any] = ContextVar("watermark_tie_rescue", default=None)
+
+
+@contextmanager
+def watermark_tie_rescue(rescue: Any):
+    """Answer the rows held at a composite watermark's tie for the duration."""
+    token = _TIE_RESCUE.set(rescue)
+    try:
+        yield
+    finally:
+        _TIE_RESCUE.reset(token)
+
+
+def begin_watermark_tie_rescue(rescue: Any) -> Any:
+    """:func:`watermark_tie_rescue` for a ``try``/``finally`` already in place; returns the token."""
+    return _TIE_RESCUE.set(rescue)
+
+
+def end_watermark_tie_rescue(token: Any) -> None:
+    _TIE_RESCUE.reset(token)
+
+
+def _tie_test(col: str, watermark: str | None, primary_key: str, coerce: Any) -> Any:
+    """``tied(rec)``: the row's cursor equals a composite watermark's cursor part; None: no tie part."""
+    pk = (primary_key or "").strip()
+    if not col or not pk or pk == col or watermark in (None, "") or not _is_composite(str(watermark)):
+        return None
+    seed, _ = split_cursor_bookmark(str(watermark), has_tiebreak=True)
+    parse = getattr(coerce, "parse", None)
+
+    def tied(rec: Any) -> bool:
+        text = present_cell_text(rec.get(col) if isinstance(rec, dict) else None)
+        cand = None if text is None else parse(text) if parse is not None else coerce(text) if coerce is not None else text
+        return cand is not None and compare_cursor_values(encode_keyset_bookmark([cand]), seed) == 0
+
+    return tied
 
 
 def _refuse_non_temporal_cells(
