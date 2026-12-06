@@ -51,6 +51,7 @@ import {
 import { Connector, PipelineSchedule, ScheduleApprovalInboxItem, StandingAuthorization, TransferJob } from "../lib/types";
 import { jobStatusBadgeClass, jobStatusLabel } from "../lib/uiUtils";
 import { scheduleCadenceLabel } from "../lib/scheduleCadence";
+import { describeScheduleRowFilter, scheduleRowFilterLabel } from "../lib/scheduleRowFilter";
 
 export const PIPELINE_TABS = ["Overview", "Schema", "History", "Config"] as const;
 export type PipelineTab = (typeof PIPELINE_TABS)[number];
@@ -687,7 +688,13 @@ export function PipelineDetailDrawer({
               )}
               {sched.primary_key && <div><dt>Primary key</dt><dd>{sched.primary_key}</dd></div>}
               {sched.cursor_column && <div><dt>Cursor</dt><dd>{sched.cursor_column}</dd></div>}
+              {describeScheduleRowFilter(sched.source_filter) || sched.source_filter_recorded === false ? (
+                <div><dt>Row filter</dt><dd>{scheduleRowFilterLabel(sched)}</dd></div>
+              ) : null}
             </dl>
+            {sched.source_filter_note ? (
+              <p className="df2-drawer-empty-line" role="note">{sched.source_filter_note}</p>
+            ) : null}
             {authorization && !authorization.revoked_at && (
               <div className="df2-approval-grant" role="group" aria-label="Delegated authority">
                 <p>
@@ -747,6 +754,7 @@ export function PipelineDetailDrawer({
             </div>
             <dl className="df2-drawer-kv">
               <div><dt>Mapped columns</dt><dd>{mappingCount || "None stored on schedule"}</dd></div>
+              <div><dt>Row filter</dt><dd>{scheduleRowFilterLabel(sched)}</dd></div>
               <div><dt>Primary key</dt><dd>{sched.primary_key || "—"}</dd></div>
               <div><dt>Cursor column</dt><dd>{sched.cursor_column || "—"}</dd></div>
               <div>

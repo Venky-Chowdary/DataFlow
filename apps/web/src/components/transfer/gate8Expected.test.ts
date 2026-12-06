@@ -424,4 +424,9 @@ describe("D335: an unmeasured watermark boundary is never 'Append delta verified
     assert.equal(isGate8AppendDeltaVerified({ ...base, passed: false }), false);
     assert.equal(isGate8AppendDeltaVerified({ ...base, boundary_check: { status: "accepted" } } as never), false);
   });
+  it("a peer left out unverified at a legacy watermark is not (MED-D)", () => {
+    const unverified = { status: "unverified", keys: [{ k: "3" }], count: 1 };
+    assert.equal(isGate8AppendDeltaVerified({ ...base, boundary_check: unverified } as never), false);
+    assert.equal(isGate8AppendDeltaVerified({ ...base, boundary_check: { status: "UNVERIFIED" } } as never), false);
+  });
 });

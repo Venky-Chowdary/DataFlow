@@ -41,3 +41,27 @@ def append_versions_by_window(
     }
     dest_cursor = to_target.get(window.cursor, window.cursor)
     return dest_cursor in set(digest_cols or [])
+
+
+def at_seed_tie(window: Any, row: Any) -> bool:
+    """True when ``row`` sits in the tie group at an inclusive seed (D359).
+
+    The run re-reads ``cursor >= watermark`` and the boundary dedupe drops the
+    tie peers an earlier run already appended. Those peers are inside the
+    window but are not this run's write: their stored copy predates any column
+    added since (``ADD COLUMN tier DEFAULT 1`` gives the re-read a value the
+    stored copy never had), so neither side of them is this run's proof.
+    """
+    from services.keyset_pagination import split_cursor_bookmark
+    from services.sync_cursor import compare_cursor_values, watermark_is_composite
+    from services.value_serializer import present_cell_text
+
+    if window is None or not getattr(window, "seed_inclusive", False) or not window.seed:
+        return False
+    if not isinstance(row, dict):
+        return False
+    text = present_cell_text(row.get(window.cursor))
+    if text is None:
+        return False
+    seed, _ = split_cursor_bookmark(str(window.seed), has_tiebreak=watermark_is_composite(window.seed))
+    return compare_cursor_values(text, seed) == 0

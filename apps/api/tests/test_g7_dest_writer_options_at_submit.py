@@ -5,7 +5,8 @@ Before: ``/transfer/run`` took writer options from ``dest_extra_json`` unchecked
 shape and fidelity bodies took a destination dict with no check at all. One
 shared validator (``services.dest_writer_options``) now guards every entry point
 that accepts a destination or its extras. Schedules carry no destination extras
-(their destination is a saved connector; unknown fields are dropped).
+(their destination is a saved connector; since DW-D442 an unknown field is
+refused with a 422 that names it, not dropped).
 """
 
 from __future__ import annotations
@@ -109,11 +110,16 @@ def test_request_models_refuse_bad_destination_options(bad):
 
 
 def test_schedules_carry_no_destination_extras():
+    from pydantic import ValidationError
+
     from src.routers.schedules_router import ScheduleCreate, ScheduleUpdate
 
     for model in (ScheduleCreate, ScheduleUpdate):
         assert not {"extra", "dest_extra", "formula_protection", "tsv_null"} & set(model.model_fields)
-        assert model.model_config.get("extra") in (None, "ignore")
+        # DW-D442: an unknown key is refused and named, never silently dropped.
+        assert model.model_config.get("extra") == "forbid"
+        with pytest.raises(ValidationError, match="formula_protection, tsv_null"):
+            model.model_validate({"name": "s", "formula_protection": "strip", "tsv_null": "NULL"})
 
 
 # ── review L: \N on a non-TSV file, and saved connectors ────────────────────

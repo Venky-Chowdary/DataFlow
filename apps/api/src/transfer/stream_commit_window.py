@@ -125,7 +125,12 @@ def route_replay_identity(cfg: Any, catalog: tuple | None) -> str:
 def bind_commit_window(run: Any, scope: Any, catalog: tuple | None, contract: Any, table: str) -> Any:
     """Plan this run's window once and return the scope that reads through it."""
     cfg = run.cfg
+    from services.filtered_empty_mark import honour_filtered_empty
+
+    scope = honour_filtered_empty(run, scope)  # DW-D442 r9
     cfg.route_watermark = scope.watermark
+    cfg.route_boundary_columns = dict(getattr(scope, "boundary_columns", None) or {})
+    cfg.route_watermark_metadata = _stored_metadata(str(getattr(scope, "cursor_key", "") or ""))
     cfg.route_quarantine_previous = (
         list(getattr(scope, "quarantined_keys", None) or []),
         bool(getattr(scope, "quarantined_keys_complete", True)),
@@ -383,7 +388,7 @@ def _note_route_quarantine(run: Any) -> None:
     cfg.route_quarantine = (keys, complete and was_complete)
 
 
-def _metadata(cfg: Any, horizon: dict[str, Any] | None) -> dict[str, Any]:
+def _metadata(cfg: Any, horizon: dict[str, Any] | None, final: Any = None) -> dict[str, Any]:
     meta: dict[str, Any] = {
         "job_id": cfg.job_id,
         "sync_mode": cfg.effective_sync,
@@ -409,6 +414,11 @@ def _metadata(cfg: Any, horizon: dict[str, Any] | None) -> dict[str, Any]:
     every, _due, counter = getattr(cfg, "census_plan", None) or (0, False, 0)
     if every:
         meta["runs_since_key_census"] = counter
+    from .stream_boundary_keyed import boundary_columns_record
+
+    seeded = boundary_columns_record(cfg, final)
+    if seeded:
+        meta["boundary_columns"] = seeded
     return meta
 
 
@@ -441,13 +451,33 @@ def _never_behind(cfg: Any, candidate: str | None) -> str | None:
     return moved if advanced else str(stored)
 
 
+def _stored_metadata(cursor_key: str) -> dict[str, Any]:
+    """The stored mark's metadata as this run found it (batch undo puts it back whole)."""
+    if not cursor_key:
+        return {}
+    try:
+        from services.sync_cursor import get_watermark_record
+
+        return dict(get_watermark_record(cursor_key)[1] or {})
+    except Exception:  # noqa: BLE001 - the undo then restores what the point itself carries
+        logger.debug("pre-run watermark metadata unread for %s", cursor_key, exc_info=True)
+        return {}
+
+
 def _restore_point(cfg: Any, cursor_key: str, before: Any) -> dict[str, Any]:
     point: dict[str, Any] = {"cursor_key": cursor_key, "watermark": before}
+    meta = getattr(cfg, "route_watermark_metadata", None)
+    if isinstance(meta, dict) and meta:
+        point["metadata"] = dict(meta)
     window = getattr(cfg, "commit_window", None)
     if window is not None and window.bound:
         # Batch undo removes this run's rows: the bound they were read under
         # goes with them, or the next run would not look for them again.
         point[HORIZON_KEY] = dict(window.previous_bound or {})
+    record = getattr(cfg, "route_boundary_columns", None)
+    if isinstance(record, dict) and record:
+        # The pre-run mark's column record goes back with it (MED-B).
+        point["boundary_columns"] = dict(record)
     return point
 
 
@@ -467,7 +497,8 @@ def persist_batch_watermark(run: Any, cursor_key: str, running_cursor: Any, befo
     # anything) already holds for every row at or below a committed batch.
     horizon = (window.previous_bound or window.bound) if window is not None else None
     set_watermark(
-        cursor_key, _never_behind(cfg, running_cursor), metadata=_metadata(cfg, horizon)
+        cursor_key, _never_behind(cfg, running_cursor),
+        metadata=_metadata(cfg, horizon, _never_behind(cfg, running_cursor)),
     )
     # D110 — batch undo restores the watermark to this pre-run value when it
     # removes the rows this advance stood for.
@@ -476,6 +507,13 @@ def persist_batch_watermark(run: Any, cursor_key: str, running_cursor: Any, befo
 
 def persist_final_watermark(run: Any, cursor_key: str, running_cursor: Any, before: Any) -> None:
     """Store the run's high mark and, with it, the bound the run read under."""
+    from services.filtered_empty_mark import record_filtered_empty
+
+    _persist_final_watermark(run, cursor_key, running_cursor, before)
+    record_filtered_empty(run, cursor_key)  # DW-D442 r9: after the mark, never instead of it
+
+
+def _persist_final_watermark(run: Any, cursor_key: str, running_cursor: Any, before: Any) -> None:
     from services.sync_cursor import set_watermark
 
     _note_route_quarantine(run)
@@ -495,7 +533,7 @@ def persist_final_watermark(run: Any, cursor_key: str, running_cursor: Any, befo
         horizon and horizon != dict(window.previous_bound or {})
     ):
         return
-    set_watermark(cursor_key, str(final), metadata=_metadata(cfg, horizon))
+    set_watermark(cursor_key, str(final), metadata=_metadata(cfg, horizon, final))
     run.tally.dest_summary.setdefault("watermark_restore_point", _restore_point(cfg, cursor_key, before))
 
 
@@ -517,11 +555,15 @@ def persist_copy_watermark(run: Any, cursor_key: str, high: str | None, before: 
         horizon and horizon != dict(window.previous_bound or {})
     ):
         return str(final)
-    set_watermark(cursor_key, str(final), metadata=_metadata(cfg, horizon))
+    set_watermark(cursor_key, str(final), metadata=_metadata(cfg, horizon, final))
     if high:
         run.tally.dest_summary.setdefault(
             "watermark_restore_point", _restore_point(cfg, cursor_key, before)
         )
+        from services.filtered_empty_mark import record_filtered_empty
+
+        # DW-D442 r10: COPY delivered rows (tally.written stays 0 on this path).
+        record_filtered_empty(run, cursor_key, wrote=True)
     return str(final)
 
 
@@ -678,9 +720,10 @@ def replay_rows_already_landed(
             # *version*: its cursor value and its identity. Content is not part
             # of it — a row edited in place without moving its cursor is
             # out-of-window drift (D188), exactly as before the window re-read
-            # it. The tie group *at* the mark keeps the rule it always had
-            # (D124): (cursor, key) for a keyed append, every column otherwise,
-            # so an upsert still rewrites a peer whose content changed.
+            # it. The tie group *at* the mark is the boundary tie: a keyed
+            # append asks stream_boundary_keyed (key and values, 5c), anything
+            # else matches every column, so an upsert still rewrites a peer
+            # whose content changed.
             whole_key = [_map_target(k, cfg.mappings) for k in getattr(cfg, "replay_key", ()) or ()]
             version = (
                 list(
@@ -707,6 +750,10 @@ def replay_rows_already_landed(
             if version is None or not keyed_append:
                 content_cols, content_error = _content_match_columns(cfg, read_cols)
             state.update(
+                # HIGH-C: a keyed append's tie group at the mark is the
+                # boundary tie of every other engine — the key lands it only
+                # when a stored copy also holds its values (5c).
+                replay_keyed_tie=keyed_append,
                 replay_cols=read_cols,
                 replay_match=version if version is not None else content_cols,
                 replay_match_error=content_error if version is None else None,
@@ -739,7 +786,10 @@ def replay_rows_already_landed(
                 sort_key=key_dest, key_values=chunk,
             )
             lowered = [{str(k).lower(): v for k, v in dr.items()} for dr in dest_rows or []]
-            for cols, bucket in ((match_cols, state["fps"]), (tie_cols, state["replay_tie_fps"])):
+            buckets = [(match_cols, state["fps"])]
+            if not state.get("replay_keyed_tie"):  # a keyed tie group reads its own copies
+                buckets.append((tie_cols, state["replay_tie_fps"]))
+            for cols, bucket in buckets:
                 tups = [tuple(low.get(str(c).lower()) for c in cols) for low in lowered]
                 bucket.update(
                     fp
@@ -766,9 +816,18 @@ def replay_rows_already_landed(
             (tie_idx, tie_cols, state["replay_tie_fps"], state.get("new_cols") or [],
              state.get("replay_tie_error"), True),
         ):
+            peers_in = [rows[i] for i in group]
+            if at_mark and group and state.get("replay_keyed_tie"):
+                from .stream_boundary_keyed import append_boundary_rows_landed
+
+                drop = append_boundary_rows_landed(
+                    run, list(headers or []), peers_in, cursor_dest_col=cursor_dest,
+                    watermark=through, keyed=True, verify=verify,
+                )
+                landed.update(group[i] for i in drop)
+                continue
             if not (group and fps):
                 continue
-            peers_in = [rows[i] for i in group]
             try:
                 if error is not None:
                     raise error

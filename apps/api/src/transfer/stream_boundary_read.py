@@ -322,7 +322,7 @@ def read_candidates(
         cols = {c.lower(): by_name[c.casefold()] for c in names}
         fam = family_or_kind(dialect)
         where = stored_instant_predicate(cols[cursor_col.lower()], str(watermark), fam, engine)
-        select = [cols[c.lower()] for c in names]
+        select = [_as_stored(cols[c.lower()], sa) for c in names]
         with engine.connect() as conn:
             _bound_session(conn, fam)
             if keys is None:
@@ -349,6 +349,18 @@ def read_candidates(
                         yield {c.lower(): v for c, v in zip(names, row)}
     finally:
         release_engine(engine)
+
+
+def _as_stored(col: Any, sa: Any) -> Any:
+    """The column as the driver returns it: a reflected FLOAT/DOUBLE is not a Decimal.
+
+    SQLAlchemy's MySQL DOUBLE is ``asdecimal=True`` with scale 10, so the stored
+    3.141592653589793 read back as Decimal('3.1415926536') and an unchanged
+    peer at the watermark read as an edit (HIGH-E). DECIMAL/NUMERIC keep theirs.
+    """
+    if isinstance(col.type, sa.Float) and getattr(col.type, "asdecimal", False):
+        return sa.type_coerce(col, sa.Float(asdecimal=False)).label(col.name)
+    return col
 
 
 def _sample_rows(*, dialect, dest_cfg, table, cursor_col, watermark, key_cols, keys, columns, ddl=""):

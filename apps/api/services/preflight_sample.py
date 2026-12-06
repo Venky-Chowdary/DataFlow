@@ -184,7 +184,9 @@ def engine_sample_rows(
         from services.row_filter import apply_row_filter
 
         read = len(rows)
-        rows = apply_row_filter(rows, dict(source_filter))
+        from services.filter_column_presence import source_engine
+
+        rows = apply_row_filter(rows, dict(source_filter), engine=source_engine(source_format) or None)
         if not rows:
             return EngineSample(
                 unavailable_reason=(

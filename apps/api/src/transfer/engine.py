@@ -112,6 +112,7 @@ except ImportError:  # pragma: no cover - compatibility for tests with api root 
 
 from services.overwrite_governance_gate import apply_destination_ddl_approval
 from services.file_export_append import land_export_bytes
+from services.filter_column_presence import refuse_missing_filter_columns
 
 from .adapters import (
     FileExportMapBlocked,
@@ -1659,8 +1660,13 @@ class UniversalTransferEngine:
                     ),
                 )
             schema = _authoritative_source_schema(request.source, schema, columns)
+            if (refused := refuse_missing_filter_columns(request, job_id, mongo, columns, src_fmt)) is not None:
+                return refused
             if request.source_filter:
-                records = apply_row_filter(records, request.source_filter, engine=src_fmt)
+                records = apply_row_filter(
+                    records, request.source_filter, engine=src_fmt,
+                    column_types=schema if isinstance(schema, dict) else None,
+                )
             from services.duplicate_policy import keep_last_records
             records = keep_last_records(request, records, schema)
             # The batch path reads the source whole, so an incremental mode has
@@ -3176,8 +3182,13 @@ class UniversalTransferEngine:
 
             read_columns = list(columns)
             raw_sample_size = len(sample_rows)
+            if (refused := refuse_missing_filter_columns(request, job_id, mongo, columns, src_fmt)) is not None:
+                return refused
             if request.source_filter:
-                sample_rows = apply_row_filter(sample_rows, request.source_filter, engine=src_fmt)
+                sample_rows = apply_row_filter(
+                    sample_rows, request.source_filter, engine=src_fmt,
+                    column_types=schema if isinstance(schema, dict) else None,
+                )
 
             # The recipe runs on the read, so Map, the narrowing scan and the DDL
             # identity are decided from the shaped columns and values the writer
@@ -4383,6 +4394,8 @@ class UniversalTransferEngine:
                     job_id=job_id,
                 )
 
+            if (refused := refuse_missing_filter_columns(request, job_id, mongo, columns, src_fmt)) is not None:
+                return refused
             if request.source_filter:
                 sample_rows = apply_row_filter(sample_rows, request.source_filter, engine=src_fmt)
 

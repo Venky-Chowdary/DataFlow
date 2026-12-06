@@ -95,8 +95,7 @@ def _boundary_rows_already_landed(
                     len(drop),
                     str(cur_val),
                 )
-                if keyed_append:
-                    _record_landed_boundary_keys(run, headers, [peers[i] for i in drop])
+                _record_landed_boundary_keys(run, headers, [peers[i] for i in drop])
             return {boundary_idx[i] for i in drop}
         if cur._boundary_fps_state["fps"] is None:
             # A run that ADDs a column (approved schema evolution) re-reads
@@ -181,10 +180,9 @@ def _boundary_rows_already_landed(
                 len(drop),
                 str(cur_val),
             )
-            if keyed_append:
-                _record_landed_boundary_keys(
-                    run, headers, [rows[boundary_idx[i]] for i in drop]
-                )
+            _record_landed_boundary_keys(
+                run, headers, [rows[boundary_idx[i]] for i in drop]
+            )
         return {boundary_idx[i] for i in drop}
     except Exception as exc:
         from .stream_boundary_keyed import BoundaryHeldBack, BoundaryRefused
@@ -208,6 +206,52 @@ def _boundary_rows_already_landed(
         ) from exc
 
 
+#: dest_summary map of ``{source column: declared type}`` the filter compared by.
+SOURCE_FILTER_TYPES = "source_filter_types"
+#: dest_summary map of ``{filter column: the source column it read}`` ("" for none).
+SOURCE_FILTER_COLUMNS = "source_filter_columns"
+#: dest_summary list of the source's column names as the filtered read saw them.
+SOURCE_FILTER_SOURCE_COLUMNS = "source_filter_source_columns"
+
+
+def _source_filter_types(run) -> dict[str, str] | None:
+    """The declared source types of the filter's columns, recorded once per run.
+
+    F1: the filter compares each literal as its column's type, as the source's
+    WHERE does. The types it used are published on the summary so every proof
+    that re-applies the filter compares the same way.
+    """
+    from services.row_filter import filter_columns
+    from services.row_filter_typed import lookup_type
+
+    cfg = run.cfg
+    schema = getattr(cfg, "schema", None)
+    if not isinstance(schema, dict) or not schema:
+        return None
+    types = {
+        c: str(t)
+        for c in filter_columns(cfg.source_filter)
+        if (t := lookup_type(schema, c))
+    }
+    summary = getattr(getattr(run, "tally", None), "dest_summary", None)
+    if isinstance(summary, dict) and types and SOURCE_FILTER_TYPES not in summary:
+        summary[SOURCE_FILTER_TYPES] = dict(types)
+    if isinstance(summary, dict) and SOURCE_FILTER_COLUMNS not in summary:
+        # DW-D442: which source column each filter column read, by the rule the
+        # filter applies to a read row (exact name, else a unique case-fold),
+        # so the destination audit never folds ``CODE`` onto a twin ``code``.
+        from services.row_filter import filter_read_column
+
+        names = [str(k) for k in schema]
+        summary[SOURCE_FILTER_COLUMNS] = {
+            c: filter_read_column(names, c) for c in filter_columns(cfg.source_filter) if c
+        }
+        # Which column a mapping's source names is judged by the same rule
+        # (MySQL mappings saved as ``CODE`` copy the DDL's ``code``).
+        summary[SOURCE_FILTER_SOURCE_COLUMNS] = names
+    return schema
+
+
 #: dest_summary list of ``{target key column: value}`` for keyed-append tie
 #: peers the boundary dedupe left in place (an earlier run's write).
 LANDED_BOUNDARY_KEYS = "incremental_window_landed_keys"
@@ -223,15 +267,25 @@ def _record_landed_boundary_keys(run, headers: list[str], rows: list[list[str]])
     """
     cfg = run.cfg
     summary = getattr(run.tally, "dest_summary", None)
-    if not isinstance(summary, dict) or not cfg.pk_target_cols:
-        return
     to_source = {
         str(m.get("target") or ""): str(m.get("source") or "")
         for m in cfg.mappings or []
         if isinstance(m, dict) and m.get("target") and m.get("source")
     }
+    key_cols = list(cfg.pk_target_cols or [])
+    if not key_cols:
+        # An append with no destination key: the transform proof's raw-pin
+        # ledger keys the run by the source's unique key, and it is told
+        # which of those keys were an earlier run's copy by this list (D359 / F2).
+        to_target = {s: t for t, s in to_source.items()}
+        key_cols = [
+            to_target.get(c, c)
+            for c in getattr(getattr(cfg, "pin_ledger", None), "key_columns", None) or []
+        ]
+    if not isinstance(summary, dict) or not key_cols:
+        return
     positions = {}
-    for col in cfg.pk_target_cols:
+    for col in key_cols:
         idx = header_column_index(headers or [], to_source.get(col, col))
         if idx is None:
             return
@@ -396,8 +450,9 @@ def _filter_batch(run, batch):
     capture_batch(cfg.job_id, _journal_stream_name(cfg), batch)
     if cfg.source_filter and batch.rows:
         before = len(batch.rows)
+        filter_types = _source_filter_types(run)
         batch.rows = apply_row_filter_to_matrix(
-            batch.headers, batch.rows, cfg.source_filter
+            batch.headers, batch.rows, cfg.source_filter, column_types=filter_types, engine=cfg.src_type
         )
         removed = before - len(batch.rows)
         try:

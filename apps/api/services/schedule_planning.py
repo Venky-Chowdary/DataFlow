@@ -73,6 +73,8 @@ def plan_schedule_route(payload: dict[str, Any]) -> dict[str, Any]:
         primary_key=key,
         dedupe_key=str(payload.get("dedupe_key") or ""),
         dedupe_key_equality=str(payload.get("dedupe_key_equality") or ""),
+        # The plan judges the rows the runs read: the schedule's row filter (DW-D442).
+        source_filter=dict(payload.get("source_filter") or {}) or None,
         cursor_column=str(payload.get("cursor_column") or ""),
         cursor_semantics=str(payload.get("cursor_semantics") or ""),
         # Plan where this schedule's runs write (QA review Q5).

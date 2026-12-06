@@ -37,6 +37,7 @@ from connectors.writer_common import (  # noqa: E402
 from services.keyset_pagination import header_column_index  # noqa: E402
 from services.column_digest import stamp_source as stamp_source_columns  # noqa: E402
 from services.keyed_write_witness import begin_keyed_write_witness  # noqa: E402
+from services.filter_column_presence import filter_matched_no_rows as _filter_matched_none, incremental_pass_kept_none as _first_pass_kept_none, refuse_stream_filter_columns as _no_unread_filter  # noqa: E402,E501
 
 # Keep resilient batch/quarantine path importable for streaming callers.
 from services.bounded_collections import BoundedStrings
@@ -778,6 +779,9 @@ def _stream_database_transfer_impl(
     # and the row path counts its own from the same mark (62,528 of 40,000).
     _progress_mark = progress_mark()
     fast = None
+    from .copy_boundary_tie import CopyTieCheck
+
+    _tie_check = CopyTieCheck(run)  # 5c on the COPY route's tie group
     try:
         from services.export_dialect import tsv_null_from
 
@@ -832,8 +836,10 @@ def _stream_database_transfer_impl(
             progress_rewind(_progress_mark)
         reset_copy_decline_capture(_decline_token)
         reset_fast_path_create_scope(_create_scope_token)
+        _tie_check.reset()
     if fast is not None:
         rows_copied, run.cfg.ddl_log, run.tally.dest_summary, run.cfg.columns = fast
+        _tie_check.note()
         run.tally.dest_summary["copy_fast_path"] = "used"
         mark_write_complete(run.cfg.destination, str(run.cfg.dest_table or ""))  # D302: kept on a later cancel
         if run.cfg.coverage_record:  # this table's verdict (multi-table run, own map)
@@ -1457,6 +1463,7 @@ def _stream_database_transfer_impl(
         run.cfg.columns = list(run.cfg.schema.keys())
     if not run.cfg.columns:
         raise ValueError(f"Source table `{run.cfg.table}` has no columns or is empty")
+    _no_unread_filter(run.cfg.source, run.cfg.source_filter, run.cfg.columns, run.cfg.table)  # D442 r8
 
     # Schemaless sources — absorb sparse attrs discovered mid-transfer so they
     # are never silently dropped from destination writes (Dynamo/Mongo/ES/Redis).
@@ -2870,7 +2877,7 @@ def _stream_database_transfer_impl(
                     )
                 state["conn"] = None
 
-    if run.cfg.incremental and incremental_pass_empty(run.tally):
+    if run.cfg.incremental and incremental_pass_empty(run.tally) and not _first_pass_kept_none(run, filtered_on_read_total, job_start_watermark):  # D442
         run.cfg.ddl_log.append("INCREMENTAL — no new rows since last watermark")
         run.tally.dest_summary["sync_mode"] = run.cfg.effective_sync
         # No batch ran, so no writer summary named the table; the job record
@@ -2939,7 +2946,7 @@ def _stream_database_transfer_impl(
             )
         if run.cfg.columns and (run.cfg.total_rows == 0 or (getattr(run.cfg.destination, "extra", None) or {}).get(
             "create_empty_source"
-        )):  # measured empty: one stream of several has no engine peek of its own (review 6)
+        ) or _filter_matched_none(run, filtered_on_read_total)):  # measured empty, or D442 r8 filter kept none
             written_n, checksum, empty_summary = _stream._write_batch(
                 run.cfg.dest_type,
                 run.cfg.destination,
@@ -2965,7 +2972,7 @@ def _stream_database_transfer_impl(
             )
             run.tally.dest_summary.update(empty_summary or {})
             run.tally.dest_summary["source_row_count"] = 0
-            run.tally.dest_summary["empty_source_table"] = True
+            run.tally.dest_summary["empty_source_table"] = not run.tally.dest_summary.get("source_filter_matched_no_rows")
             run.tally.dest_summary["checksum"] = checksum
             run.cfg.ddl_log.append(f"CREATE TABLE {run.cfg.dest_table} — source has columns and 0 rows")
             return int(written_n or 0), run.cfg.ddl_log, run.tally.dest_summary, run.cfg.columns
@@ -3273,7 +3280,8 @@ def _stream_database_transfer_impl(
                         # digest has to cover the same population — hashing the rows
                         # it removed would fail Gate-8 on a correct run.
                         digest_rows = apply_row_filter_to_matrix(
-                            batch.headers, digest_rows, run.cfg.source_filter
+                            batch.headers, digest_rows, run.cfg.source_filter,
+                            column_types=run.cfg.schema or None, engine=run.cfg.src_type,
                         )
                     if run.cfg.fk_orphan_guard is not None and digest_rows:
                         # Orphans were quarantined, not written: the digest covers

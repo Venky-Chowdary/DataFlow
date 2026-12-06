@@ -18,6 +18,10 @@ REST handlers):
   watermark — neither is a full pass, and their reports say what they read.
 * An incremental *append* or SCD2 re-run is not converted: a full pass would
   write committed rows again (append) or reopen closed history (SCD2).
+* DW-D442: a schedule whose row filter changed since its last completed run
+  (``source_filter_run_digest``) makes its next incremental upsert a full pass
+  too — the watermark was measured under the old filter, so rows a widened
+  filter admits are older than it and a delta read never selects them.
 """
 
 from __future__ import annotations
@@ -57,7 +61,9 @@ def _stored_watermark(parent_job: dict | None) -> tuple[Any, str]:
     return (None if value in (None, "") else value), ""
 
 
-def apply_full_pass(xfer_req: Any, *, parent_job: dict | None, action: str) -> dict | None:
+def apply_full_pass(
+    xfer_req: Any, *, parent_job: dict | None, action: str, reason: str = ""
+) -> dict | None:
     """Make an operator re-run/retry of an incremental upsert a full pass.
 
     Returns the ``read_scope`` record for the new job, or ``None`` when the
@@ -91,6 +97,8 @@ def apply_full_pass(xfer_req: Any, *, parent_job: dict | None, action: str) -> d
             "the whole source is re-read and every row is upserted on the key; the "
             f"saved watermark ({watermark if watermark not in (None, '') else 'none'}) "
             "is ignored."
+        ) if not reason else reason.format(
+            watermark=watermark if watermark not in (None, "") else "none"
         ),
     }
 
@@ -184,6 +192,28 @@ def _route_watermark_stored(xfer_req: Any) -> bool:
     return getattr(scope, "watermark", None) not in (None, "")
 
 
+#: ``read_scope.action`` of the run after a schedule's row filter changed.
+FILTER_CHANGE_ACTION = "filter_change"
+FILTER_CHANGE_REASON = (
+    "The row filter changed since this schedule's last completed run, so this run is "
+    "a full pass: the whole filtered source is re-read and every row is upserted on "
+    "the key, so rows the new filter admits land even when they are older than the "
+    "saved watermark ({watermark}), which this run neither uses nor moves (DW-D442)."
+)
+
+
+def filter_changed_since_last_run(sched: Any) -> bool:
+    """True when the schedule's filter is not the one its last completed run applied.
+
+    ``source_filter_run_digest`` is written when a run completes; a schedule
+    stored before it existed ran unfiltered (its digest is ``""``).
+    """
+    from services.schedule_request_fields import source_filter_digest
+
+    current = source_filter_digest(getattr(sched, "source_filter", None) or {})
+    return current != str(getattr(sched, "source_filter_run_digest", "") or "")
+
+
 def apply_schedule_full_pass(xfer_req: Any, sched: Any, *, attempt: int) -> dict | None:
     """D210/D208: a schedule's retry, and its first run after a failed run, is a
     full pass of an incremental upsert.
@@ -195,7 +225,10 @@ def apply_schedule_full_pass(xfer_req: Any, sched: Any, *, attempt: int) -> dict
     the saved watermark is neither used nor moved.
     """
     after_failure = attempt > 0 or _last_written_run_failed(sched)
-    if not after_failure:
+    # DW-D442 review: the stored watermark was measured under the old filter, so
+    # continuing from it never reads the rows a widened filter now admits.
+    filter_changed = not after_failure and filter_changed_since_last_run(sched)
+    if not (after_failure or filter_changed):
         return None
     if not _route_watermark_stored(xfer_req):
         # D433: no watermark has been committed on this route (the failed run
@@ -213,4 +246,8 @@ def apply_schedule_full_pass(xfer_req: Any, sched: Any, *, attempt: int) -> dict
             parent = get_mongodb_service().get_job(last_job_id)
         except Exception:  # noqa: BLE001 - the report's watermark is informational
             parent = None
+    if filter_changed:
+        return apply_full_pass(
+            xfer_req, parent_job=parent, action=FILTER_CHANGE_ACTION, reason=FILTER_CHANGE_REASON
+        )
     return apply_full_pass(xfer_req, parent_job=parent, action="retry")
