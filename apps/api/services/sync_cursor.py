@@ -679,12 +679,18 @@ class IncrementalReadScope:
     runs_since_key_census: int = 0
     #: Last every-row confirmation of a text cursor's shape (``{}`` when none).
     text_shape_check: Mapping[str, Any] = field(default_factory=dict)
+    #: Destination columns the stored watermark's rows were written with
+    #: (``{"watermark", "columns"}``; ``{}`` when unrecorded).
+    boundary_columns: Mapping[str, Any] = field(default_factory=dict)
     #: Source keys this route quarantined (services.incremental_census).
     quarantined_keys: list = field(default_factory=list)
     quarantined_keys_complete: bool = True
     #: This run's commit-safe window (services.commit_safe_window), attached by
     #: a read path that de-duplicates re-read rows. None = read from the mark.
     commit_safe: Any = None
+    #: DW-D442 r9: the empty destination is this stream's row filter's doing
+    #: (services.filtered_empty_mark), not a reset.
+    filtered_empty_ok: bool = False
 
     @property
     def read_watermark(self) -> str | None:
@@ -814,6 +820,7 @@ def resolve_incremental_read_scope(
         commit_horizon=dict(metadata.get("commit_horizon") or {}),
         runs_since_key_census=int(metadata.get("runs_since_key_census") or 0),
         text_shape_check=dict(metadata.get("text_shape_check") or {}),
+        boundary_columns=dict(metadata.get("boundary_columns") or {}),
         quarantined_keys=list(metadata.get("quarantined_keys") or []),
         quarantined_keys_complete=bool(metadata.get("quarantined_keys_complete", True)),
     )
@@ -1066,6 +1073,13 @@ def set_watermark(cursor_key: str, watermark: str, *, metadata: dict[str, Any] |
     from services.cdc_ops_scope import stamp_owner
 
     metadata = stamp_owner(dict(metadata or {})) or None
+    # DW-D442 r10: the filtered-empty marker survives only a write that carries
+    # it (services.filtered_empty_mark); any other write voids it in both stores.
+    from services.filtered_empty_mark import MARK_KEY
+
+    keep_mark = isinstance((metadata or {}).get(MARK_KEY), dict)
+    if metadata and not keep_mark:
+        metadata.pop(MARK_KEY, None)
     job_id = str((metadata or {}).get("job_id") or "").strip()
     if job_id:
         _stamp_job_watermark(job_id, cursor_key, watermark, str((metadata or {}).get("cursor_column") or ""))
@@ -1080,14 +1094,10 @@ def set_watermark(cursor_key: str, watermark: str, *, metadata: dict[str, Any] |
             }
             if metadata:
                 update["metadata"] = metadata
-            coll.find_one_and_update(
-                {"key": cursor_key},
-                {
-                    "$set": update,
-                    "$setOnInsert": {"id": str(uuid.uuid4())},
-                },
-                upsert=True,
-            )
+            ops: dict[str, Any] = {"$set": update, "$setOnInsert": {"id": str(uuid.uuid4())}}
+            if not metadata:  # $set of metadata already replaced (dropped) the marker
+                ops["$unset"] = {f"metadata.{MARK_KEY}": ""}
+            coll.find_one_and_update({"key": cursor_key}, ops, upsert=True)
             return
         except Exception:
             _logger.exception("Mongo set_watermark failed for %s; falling back to file", cursor_key)
@@ -1102,6 +1112,8 @@ def set_watermark(cursor_key: str, watermark: str, *, metadata: dict[str, Any] |
                 entry["updated_at"] = _now()
                 if metadata:
                     entry["metadata"] = {**entry.get("metadata", {}), **metadata}
+                if not keep_mark and isinstance(entry.get("metadata"), dict):
+                    entry["metadata"].pop(MARK_KEY, None)
                 updated = True
                 break
         if not updated:

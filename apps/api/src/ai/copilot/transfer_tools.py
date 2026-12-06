@@ -1377,9 +1377,13 @@ def plan_transfer(
     # A filter narrows what the run must move, so every gate that reasons about
     # "the rows about to be written" has to see the filtered sample.
     if row_rules["source_filter"]:
+        from services.filter_column_presence import source_engine
         from services.row_filter import apply_row_filter
 
-        sample_rows = apply_row_filter(sample_rows, row_rules["source_filter"])
+        sample_rows = apply_row_filter(
+            sample_rows, row_rules["source_filter"],
+            engine=source_engine(str(src_info.get("db_type") or src_conn.get("type") or "")) or None,
+        )
 
     samples = _column_samples(sample_rows, src_names)
     src_rows = _schema_rows(src_info["columns"], samples)
@@ -2094,8 +2098,9 @@ def _ground_data_rules(
     # CDC to upsert and then blocked it for a table cursor the log does not use.
     if (mode or "").strip():
         mode = engine_sync_mode(mode)
+    from services.row_filter import filter_read_column
+
     spec = dict(source_filter or {})
-    known = {c.lower(): c for c in source_columns}
     out: dict[str, Any] = {
         "source_filter": {},
         "stream_contracts": [],
@@ -2105,9 +2110,18 @@ def _ground_data_rules(
     }
 
     def resolve(column: str, role: str) -> tuple[str, str]:
-        actual = known.get(column.strip().lower(), "")
+        # The rule the run reads by (exact, else a unique case-fold): with
+        # ``code`` and ``"CODE"`` both on the source, ``code`` is ``code``.
+        actual = filter_read_column(source_columns, column.strip())
         if actual:
             return actual, ""
+        twins = [c for c in source_columns if c.lower() == column.strip().lower()]
+        if twins:
+            return "", (
+                f"{source_label} has columns {', '.join(twins)} that differ only in letter case, "
+                f"so `{column}` could mean either for the {role} you asked for. Name the column "
+                "exactly as the source spells it."
+            )
         listed = ", ".join(source_columns[:12]) or "none readable"
         return "", (
             f"{source_label} has no column `{column}`, so I cannot apply the {role} "
@@ -2116,13 +2130,15 @@ def _ground_data_rules(
         )
 
     if spec:
+        bound_names: dict[str, str] = {}
         for column in filter_columns(spec):
-            _, err = resolve(column, "row filter")
+            actual, err = resolve(column, "row filter")
             if err:
                 return out, err
+            bound_names[column.strip()] = actual
         # Bind to the source's own spelling: the filter runs against read rows,
         # whose keys carry the DDL's case.
-        spec = _rebind_filter_columns(spec, known)
+        spec = _rebind_filter_columns(spec, bound_names)
         # ``>`` / ``>=`` … are spellings of gt / gte …: the plan and the run
         # carry the word form; an unknown operator is refused with the list.
         from services.row_filter import canonical_filter_spec
@@ -2360,7 +2376,7 @@ def _rebind_filter_columns(
     spec: dict[str, Any],
     known: dict[str, str],
 ) -> dict[str, Any]:
-    """Rewrite filter column names to the source's own spelling."""
+    """Rewrite filter column names to the source's own spelling (``known``: name as sent -> bound)."""
     node = dict(spec)
     for joiner in ("and", "or"):
         if joiner in node:
@@ -2373,7 +2389,7 @@ def _rebind_filter_columns(
     for field in ("column", "field"):
         raw = str(node.get(field) or "").strip()
         if raw:
-            node[field] = known.get(raw.lower(), raw)
+            node[field] = known.get(raw, raw)
     return node
 
 

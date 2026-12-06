@@ -48,6 +48,7 @@ from services.copy_fast_path import (
     settle_fast_path_create_on,
 )
 from services.copy_pg_mysql import _pg_quoted_literal
+from services.copy_tie_check import check_staged_tie_group
 from services.keyset_pagination import (
     encode_keyset_bookmark,
     present_cursor_bookmark,
@@ -788,6 +789,11 @@ def _apply_staging_to_mysql(
             sync_mode=mode,
             proof_scope=UPSERT_PROOF_SCOPE,
         )
+    # 5c: an edit at the mark is refused, never left out on its key alone.
+    check_staged_tie_group(
+        dst_cur, mode=mode, watermark=watermark, key_col=dest_pk, dialect="mysql", dest_ref=dest_q, staging_ref=staging_q, quote=quote,
+        cursor_col=dest_cursor, columns=target_cols,
+    )
     dst_cur.execute(
         boundary_append_insert_sql(
             dest_q,
@@ -898,6 +904,11 @@ def _apply_staging_to_pg(
             sync_mode=mode,
             proof_scope=UPSERT_PROOF_SCOPE,
         )
+    # 5c: an edit at the mark is refused, never left out on its key alone.
+    check_staged_tie_group(
+        dst_cur, mode=mode, watermark=watermark, key_col=dest_pk, dialect="pg", dest_ref=dest_ref, staging_ref=staging_ref, quote=_quote,
+        cursor_col=dest_cursor, columns=target_cols,
+    )
     dst_cur.execute(
         boundary_append_insert_sql(
             dest_ref,
@@ -1015,6 +1026,11 @@ def _apply_staging_to_sqlite(
     from services.cancel_check import cancel_checkpoint
 
     cancel_checkpoint()
+    # 5c: an edit at the mark is refused, never left out on its key alone.
+    check_staged_tie_group(
+        dst_cur, mode=mode, watermark=watermark, key_col=dest_pk, dialect="sqlite", dest_ref=dest_q, staging_ref=staging_q, quote=sqlite_ident,
+        cursor_col=dest_cursor, columns=target_cols,
+    )
     dst_cur.execute(
         boundary_append_insert_sql(
             dest_q,

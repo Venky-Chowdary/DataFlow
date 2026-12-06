@@ -3104,7 +3104,14 @@ def stamp_stream_populations(
     from services.dest_precount import count_endpoint_rows
 
     recon = dict(summary.get("reconciliation") or {})
-    if count_source and source is not None:
+    if count_source and _incremental_window_counted(summary):
+        # An incremental stream read only its window past the watermark; the
+        # whole table's COUNT(*) is not this run's read, and set against the
+        # window's writes it called every quiet multi-stream poll "potential
+        # silent loss" (D442 r8 — a row filter turns COPY off, exposing it).
+        recon["source_rows"] = int(summary["source_row_count"])
+        recon["source_rows_basis"] = "incremental_window"
+    elif count_source and source is not None:
         src_n = count_endpoint_rows(source)
         if src_n is not None:
             recon["source_rows"] = src_n
@@ -3126,6 +3133,16 @@ def stamp_stream_populations(
     if recon:
         summary["reconciliation"] = recon
     return summary
+
+
+def _incremental_window_counted(summary: Mapping[str, Any]) -> bool:
+    """True when an incremental stream's reader counted the window it read."""
+    return "incremental" in str(summary.get("sync_mode") or "") and type(
+        summary.get("source_row_count")
+    ) is int and str(summary.get("source_row_count_source") or "") in {
+        "committed_offset",
+        "incremental_watermark_empty",
+    }
 
 
 def stamp_stream_conservation(
@@ -3159,12 +3176,17 @@ def stamp_stream_conservation(
     if recon.get("source_rows_basis") and isinstance(health["row_accounting"], dict):
         ledger = health["row_accounting"]
         ledger["rows_read_source"] = READ_SELF_COUNTED
+        what = (
+            "incremental window past its watermark"
+            if recon.get("source_rows_basis") == "incremental_window"
+            else "CALL/SELECT result set"
+        )
         ledger["note"] = " ".join(
             part
             for part in (
                 str(ledger.get("note") or ""),
-                "rows_read is the reader's own count of this stream's CALL/SELECT "
-                "result set; no independent source COUNT(*) was taken.",
+                f"rows_read is the reader's own count of this stream's {what}; "
+                "no independent source COUNT(*) was taken.",
             )
             if part
         )

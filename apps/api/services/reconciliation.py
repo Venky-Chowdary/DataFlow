@@ -3478,6 +3478,22 @@ def _float_ddl(ddl_type: str, engine: str = "") -> bool:
     return "DOUBLE" in text or text.strip() in {"FLOAT8", "FLOAT"}
 
 
+_INET_DDL_RE = re.compile(r"^INET\b", re.I)
+
+
+def _canonical_inet_text(value: Any) -> str | None:
+    """A host address without its full-length mask; any other mask kept."""
+    import ipaddress
+
+    try:
+        iface = ipaddress.ip_interface(str(value).strip())
+    except ValueError:
+        return None
+    if iface.network.prefixlen == iface.max_prefixlen:
+        return str(iface.ip)
+    return f"{iface.ip}/{iface.network.prefixlen}"
+
+
 def normalize_cell(value: Any, *, ddl_type: str = "", engine: str = "") -> str:
     """Canonical cell text for Gate-8 checksums.
 
@@ -3597,6 +3613,13 @@ def normalize_cell(value: Any, *, ddl_type: str = "", engine: str = "") -> str:
         canon = _canonical_interval_text(value)
         if canon is not None:
             return canon
+    if ddl_type and not isinstance(value, bool) and _INET_DDL_RE.match(str(ddl_type).strip()):
+        # PostgreSQL inet: '10.0.0.4' and '10.0.0.4/32' are one value; the
+        # ::text cast writes the mask, the driver's read-back does not. One
+        # spelling, so a key matches itself on both sides (F2 / D359).
+        inet = _canonical_inet_text(value)
+        if inet is not None:
+            return inet
     if (
         ddl_type
         and not isinstance(value, bool)

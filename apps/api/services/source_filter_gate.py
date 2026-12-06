@@ -13,7 +13,8 @@ Two ways a filter cannot be honoured:
   whole source and merge it against the history stored at the destination: a
   filtered stage would read every row the filter leaves out as deleted at the
   source. They refuse a filter the way they refuse a pre-load transform recipe
-  (:mod:`services.history_route_recipe`), rather than ignore it.
+  (:mod:`services.history_route_recipe`), rather than ignore it. ``cdc``
+  replays the change stream and never evaluates a filter (DW-D442).
 """
 
 from __future__ import annotations
@@ -24,6 +25,8 @@ GATE_ID = "g_source_filter"
 #: Sync modes whose streaming route stages the whole source and never applies
 #: ``source_filter``.
 UNFILTERED_SYNCS = frozenset({"full_refresh_mirror", "mirror", "scd2"})
+#: Sync modes whose change-stream route never evaluates ``source_filter`` (DW-D442).
+CHANGE_STREAM_SYNCS = frozenset({"cdc"})
 
 
 def filter_shape_refusal(source_filter: Any) -> str:
@@ -63,7 +66,15 @@ def filter_route_refusal(
     """Why this route cannot apply a (valid) filter, or ``""``."""
     if not source_filter:
         return ""
-    hit = sorted(_sync_modes(sync_mode, stream_contracts) & UNFILTERED_SYNCS)
+    modes = _sync_modes(sync_mode, stream_contracts)
+    if modes & CHANGE_STREAM_SYNCS:
+        return (
+            "source_filter is not applied on the cdc route: change data capture "
+            "replays every change of the source table and never evaluates a row "
+            "filter. Nothing was read or written. Remove the filter, or use "
+            "incremental append / upsert or full refresh, which filter on the read."
+        )
+    hit = sorted(modes & UNFILTERED_SYNCS)
     if not hit:
         return ""
     return (

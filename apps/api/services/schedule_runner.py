@@ -680,6 +680,9 @@ def build_schedule_request(
             else "desc"
         ),
         limit=max(0, int(getattr(sched, "row_limit", 0) or 0)),
+        # DW-D442: the row filter the plan showed, on every run (manual, cadence,
+        # retry). It was never set here, so runs recorded source_filter {}.
+        source_filter=dict(getattr(sched, "source_filter", None) or {}),
         stream_contracts=stream_contracts,
         duplicate_policy=policy,
         date_locale=str(getattr(sched, "date_locale", "") or ""),
@@ -1263,6 +1266,10 @@ def _observe_parallel_run(sched: Any, job_doc: dict | None = None) -> None:
         return
     campaign = dict(getattr(sched, "fidelity_campaign", None) or {})
     try:
+        if getattr(sched, "source_filter", None):
+            # The destination holds the filtered rows, not the source population:
+            # the unfiltered profile compare would diverge on every run (DW-D442).
+            raise ValueError("a filtered schedule's destination is not the source population")
         request = build_schedule_request(sched, src, dst)
         _report, campaign = run_and_record_campaign(
             campaign,
@@ -1457,6 +1464,16 @@ def _settle_if_worker_lost(
     return settled, doc
 
 
+def _applied_filter_digest(job_doc: dict | None) -> str | None:
+    """Digest of the row filter a finished job read under; None when it is not recorded."""
+    request = (job_doc or {}).get("transfer_request")
+    if not isinstance(request, dict) or "source_filter" not in request:
+        return None
+    from services.schedule_request_fields import source_filter_digest
+
+    return source_filter_digest(request.get("source_filter") or {})
+
+
 def _finalize_run(schedule_id: str, job_id: str, attempt: int, started_at: datetime) -> None:
     """Handle a finished scheduled run: retry on failure, else record + notify."""
     from services.schedule_store import (
@@ -1622,7 +1639,13 @@ def _finalize_run(schedule_id: str, job_id: str, attempt: int, started_at: datet
             if ok:
                 from services.schedule_approvals import finding_closed_by_success
 
-                return finding_closed_by_success(after)
+                closed = finding_closed_by_success(after)
+                applied = _applied_filter_digest(job_doc)
+                if applied is None or applied == str(getattr(after, "source_filter_run_digest", "") or ""):
+                    return closed
+                # The filter this completed run read under (DW-D442 review):
+                # a later edit makes the next incremental upsert a full pass.
+                return {**(closed or {}), "source_filter_run_digest": applied}
             if backs_off:
                 at = schedule_clock.utc_now()
                 due, backoff["delay"] = _transient_backoff(after, at)

@@ -23,7 +23,11 @@ append adopts that fingerprint as its baseline only when all of these hold:
   the source sent, less declared hold-outs), the destination could be read
   back, and no row inside the cursor window or at the boundary landed twice.
   A check that is missing, unknown or failed refuses adoption; and the table
-  holds exactly the last verified rows plus the rows that run wrote;
+  holds exactly the last verified rows plus the rows that run wrote. The cell
+  ladder declines a shaped run (its source no longer holds what the recipe
+  wrote), so there the transform proof stands in for L1: it must have verified
+  exactly the rows Gate-8's append delta says landed. A failed transform proof
+  always proves the rows wrong;
 * the run adopting it is a NEW job. A same-job automatic retry never adopts
   the rows its own failed attempt kept, and never builds on a baseline adopted
   from them: otherwise the retry turns a genuinely failed job green.
@@ -82,7 +86,7 @@ def _int(value: Any) -> int | None:
         return None
 
 
-def _defect(recon: dict[str, Any] | None) -> str:
+def _defect(recon: dict[str, Any] | None, summary: dict[str, Any] | None = None) -> str:
     """Why the failed run's verification does not prove its rows right, or ``""``.
 
     An allow-list: adoption needs positive proof from every check, so a check
@@ -92,6 +96,9 @@ def _defect(recon: dict[str, Any] | None) -> str:
         return _UNPROVEN + "its verification left no record"
     if recon.get("verification_unavailable") or recon.get("unproven"):
         return _UNPROVEN + "its verification could not read the destination back"
+    proof = recon.get("transform_applied")
+    if isinstance(proof, dict) and str(proof.get("status") or "").lower() == "failed":
+        return "its transform proof found rows that do not hold the approved recipe's output"
     if recon.get("window_duplicates"):
         return "rows inside its cursor window are at the destination more than once"
     if recon.get("boundary_duplicates"):
@@ -104,6 +111,8 @@ def _defect(recon: dict[str, Any] | None) -> str:
         return _UNPROVEN + "its Gate-8 sample compare did not pass, so its values were not compared"
     layers = (recon.get("verification_ladder") or {}).get("layers") if isinstance(
         recon.get("verification_ladder"), dict) else None
+    if not layers and recon.get("ladder_declined_reason") == SHAPED_LADDER_DECLINED:
+        return _shaped_defect(recon, summary if isinstance(summary, dict) else {})
     l1 = (layers or {}).get("L1") if isinstance(layers, dict) else None
     l1 = l1 if isinstance(l1, dict) else {}
     details = l1.get("details") if isinstance(l1.get("details"), dict) else {}
@@ -117,6 +126,52 @@ def _defect(recon: dict[str, Any] | None) -> str:
     if delta is None or expected is None or delta != expected or details.get("skipped"):
         return _UNPROVEN + "its row-count identity was not measured, so no row is proven not lost"
     return _ladder_defect(layers) or _check_defect(recon)
+
+
+#: The cell ladder declines a shaped run (``reconcile_step``): the source no
+#: longer holds what the recipe wrote. Its proof is the transform proof.
+SHAPED_LADDER_DECLINED = "shaped_run_pinned_recipe"
+
+
+def _shaped_defect(recon: dict[str, Any], summary: dict[str, Any]) -> str:
+    """A shaped run's positive proof (D370): the exact transform proof and the delta.
+
+    The ladder declines a shaped run, so its L1 never measures the delta and
+    no shaped append could ever be adopted. What proves such a run's rows is
+    the transform proof (every row this run appended, re-derived from the
+    source through the approved recipe and compared exactly) together with
+    Gate-8's append identity: the destination grew by exactly the rows the
+    source sent, less declared hold-outs, and the proof graded that many rows.
+    """
+    from services.expected_rows import expected_destination_rows
+    from src.transfer.reconcile_step import _read_side_row_terms
+
+    proof = recon.get("transform_applied")
+    proof = proof if isinstance(proof, dict) else {}
+    if str(proof.get("status") or "").lower() != "verified":
+        why = str(proof.get("reason") or proof.get("status") or "it did not run")
+        return _UNPROVEN + f"its transform proof did not verify its rows ({why})"
+    before, after = _int(recon.get("target_rows_before")), _int(recon.get("target_rows"))
+    source = _int(recon.get("source_rows"))
+    if before is None or after is None or source is None:
+        return _UNPROVEN + "its row-count identity was not measured, so no row is proven not lost"
+    expected = expected_destination_rows(
+        source,
+        rejected_rows=int(summary.get("rejected_rows") or 0),
+        coerced_null_rows=int(summary.get("coerced_null_rows") or 0),
+        rows_skipped=int(summary.get("rows_skipped") or 0),
+        **_read_side_row_terms(summary),
+    )
+    if after - before != expected:
+        return (
+            f"its row count did not match: the destination grew by {after - before} row(s), "
+            f"not the {expected} the source sent"
+        )
+    if _int(proof.get("rows")) != expected:
+        return _UNPROVEN + (
+            f"its transform proof graded {proof.get('rows')} row(s), not the {expected} it appended"
+        )
+    return _check_defect(recon)
 
 
 #: Ladder layers skipped for a documented reason that is not a missing proof:
@@ -214,7 +269,7 @@ def _record(request: Any, summary: dict[str, Any], recon: Any) -> bool:
         return False
     recon_d = recon if isinstance(recon, dict) else {}
     written = int(recon_d.get("rows_written") or summary.get("rows_written") or 0)
-    defect = _defect(recon_d)
+    defect = _defect(recon_d, summary)
     expected = int(baseline.get("rows") or 0) + written
     if not defect and (written <= 0 or int(fp["rows"]) != expected):
         defect = (

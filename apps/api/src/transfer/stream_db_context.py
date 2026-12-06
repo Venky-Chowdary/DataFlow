@@ -86,6 +86,9 @@ class RunConfig:
     text_shape_check_changed: bool = False
     #: The route's quarantined keys: as stored, and with this run's added.
     route_quarantine_previous: Any = None
+    #: ``boundary_columns`` of the stored watermark record (MED-B).
+    route_boundary_columns: Any = None
+    route_watermark_metadata: Any = None  # the stored mark's whole metadata, before this run
     route_quarantine: Any = None
     backfill_new_fields: Any = None
     batch_quality_enabled: Any = None

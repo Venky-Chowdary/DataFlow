@@ -10,8 +10,9 @@ schedule could quietly mean something other than what was asked:
 * routing — "schedule … nightly" stages a *schedule*, not one run, and a plain
   transfer sentence still stages one run;
 * staging — nothing is created until Confirm, and semantics a schedule cannot
-  carry (row limit, row filter, incremental with no watermark) are refused
-  instead of dropped;
+  carry (row limit, a row filter its route cannot apply, incremental with no
+  watermark) are refused instead of dropped; a filter it can apply is staged
+  onto the schedule (DW-D442);
 * confirming — the durable schedule is created exactly once, by the store, and a
   replayed ack returns the first outcome rather than a second pipeline.
 """
@@ -168,6 +169,16 @@ def test_the_cadence_tail_is_not_read_as_the_destination_name():
 # --------------------------------------------------------------------------
 
 
+def _bound_filter(kw: dict[str, Any]) -> dict[str, Any]:
+    """What plan_transfer returns for the filter it was asked for: bound, canonical."""
+    spec = kw.get("source_filter")
+    if not isinstance(spec, dict) or not spec:
+        return {}
+    from services.row_filter import canonical_filter_spec
+
+    return {"source_filter": canonical_filter_spec(dict(spec))}
+
+
 def _plan_stub(**plan: Any):
     """A plan_transfer stand-in returning an execute-cleared plan."""
 
@@ -203,7 +214,7 @@ def _plan_stub(**plan: Any):
 
 @pytest.fixture
 def cleared_plan(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(schedule_tools, "plan_transfer", lambda **kw: _plan_stub())
+    monkeypatch.setattr(schedule_tools, "plan_transfer", lambda **kw: _plan_stub(**_bound_filter(kw)))
     monkeypatch.setattr(schedule_tools, "_is_execute_cleared", lambda pf: True)
 
 
@@ -225,14 +236,37 @@ def test_a_row_limit_cannot_become_a_schedule(cleared_plan):
     assert "row limit" in (result.error or "")
 
 
-def test_a_row_filter_cannot_be_silently_dropped_into_a_schedule(cleared_plan):
-    # PipelineSchedule persists no filter, so accepting one would move every row.
-    result = schedule_tools.create_schedule(
-        cadence="daily at 02:00 UTC",
-        source_filter={"column": "status", "operator": "eq", "value": "active"},
-    )
+def test_a_row_filter_is_staged_onto_the_schedule_and_shown(cleared_plan, monkeypatch):
+    # DW-D442: a schedule keeps its filter and every run applies it, so the
+    # Pilot stages it exactly as POST /schedules stores it (it used to refuse).
+    monkeypatch.setattr("services.schedule_store.assert_unique_schedule_name", lambda name: None)
+    ledger, staged = get_ack_ledger(), {}
+    real_put = ledger.put
+
+    def _put(**kw):
+        staged.update(kw.get("payload") or {})
+        return real_put(**kw)
+
+    monkeypatch.setattr(ledger, "put", _put)
+    status_active = {"column": "status", "operator": "eq", "value": "active"}
+    result = schedule_tools.create_schedule(cadence="daily at 02:00 UTC", source_filter=status_active)
+    assert result.success is True, result.error
+    out = result.output or {}
+    assert out["preview"]["row_filter"] == "status eq 'active'"
+    assert staged.get("source_filter") == status_active
+
+
+@pytest.mark.parametrize("bad, mode, needle", [
+    ("status = 'active'", "full_refresh_append", "must be a filter object"),
+    ({"column": "status", "operator": "eq", "value": "active"}, "full_refresh_mirror", "source_filter"),
+])
+def test_a_row_filter_a_schedule_cannot_apply_is_refused_as_rest_refuses_it(monkeypatch, bad, mode, needle):
+    monkeypatch.setattr(schedule_tools, "plan_transfer",
+                        lambda **kw: _plan_stub(sync_mode=mode, **_bound_filter(kw)))
+    monkeypatch.setattr(schedule_tools, "_is_execute_cleared", lambda pf: True)
+    result = schedule_tools.create_schedule(cadence="daily at 02:00 UTC", source_filter=bad)
     assert result.success is False
-    assert "row filter" in (result.error or "")
+    assert needle in (result.error or "")
 
 
 def test_incremental_without_a_watermark_is_refused(cleared_plan):

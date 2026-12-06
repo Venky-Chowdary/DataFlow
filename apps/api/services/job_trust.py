@@ -98,6 +98,12 @@ def _is_unproven(recon: dict[str, Any]) -> bool:
     )
 
 
+def _boundary_unproven(recon: dict[str, Any]) -> bool:
+    """The watermark boundary check was not measured, or a peer there was left out unverified."""
+    boundary = recon.get("boundary_check") if isinstance(recon.get("boundary_check"), dict) else {}
+    return str(boundary.get("status") or "").lower() in {"unmeasured", "unverified"}
+
+
 def _reconcile_factor(recon: dict[str, Any]) -> dict[str, Any]:
     """Gate-8 reconcile factor — never invent Verified from writer-ack / sample."""
     passed = recon.get("passed")
@@ -145,8 +151,9 @@ def _reconcile_factor(recon: dict[str, Any]) -> dict[str, Any]:
     accepted = boundary.get("status") == "accepted"
     if passed is False:
         recon_score = _FAILED_RECONCILE_SCORE
-    elif accepted:
-        # D335: possible boundary duplicates accepted for the route - explained, never verified.
+    elif accepted or _boundary_unproven(recon):
+        # D335: possible boundary duplicates accepted for the route, an unmeasured
+        # watermark check or a peer left out unverified (MED-D) - never verified.
         recon_score = 60.0
     # A perfect score on the last table is not a perfect score for the job.
     elif last_stream:
@@ -187,6 +194,11 @@ def _reconcile_factor(recon: dict[str, Any]) -> dict[str, Any]:
         r_note = (
             f"boundary duplicates accepted by {boundary.get('actor')}: "
             f"{'not measured' if dups is None else dups} this run ({boundary.get('reason')})."
+        )
+    elif _boundary_unproven(recon):
+        r_note = (
+            "Exactly-once at the watermark is not proven "
+            f"({boundary.get('status')}): {boundary.get('reason') or 'see the reconciliation message'}"
         )
     elif unproven:
         r_note = (
@@ -508,7 +520,7 @@ def compute_job_trust(job: dict[str, Any] | None) -> dict[str, Any]:
     # Verdict caps (audit M1), last so no factor can lift a job past them.
     if recon.get("passed") is False:
         score = min(score, _FAILED_VERDICT_CAP)
-    elif not recon or _is_unproven(recon):
+    elif not recon or _is_unproven(recon) or _boundary_unproven(recon):
         score = min(score, _UNPROVEN_VERDICT_CAP)
 
     if source_ha_role in {"SECONDARY", "PHYSICAL_STANDBY", "LOGICAL_STANDBY", "SNAPSHOT_STANDBY"}:

@@ -58,8 +58,14 @@ def declared_upsert_keys(
     return keys
 
 
-def _catalog_key(connector_id: str, table: str, schema: str, database: str) -> list[str] | None:
-    """The source table's catalog key; ``None`` when the catalog was not read."""
+def read_source_catalog(connector_id: str, table: str, schema: str = "", database: str = "", *,
+                        seconds: float | None = None) -> dict | None:
+    """The saved source's catalog of ``table`` (``columns``, ``primary_key_columns``).
+
+    ``None`` when it was not read within ``seconds`` (default ``PROBE_SECONDS``;
+    a caller sharing one deadline across probes passes what is left), the
+    connector is unknown, or the source is a query / procedure extract (no catalog).
+    """
     from services.source_schema_authority import _saved_source_endpoint
 
     box: dict[str, Any] = {}
@@ -82,8 +88,7 @@ def _catalog_key(connector_id: str, table: str, schema: str, database: str) -> l
             endpoint.extra = extra
             info = introspect_endpoint(endpoint)
             if isinstance(info, dict) and info.get("columns"):
-                box["keys"] = [str(c).strip() for c in info.get("primary_key_columns") or []
-                               if str(c or "").strip()]
+                box["info"] = info
         except Exception:  # noqa: BLE001 - unread is unknown, never "no key"
             return
 
@@ -95,13 +100,22 @@ def _catalog_key(connector_id: str, table: str, schema: str, database: str) -> l
     from services.platform_capacity import bounded_scope, run_bounded
 
     ctx = contextvars.copy_context()
-    result = run_bounded("upsert-key-door", lambda: ctx.run(_run), seconds=PROBE_SECONDS,
+    wait = PROBE_SECONDS if seconds is None else max(0.0, float(seconds))
+    result = run_bounded("upsert-key-door", lambda: ctx.run(_run), seconds=wait,
                          limit=PROBE_THREADS, scope=bounded_scope())
     if not result[0]:
         logging.getLogger(__name__).info(
             "upsert key door: source catalog not read (%s); the run decides", result.why
         )
-    return box.get("keys") if result[0] else None
+    return box.get("info") if result[0] else None
+
+
+def _catalog_key(connector_id: str, table: str, schema: str, database: str) -> list[str] | None:
+    """The source table's catalog key; ``None`` when the catalog was not read."""
+    info = read_source_catalog(connector_id, table, schema, database)
+    if info is None:
+        return None
+    return [str(c).strip() for c in info.get("primary_key_columns") or [] if str(c or "").strip()]
 
 
 def assert_upsert_key_resolvable(

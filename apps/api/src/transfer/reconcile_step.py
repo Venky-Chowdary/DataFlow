@@ -269,6 +269,13 @@ def stamp_run_proof_context(dest_summary: dict[str, Any] | None, request: Any) -
     filt = getattr(request, "source_filter", None)
     if filt:
         dest_summary["source_filter"] = filt
+        # A run-level date/number locale parses text into typed cells; the
+        # destination audit does not judge a filter column it rewrote (D442).
+        if str(getattr(request, "date_locale", "") or "").strip() or (
+            str(getattr(request, "number_locale", "") or "").strip()
+            and not getattr(request, "number_locale_assumed", False)
+        ):
+            dest_summary["source_filter_run_locale"] = True
         from services.row_filter import null_dropping_warnings
 
         for warning in null_dropping_warnings(filt):
@@ -1328,6 +1335,39 @@ def _transform_applied_proof_impl(
         ss = source_schema or {}
         return str(ss.get(col) or ss.get(col.lower()) or "")
 
+    def _kkey(row: dict[str, Any], cols: list[str]) -> str:
+        # D331: one key spelling on every side of the proof. A DATE key comes
+        # back from the re-read as the reader's text '2026-01-01' (only numbers
+        # and zoneless timestamps are decoded) while the destination driver
+        # returns a date that canonicalizes to '2026-01-01T00:00:00', and the
+        # write-time pin canonicalizes by the source type. Keyed by the
+        # literal text, no destination row matched an expected key: "29 of 29
+        # keys do not hold the recipe output; 0 proven" over exact data. A
+        # text cell in a column declared non-text is read as that type, as
+        # the pin reads it; declared text keys stay literal ('01' != '1').
+        # ``cols`` are destination (target) names; the type is the source
+        # column's that maps to it, so a swap rename (a->b, b->a) reads each
+        # key by its own source type. A typed driver value (an interval's
+        # timedelta, an inet) is canonicalized by that type too: '3 days'
+        # and timedelta(days=3) are one key, as '10.0.0.4/32' and '10.0.0.4'.
+        parts = []
+        for c in cols:
+            v = row.get(c)
+            ddl = (_src_ddl(_key_src[c]) if c in _key_src else _src_ddl(c)) or _val_ddl(c)
+            if v is not None and ddl and not (
+                isinstance(v, str) and _TEXT_FAMILY_DDL_RE.match(ddl.strip())
+            ):
+                parts.append(_typed_key_text(v, ddl))
+                continue
+            parts.append(_key_norm(v))
+        return "\x1f".join(parts)
+
+    def _typed_key_text(v: Any, ddl: str) -> str:
+        try:
+            return normalize_cell(v, ddl_type=ddl, engine="")
+        except (ValueError, TypeError, ArithmeticError):
+            return _key_norm(v)
+
     def _step_cols(s: dict[str, Any]) -> list[str]:
         opts = s.get("options") or {}
         col = (
@@ -1356,6 +1396,11 @@ def _transform_applied_proof_impl(
             declared_src.extend(cols)
 
     mappings = mappings or []
+    _key_src = {
+        str(m.get("target")): str(m.get("source"))
+        for m in mappings
+        if isinstance(m, dict) and m.get("source") and m.get("target")
+    }
     dest_db_type = resolve_driver_type(endpoint.format or "")
     accepted_bson_ms: set[str] = set()
 
@@ -1609,11 +1654,152 @@ def _transform_applied_proof_impl(
             validation_mode=validation_mode,
         )
 
+    from services.append_proof_scope import at_seed_tie
+
+    # D359: a tie peer at the inclusive seed that this run did not write is
+    # not this run's append. Excluded on both sides only when BOTH hold: the
+    # boundary dedupe named the key as an earlier run's copy it dropped
+    # (``incremental_window_landed_keys``, F2) and the raw-pin ledger does not
+    # hold it (the write never consumed it). A key this run did write is
+    # graded as always, so a doubled or wrong boundary write still fails.
+    # Keys live in the proof store on disk, not in memory (F3).
+    # 5c: the proof does not take the dedupe's word that the copy is the same
+    # row. Each left-out peer is shaped as the write would shape it and must
+    # equal the destination's copy at the seed on the columns the dedupe
+    # matched (the columns the table held, so a column added since does not
+    # count); an edit made without moving the cursor fails, naming the key.
+    _landed_tie_n = 0
+    _landed_tie_sample: list[str] = []
+    _pin_src_keys = list((pin_meta or {}).get("key_columns") or []) if keyed else []
+    _landed_on = bool(
+        append_versions
+        and pin_store is not None
+        and _pin_src_keys
+        and len(_pin_src_keys) == len(pin_key_cols)
+        and dest_summary.get("incremental_window_landed_keys")
+    )
+    _tie_rec = dest_summary.get("incremental_boundary_tie") or {}
+    _tie_rec = _tie_rec if isinstance(_tie_rec, dict) else {}
+    _pair_cols = [c for c in _tie_rec.get("match_columns") or [] if c in digest_cols]
+    # A column the destination gained after the seed copy was written: a NULL
+    # in it on that copy is "not written yet", not an edit (MED-B).
+    _pair_gained = {c for c in _tie_rec.get("gained_columns") or [] if c in _pair_cols}
+
+    # The write side's own cell rule (stream_boundary_keyed.boundary_cell), with
+    # the engine and types it compared under: the two sides never disagree.
+    _pair_dialect = str(_tie_rec.get("dialect") or dest_db_type or "")
+    _pair_types = dict(_tie_rec.get("types") or dest_types or {})
+
+    def _pair_image(row: dict[str, Any]) -> str:
+        from .stream_boundary_keyed import boundary_cell
+
+        return json.dumps(
+            [None if row.get(c) is None else boundary_cell(row.get(c), c, _pair_dialect, _pair_types)
+             for c in _pair_cols]
+        )
+
+    def _peer_image(row: dict[str, Any]) -> str | None:
+        # The left-out peer as the write would have shaped and mapped it; a
+        # fork, so the run's own runner state is untouched. None: no image
+        # (no columns to compare, or no single row out of the recipe).
+        if not _pair_cols:
+            return None
+        probe = runner.fork()
+        outs = list(probe.records([{k: v for k, v in row.items() if k in read_cols}]))
+        outs += list(probe.drain() or [])
+        if len(outs) != 1:
+            return None
+        written = _map_stage(outs)[0]
+        if written is None:
+            return None
+        return _pair_image(
+            {**{map_source_to_target(k, mappings): v for k, v in outs[0].items()}, **written}
+        )
+
+    if _landed_on:
+        pin_store.db.execute("CREATE TABLE IF NOT EXISTS lnamed (k TEXT PRIMARY KEY)")
+        pin_store.db.execute("CREATE TABLE IF NOT EXISTS ltie (k TEXT PRIMARY KEY, img TEXT)")
+        pin_store.db.execute("CREATE TABLE IF NOT EXISTS ltie_dst (k TEXT, img TEXT)")
+        pin_store.db.executemany(
+            "INSERT OR IGNORE INTO lnamed VALUES (?)",
+            (
+                (_kkey(_d, pin_key_cols),)
+                for _d in dest_summary.get("incremental_window_landed_keys") or []
+                if isinstance(_d, dict) and all(c in _d for c in pin_key_cols)
+            ),
+        )
+
+    def _landed_peer(row: dict[str, Any]) -> bool:
+        nonlocal _landed_tie_n
+        if not (_landed_on and at_seed_tie(_proof_window, row)):
+            return False
+        # The source row's key, spelled as the destination key (target names).
+        k = _kkey(
+            {t: row.get(s) for s, t in zip(_pin_src_keys, pin_key_cols)}, pin_key_cols
+        )
+        if not pin_store.db.execute("SELECT 1 FROM lnamed WHERE k = ?", (k,)).fetchone():
+            return False
+        # Either spelling the ledger may hold: the join form, or the wire form
+        # the write hashed it in. Pinned in either means this run wrote it.
+        wire = "\x1f".join(_src_norm(row.get(c), _src_ddl(c)) for c in _pin_src_keys)
+        if pin_store.db.execute("SELECT 1 FROM pin WHERE k IN (?, ?)", (k, wire)).fetchone():
+            return False
+        if pin_store.db.execute(
+            "INSERT OR IGNORE INTO ltie VALUES (?, ?)", (k, _peer_image(row))
+        ).rowcount:
+            _landed_tie_n += 1
+            if len(_landed_tie_sample) < 32:
+                _landed_tie_sample.append(k)
+        return True
+
     def _dest_in_this_run(row: dict[str, Any]) -> bool:
         # D359: only the versions this run appended, not an older copy of the key.
         if _dest_window is not None:
-            return _dest_window.position(row) == IN_WINDOW
+            if _dest_window.position(row, tiebreak_at_max=False) != IN_WINDOW:
+                return False
+            if not (_landed_tie_n and at_seed_tie(_dest_window, row)):
+                return True
+            k = _kkey(row, pin_key_cols)
+            if not pin_store.db.execute("SELECT 1 FROM ltie WHERE k = ?", (k,)).fetchone():
+                return True
+            pin_store.db.execute("INSERT INTO ltie_dst VALUES (?, ?)", (k, _pair_image(row)))
+            return False
         return True
+
+    def _landed_tie_changed() -> tuple[list[Any], list[Any]]:
+        """``([count, sample], [count, sample])``: changed / unverified left-out peers.
+
+        Changed: the destination's copy at the seed does not hold the peer's
+        image. Unverified: the peer has no image to compare (HIGH-A), so it
+        is named, never left out silently.
+        """
+        changed: list[Any] = [0, []]
+        unverified: list[Any] = [0, []]
+        if not _landed_tie_n:
+            return changed, unverified
+
+        def note(acc: list[Any], k: str) -> None:
+            acc[0] += 1
+            if len(acc[1]) < 32:
+                acc[1].append(k)
+
+        gained = [c in _pair_gained for c in _pair_cols]
+        # MED-D: a mark written before the boundary_columns record counts every
+        # column as gained, so a NULL-only difference may be an edit: named.
+        legacy = _tie_rec.get("boundary_columns_recorded") is False
+        for k, img in pin_store.db.execute("SELECT k, img FROM ltie ORDER BY k"):
+            if img is None:
+                note(unverified, k)
+                continue
+            want = json.loads(img)
+            copies = [json.loads(h) for (h,) in pin_store.db.execute("SELECT img FROM ltie_dst WHERE k = ?", (k,))]
+            if not any(
+                all(e == d or (g and d is None) for e, d, g in zip(want, have, gained)) for have in copies
+            ):
+                note(changed, k)
+            elif legacy and not any(want == have for have in copies):
+                note(unverified, k)
+        return changed, unverified
 
     from services.primary_key import sync_collapses_in_file_duplicates
 
@@ -1714,9 +1900,7 @@ def _transform_applied_proof_impl(
             if keyed:
                 _exp_buf.append(
                     (
-                        "\x1f".join(
-                            _key_norm(orow.get(c)) for c in pin_key_cols
-                        ),
+                        _kkey(orow, pin_key_cols),
                         _fph(orow),
                         json.dumps(
                             {
@@ -1728,7 +1912,7 @@ def _transform_applied_proof_impl(
                 )
             if scope_keys is not None:
                 scope_keys.add(
-                    "\x1f".join(_key_norm(orow.get(c)) for c in scope_pk)
+                    _kkey(orow, scope_pk)
                 )
             for sc, tc in col_pairs:
                 _cv_buf.append(
@@ -1763,9 +1947,11 @@ def _transform_applied_proof_impl(
             if _proof_filter:
                 # D331: the write applied this filter. Rows it excluded are
                 # not "changed in source during run".
-                from services.row_filter import apply_row_filter
+                from .proof_source_reader import apply_declared_source_filter
 
-                batch = apply_row_filter(list(batch), _proof_filter)
+                batch = apply_declared_source_filter(
+                    list(batch), dest_summary, column_types=source_schema
+                )
             if _wire:
                 # Filtered on the wire text, as the write's page was.
                 batch = decode_wire_rows(list(batch), _src_ddl)
@@ -1773,7 +1959,7 @@ def _transform_applied_proof_impl(
                 batch = [
                     {k: v for k, v in r.items() if k not in _extra}
                     for r in batch
-                    if _proof_window.position(r) == IN_WINDOW
+                    if _proof_window.position(r) == IN_WINDOW and not _landed_peer(r)
                 ]
                 if not batch:
                     continue
@@ -1803,10 +1989,7 @@ def _transform_applied_proof_impl(
                 if keyed:
                     _rawh_buf.append(
                         (
-                            "\x1f".join(
-                                _key_norm(trow.get(c))
-                                for c in pin_key_cols
-                            ),
+                            _kkey(trow, pin_key_cols),
                             hashlib.sha256(
                                 "\x1f".join(
                                     _src_norm(row.get(c), _src_ddl(c))
@@ -2176,9 +2359,7 @@ def _transform_applied_proof_impl(
                         if not _dest_in_this_run(r):
                             continue
                         if scope_keys is not None and (
-                            "\x1f".join(
-                                _key_norm(r.get(c)) for c in scope_pk
-                            )
+                            _kkey(r, scope_pk)
                             not in scope_keys
                         ):
                             continue
@@ -2192,10 +2373,7 @@ def _transform_applied_proof_impl(
                         if keyed:
                             _destk_buf.append(
                                 (
-                                    "\x1f".join(
-                                        _key_norm(row.get(c))
-                                        for c in pin_key_cols
-                                    ),
+                                    _kkey(row, pin_key_cols),
                                     _fph(row),
                                     json.dumps(
                                         {
@@ -2554,6 +2732,34 @@ def _transform_applied_proof_impl(
         except Exception:
             scd2_provenance = ""
 
+    (_changed_n, _changed_keys), (_unverified_n, _unverified_keys) = _landed_tie_changed()
+    if _changed_n:
+        return {
+            "status": "failed",
+            "reason": (
+                f"{_changed_n} boundary row(s) at the watermark instant changed without "
+                "advancing the cursor: the source no longer equals the destination's "
+                f"earlier copy (key {', '.join(_changed_keys[:8])}), and the run did not write "
+                "the edit"
+            )[:300],
+            "recipe_hash": str(dest_summary.get("shape_recipe_hash") or ""),
+            "culprit_steps": ["boundary tie"],
+            "provenance": "source re-read vs the destination's copy at the seed",
+        }
+    if _unverified_n:
+        return {
+            "status": "unverifiable",
+            "reason": (
+                f"{_unverified_n} boundary row(s) at the watermark instant were left out "
+                "as an earlier run's copy, but could not be compared with that copy, or "
+                "differ only where it holds NULL on a mark older than its column record (key "
+                f"{', '.join(_unverified_keys[:8])}), so an edit made there without moving "
+                "the cursor is not ruled out"
+            )[:400],
+            "recipe_hash": str(dest_summary.get("shape_recipe_hash") or ""),
+            "earlier_boundary_keys_unverified": _unverified_keys,
+            "earlier_boundary_keys_unverified_count": _unverified_n,
+        }
     if expected_checksum == actual_checksum and actual_rows == exp_n:
         verified = {
             "status": "verified",
@@ -2577,6 +2783,10 @@ def _transform_applied_proof_impl(
                 "scd2_invariants": bool(scd2_provenance),
             },
         }
+        if _landed_tie_n:
+            # D359: tie peers an earlier run appended; not this run's write.
+            verified["earlier_boundary_keys_not_graded"] = sorted(_landed_tie_sample)
+            verified["earlier_boundary_keys_not_graded_count"] = _landed_tie_n
         return verified
 
     # G-1a: the re-read runs AFTER the write — a busy source may have
@@ -2690,9 +2900,7 @@ def _transform_applied_proof_impl(
                             if not _dest_in_this_run(r):
                                 continue
                             if scope_keys is not None and (
-                                "\x1f".join(
-                                    _key_norm(r.get(c)) for c in scope_pk
-                                )
+                                _kkey(r, scope_pk)
                                 not in scope_keys
                             ):
                                 continue
@@ -2709,10 +2917,7 @@ def _transform_applied_proof_impl(
                             if keyed:
                                 _destk_buf.append(
                                     (
-                                        "\x1f".join(
-                                            _key_norm(row.get(c))
-                                            for c in pin_key_cols
-                                        ),
+                                        _kkey(row, pin_key_cols),
                                         _fph(row),
                                         json.dumps(
                                             {
@@ -3227,6 +3432,69 @@ def _source_key_values(
     return values
 
 
+def _source_filter_leaks(
+    report: dict[str, Any],
+    dest_summary: dict[str, Any],
+    mappings: list[dict] | None,
+    source_endpoint: EndpointConfig | None,
+    kept_rows: list[dict],
+    target_rows: list[dict],
+) -> dict[str, Any] | None:
+    """F1: fail when the destination holds a row the source's own WHERE does not keep.
+
+    Runs only when the ladder's re-read filtered in the source's WHERE, the
+    run read the whole table (no cursor window) and every destination row is
+    this run's write (an overwrite, or a table that was empty before it).
+    The failed report names the leaked keys; ``None`` when nothing leaked or
+    the check does not apply.
+    """
+    from services.sync_cursor import is_overwrite_sync
+
+    if report.get("source_filter_reread") != "source_where" or source_endpoint is None:
+        return None
+    if dest_summary.get("incremental_window_cursor"):
+        return None
+    sync_mode = str(dest_summary.get("sync_mode") or dest_summary.get("effective_sync_mode") or "")
+    before = dest_summary.get(PRECOUNT_KEY)
+    if not (is_overwrite_sync(sync_mode) or before == 0):
+        return None
+    to_source = {
+        str(m.get("target")): str(m.get("source"))
+        for m in mappings or []
+        if isinstance(m, dict) and m.get("source") and m.get("target")
+    }
+    pk = [str(c) for c in (dest_summary.get("primary_key_columns") or []) if c]
+    if not pk or not all(c in to_source for c in pk):
+        return None
+    pairs = [(to_source[c], c) for c in pk]
+    from .connector_capabilities import resolve_driver_type
+
+    src_type = resolve_driver_type(source_endpoint.format)
+    src_cfg = resolve_connector_config(source_endpoint)
+    try:
+        everything = _read_verify_rows(
+            src_type, src_cfg, table=str(source_endpoint.table or src_cfg.get("table") or ""),
+            columns=[s for s, _ in pairs],
+        )
+    except Exception as exc:  # the ladder below still grades what it can
+        logging.getLogger(__name__).info("source filter leak check unavailable: %s", type(exc).__name__)
+        return None
+    from .proof_source_reader import filter_leak_keys
+
+    leaks = filter_leak_keys(target_rows, kept_rows, everything, pairs, _ladder_key)
+    if not leaks:
+        return None
+    named = ", ".join("/".join(map(str, k)) for k in leaks[:5])
+    msg = (
+        f"Source filter not honoured: the destination holds {len(leaks)} row(s) the "
+        f"source's own WHERE for the declared filter does not keep ({', '.join(pk)} = "
+        f"{named}). The writer's filter evaluation kept rows the source database excludes."
+    )
+    out = dict(report)
+    out.update(passed=False, message=msg, error=msg, source_filter_leaked_keys=[list(k) for k in leaks[:32]])
+    return out
+
+
 def _measured_count(measured: Any, fallback: int) -> int:
     """The measured count when one exists (including 0), else ``fallback``."""
     if isinstance(measured, bool):
@@ -3442,9 +3710,14 @@ def _read_verify_rows(
     table: str,
     columns: list[str] | None,
     postgres_default: bool = False,
+    where: tuple[str, list[Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Single owner for the per-engine whole-population read the Gate-8
     ladder, its source re-read, and the keyed no-op re-verify share.
+
+    ``where`` (MySQL, SQL Server, PostgreSQL) is a compiled source-filter
+    predicate; an engine whose reader takes none refuses it rather than read
+    the unfiltered table as if it were filtered.
     """
     key = str(db_type or "").strip().lower()
     cols = columns if columns is not None else []
@@ -3453,6 +3726,11 @@ def _read_verify_rows(
     # function-local imports this replaces did the same at call time).
     from services import verification_ladder as _vl
 
+    _w = {"where": where} if where else {}
+    if where and not (
+        key in {"mysql", "sqlserver", "mssql", "azure_sql", "postgresql", "redshift"} or postgres_default
+    ):
+        raise ValueError(f"the {key} ladder reader takes no WHERE")
     if key == "sqlite":
         return _vl.read_sqlite_rows(
             database=str(cfg.get("database") or ""),
@@ -3472,6 +3750,7 @@ def _read_verify_rows(
             columns=cols,
             connection_string=str(cfg.get("connection_string") or ""),
             ssl=bool(cfg.get("ssl", False)),
+            **_w,
         )
     if key == "snowflake":
         return _vl.read_snowflake_rows(
@@ -3496,6 +3775,7 @@ def _read_verify_rows(
             table=table,
             columns=cols,
             options=_connection_options(cfg),
+            **_w,
         )
     if key in {"postgresql", "redshift"} or postgres_default:
         return _vl.read_postgres_rows(
@@ -3509,6 +3789,7 @@ def _read_verify_rows(
             columns=cols,
             connection_string=str(cfg.get("connection_string") or ""),
             ssl=bool(cfg.get("ssl", False)),
+            **_w,
         )
     return []
 
@@ -3590,11 +3871,19 @@ def _covered_keyed_noop_verify(
             columns=columns,
             postgres_default=True,
         )
-        src_rows = _read_verify_rows(
+        from .proof_source_reader import filtered_source_reread
+
+        # D442 r9: the rows the stream's row filter kept, never the raw table:
+        # a row the filter excluded on purpose is not "missing from the destination".
+        _src_table = str(source_endpoint.table or src_cfg.get("table") or "")
+        src_rows = filtered_source_reread(
+            dest_summary,
             src_type,
-            src_cfg,
-            table=str(source_endpoint.table or src_cfg.get("table") or ""),
-            columns=[source for source, _target in verify_pairs] or None,
+            [source for source, _target in verify_pairs] or None,
+            lambda cols: _read_verify_rows(src_type, src_cfg, table=_src_table, columns=cols),
+            read_where=lambda cols, where: _read_verify_rows(
+                src_type, src_cfg, table=_src_table, columns=cols, where=where
+            ),
         )
     except PopulationTooLarge as exc:
         return {
@@ -3965,7 +4254,20 @@ def _maybe_attach_verification_ladder(
         report_["ladder_declined_reason"] = reason
         if _report_is_count_proof_only(report_):
             report_["unproven"] = True
-        return report_
+        # DW-D442 rounds 3/10: an exit taken with the destination read measures
+        # it; any other filtered exit says the audit did not run, and why.
+        from services.filter_destination_audit import AUDIT_KEY, EXITS_MEASURED_AT_RETURN, note_not_run
+
+        if reason in EXITS_MEASURED_AT_RETURN and AUDIT_KEY not in report_:
+            from services.filter_destination_audit import audit_filtered_destination
+
+            report_ = audit_filtered_destination(
+                report_, dest_summary=dest_summary, target_rows=target_rows, mappings=mappings,
+                target_cols=target_cols, key_cols=key_cols, dest_engine=dest_type, witness=witness,
+                sync_mode=str(dest_summary.get("sync_mode") or dest_summary.get("effective_sync_mode") or ""),
+                records=records, source_engine=resolve_driver_type(source_endpoint.format) if source_endpoint else "",
+            )
+        return note_not_run(report_, dest_summary, reason)
 
     dest_type = resolve_driver_type(endpoint.format)
     if _only_rows_recovered_behind_watermark(report, dest_summary):
@@ -4107,13 +4409,20 @@ def _maybe_attach_verification_ladder(
             src_cfg = resolve_connector_config(source_endpoint)
             try:
                 source_reread = True
-                source_rows = _read_verify_rows(
+                from .proof_source_reader import filtered_source_reread
+
+                # D439 / D442: the rows the write's source_filter kept, never the
+                # raw table. F1: a SQL source decides them in its own WHERE.
+                _src_table = str(source_endpoint.table or src_cfg.get("table") or "")
+                source_rows = filtered_source_reread(
+                    dest_summary,
                     src_type,
-                    src_cfg,
-                    table=str(source_endpoint.table or src_cfg.get("table") or ""),
-                    columns=(
-                        _mapped_sources(mappings, target_cols) if rewrites else target_cols
+                    _mapped_sources(mappings, target_cols) if rewrites else target_cols,
+                    lambda cols: _read_verify_rows(src_type, src_cfg, table=_src_table, columns=cols),
+                    read_where=lambda cols, where: _read_verify_rows(
+                        src_type, src_cfg, table=_src_table, columns=cols, where=where
                     ),
+                    report=report,
                 )
             except PopulationTooLarge as exc:
                 return _return(
@@ -4134,6 +4443,10 @@ def _maybe_attach_verification_ladder(
         ):
             report["unproven"] = True
         return _return(report, "source_or_dest_population_empty")
+
+    leaked = _source_filter_leaks(report, dest_summary, mappings, source_endpoint, source_rows, target_rows)
+    if leaked:
+        return _return(leaked, "source_filter_kept_rows_sql_does_not")
 
     dest_types = {
         str(m.get("target") or ""): str(m.get("target_type") or m.get("inferredType") or "")
@@ -4474,6 +4787,17 @@ def _maybe_attach_verification_ladder(
             out = attach_unattributed_discrepancy(
                 out, ladder, str(drift_record.get("reason") or "")
             )
+    if (dest_summary or {}).get("source_filter"):
+        # DW-D442 review: rows at the destination outside this run's filter —
+        # this run's leak fails; an earlier run's rows are a named finding.
+        from services.filter_destination_audit import audit_filtered_destination
+
+        out = audit_filtered_destination(
+            out, dest_summary=dest_summary, target_rows=full_target_rows, mappings=mappings,
+            target_cols=target_cols, key_cols=key_cols, sync_mode=sync_mode,
+            dest_engine=dest_type, witness=witness, records=records,
+            source_engine=resolve_driver_type(source_endpoint.format) if source_endpoint is not None else "",
+        )
     if window_scoped_target:
         # Round 5 (D203 prov.) — the ladder allows the extra rows an append
         # table holds, so a window appended twice passed. Exactly-once is
@@ -7077,6 +7401,13 @@ def _readback_reason(failure: str) -> str:
     return text.splitlines()[0][:300] if text else "the read failed"
 
 
+def _name_filter_matched_none(report: dict[str, Any], dest_summary: Any) -> dict[str, Any]:
+    """D442 r8/r9: say what a row filter that kept no row did, for every stream."""
+    from services.filter_column_presence import name_filter_matched_none
+
+    return name_filter_matched_none(report, dest_summary)
+
+
 def _run_reconciliation_impl(
     *,
     endpoint: EndpointConfig,
@@ -7407,6 +7738,7 @@ def _run_reconciliation_impl(
         stamped = _name_row_on_checksum_only_failure(stamped, full_compare_ctx)
         stamped = _localize_checksum_mismatch(stamped, dest_summary)
         stamped = qualify_multi_stream_reconciliation(stamped, dest_summary)
+        stamped = _name_filter_matched_none(stamped, dest_summary)
         stamped = _attach_match_summary(stamped, dest_summary)
         if (
             stamped.get("passed")

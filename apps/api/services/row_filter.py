@@ -1,8 +1,12 @@
 """Row-level filtering for source records before mapping and transfer.
 
-Supports atomic predicates and nested `and`/`or` composition.  Values are
-compared in a type-coercion-aware way: if both the row value and the filter
-value can be parsed as numbers, numeric comparison is used; otherwise the
+Supports atomic predicates and nested `and`/`or` composition. When the
+source column's declared type is known (``column_types``), the literal is
+parsed to that type and compared the way the source database compares it
+(``services.row_filter_typed``): timestamps as instants, numbers exactly,
+text under its collation. A literal the column's type cannot hold is refused.
+Without a declared type, values are compared in a type-coercion-aware way:
+if both sides parse as numbers, numeric comparison is used; otherwise the
 comparison falls back to string equality/case-sensitive containment.
 """
 
@@ -122,6 +126,23 @@ def canonical_filter_spec(spec: dict[str, Any] | None) -> dict[str, Any]:
         raise ValueError(
             f"A filter predicate needs a column name. Use {FILTER_SHAPE_HELP}."
         )
+    if node.get("column") and node.get("field") and node["column"] != node["field"]:
+        # DW-D442: readers disagree on which alias wins, so a node carrying
+        # two different columns would filter one and prove another.
+        raise ValueError(
+            f"A filter predicate names two columns: column {node['column']!r} and field "
+            f"{node['field']!r}. Send one of them."
+        )
+    if node.get("op") and node.get("operator"):
+        op, operator = canonical_filter_op(node["op"]), canonical_filter_op(node["operator"])
+        if op != operator:
+            # The evaluator reads ``operator`` first, the SQL pushdown ``op``:
+            # one run would keep one set of rows and prove another.
+            raise ValueError(
+                f"Filter on {column!r} names two operators: op {node['op']!r} and operator "
+                f"{node['operator']!r}. Send one of them."
+            )
+        node["op"] = op
     key = "operator" if node.get("operator") else "op"
     node[key] = canonical_filter_op(node.get(key) or "eq")
     _refuse_null_operand(column, node[key], node.get("value"))
@@ -303,8 +324,38 @@ def _cell_text(value: Any) -> str:
     return present_cell_text(value) or ""
 
 
+def _ddl_of_typed_cell(value: Any) -> str | None:
+    """The type a decoded driver value carries when no declaration was passed.
+
+    A ``datetime`` cell rendered as ISO text compared ``'T'`` against the
+    literal's space (F1); the value itself says it is an instant.
+    """
+    import datetime as _dt
+    import ipaddress
+    import uuid
+
+    if isinstance(value, _dt.datetime):
+        return "TIMESTAMPTZ" if value.tzinfo is not None else "TIMESTAMP_NTZ"
+    if isinstance(value, _dt.date):
+        return "DATE"
+    if isinstance(value, _dt.time):
+        return "TIME"
+    if isinstance(value, uuid.UUID):
+        return "UUID"
+    if isinstance(value, (ipaddress.IPv4Interface, ipaddress.IPv6Interface,
+                          ipaddress.IPv4Address, ipaddress.IPv6Address)):
+        return "INET"
+    return None
+
+
 def _compare_values(
-    row_value: Any, filter_value: Any, op: str, *, engine: str | None = None
+    row_value: Any,
+    filter_value: Any,
+    op: str,
+    *,
+    engine: str | None = None,
+    ddl: str | None = None,
+    column: str = "",
 ) -> bool:
     rv = _to_scalar(row_value)
     fv = _to_scalar(filter_value)
@@ -334,6 +385,20 @@ def _compare_values(
     elif _is_null(fv, engine=engine):
         # ``x = NULL`` / ``x < NULL`` is UNKNOWN, never a match on ''.
         return False
+
+    if not ddl:
+        ddl = _ddl_of_typed_cell(rv)
+    if ddl:
+        # F1: the column's declared type decides, as it does in SQL. A
+        # timestamp compared as ISO text kept the bound row of ``ts > bound``.
+        from services.row_filter_typed import typed_compare
+
+        typed = typed_compare(
+            rv, allowed if op in {"in", "not_in"} else fv, op,
+            column=column, ddl=ddl, engine=engine,
+        )
+        if typed is not None:
+            return typed
 
     # PostgreSQL numeric NaN is not NULL. It equals NaN and sorts above every
     # non-NaN number (D365). A text compare of "nan" against "10" does not.
@@ -409,16 +474,53 @@ def _compare_values(
     return False
 
 
+def filter_read_column(names: Any, column: str) -> str:
+    """The name among ``names`` a filter on ``column`` reads, or "" for none.
+
+    The exact name, else a unique case-insensitive match. SQL folds an
+    unquoted ``QTY`` to the column ``qty`` (and MySQL column names never
+    depend on case). Two names that differ only in case (PostgreSQL ``code``
+    and ``"CODE"``) stay ambiguous and read as absent.
+    """
+    if column in names:
+        return column
+    low = column.lower()
+    hits = [k for k in names if isinstance(k, str) and k.lower() == low]
+    return hits[0] if len(hits) == 1 else ""
+
+
+def _cell_for(record: dict[str, Any], column: str) -> Any:
+    """``record[column]`` by :func:`filter_read_column`; absent reads as None.
+
+    Reading an absent exact key as NULL dropped every row from ``QTY
+    is_not_null`` when the source spelled it ``qty``.
+    """
+    if column in record:
+        return record.get(column)
+    name = filter_read_column(record, column)
+    return record.get(name) if name else None
+
+
 def _matches(
-    record: dict[str, Any], spec: dict[str, Any], *, engine: str | None = None
+    record: dict[str, Any],
+    spec: dict[str, Any],
+    *,
+    engine: str | None = None,
+    column_types: dict[str, str] | None = None,
 ) -> bool:
     if not spec:
         return True
 
     if "and" in spec:
-        return all(_matches(record, child, engine=engine) for child in spec["and"] if child)
+        return all(
+            _matches(record, child, engine=engine, column_types=column_types)
+            for child in spec["and"] if child
+        )
     if "or" in spec:
-        return any(_matches(record, child, engine=engine) for child in spec["or"] if child)
+        return any(
+            _matches(record, child, engine=engine, column_types=column_types)
+            for child in spec["or"] if child
+        )
 
     column = spec.get("column") or spec.get("field")
     if not column:
@@ -428,8 +530,15 @@ def _matches(
             f"A filter predicate needs a column name. Use {FILTER_SHAPE_HELP}."
         )
     op = canonical_filter_op(spec.get("operator") or spec.get("op") or "eq")
-    value = record.get(column)
-    return _compare_values(value, spec.get("value"), op, engine=engine)
+    value = _cell_for(record, column)
+    ddl = None
+    if column_types:
+        from services.row_filter_typed import lookup_type
+
+        ddl = lookup_type(column_types, column)
+    return _compare_values(
+        value, spec.get("value"), op, engine=engine, ddl=ddl, column=column
+    )
 
 
 def filter_columns(spec: dict[str, Any] | None) -> list[str]:
@@ -499,21 +608,35 @@ def null_dropping_warnings(spec: dict[str, Any] | None) -> list[str]:
     return out
 
 
-def iter_filtered_rows(rows, spec: dict[str, Any] | None, *, engine: str | None = None):
+def iter_filtered_rows(
+    rows,
+    spec: dict[str, Any] | None,
+    *,
+    engine: str | None = None,
+    column_types: dict[str, str] | None = None,
+):
     """Yield rows that satisfy ``spec``. Pass-through when there is no filter.
 
     Streaming counterpart of :func:`apply_row_filter` so a table walk can
     judge the same subset Execute writes without materialising the table.
     ``engine`` is the source engine: Oracle treats ``''`` as NULL.
+    ``column_types`` (source column -> declared type) makes every comparison
+    typed, as the source database makes it.
     """
     if rows is None:
         return None
     if not spec:
         return rows
+    if column_types:
+        from services.row_filter_typed import check_filter_literals
+
+        check_filter_literals(spec, column_types, engine=engine)
 
     def _gen():
         for rec in rows:
-            if isinstance(rec, dict) and _matches(rec, spec, engine=engine):
+            if isinstance(rec, dict) and _matches(
+                rec, spec, engine=engine, column_types=column_types
+            ):
                 yield rec
 
     return _gen()
@@ -524,24 +647,37 @@ def apply_row_filter(
     spec: dict[str, Any] | None,
     *,
     engine: str | None = None,
+    column_types: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """Return only records that satisfy ``spec``.
 
     An empty or ``None`` spec is a no-op (returns the input unchanged).
-    ``engine`` selects Oracle's empty-string rule. A not-equal filter logs
-    the plan warning that NULL rows are dropped.
+    ``engine`` selects Oracle's empty-string rule. ``column_types`` (source
+    column -> declared type) compares each literal as its column's type and
+    refuses one the type cannot hold (F1). A not-equal filter logs the plan
+    warning that NULL rows are dropped.
     """
     if not spec or not records:
         return records
+    if column_types:
+        from services.row_filter_typed import check_filter_literals
+
+        check_filter_literals(spec, column_types, engine=engine)
     for warning in null_dropping_warnings(spec):
         logger.info(warning)
-    return [r for r in records if _matches(r, spec, engine=engine)]
+    return [
+        r for r in records
+        if _matches(r, spec, engine=engine, column_types=column_types)
+    ]
 
 
 def apply_row_filter_to_matrix(
     headers: list[str],
     rows: list[list[Any]],
     spec: dict[str, Any] | None,
+    *,
+    engine: str | None = None,
+    column_types: dict[str, str] | None = None,
 ) -> list[list[Any]]:
     """Filter a row matrix (list of lists/tuples) using a filter spec.
 
@@ -551,7 +687,7 @@ def apply_row_filter_to_matrix(
     if not spec or not rows:
         return rows
     records = [dict(zip(headers, row)) for row in rows]
-    filtered = apply_row_filter(records, spec)
+    filtered = apply_row_filter(records, spec, engine=engine, column_types=column_types)
     return [[r.get(h) for h in headers] for r in filtered]
 
 
