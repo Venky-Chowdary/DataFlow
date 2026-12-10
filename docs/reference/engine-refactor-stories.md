@@ -74,6 +74,23 @@ a gate fix lands on every route by construction.
 **Estimate:** L (3–5 days). **Risk:** regression on a rarely-exercised route —
 mitigated by AC-2's characterisation-first rule.
 
+**Progress — phase 1 landed (Dec 2026):**
+
+- The post-preflight half of the gauntlet — DDL identity → Decision Artifact
+  → create-width adoption → data contract → load-history compare — is one
+  helper, `engine._run_prewrite_gates`, called once by each of the three
+  routes (~370 duplicated lines removed).
+- Divergence resolved (AC-3): `adopt_validate_create_widths` now runs on the
+  buffered route too. It is widen-only and never overrides an operator
+  choice, so a column Validate widened can no longer reach the buffered
+  CREATE at the Map width.
+- Pinned by `tests/test_a1_shared_prewrite_gates.py`: every refusal verdict,
+  width adoption, and a structural test that fails if any route grows its
+  own copy of a gate again.
+- **Remaining (phase 2):** destination connect → auto-map → enrich →
+  `run_file_preflight` → `apply_policy_gates`, and the streaming-only
+  `deadline_scope` / `collect_budget_findings` divergences.
+
 ## Story A2 — Explicit route planner
 
 **Priority: P2.** Routing today is `takes_streaming_route()` plus a

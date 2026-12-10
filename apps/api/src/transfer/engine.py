@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
+
 import logging
 import os
 from services.usage_metering import record_job_usage
@@ -586,6 +588,168 @@ from .job_failure import (  # noqa: E402,F401 — re-export
 #: Terminal-status write attempts after a verified load. The control plane can
 #: be slow under load (QA observed 600s timeouts); the data outcome cannot.
 _TERMINAL_WRITE_ATTEMPTS = 4
+
+
+@dataclass
+class _PrewriteGates:
+    """What the shared pre-write gates decided (story A1).
+
+    ``refusal`` set: the job is already marked failed — return it unchanged.
+    """
+
+    refusal: "TransferResult | None" = None
+    contract_id: Any = None
+    load_history_report: dict = field(default_factory=dict)
+
+
+def _run_prewrite_gates(
+    *,
+    mongo: Any,
+    job_id: str,
+    request: "TransferRequest",
+    mappings: list[dict],
+    pf: dict,
+    schema: Any,
+    src_fmt: str,
+    dest_schema_types: Any,
+    dest_table_exists_flag: Any,
+    history_rows: list[dict],
+    row_count_hint: int,
+) -> _PrewriteGates:
+    """DDL identity → Decision Artifact → create widths → contract → load history.
+
+    One sequence for the buffered, DB-streaming and file-streaming routes
+    (engine-refactor story A1). Each route used to carry its own copy of this
+    block, and they had drifted: the buffered route never adopted Validate's
+    create-new widths, so a column Validate had widened reached the CREATE at
+    the Map width (the QA round 11 quarantine, on the routes that missed the
+    fix). A gate changed here changes on every route.
+    """
+    # A stamped hash/artifact is always checked against the operator
+    # Map contract it was taken over — never against post-enrich stamps.
+    identity_maps = _operator_contract_maps(request, mappings)
+    dest_db_fmt = str(getattr(request.destination, "format", None) or "")
+    skip_pf = bool(getattr(request, "skip_preflight", False))
+    ddl_err = _enforce_ddl_identity(
+        pf,
+        identity_maps,
+        dest_db=dest_db_fmt,
+        approved_ddl_identity_hash=str(getattr(request, "approved_ddl_identity_hash", "") or ""),
+        skip_preflight=skip_pf,
+        preflight_mappings=mappings,
+        legacy_ok=_decision_stamped(request),
+    )
+    if ddl_err:
+        mongo.update_job_status(job_id, "failed", error=ddl_err, phase="failed", progress_pct=0)
+        return _PrewriteGates(refusal=TransferResult(
+            success=False,
+            error=ddl_err,
+            error_details={
+                "reason": "ddl_identity_mismatch",
+                "remediation": "Re-run Validate after Map/DDL changes.",
+            },
+            operation=request.operation,
+            job_id=job_id,
+        ))
+    art_err, art_dict = _enforce_decision_artifact(
+        pf,
+        identity_maps,
+        dest_db=dest_db_fmt,
+        approved_decision_artifact_hash=str(
+            getattr(request, "approved_decision_artifact_hash", "") or ""
+        ),
+        decision_artifact=_request_decision_artifact_payload(request),
+        skip_preflight=skip_pf,
+        sync_mode=str(getattr(request, "sync_mode", "") or ""),
+        error_policy="quarantine",
+        destination_column_types=dest_schema_types,
+        destination_table_exists=dest_table_exists_flag,
+        source_column_types=schema,
+        **decision_artifact_source(request.source, src_fmt),
+        source_connector_id=str(getattr(request.source, "connector_id", "") or ""),
+        request=request,
+    )
+    if art_err:
+        mongo.update_job_status(job_id, "failed", error=art_err, phase="failed", progress_pct=0)
+        return _PrewriteGates(refusal=TransferResult(
+            success=False,
+            error=art_err,
+            error_details={
+                "reason": "decision_artifact_mismatch",
+                "remediation": "Re-run Validate to stamp a Decision Artifact.",
+            },
+            operation=request.operation,
+            job_id=job_id,
+        ))
+    if art_dict:
+        try:
+            mongo.update_job_fields(
+                job_id,
+                {
+                    "decision_artifact": art_dict,
+                    "decision_artifact_hash": art_dict.get("content_hash"),
+                },
+            )
+        except Exception:  # noqa: BLE001 — the artifact copy is evidence, not a gate
+            pass
+    if pf:
+        mongo.update_job_status(
+            job_id, "running", phase="preflight", progress_pct=15, preflight=pf
+        )
+        # After both identity gates: they judge the operator's Map contract;
+        # Execute then creates the table Validate sized (widen-only).
+        from services.create_width_adopt import adopt_validate_create_widths
+
+        adopt_validate_create_widths(mappings, pf, dest_db=dest_db_fmt)
+
+    # Data contract / circuit breaker enforcement.
+    try:
+        contract_id = enforce_or_create_contract(request, schema, mappings, pf)
+    except ContractViolation as cv:
+        msg = cv.message
+        mongo.update_job_status(job_id, "failed", error=msg, phase="failed", progress_pct=0)
+        return _PrewriteGates(refusal=TransferResult(
+            success=False,
+            error=msg,
+            error_details={"violations": cv.violations},
+            operation=request.operation,
+            job_id=job_id,
+        ))
+
+    # History-aware data quality: compare this load (or the streaming sample)
+    # to the last N runs of the same route (null-rate, volume, mean MAD).
+    load_history_report = _compare_and_publish_load_history(
+        mongo,
+        job_id,
+        history_rows,
+        request,
+        schema,
+        validation_mode=request.validation_mode,
+        row_count_hint=row_count_hint,
+    )
+    if load_history_report.get("strict_blocked"):
+        anomalies = list(load_history_report.get("anomalies") or [])
+        msg = "Data quality anomaly: " + "; ".join(anomalies[:8])
+        mongo.update_job_status(
+            job_id,
+            "failed",
+            error=msg,
+            phase="failed",
+            progress_pct=0,
+            load_history_report=load_history_report,
+        )
+        return _PrewriteGates(
+            refusal=TransferResult(
+                success=False,
+                error=msg,
+                operation=request.operation,
+                job_id=job_id,
+                destination_summary={"load_history_report": load_history_report},
+                error_details={"load_history_report": load_history_report},
+            ),
+            load_history_report=load_history_report,
+        )
+    return _PrewriteGates(contract_id=contract_id, load_history_report=load_history_report)
 
 
 from .mapping_write_stamp import (  # noqa: E402
@@ -1990,129 +2154,23 @@ class UniversalTransferEngine:
                         row_accounting=dict(error_details.get("row_accounting") or {}),
                     )
 
-            # A stamped hash/artifact is always checked against the operator
-            # Map contract it was taken over — never against post-enrich stamps.
-            identity_maps = _operator_contract_maps(request, mappings)
-            approved_hash = str(
-                getattr(request, "approved_ddl_identity_hash", "") or ""
-            )
-            dest_db_fmt = str(getattr(request.destination, "format", None) or "")
-            ddl_err = _enforce_ddl_identity(
-                pf,
-                identity_maps,
-                dest_db=dest_db_fmt,
-                approved_ddl_identity_hash=approved_hash,
-                skip_preflight=bool(getattr(request, "skip_preflight", False)),
-                preflight_mappings=mappings, legacy_ok=_decision_stamped(request),
-            )
-            if ddl_err:
-                mongo.update_job_status(
-                    job_id, "failed", error=ddl_err, phase="failed", progress_pct=0
-                )
-                return TransferResult(
-                    success=False,
-                    error=ddl_err,
-                    error_details={
-                        "reason": "ddl_identity_mismatch",
-                        "remediation": "Re-run Validate after Map/DDL changes.",
-                    },
-                    operation=request.operation,
-                    job_id=job_id,
-                )
-            art_err, art_dict = _enforce_decision_artifact(
-                pf,
-                identity_maps,
-                dest_db=dest_db_fmt,
-                approved_decision_artifact_hash=str(
-                    getattr(request, "approved_decision_artifact_hash", "") or ""
-                ),
-                decision_artifact=_request_decision_artifact_payload(request),
-                skip_preflight=bool(getattr(request, "skip_preflight", False)),
-                sync_mode=str(getattr(request, "sync_mode", "") or ""),
-                error_policy="quarantine",
-                destination_column_types=dest_schema_types,
-                destination_table_exists=dest_table_exists_flag,
-                source_column_types=schema,
-                **decision_artifact_source(request.source, src_fmt),
-                source_connector_id=str(getattr(request.source, "connector_id", "") or ""),
+            gates = _run_prewrite_gates(
+                mongo=mongo,
+                job_id=job_id,
                 request=request,
-            )
-            if art_err:
-                mongo.update_job_status(
-                    job_id, "failed", error=art_err, phase="failed", progress_pct=0
-                )
-                return TransferResult(
-                    success=False,
-                    error=art_err,
-                    error_details={
-                        "reason": "decision_artifact_mismatch",
-                        "remediation": "Re-run Validate to stamp a Decision Artifact.",
-                    },
-                    operation=request.operation,
-                    job_id=job_id,
-                )
-            if art_dict:
-                try:
-                    mongo.update_job_fields(
-                        job_id,
-                        {
-                            "decision_artifact": art_dict,
-                            "decision_artifact_hash": art_dict.get("content_hash"),
-                        },
-                    )
-                except Exception:
-                    pass
-            if pf:
-                mongo.update_job_status(
-                    job_id, "running", phase="preflight", progress_pct=15, preflight=pf
-                )
-
-            # Data contract / circuit breaker enforcement.
-            try:
-                contract_id = enforce_or_create_contract(request, schema, mappings, pf)
-            except ContractViolation as cv:
-                msg = cv.message
-                mongo.update_job_status(
-                    job_id, "failed", error=msg, phase="failed", progress_pct=0
-                )
-                return TransferResult(
-                    success=False,
-                    error=msg,
-                    error_details={"violations": cv.violations},
-                    operation=request.operation,
-                    job_id=job_id,
-                )
-
-            # History-aware data quality: compare this load to the last N runs
-            # for the same source→destination route (null-rate, volume, mean MAD).
-            load_history_report = _compare_and_publish_load_history(
-                mongo,
-                job_id,
-                records,
-                request,
-                schema,
-                validation_mode=request.validation_mode,
+                mappings=mappings,
+                pf=pf,
+                schema=schema,
+                src_fmt=src_fmt,
+                dest_schema_types=dest_schema_types,
+                dest_table_exists_flag=dest_table_exists_flag,
+                history_rows=records,
                 row_count_hint=len(records),
             )
-            if load_history_report.get("strict_blocked"):
-                anomalies = list(load_history_report.get("anomalies") or [])
-                msg = "Data quality anomaly: " + "; ".join(anomalies[:8])
-                mongo.update_job_status(
-                    job_id,
-                    "failed",
-                    error=msg,
-                    phase="failed",
-                    progress_pct=0,
-                    load_history_report=load_history_report,
-                )
-                return TransferResult(
-                    success=False,
-                    error=msg,
-                    operation=request.operation,
-                    job_id=job_id,
-                    destination_summary={"load_history_report": load_history_report},
-                    error_details={"load_history_report": load_history_report},
-                )
+            if gates.refusal is not None:
+                return gates.refusal
+            contract_id = gates.contract_id
+            load_history_report = gates.load_history_report
 
             ddl_log: list[str] = []
             dest_summary: dict = {}
@@ -3423,133 +3481,23 @@ class UniversalTransferEngine:
                         row_accounting=dict(error_details.get("row_accounting") or {}),
                     )
 
-            # A stamped hash/artifact is always checked against the operator
-            # Map contract it was taken over — never against post-enrich stamps.
-            identity_maps = _operator_contract_maps(request, mappings)
-            approved_hash = str(
-                getattr(request, "approved_ddl_identity_hash", "") or ""
-            )
-            dest_db_fmt = str(getattr(request.destination, "format", None) or "")
-            ddl_err = _enforce_ddl_identity(
-                pf,
-                identity_maps,
-                dest_db=dest_db_fmt,
-                approved_ddl_identity_hash=approved_hash,
-                skip_preflight=bool(getattr(request, "skip_preflight", False)),
-                preflight_mappings=mappings, legacy_ok=_decision_stamped(request),
-            )
-            if ddl_err:
-                mongo.update_job_status(
-                    job_id, "failed", error=ddl_err, phase="failed", progress_pct=0
-                )
-                return TransferResult(
-                    success=False,
-                    error=ddl_err,
-                    error_details={
-                        "reason": "ddl_identity_mismatch",
-                        "remediation": "Re-run Validate after Map/DDL changes.",
-                    },
-                    operation=request.operation,
-                    job_id=job_id,
-                )
-            art_err, art_dict = _enforce_decision_artifact(
-                pf,
-                identity_maps,
-                dest_db=dest_db_fmt,
-                approved_decision_artifact_hash=str(
-                    getattr(request, "approved_decision_artifact_hash", "") or ""
-                ),
-                decision_artifact=_request_decision_artifact_payload(request),
-                skip_preflight=bool(getattr(request, "skip_preflight", False)),
-                sync_mode=str(getattr(request, "sync_mode", "") or ""),
-                error_policy="quarantine",
-                destination_column_types=dest_schema_types,
-                destination_table_exists=dest_table_exists_flag,
-                source_column_types=schema,
-                **decision_artifact_source(request.source, src_fmt),
-                source_connector_id=str(getattr(request.source, "connector_id", "") or ""),
+            gates = _run_prewrite_gates(
+                mongo=mongo,
+                job_id=job_id,
                 request=request,
-            )
-            if art_err:
-                mongo.update_job_status(
-                    job_id, "failed", error=art_err, phase="failed", progress_pct=0
-                )
-                return TransferResult(
-                    success=False,
-                    error=art_err,
-                    error_details={
-                        "reason": "decision_artifact_mismatch",
-                        "remediation": "Re-run Validate to stamp a Decision Artifact.",
-                    },
-                    operation=request.operation,
-                    job_id=job_id,
-                )
-            if art_dict:
-                try:
-                    mongo.update_job_fields(
-                        job_id,
-                        {
-                            "decision_artifact": art_dict,
-                            "decision_artifact_hash": art_dict.get("content_hash"),
-                        },
-                    )
-                except Exception:
-                    pass
-            if pf:
-                mongo.update_job_status(
-                    job_id, "running", phase="preflight", progress_pct=15, preflight=pf
-                )
-                from services.create_width_adopt import adopt_validate_create_widths
-
-                adopt_validate_create_widths(
-                    mappings, pf, dest_db=str(getattr(request.destination, "format", "") or "")
-                )
-
-            # Data contract / circuit breaker enforcement.
-            try:
-                contract_id = enforce_or_create_contract(request, schema, mappings, pf)
-            except ContractViolation as cv:
-                msg = cv.message
-                mongo.update_job_status(
-                    job_id, "failed", error=msg, phase="failed", progress_pct=0
-                )
-                return TransferResult(
-                    success=False,
-                    error=msg,
-                    error_details={"violations": cv.violations},
-                    operation=request.operation,
-                    job_id=job_id,
-                )
-
-            # Sample-based history compare (full table never loaded in streaming path).
-            load_history_report = _compare_and_publish_load_history(
-                mongo,
-                job_id,
-                sample_rows or [],
-                request,
-                schema,
-                validation_mode=request.validation_mode,
+                mappings=mappings,
+                pf=pf,
+                schema=schema,
+                src_fmt=src_fmt,
+                dest_schema_types=dest_schema_types,
+                dest_table_exists_flag=dest_table_exists_flag,
+                history_rows=sample_rows or [],
                 row_count_hint=total_rows,
             )
-            if load_history_report.get("strict_blocked"):
-                anomalies = list(load_history_report.get("anomalies") or [])
-                msg = "Data quality anomaly: " + "; ".join(anomalies[:8])
-                mongo.update_job_status(
-                    job_id,
-                    "failed",
-                    error=msg,
-                    phase="failed",
-                    progress_pct=0,
-                    load_history_report=load_history_report,
-                )
-                return TransferResult(
-                    success=False,
-                    error=msg,
-                    operation=request.operation,
-                    job_id=job_id,
-                    destination_summary={"load_history_report": load_history_report},
-                    error_details={"load_history_report": load_history_report},
-                )
+            if gates.refusal is not None:
+                return gates.refusal
+            contract_id = gates.contract_id
+            load_history_report = gates.load_history_report
 
             def _check_cancelled(committed_rows: int | None = None) -> None:
                 # After the chunk commits. The count has to travel with the
@@ -4571,133 +4519,23 @@ class UniversalTransferEngine:
                         row_accounting=dict(error_details.get("row_accounting") or {}),
                     )
 
-            # A stamped hash/artifact is always checked against the operator
-            # Map contract it was taken over — never against post-enrich stamps.
-            identity_maps = _operator_contract_maps(request, mappings)
-            approved_hash = str(
-                getattr(request, "approved_ddl_identity_hash", "") or ""
-            )
-            dest_db_fmt = str(getattr(request.destination, "format", None) or "")
-            ddl_err = _enforce_ddl_identity(
-                pf,
-                identity_maps,
-                dest_db=dest_db_fmt,
-                approved_ddl_identity_hash=approved_hash,
-                skip_preflight=bool(getattr(request, "skip_preflight", False)),
-                preflight_mappings=mappings, legacy_ok=_decision_stamped(request),
-            )
-            if ddl_err:
-                mongo.update_job_status(
-                    job_id, "failed", error=ddl_err, phase="failed", progress_pct=0
-                )
-                return TransferResult(
-                    success=False,
-                    error=ddl_err,
-                    error_details={
-                        "reason": "ddl_identity_mismatch",
-                        "remediation": "Re-run Validate after Map/DDL changes.",
-                    },
-                    operation=request.operation,
-                    job_id=job_id,
-                )
-            art_err, art_dict = _enforce_decision_artifact(
-                pf,
-                identity_maps,
-                dest_db=dest_db_fmt,
-                approved_decision_artifact_hash=str(
-                    getattr(request, "approved_decision_artifact_hash", "") or ""
-                ),
-                decision_artifact=_request_decision_artifact_payload(request),
-                skip_preflight=bool(getattr(request, "skip_preflight", False)),
-                sync_mode=str(getattr(request, "sync_mode", "") or ""),
-                error_policy="quarantine",
-                destination_column_types=dest_schema_types,
-                destination_table_exists=dest_table_exists_flag,
-                source_column_types=schema,
-                **decision_artifact_source(request.source, src_fmt),
-                source_connector_id=str(getattr(request.source, "connector_id", "") or ""),
+            gates = _run_prewrite_gates(
+                mongo=mongo,
+                job_id=job_id,
                 request=request,
-            )
-            if art_err:
-                mongo.update_job_status(
-                    job_id, "failed", error=art_err, phase="failed", progress_pct=0
-                )
-                return TransferResult(
-                    success=False,
-                    error=art_err,
-                    error_details={
-                        "reason": "decision_artifact_mismatch",
-                        "remediation": "Re-run Validate to stamp a Decision Artifact.",
-                    },
-                    operation=request.operation,
-                    job_id=job_id,
-                )
-            if art_dict:
-                try:
-                    mongo.update_job_fields(
-                        job_id,
-                        {
-                            "decision_artifact": art_dict,
-                            "decision_artifact_hash": art_dict.get("content_hash"),
-                        },
-                    )
-                except Exception:
-                    pass
-            if pf:
-                mongo.update_job_status(
-                    job_id, "running", phase="preflight", progress_pct=15, preflight=pf
-                )
-                from services.create_width_adopt import adopt_validate_create_widths
-
-                adopt_validate_create_widths(
-                    mappings, pf, dest_db=str(getattr(request.destination, "format", "") or "")
-                )
-
-            # Data contract / circuit breaker enforcement.
-            try:
-                contract_id = enforce_or_create_contract(request, schema, mappings, pf)
-            except ContractViolation as cv:
-                msg = cv.message
-                mongo.update_job_status(
-                    job_id, "failed", error=msg, phase="failed", progress_pct=0
-                )
-                return TransferResult(
-                    success=False,
-                    error=msg,
-                    error_details={"violations": cv.violations},
-                    operation=request.operation,
-                    job_id=job_id,
-                )
-
-            # Sample-based history compare (file is streamed; full table never loaded).
-            load_history_report = _compare_and_publish_load_history(
-                mongo,
-                job_id,
-                sample_rows or [],
-                request,
-                schema,
-                validation_mode=request.validation_mode,
+                mappings=mappings,
+                pf=pf,
+                schema=schema,
+                src_fmt=src_fmt,
+                dest_schema_types=dest_schema_types,
+                dest_table_exists_flag=dest_table_exists_flag,
+                history_rows=sample_rows or [],
                 row_count_hint=total_rows,
             )
-            if load_history_report.get("strict_blocked"):
-                anomalies = list(load_history_report.get("anomalies") or [])
-                msg = "Data quality anomaly: " + "; ".join(anomalies[:8])
-                mongo.update_job_status(
-                    job_id,
-                    "failed",
-                    error=msg,
-                    phase="failed",
-                    progress_pct=0,
-                    load_history_report=load_history_report,
-                )
-                return TransferResult(
-                    success=False,
-                    error=msg,
-                    operation=request.operation,
-                    job_id=job_id,
-                    destination_summary={"load_history_report": load_history_report},
-                    error_details={"load_history_report": load_history_report},
-                )
+            if gates.refusal is not None:
+                return gates.refusal
+            contract_id = gates.contract_id
+            load_history_report = gates.load_history_report
 
             def _check_cancelled(committed_rows: int | None = None) -> None:
                 # After the chunk commits. The count has to travel with the
