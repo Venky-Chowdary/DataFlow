@@ -411,6 +411,27 @@ def _sync_decision_hash(sched: Any) -> str:
         return str(merged["approved_decision_artifact_hash"] or "")
 
 
+def _scheduled_source_filter(sched: Any) -> dict[str, Any]:
+    """D442: the stored filter rides every run, canonical, or the run refuses.
+
+    Fail-closed: a stored spec this evaluator no longer understands raises
+    (the run is parked and says why) instead of reading as "no filter" and
+    writing the rows the operator filtered out under a green badge. A legacy
+    CDC schedule carrying a filter is refused the same way — the change-log
+    reader would silently ignore it.
+    """
+    from services.row_filter import canonical_filter_spec
+
+    spec = canonical_filter_spec(getattr(sched, "source_filter", None) or {})
+    if spec and str(getattr(sched, "sync_mode", "") or "").strip().lower() == "cdc":
+        raise ValueError(
+            "This CDC schedule carries a source_filter the change-log reader "
+            "cannot apply. Remove source_filter, use cdc_row_filter, or switch "
+            "to a batch sync mode."
+        )
+    return spec
+
+
 def build_schedule_request(
     sched, src: dict, dst: dict, *, resync_mode: str = "", triggered_by: str = ""
 ):
@@ -680,6 +701,8 @@ def build_schedule_request(
             else "desc"
         ),
         limit=max(0, int(getattr(sched, "row_limit", 0) or 0)),
+        # D442: the filter the operator stored is the filter every beat runs.
+        source_filter=_scheduled_source_filter(sched),
         stream_contracts=stream_contracts,
         duplicate_policy=policy,
         date_locale=str(getattr(sched, "date_locale", "") or ""),

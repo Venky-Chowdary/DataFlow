@@ -156,6 +156,10 @@ class ScheduleCreate(PolicyFieldsModel):
     priority_column: str = ""
     priority_direction: str = "desc"
     row_limit: int = Field(default=0, ge=0)
+    #: Declared row filter every run applies before writing (D442); {} keeps
+    #: every row. Validated at save: a filter that cannot be evaluated is 400,
+    #: a CDC schedule carrying one is 422 — never accepted-and-dropped.
+    source_filter: dict[str, Any] = Field(default_factory=dict)
     delivery_guarantee: str = "auto"
     snapshot_mode: str = ""
     allow_append_only: bool = False
@@ -256,6 +260,8 @@ class ScheduleUpdate(PolicyFieldsModel):
     priority_column: Optional[str] = None
     priority_direction: Optional[str] = None
     row_limit: Optional[int] = Field(default=None, ge=0)
+    #: D442: send {} to clear the stored filter; omit to leave it unchanged.
+    source_filter: Optional[dict[str, Any]] = None
     delivery_guarantee: Optional[str] = None
     snapshot_mode: Optional[str] = None
     allow_append_only: Optional[bool] = None
@@ -330,6 +336,8 @@ class ScheduleResponse(BaseModel):
     priority_column: str = ""
     priority_direction: str = "desc"
     row_limit: int = 0
+    #: D442: the stored row filter (canonical) every run applies; {} is no filter.
+    source_filter: dict[str, Any] = Field(default_factory=dict)
     delivery_guarantee: str = "at_least_once"
     snapshot_mode: str = ""
     allow_append_only: bool = False
@@ -505,6 +513,8 @@ class ScheduleSummaryResponse(BaseModel):
     priority_column: str = ""
     priority_direction: str = "desc"
     row_limit: int = 0
+    #: D442: the stored row filter rides the list row so the UI can badge it.
+    source_filter: dict[str, Any] = Field(default_factory=dict)
     date_locale: str = ""
     number_locale: str = ""
     delivery_guarantee: str = "at_least_once"
