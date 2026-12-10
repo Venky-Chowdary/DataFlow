@@ -2068,6 +2068,11 @@ class UniversalTransferEngine:
                     population_rows=None if reuse_fit and records else records,
                     rows_are_population=not reuse_fit or not records,
                     skip_population_fit=reuse_fit,
+                    # The source probes (NULL/duplicate key D420, key collision)
+                    # read the table, not this batch: they judge the rows the
+                    # filter keeps, as on the streaming routes. Re-applying it to
+                    # the already-filtered batch is a no-op.
+                    source_filter=request.source_filter or None,
                     confidence_threshold=confidence_threshold_for_mode(
                         request.validation_mode
                     ),
