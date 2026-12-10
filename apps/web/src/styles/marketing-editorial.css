@@ -1314,6 +1314,23 @@
   background: transparent !important;
 }
 
+/* A screenshot that failed to load keeps its caption and markers' meaning:
+   the frame shows a quiet labelled placeholder instead of vanishing. */
+.docs-figure--missing-shot .docs-figure-live::before {
+  content: "Screenshot unavailable";
+  display: block;
+  padding: 48px 16px;
+  border: 1px dashed var(--mk-rule, rgba(148, 163, 184, 0.5));
+  border-radius: 10px;
+  color: var(--mk-ink-soft, #64748b);
+  font-size: 0.875rem;
+  text-align: center;
+}
+
+.docs-figure--missing-shot .docs-shot-marker {
+  display: none;
+}
+
 .docs-figure--live img,
 .docs-figure--live .docs-figure-live img,
 .docs-figure-live img {

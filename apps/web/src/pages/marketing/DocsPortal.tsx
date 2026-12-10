@@ -413,7 +413,10 @@ function DocsAnnotatedFigure({ figure }: { figure: HelpDocFigure }) {
           decoding="async"
           {...shotSize(figure.src)}
           onError={(e) => {
-            e.currentTarget.closest("figure")?.setAttribute("hidden", "");
+            // Keep the figure: the caption still documents the step. Mark the
+            // frame so CSS can show a quiet fallback instead of a broken image.
+            e.currentTarget.closest("figure")?.classList.add("docs-figure--missing-shot");
+            e.currentTarget.setAttribute("hidden", "");
           }}
         />
         {figure.markers?.map((m) => (

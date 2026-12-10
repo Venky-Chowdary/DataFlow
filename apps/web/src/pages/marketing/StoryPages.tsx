@@ -185,7 +185,7 @@ export function TransferStudioPage(p: PageProps) {
         body="The plan routes mirror the Studio steps. A transfer started from the API is the same checked job, with the same Trust Report."
         points={[
           "State sync_mode explicitly. On this route the default is overwrite.",
-          "Take mappings from your plan's run payload. The empty list is a placeholder.",
+          "Take mappings from your plan's run payload — Validate approves exactly those rows.",
           "Idempotency-Key lets you repeat the request safely after a timeout.",
         ]}
         snippets={[

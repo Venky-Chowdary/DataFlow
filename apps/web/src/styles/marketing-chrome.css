@@ -44,11 +44,11 @@
 }
 
 .mk .mk-nav-menu--product {
-  width: 760px;
+  width: min(760px, calc(100vw - 32px));
 }
 
 .mk .mk-nav-menu--solutions {
-  width: 400px;
+  width: min(400px, calc(100vw - 32px));
 }
 
 .mk .mk-mega {
