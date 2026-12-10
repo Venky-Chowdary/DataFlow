@@ -90,6 +90,15 @@ mitigated by AC-2's characterisation-first rule.
 - **Remaining (phase 2):** destination connect → auto-map → enrich →
   `run_file_preflight` → `apply_policy_gates`, and the streaming-only
   `deadline_scope` / `collect_budget_findings` divergences.
+- **Phase 2 audit (Dec 2026):** an AST diff of the three
+  `run_file_preflight` calls found the buffered route alone omitted
+  `source_filter`, so its source key probes judged the whole table — D420
+  still live on that route. Fixed (`test_buffered_preflight_honours_source_filter.py`).
+  The remaining argument differences are intentional: `population_replay`
+  (streaming routes; the buffered batch is in memory), `source_encoding`
+  (file route) and `resume_write_complete` (only the DB-streaming route has
+  a checkpointed write pass). Still open: catalog probes run under
+  `deadline_scope` + statement budget on the DB-streaming route only (R10).
 
 ## Story A2 — Explicit route planner
 
