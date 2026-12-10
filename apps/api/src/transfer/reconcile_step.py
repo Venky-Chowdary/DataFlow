@@ -4105,16 +4105,41 @@ def _maybe_attach_verification_ladder(
         if not is_callable_source(source_endpoint):
             src_type = resolve_driver_type(source_endpoint.format)
             src_cfg = resolve_connector_config(source_endpoint)
+            _read_cols = _mapped_sources(mappings, target_cols) if rewrites else target_cols
+            # D439: the write kept only the rows the source filter keeps. A
+            # re-read of the raw table compared the rows the filter removed and
+            # reported them "among the source rows this run compared but not
+            # on the destination" — a red verdict over an exact destination.
+            # Read the filter's columns too, keep what the write kept, then
+            # drop the columns the ladder does not compare.
+            _ladder_filter = (dest_summary or {}).get("source_filter") or None
+            _filter_extra: list[str] = []
+            if _ladder_filter:
+                from services.row_filter import filter_columns
+
+                _filter_extra = [
+                    c for c in dict.fromkeys(filter_columns(_ladder_filter))
+                    if c and c not in _read_cols
+                ]
             try:
                 source_reread = True
                 source_rows = _read_verify_rows(
                     src_type,
                     src_cfg,
                     table=str(source_endpoint.table or src_cfg.get("table") or ""),
-                    columns=(
-                        _mapped_sources(mappings, target_cols) if rewrites else target_cols
-                    ),
+                    columns=[*_read_cols, *_filter_extra],
                 )
+                if _ladder_filter:
+                    from services.row_filter import apply_row_filter
+
+                    source_rows = apply_row_filter(
+                        source_rows, _ladder_filter, engine=str(source_endpoint.format or "")
+                    )
+                    if _filter_extra:
+                        source_rows = [
+                            {k: v for k, v in r.items() if k not in _filter_extra}
+                            for r in source_rows
+                        ]
             except PopulationTooLarge as exc:
                 return _return(
                     _ladder_declined(report, exc.rows_read, exc.budget),
