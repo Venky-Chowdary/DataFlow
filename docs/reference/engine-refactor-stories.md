@@ -132,6 +132,22 @@ handler's side effect.
 
 **Estimate:** M (1–2 days). Depends on: nothing (can precede A1).
 
+**Status — done (Dec 2026), with a correction to the premise:** the
+`except NotImplementedError: pass` fall-through was dead code.
+`_execute_streaming` wraps its whole body in `try … except Exception` and
+fails its own job, so a `NotImplementedError` (e.g. forced bulk export with
+no unload wired) already failed closed and never reached the buffered path.
+The handler was removed so it cannot be revived into a real re-run on top
+of partial writes (AC-1). The dispatch now writes `route` and
+`route_reason` on every job, surfaced unchanged by `GET /jobs/{id}` (AC-2);
+`buffered_route_reason()` names the first condition that kept a run off a
+streaming route (priority column, stage-then-promote, keep-last dedupe,
+row limit, mirror/SCD2 on a file, no streaming adapter, small file).
+Pinned by `tests/test_a2_route_is_recorded.py` (real SQLite runs on two
+routes + reasons + a structural no-fall-through check). A separate
+`RoutePlan` module was not needed: the dispatch stays the single decision,
+so the recorded route cannot disagree with the route taken.
+
 ## Story A3 — JobReporter facade
 
 **Priority: P3.** `mongo.update_job_status(...)` is called ad hoc throughout
