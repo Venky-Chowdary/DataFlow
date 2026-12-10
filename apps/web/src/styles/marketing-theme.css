@@ -1,0 +1,266 @@
+/**
+ * Marketing theme — depth, rhythm and motion on top of the ledger system.
+ *
+ * marketing-system.css owns the visual language (paper, hairlines, tabular
+ * figures, teal = verified, amber = held). An earlier pass flattened it all
+ * the way down: no elevation, no bands, no hero texture. This layer brings
+ * back a restrained finish, in that same language:
+ *
+ *  - Ruled paper: the hero sits on faint ledger lines that fade out, with
+ *    one teal light behind the statement it is about.
+ *  - Elevation in three steps (--mk-elev-1..3): sheets rest on the paper,
+ *    product frames float above it. Shadows are inked from the logo tile.
+ *  - Rhythm: banded sections alternate again, separated by hairlines.
+ *  - Figures read as headlines: CI counts are set at display size.
+ *  - Controls answer: buttons lift and press, cards that link lift, every
+ *    focus is a visible ring. Hover motion stops under reduced motion.
+ *
+ * No scroll-triggered reveals: content is never shown faded or hidden
+ * waiting for a scroll position.
+ *
+ * Every colour is a --df-* token (or a mix of one), so dark mode follows
+ * tokens.css. Loaded last (app-styles.css), so it overrides by order.
+ */
+
+/* ── Tokens ─────────────────────────────────────────────────────── */
+
+.lp.mk {
+  --mk-shadow-ink: var(--df-intaglio);
+  --mk-highlight: color-mix(in srgb, var(--df-on-tile) 70%, transparent);
+  --mk-elev-1:
+    0 1px 2px color-mix(in srgb, var(--mk-shadow-ink) 6%, transparent),
+    0 1px 1px color-mix(in srgb, var(--mk-shadow-ink) 4%, transparent);
+  --mk-elev-2:
+    0 1px 2px color-mix(in srgb, var(--mk-shadow-ink) 6%, transparent),
+    0 8px 24px -10px color-mix(in srgb, var(--mk-shadow-ink) 22%, transparent);
+  --mk-elev-3:
+    0 0 0 1px color-mix(in srgb, var(--mk-shadow-ink) 6%, transparent),
+    0 18px 40px -18px color-mix(in srgb, var(--mk-shadow-ink) 28%, transparent),
+    0 48px 96px -48px color-mix(in srgb, var(--mk-shadow-ink) 32%, transparent);
+  --mk-glow: color-mix(in srgb, var(--df-teal-400) 20%, transparent);
+  --mk-ruling: color-mix(in srgb, var(--mk-ink) 5%, transparent);
+  --mk-ring: 0 0 0 3px color-mix(in srgb, var(--mk-focus) 35%, transparent);
+}
+
+html[data-theme="dark"] .lp.mk {
+  --mk-shadow-ink: var(--df-navy-900);
+  --mk-highlight: color-mix(in srgb, var(--df-on-tile) 8%, transparent);
+  --mk-glow: color-mix(in srgb, var(--df-teal-400) 14%, transparent);
+  --mk-ruling: color-mix(in srgb, var(--mk-ink) 6%, transparent);
+}
+
+/* A wider display scale on large screens: the old 48/32 read as body copy
+   next to a 1200px measure. */
+@media (min-width: 1100px) {
+  .lp.mk {
+    --mk-fs-h1: 60px;
+    --mk-fs-h2: 38px;
+    --mk-fs-lead: 19px;
+    --mk-fs-stat: 32px;
+  }
+}
+
+.lp.mk h1,
+.lp.mk h2 {
+  letter-spacing: -0.025em;
+  text-wrap: balance;
+}
+
+.lp.mk h3 {
+  letter-spacing: -0.01em;
+  text-wrap: balance;
+}
+
+.lp.mk p {
+  text-wrap: pretty;
+}
+
+/* ── Header ─────────────────────────────────────────────────────── */
+
+.lp.mk .mk-header {
+  border-bottom: 1px solid color-mix(in srgb, var(--mk-rule) 70%, transparent);
+  background: color-mix(in srgb, var(--mk-page) 78%, transparent);
+  backdrop-filter: saturate(1.6) blur(18px);
+  -webkit-backdrop-filter: saturate(1.6) blur(18px);
+}
+
+/* ── Hero: ruled paper with one light behind the statement ──────── */
+
+.lp.mk .mk-hero--statement,
+.lp.mk .mk-sb-hero {
+  position: relative;
+  isolation: isolate;
+}
+
+.lp.mk .mk-hero--statement::after,
+.lp.mk .mk-sb-hero::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: var(--df-z-under);
+  background:
+    radial-gradient(48% 62% at 76% 58%, var(--mk-glow), transparent 72%),
+    repeating-linear-gradient(
+      to bottom,
+      transparent 0 31px,
+      var(--mk-ruling) 31px 32px
+    );
+  -webkit-mask-image: radial-gradient(120% 90% at 60% 40%, #000 35%, transparent 85%);
+  mask-image: radial-gradient(120% 90% at 60% 40%, #000 35%, transparent 85%);
+  pointer-events: none;
+}
+
+.lp.mk .mk-sb-hero::after {
+  background:
+    radial-gradient(46% 50% at 50% 70%, var(--mk-glow), transparent 72%),
+    repeating-linear-gradient(to bottom, transparent 0 31px, var(--mk-ruling) 31px 32px);
+}
+
+/* On a phone the copy spans the full width: ruling would run through it. */
+@media (max-width: 767px) {
+  .lp.mk,
+  html[data-theme="dark"] .lp.mk {
+    --mk-ruling: transparent;
+  }
+}
+
+/* The statement is the hero's subject: a sheet raised off the paper. */
+.lp.mk .mk-hero-statement .mk-statement {
+  border-radius: var(--df-radius-2xl);
+  box-shadow: var(--mk-elev-3);
+}
+
+/* ── Buttons: they lift, press and ring ─────────────────────────── */
+
+.lp.mk .mk-btn {
+  transition:
+    background-color var(--df-dur-fast) var(--df-ease),
+    border-color var(--df-dur-fast) var(--df-ease),
+    color var(--df-dur-fast) var(--df-ease),
+    box-shadow var(--df-dur) var(--df-ease),
+    transform var(--df-dur) var(--df-ease);
+}
+
+/* Depth only: every button keeps the colours its context gives it (the
+   closing card inverts them), and gains a highlight, a shadow and a lift. */
+.lp.mk .mk-btn--primary {
+  background-image: linear-gradient(
+    to bottom,
+    color-mix(in srgb, var(--df-on-tile) 10%, transparent),
+    transparent 55%
+  );
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, var(--df-on-tile) 18%, transparent),
+    0 1px 2px color-mix(in srgb, var(--mk-shadow-ink) 20%, transparent),
+    0 6px 16px -8px color-mix(in srgb, var(--mk-shadow-ink) 45%, transparent);
+}
+
+.lp.mk .mk-btn--primary:hover {
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, var(--df-on-tile) 20%, transparent),
+    0 2px 4px color-mix(in srgb, var(--mk-shadow-ink) 18%, transparent),
+    0 12px 24px -10px color-mix(in srgb, var(--mk-shadow-ink) 50%, transparent);
+  transform: translateY(-1px);
+}
+
+.lp.mk .mk-btn--secondary {
+  box-shadow: var(--mk-elev-1);
+}
+
+.lp.mk .mk-btn--secondary:hover {
+  box-shadow: var(--mk-elev-2);
+  transform: translateY(-1px);
+}
+
+.lp.mk .mk-btn:active {
+  transform: translateY(0) scale(0.985);
+  transition-duration: 60ms;
+}
+
+.lp.mk .mk-btn:focus-visible,
+.lp.mk .mk-text-btn:focus-visible,
+.lp.mk .mk-tile a:focus-visible,
+.lp.mk .mk-statrow a:focus-visible {
+  outline: 2px solid var(--mk-focus);
+  outline-offset: 3px;
+}
+
+/* ── Sheets and tiles ───────────────────────────────────────────── */
+
+.lp.mk .mk-tile {
+  box-shadow: var(--mk-elev-1);
+  transition:
+    box-shadow var(--df-dur) var(--df-ease),
+    border-color var(--df-dur) var(--df-ease),
+    transform var(--df-dur) var(--df-ease);
+}
+
+/* Only a tile that is itself a link lifts: a static card must not look
+   clickable. */
+.lp.mk a.mk-tile:hover,
+.lp.mk .mk-tile:has(> a:only-child):hover {
+  border-color: color-mix(in srgb, var(--mk-verified) 40%, var(--mk-rule));
+  box-shadow: var(--mk-elev-2);
+  transform: translateY(-2px);
+}
+
+/* Product frames float above the page. */
+.lp.mk .mk-showcase .mk-app-fit,
+.lp.mk .mk-sb-hero-frame {
+  border-radius: var(--df-radius-2xl);
+  box-shadow: var(--mk-elev-3);
+}
+
+/* ── Rhythm: banded sections alternate again ────────────────────── */
+
+.lp.mk .mk-section--band,
+.lp.mk .mk-showcase--light {
+  border-block: 1px solid color-mix(in srgb, var(--mk-rule) 70%, transparent);
+  background:
+    linear-gradient(to bottom, color-mix(in srgb, var(--mk-panel) 55%, transparent), transparent 40%),
+    var(--mk-band);
+}
+
+/* ── Figures read as headlines ──────────────────────────────────── */
+
+.lp.mk .mk-statrow-fig {
+  color: var(--mk-verified);
+  font-size: clamp(36px, 3.4vw, 52px);
+  font-weight: 600;
+  letter-spacing: -0.035em;
+  line-height: 1;
+}
+
+.lp.mk .mk-statrow-rel {
+  margin-inline: 2px;
+  font-size: var(--mk-fs-lead);
+}
+
+.lp.mk .mk-statrow a,
+.lp.mk .mk-statrow li > span {
+  transition: background-color var(--df-dur) var(--df-ease);
+}
+
+.lp.mk .mk-statrow a:hover {
+  background: color-mix(in srgb, var(--mk-verified) 5%, transparent);
+}
+
+/* ── Closing CTA: the one deep surface, raised ──────────────────── */
+
+.lp.mk .mk-cta-card {
+  box-shadow: var(--mk-elev-3);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lp.mk .mk-btn,
+  .lp.mk .mk-tile {
+    transition: none;
+  }
+
+  .lp.mk .mk-btn:hover,
+  .lp.mk .mk-btn:active,
+  .lp.mk a.mk-tile:hover,
+  .lp.mk .mk-tile:has(> a:only-child):hover {
+    transform: none;
+  }
+}
