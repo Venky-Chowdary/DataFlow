@@ -535,10 +535,15 @@ def _stream_database_transfer_impl(
         begin_fast_path_create_scope,
         reset_copy_decline_capture,
         reset_fast_path_create_scope,
+        shape_copy_decline_reason,
     )
 
     copy_decline: list[str] = []
     _decline_token, _ = begin_copy_decline_capture(copy_decline)
+    if pending_shape:
+        copy_decline.append(shape_copy_decline_reason(run.cfg.shape_runner, shape_steps))
+        if run.cfg.source_filter:
+            copy_decline.append("source filter stays on the row path")
     # Property 6 — the source catalog (types, nullability, defaults, keys) is
     # read once here so a fast path that creates the destination plans its
     # DDL through the same schema-fidelity owner as the row path, and so the

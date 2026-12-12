@@ -1,7 +1,7 @@
 # Migration defect verification progress
 
 This is a partial, code-level verification record, not a reconciliation of the
-122-story production backlog or evidence of a production deployment.
+127-story production backlog or evidence of a production deployment.
 
 ## CDC: transformed primary keys and deletes
 
@@ -94,6 +94,115 @@ quarantining outliers. Implementing that behavior must explicitly account for
 operator-selected text, leading-zero identifiers, the rejection policy,
 threshold boundaries, plan/execute parity and all execution routes. The
 original SFTP/S3-to-PostgreSQL acceptance tests also remain to be run.
+
+## D402: saved-plan deduplication
+
+**Status: partial; original production route unverified.** Local REST tests
+reproduced a separate saved-plan gap: a plan policy containing `dedupe_key`
+was not carried into either `/transfer/execute` or `/transfer/run`, allowing a
+job to start without that decision. Both routes now apply the saved policy
+before creating a job, disclose the resulting dedupe, and reject contradictory
+run-time settings or a mode that cannot honor the key. Explicit `keep_last`
+previously bypassed the mode and source checks; it is now checked against the
+same route rules as a dedupe key alone, and overwrite disclosure describes the
+last-row decision. A `keep_last` request without either a declared dedupe key
+or a stream-contract key is refused before a job is created. Tests exercise a
+persisted plan and both endpoints with a simulated job submission; the form
+route's captured request is also executed against SQLite, where the last
+duplicate is verified. They do not prove the original S3-to-PostgreSQL
+execution, the separate MCP
+`plan_transfer` to `start_transfer` workflow, or production destination
+read-back; those remain open. Direct MCP calls are separate and do not bind a
+previous plan, so tool descriptions now explicitly require repeating its rules.
+The chat consent promotion retains the proposal's arguments in a local test;
+that is not a durable plan binding and does not close the direct MCP gap.
+
+## D449: omitted columns in vector destinations
+
+**Status: partial mitigation; production acceptance remains open.** Vector
+record preparation formerly copied every raw source header into embedding
+content and metadata, including explicitly omitted fields. Database streams
+also removed omission declarations before invoking the writer. Both paths now
+preserve the omission for vector writes. A nested omission inside an unflattened
+parent and conflicting mappings are refused rather than copying the parent.
+File quality auditing also handles an omitted mapping without a target name.
+Shared plain-COPY eligibility now declines explicit omission flags instead of
+treating them as identity mappings. CDC header planning also excludes omitted
+targets and accepts an omission with no target name.
+
+Local tests cover a SQLite and a CSV transfer into a simulated Qdrant service,
+chunked point construction, and replacing an existing point after an omission.
+The common preparation path is exercised for Qdrant, pgvector, Weaviate,
+Pinecone and Milvus. These tests do not establish live connector acceptance,
+verify all existing destination points, or remove omitted data from records
+not touched by a run. Qdrant fast-copy, CDC, nested document and other live
+vector routes still require end-to-end acceptance.
+
+## D456: schema propagation before the first successful run
+
+**Status: open.** A local SQLite engine regression reproduces the failure:
+with stored mappings for `id` and `name`, an added source column and a new
+destination, `propagate_columns` still refuses the run as an unaccounted
+column. The regression is marked strict expected-failure in
+`test_d165_new_source_columns_are_not_skipped.py`; it does not exercise the
+scheduler or the original MySQL-to-SQL Server route.
+
+A safe fix must distinguish columns added after the schedule was approved from
+columns that were already unaccounted for, preserve explicit omissions, and
+keep the decision consistent across retries, validation and execution. The
+schedule's source-schema baseline is advanced by the guard before the job
+starts. A separate strict expected-failure regression demonstrates that the
+old baseline is not retained for a failed or unstarted run. A fix must retain
+the approved evidence through retries without advancing it on failed runs; the
+original connector pair and other named acceptance cases remain unverified.
+
+## D459: COPY fallback disclosure for recipes
+
+**Status: partial.** Database streams now record why an active or pending
+recipe bypassed the COPY fast path, naming operations without recording their
+options. When a recipe and source filter are both present, database streams
+record both reasons. Eligible local-file COPY attempts also record the recipe refusal.
+When keep-last dedupe, a file manifest or a declared key bypasses the file
+COPY attempt, eligible routes now record that reason together with any recipe
+and source filter. Local SQLite tests cover stream and file summaries and the
+file COPY decision. The plan does not yet predict the load path, and the
+original PostgreSQL, MySQL and S3 routes need live acceptance tests.
+
+## D460: Oracle timezone coercion in plans
+
+**Status: partial.** Final plan coercion grading now uses the source engine
+and the Oracle session-pin result already used by Map, rather than grading
+outside those contexts. Local tests cover SQL Server `DATETIMEOFFSET(7)` into
+Oracle timestamp-with-time-zone carriers: equal or wider precision passes
+when the session is confirmed UTC; narrower precision and an unconfirmed
+session remain blocked. The pin is reused without a second connection.
+When final coercion grading still blocks, the plan now adds a preflight
+blocker and aligns the transfer decision instead of reporting only
+`safe_to_start=false` beside an approving decision.
+
+The original SQL Server-to-Oracle route has not been retested live. Blocker,
+decision and schedule-save parity across all cases also remains to be verified;
+these changes alone do not close the story.
+
+## D461: numeric notation in Elasticsearch read-back
+
+**Status: partial; live acceptance unverified.** A CSV-to-simulated-
+Elasticsearch upsert reproduced the reported failure with an inferred
+`DECIMAL(11,11)` carrier: the writer stored `-1.5e-10` as
+`-0.00000000015`, but read-back compared the values as keywords. The file
+write-pass fingerprints, destination digest, and sample comparison now use
+the writer's actual carrier. A change of carrier between file batches fails
+the run rather than combining inconsistent fingerprints.
+
+Local tests cover inferred and explicitly declared numeric mappings, first and
+repeat upserts, single and multiple batches, and rejection of altered values.
+Pre-existing simulated indexes cover true keyword, exact decimal keyword, and
+scaled-float mappings. A true keyword retains its leading zeroes; an altered
+numeric row outside the sample still fails strict checksum verification.
+Comparator tests cover very small and large numbers and signed zero. The
+simulated test is not the original overwrite route, and no live
+S3-to-Elasticsearch acceptance has been run. Other source routes and existing
+index mappings still need production-route verification.
 
 ## D445: Qdrant destination checks
 

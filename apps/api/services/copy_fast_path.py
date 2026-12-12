@@ -113,6 +113,22 @@ def reset_copy_decline_capture(token: Token) -> None:
     _COPY_DECLINE.reset(token)
 
 
+def shape_copy_decline_reason(shape_runner: Any = None, shape_steps: list[dict] | None = None) -> str:
+    """Explain why a recipe needs the row path without exposing step options."""
+    recipe = getattr(shape_runner, "recipe", None)
+    if recipe is not None:
+        names = [str(step.op) for step in recipe.enabled_steps]
+    else:
+        names = [
+            str(step.get("op") or "")
+            for step in (shape_steps or [])
+            if isinstance(step, dict) and step.get("enabled", True)
+        ]
+    operations = ", ".join(dict.fromkeys(name for name in names if name))
+    detail = f" ({operations})" if operations else ""
+    return f"COPY fast path declined: transform recipe{detail} requires the row path"
+
+
 def note_copy_decline(reason: str, *, log: bool = True) -> None:
     """Append a COPY decline reason. Duplicate text in one capture is skipped."""
     text = str(reason or "").strip()

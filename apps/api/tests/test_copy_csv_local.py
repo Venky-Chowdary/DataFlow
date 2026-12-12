@@ -223,6 +223,89 @@ def test_try_copy_declines_json_and_transforms(tmp_path):
     del dest
 
 
+def test_csv_copy_reports_recipe_decline_without_exposing_options(tmp_path):
+    from services.copy_fast_path import begin_copy_decline_capture, reset_copy_decline_capture
+    from services.shape_apply import build_shape_runner
+
+    runner = build_shape_runner(
+        {"steps": [{"op": "trim", "column": "id"}]},
+        source_columns=["id"],
+        typed_values=True,
+    )
+    token, reasons = begin_copy_decline_capture()
+    try:
+        result = try_copy_local_csv(
+            content=b"id\n1\n",
+            filename="events.csv",
+            file_type="csv",
+            dest_type="sqlite",
+            dest_cfg={"database": str(tmp_path / "dest.db")},
+            dest_table="events",
+            dest_schema="",
+            mappings=[{"source": "id", "target": "id"}],
+            schema={"id": "TEXT"},
+            effective_sync="full_refresh_overwrite",
+            shape_runner=runner,
+            source_filter={"column": "id", "operator": "gt", "value": 0},
+        )
+    finally:
+        reset_copy_decline_capture(token)
+    assert result is None
+    assert len(reasons) == 2
+    assert "trim" in reasons[0]
+    assert "requires the row path" in reasons[0]
+    assert "source filter" in reasons[1]
+
+
+def test_csv_stream_reports_recipe_decline_in_summary(tmp_path):
+    from services.million_row_proof import ensure_memory_job_store_if_mongo_down
+    from services.shape_apply import build_shape_runner
+
+    ensure_memory_job_store_if_mongo_down()
+    runner = build_shape_runner(
+        {"steps": [{"op": "trim", "column": "name"}]},
+        source_columns=["id", "name", "updated_at"],
+        typed_values=True,
+    )
+    destination = EndpointConfig(
+        kind="database", format="sqlite", database=str(tmp_path / "dest.db"), table="events"
+    )
+    written, _ddl, summary, _columns = stream_file_to_database(
+        _csv(DAY1), "events.csv", destination, _mappings(), _schema(),
+        job_id=uuid.uuid4().hex[:24], checkpoint_service=_FakeCheckpointService(),
+        sync_mode="full_refresh_overwrite", shape_runner=runner,
+    )
+    assert written == len(DAY1)
+    assert summary.get("copy_fast_path") == "declined"
+    assert "trim" in summary.get("copy_decline_reason", "")
+
+
+def test_csv_dedupe_bypass_reports_recipe_and_dedupe_reasons(tmp_path):
+    from services.million_row_proof import ensure_memory_job_store_if_mongo_down
+    from services.shape_apply import build_shape_runner
+
+    ensure_memory_job_store_if_mongo_down()
+    runner = build_shape_runner(
+        {"steps": [{"op": "trim", "column": "name"}]},
+        source_columns=["id", "name", "updated_at"],
+        typed_values=True,
+    )
+    destination = EndpointConfig(
+        kind="database", format="sqlite", database=str(tmp_path / "dest.db"), table="events",
+        extra={"in_file_dedupe": "keep_last", "dedupe_key": "id"},
+    )
+    written, _ddl, summary, _columns = stream_file_to_database(
+        _csv(DAY1), "events.csv", destination, _mappings(), _schema(),
+        job_id=uuid.uuid4().hex[:24], checkpoint_service=_FakeCheckpointService(),
+        sync_mode="full_refresh_overwrite", shape_runner=runner,
+    )
+    assert written == len(DAY1)
+    assert summary.get("copy_fast_path") == "declined"
+    reasons = summary.get("copy_decline_reasons") or []
+    assert any("trim" in reason for reason in reasons)
+    assert any("dedupe" in reason.lower() for reason in reasons)
+
+
 def test_csv_sqlite_overwrite_dest_count_equals_source(tmp_path):
     from services.million_row_proof import ensure_memory_job_store_if_mongo_down
 

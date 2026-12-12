@@ -1616,21 +1616,6 @@ async def execute_transfer_json(
         backfill_new_fields=request_obj.backfill_new_fields,
         schema_policy=request_obj.schema_policy,
     )
-    from services.execute_dedupe import apply_execute_dedupe
-
-    try:
-        dedupe_disclosure = await asyncio.to_thread(
-            apply_execute_dedupe, request_obj, dedupe_key=body.dedupe_key,
-            dedupe_key_equality=body.dedupe_key_equality, in_file_dedupe=body.in_file_dedupe,
-            workspace_id=workspace_id,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    from services.dedupe_postwrite import billed_scan_opt_in_refusal
-
-    opt_in_refusal = billed_scan_opt_in_refusal(request_obj)
-    if opt_in_refusal:
-        raise HTTPException(status_code=422, detail=opt_in_refusal)
     from services.body_id_ownership import assert_body_ids as _assert_body_ids
 
     # The plan and recipe a run uses must be the caller's (review 3, body routes).
@@ -1658,6 +1643,25 @@ async def execute_transfer_json(
     else:
         plan_payload = None
 
+    from services.execute_dedupe import apply_execute_dedupe, resolve_plan_dedupe
+
+    plan_policies = (plan_payload or {}).get("policies") or {}
+    try:
+        dedupe_options = resolve_plan_dedupe(
+            plan_policies if isinstance(plan_policies, dict) else {},
+            dedupe_key=body.dedupe_key, dedupe_key_equality=body.dedupe_key_equality,
+            in_file_dedupe=body.in_file_dedupe,
+        )
+        dedupe_disclosure = await asyncio.to_thread(
+            apply_execute_dedupe, request_obj, **dedupe_options, workspace_id=workspace_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    from services.dedupe_postwrite import billed_scan_opt_in_refusal
+
+    opt_in_refusal = billed_scan_opt_in_refusal(request_obj)
+    if opt_in_refusal:
+        raise HTTPException(status_code=422, detail=opt_in_refusal)
     _residency_check(request, dst, workspace_id)
     from services.body_id_ownership import assert_body_ids
 
@@ -2417,13 +2421,15 @@ async def run_universal_transfer(
             public_message="Could not compile the saved transform recipe.",
             status_code=400,
         ) from exc
-    from services.execute_dedupe import apply_execute_dedupe
+    from services.execute_dedupe import apply_execute_dedupe, resolve_plan_dedupe
 
     try:  # D402: the form's dedupe_key is honoured as /execute honours it
-        dedupe_disclosure = await asyncio.to_thread(
-            apply_execute_dedupe, request_obj, dedupe_key=dedupe_key,
+        dedupe_options = resolve_plan_dedupe(
+            plan_policies, dedupe_key=dedupe_key,
             dedupe_key_equality=dedupe_key_equality, in_file_dedupe=in_file_dedupe,
-            workspace_id=workspace_id,
+        )
+        dedupe_disclosure = await asyncio.to_thread(
+            apply_execute_dedupe, request_obj, **dedupe_options, workspace_id=workspace_id,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc

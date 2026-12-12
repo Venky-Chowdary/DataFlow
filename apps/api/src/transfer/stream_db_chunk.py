@@ -847,6 +847,15 @@ def _process_db_chunk_inner(run, idx: int, batch: Any) -> dict[str, Any]:
                     _stream.logger.warning(
                         "Route %s integrity audit skipped: %s", _rname, exc
                     )
+            writer_mappings = _rmappings
+            if cfg.dest_type in {"qdrant", "pgvector", "weaviate", "pinecone", "milvus"}:
+                writer_mappings = [
+                    *_rmappings,
+                    *(
+                        {"source": name, "transform": "omit"}
+                        for name in sorted(cfg.omitted_sources or ())
+                    ),
+                ]
             write_calls.append(
                 (
                     _rname,
@@ -859,7 +868,7 @@ def _process_db_chunk_inner(run, idx: int, batch: Any) -> dict[str, Any]:
                         _rtable,
                         _rheaders,
                         _rrows,
-                        _rmappings,
+                        writer_mappings,
                         _rcol_types,
                         create_table=create_this,
                         on_checkpoint=None,

@@ -37,6 +37,7 @@ from typing import Any, Callable
 
 from services.brand_env import getenv_brand
 from services.code_crosswalk import declared_crosswalk
+from services.mapping_constraints import is_intentional_omit
 from services.copy_fast_path import (
     occupied_pk_range_action,
     FastPathResult,
@@ -120,6 +121,8 @@ def mapping_is_plain_carry(mappings: list[dict]) -> tuple[bool, str]:
     if not mappings:
         return False, "no mappings"
     for item in mappings:
+        if is_intentional_omit(item):
+            return False, "mapping explicitly omits a source column"
         transform = str(item.get("transform") or "none").strip().lower()
         if transform not in _NO_OP_TYPE_TRANSFORMS:
             return False, f"transform {transform!r} changes values"

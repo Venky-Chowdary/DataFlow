@@ -975,7 +975,12 @@ def _records_to_matrix(records: list[dict[str, Any]], headers: list[str]) -> lis
 
 def _source_headers(headers: list[str], mappings: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
     """Return source headers as expected by _write_batch and the target column list."""
-    return headers, [m.get("target", m.get("source", "")).strip() for m in mappings if m.get("source")]
+    from services.mapping_constraints import is_intentional_omit
+
+    return headers, [
+        str(m.get("target") or m["source"]).strip()
+        for m in mappings if m.get("source") and not is_intentional_omit(m)
+    ]
 
 
 def _reader_wire_cell(value: Any) -> Any:

@@ -56,6 +56,7 @@ def _writer_diagnostics(result: Any) -> dict[str, Any]:
         # unexplained extras on the target (X-30).
         for key in (
             "reconcile_sample",
+            "writer_dest_types",
             "written_ids",
             "source_row_count",
             "rows_expanded",

@@ -85,6 +85,35 @@ def _same_ask(name: str, held: str, value: str) -> bool:
     return held.lower().replace("-", "_") == value.lower()
 
 
+def resolve_plan_dedupe(
+    policies: dict[str, Any],
+    *,
+    dedupe_key: str = "",
+    dedupe_key_equality: str = "",
+    in_file_dedupe: str = "",
+) -> dict[str, str]:
+    """Keep a saved plan's dedupe decision or refuse a contradictory run."""
+    supplied = {
+        "dedupe_key": dedupe_key,
+        "dedupe_key_equality": dedupe_key_equality,
+        "in_file_dedupe": in_file_dedupe,
+    }
+    resolved: dict[str, str] = {}
+    for name, value in supplied.items():
+        saved = policies.get(name)
+        if saved is not None and not isinstance(saved, str):
+            raise ValueError(f"Saved plan {name} must be a string; correct the plan before running.")
+        held = str(saved or "").strip()
+        requested = str(value or "").strip()
+        if held and requested and not _same_ask(name, held, requested):
+            raise ValueError(
+                f"{name} {requested!r} contradicts the saved plan's {name} {held!r}. "
+                "Update and revalidate the plan before changing it."
+            )
+        resolved[name] = requested or held
+    return resolved
+
+
 def apply_execute_dedupe(
     request: Any,
     *,
@@ -133,24 +162,43 @@ def apply_execute_dedupe(
     key = key or ",".join(declared_dedupe_columns(
         dict(request.destination.extra or {}), dict(request.source.extra or {})))
     if not key:
+        if in_file == "keep_last":
+            from services.duplicate_policy import keep_last_key_columns
+            from services.sync_cursor import resolve_sync_contract
+
+            contract = resolve_sync_contract(getattr(request, "stream_contracts", None))
+            if not keep_last_key_columns(request, contract):
+                raise ValueError(
+                    "in_file_dedupe=keep_last was set but no dedupe key is declared. "
+                    "Name dedupe_key or a stream contract primary key, or remove keep_last."
+                )
         return {}
     kind, fmt = str(request.source.kind or ""), _source_format(request, workspace_id)
     columns = _source_columns(request, kind, fmt)
     note = resolve_key_columns(parse_key(key), columns)[1] if columns else ""
     found = {"dedupe_key": key, **({"dedupe_key_note": note} if note else {})}
     mode = _route_sync_mode(request)  # the effective mode: a stream contract's wins
+    reason = dedupe_key_unhonoured_reason(
+        source_kind=kind, source_format=fmt, sync_mode=mode, dedupe_key=key, mode_was_explicit=True,
+    )
+    if reason:
+        raise ValueError(reason)
     if in_file:
         from services.duplicate_policy import schedule_dedupe_key_refusal
 
         # A schedule refuses this pairing at save; /execute refuses it the same way.
         if refusal := schedule_dedupe_key_refusal({"in_file_dedupe": in_file, "dedupe_key": key, "sync_mode": mode}):
             raise ValueError(refusal)
-        return {**found, **asked}
-    reason = dedupe_key_unhonoured_reason(
-        source_kind=kind, source_format=fmt, sync_mode=mode, dedupe_key=key, mode_was_explicit=True,
-    )
-    if reason:
-        raise ValueError(reason)
+        return {
+            **found, **asked,
+            **(
+                {"in_file_dedupe_note": keep_last_note(key)}
+                if in_file == "keep_last" and file_overwrite_keep_last(
+                    source_kind=kind, source_format=fmt, sync_mode=mode, dedupe_key=key
+                )
+                else {}
+            ),
+        }
     if not file_overwrite_keep_last(source_kind=kind, source_format=fmt, sync_mode=mode, dedupe_key=key):
         return found
     for side in (request.source, request.destination):

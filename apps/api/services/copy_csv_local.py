@@ -1978,9 +1978,13 @@ def try_copy_local_csv(
         return None  # pgvector typed table: the row path embeds each row (D209)
     if not identity_file_copy_route(file_type, dest_type):
         return None
-    if shape_runner is not None:
-        return None
-    if source_filter:
+    if shape_runner is not None or source_filter:
+        from services.copy_fast_path import note_copy_decline, shape_copy_decline_reason
+
+        if shape_runner is not None:
+            note_copy_decline(shape_copy_decline_reason(shape_runner))
+        if source_filter:
+            note_copy_decline("COPY fast path declined: source filter requires the row path")
         return None
     if resumed:
         return None

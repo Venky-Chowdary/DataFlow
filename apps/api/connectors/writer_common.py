@@ -2781,31 +2781,54 @@ def prepare_records_for_vector_write(
 
     Records stay **source-header keyed** (legacy ``zip(headers, row)``) so
     ``content_column`` / ``metadata_columns`` from Studio ``extra`` still resolve,
-    while mapped transforms overlay source+target keys. Unmapped headers pass through.
+    while mapped transforms overlay source+target keys. Unmapped headers pass through,
+    except sources explicitly declared omitted.
     Returns ``(records, rejected_details, abort_message)``.
     """
+    from services.mapping_constraints import is_intentional_omit
+
+    omitted = {
+        str(m.get("source") or "").strip().casefold()
+        for m in mappings or []
+        if is_intentional_omit(m) and str(m.get("source") or "").strip()
+    }
+
+    def is_omitted(name: str) -> bool:
+        folded = name.strip().casefold()
+        return any(folded == field or folded.startswith(field + ".") for field in omitted)
+
     target_cols: list[str] = []
     source_for_target: list[str] = []
     for m in mappings or []:
-        try:
-            from services.mapping_constraints import is_intentional_omit
-
-            if is_intentional_omit(m):
-                continue
-            if str(m.get("assignment_strategy") or "") == "pending_dest_schema":
-                continue
-        except Exception:
-            pass
+        if is_intentional_omit(m):
+            continue
+        if str(m.get("assignment_strategy") or "") == "pending_dest_schema":
+            continue
         src = str(m.get("source") or "").strip()
         tgt = str(m.get("target") or src).strip()
         if not tgt:
             continue
+        if is_omitted(src) or is_omitted(tgt):
+            return [], [], (
+                "Vector mapping conflicts with an explicitly omitted source column; "
+                "remove the conflicting mapping before writing."
+            )
         if tgt not in target_cols:
             target_cols.append(tgt)
             source_for_target.append(src or tgt)
     if not target_cols:
+        if omitted:
+            return [], [], "Vector write has no mapped columns after explicit omissions."
         target_cols = list(headers)
         source_for_target = list(headers)
+
+    for header in headers:
+        name = str(header).strip().casefold()
+        if any(field.startswith(name + ".") for field in omitted if name):
+            return [], [], (
+                "A nested omitted field is contained in a source document column; "
+                "map a flattened source or omit the containing column before writing."
+            )
 
     live = destination_column_types or {}
     # Studio/live present → fail-closed coverage (never Map VARCHAR gap-fill).
@@ -2898,6 +2921,8 @@ def prepare_records_for_vector_write(
         }
         row: dict[str, Any] = {}
         for i, h in enumerate(headers):
+            if is_omitted(str(h)):
+                continue
             declared = vector_payload_declared_type("", source_types.get(h.lower(), ""))
             raw_cell = raw[i] if i < len(raw) else None
             cell = vector_payload_number(raw_cell, declared)

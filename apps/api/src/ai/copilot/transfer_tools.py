@@ -555,6 +555,47 @@ def _uncleared_coercion_blocks(mapping: dict[str, Any]) -> bool:
     return coercion_blocks_transfer(list(mapping.get("coercion_issues") or []))
 
 
+def _apply_final_coercion_blockers(
+    preflight: dict[str, Any],
+    mapping: dict[str, Any],
+    *,
+    dest_kind: str,
+    validation_mode: str,
+) -> dict[str, Any]:
+    """Keep the plan verdict consistent with final blocking coercions."""
+    issues = [
+        issue for issue in mapping.get("coercion_issues") or []
+        if isinstance(issue, dict) and issue.get("severity") == "block"
+    ]
+    if not issues:
+        return preflight
+    from services.preflight_population import _append_block_gate
+    from services.preflight_verdict_caps import _block_decision_on_hard_gate
+
+    messages = [str(issue.get("message") or "Blocking type coercion") for issue in issues]
+    _append_block_gate(
+        preflight,
+        "g_final_coercion",
+        "Blocking type coercions: " + "; ".join(messages),
+        {"severity": "block", "coercion_issues": issues},
+        dest_kind=dest_kind,
+        validation_mode=validation_mode,
+    )
+    _block_decision_on_hard_gate(preflight)
+    bundle = dict(preflight.get("proof_bundle") or {})
+    decision = dict(bundle.get("transfer_decision") or {})
+    if str(decision.get("decision") or "").lower() != "block":
+        bundle["transfer_decision"] = {
+            **decision,
+            "decision": "block",
+            "blockers": list(dict.fromkeys([*(decision.get("blockers") or []), *messages])),
+            "reason": "Blocking issues detected: " + "; ".join(messages[:3]),
+        }
+        bundle["passed"] = False
+        preflight["proof_bundle"] = bundle
+    return preflight
+
+
 # risk_acceptance.on_cast_failure → signed contract quarantine_policy.
 _ON_CAST_FAILURE_POLICIES = {
     "quarantine": "holdout_rejected_rows",
@@ -568,6 +609,9 @@ def _regrade_signed_coercions(
     *,
     dest_db_type: str = "",
     dest_exists: bool | None = None,
+    source_db_type: str = "",
+    dest_config: dict[str, Any] | None = None,
+    oracle_pin: tuple[bool, str] | None = None,
     samples: dict[str, list] | None = None,
     validation_mode: str = "strict",
     schema_policy: str = "manual_review",
@@ -581,22 +625,31 @@ def _regrade_signed_coercions(
     identical ``tstz`` graded preserve). Re-grading the final set with the same
     validator makes the plan's coercions and its preflight read one input.
     """
+    from contextlib import nullcontext
+
+    from services.oracle_session_scope import oracle_destination_scope
+    from services.source_engine_scope import bind_source_engine
     from services.type_coercion_validator import (
         regrade_coercion_issues_for_contracts,
         validate_mapping_coercions,
     )
 
     final = [m for m in mappings if isinstance(m, dict)]
-    regraded = validate_mapping_coercions(
-        final,
-        source_types={str(m.get("source") or ""): str(m.get("source_type") or "") for m in final},
-        target_types={str(m.get("target") or ""): str(m.get("target_type") or "") for m in final},
-        schema_policy=schema_policy,
-        validation_mode=validation_mode,
-        dest_db_type=dest_db_type,
-        dest_table_exists=dest_exists,
-        samples_by_source=samples,
-    ) if final else list(mapping.get("coercion_issues") or [])
+    if final:
+        source_scope = bind_source_engine(source_db_type) if source_db_type else nullcontext()
+        with source_scope, oracle_destination_scope(dest_db_type, dest_config, probed=oracle_pin):
+            regraded = validate_mapping_coercions(
+                final,
+                source_types={str(m.get("source") or ""): str(m.get("source_type") or "") for m in final},
+                target_types={str(m.get("target") or ""): str(m.get("target_type") or "") for m in final},
+                schema_policy=schema_policy,
+                validation_mode=validation_mode,
+                dest_db_type=dest_db_type,
+                dest_table_exists=dest_exists,
+                samples_by_source=samples,
+            )
+    else:
+        regraded = list(mapping.get("coercion_issues") or [])
     issues = regrade_coercion_issues_for_contracts(regraded, mappings)
     still_blocking = {str(i.get("message") or "") for i in issues if i.get("severity") == "block"}
     cleared = {
@@ -1731,9 +1784,16 @@ def plan_transfer(
         mappings,
         dest_db_type=_engine_format(dst_info),
         dest_exists=map_dest_exists,
+        source_db_type=_engine_format(src_info),
+        dest_config=dst_info.get("config") or None,
+        oracle_pin=dst_info.get("oracle_pin"),
         samples=samples,
         validation_mode=validation_mode,
         schema_policy=schema_policy,
+    )
+    preflight = _apply_final_coercion_blockers(
+        preflight, mapping,
+        dest_kind=_engine_format(dst_info), validation_mode=validation_mode,
     )
 
     contract_refusal = _plan_contract_refusal(

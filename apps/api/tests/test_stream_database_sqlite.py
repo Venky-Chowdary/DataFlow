@@ -193,6 +193,39 @@ def test_stream_sqlite_text_booleans_decline_copy_and_land_as_0_1():
         assert landed == [(0, "integer", 125), (1, "integer", 125)]
 
 
+@pytest.mark.parametrize("pending", [False, True])
+@pytest.mark.parametrize("filtered", [False, True])
+def test_stream_reports_recipe_as_reason_for_declining_copy(tmp_path, pending, filtered):
+    from services.shape_apply import build_shape_runner
+
+    src = _make_source(3, tmp_path, text_booleans=False)
+    dst = tmp_path / "dst.db"
+    steps = [{"op": "trim", "column": "amount"}]
+    runner = build_shape_runner(
+        {"steps": steps},
+        source_columns=["id", "amount", "active"],
+        typed_values=True,
+    )
+    rows_written, _ddl, summary, _columns = stream_database_transfer(
+        EndpointConfig(kind="database", format="sqlite", database=str(src), table="orders"),
+        EndpointConfig(kind="database", format="sqlite", database=str(dst), table="orders_out"),
+        [{"source": c, "target": c} for c in ("id", "amount", "active")],
+        {"id": "integer", "amount": "text", "active": "text"},
+        job_id="000000000000000000000000",
+        checkpoint_service=CheckpointService(_FakeMongo()),
+        shape_runner=None if pending else runner,
+        shape_steps=steps if pending else None,
+        source_filter={"column": "id", "op": ">", "value": 1} if filtered else None,
+    )
+    assert rows_written == (2 if filtered else 3)
+    assert summary.get("copy_fast_path") == "declined"
+    assert "trim" in summary.get("copy_decline_reason", "")
+    if filtered:
+        assert any("source filter" in reason for reason in summary["copy_decline_reasons"])
+        with sqlite3.connect(dst) as conn:
+            assert conn.execute("SELECT id FROM orders_out ORDER BY id").fetchall() == [(2,), (3,)]
+
+
 def test_stream_sqlite_multibatch_source_count_is_committed_offset(monkeypatch):
     """Multi-batch stream: Gate-8 source_row_count must be the full reader-side
     population (committed_offset), never the last batch's writer-stamped count."""

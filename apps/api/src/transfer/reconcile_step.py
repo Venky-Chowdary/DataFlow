@@ -9110,6 +9110,13 @@ def _run_reconciliation_impl(
                 "sample_compare": {"passed": False, "error": str(exc)},
             })
         if target_sample:
+            sample_dest_types = dest_types
+            actual_sample_types = dest_summary.get("writer_dest_types")
+            if isinstance(actual_sample_types, dict) and actual_sample_types:
+                sample_dest_types = {
+                    **dest_types,
+                    **{str(k): str(v) for k, v in actual_sample_types.items() if v},
+                }
             sample_compare = sample_compare_rows(
                 sample_records,
                 target_sample,
@@ -9118,7 +9125,7 @@ def _run_reconciliation_impl(
                 sample_size=min(50, len(sample_records)),
                 sort_key=sort_key,
                 dest_db_type=db_type,
-                dest_types=dest_types,
+                dest_types=sample_dest_types,
                 duplicate_policy=str(dest_summary.get("duplicate_policy") or ""),
                 inserted_keys=dest_summary.get("inserted_keys"),
                 source_locale=str(dest_summary.get("number_locale") or ""),
@@ -9128,7 +9135,7 @@ def _run_reconciliation_impl(
             full_compare_ctx.update(
                 db_type=db_type, cfg=cfg, schema=schema, table_name=table_name,
                 target_cols=target_cols, sort_key=sort_key, mappings=mapping_dicts,
-                dest_types=dest_types, records=sample_records,
+                dest_types=sample_dest_types, records=sample_records,
                 duplicate_policy=str(dest_summary.get("duplicate_policy") or ""),
                 source_locale=str(dest_summary.get("number_locale") or ""),
                 source_endpoint=source_endpoint,

@@ -11,7 +11,11 @@ validator, and an uncleared block keeps ``safe_to_start`` false.
 
 from __future__ import annotations
 
+import pytest
+
 from src.ai.copilot.transfer_tools import (
+    _apply_final_coercion_blockers,
+    _is_execute_cleared,
     _regrade_signed_coercions,
     _uncleared_coercion_blocks,
 )
@@ -51,3 +55,69 @@ def test_a_real_lossy_final_mapping_still_blocks_safe_to_start():
     )
     assert _uncleared_coercion_blocks(out), out["coercion_issues"]
     assert all(i["severity"] == "block" and i["lossy"] for i in out["coercion_issues"])
+
+
+@pytest.mark.parametrize(
+    "target,pin,blocked",
+    [
+        ("TIMESTAMP(7) WITH TIME ZONE", (True, "confirmed UTC"), False),
+        ("TIMESTAMP(9) WITH TIME ZONE", (True, "confirmed UTC"), False),
+        ("TIMESTAMP(6) WITH TIME ZONE", (True, "confirmed UTC"), True),
+        ("TIMESTAMP(7) WITH TIME ZONE", (False, "session unverified"), True),
+    ],
+)
+def test_oracle_final_coercion_uses_the_probed_session(target, pin, blocked, monkeypatch):
+    from services.oracle_session_scope import oracle_pin_bound
+    from services.source_engine_scope import active_source_engine
+
+    def no_second_probe(_cfg):
+        raise AssertionError("final coercion grading must reuse the destination probe")
+
+    monkeypatch.setattr("services.oracle_session_scope.probe_oracle_utc_pin", no_second_probe)
+    final = [_row("tstz", "tstz", "DATETIMEOFFSET(7)", target)]
+    out = _regrade_signed_coercions(
+        {"coercion_issues": []},
+        final,
+        source_db_type="sqlserver",
+        dest_db_type="oracle",
+        dest_exists=False,
+        dest_config={"type": "oracle"},
+        oracle_pin=pin,
+    )
+    assert _uncleared_coercion_blocks(out) is blocked
+    assert not oracle_pin_bound()
+    assert active_source_engine() != "sqlserver"
+
+
+@pytest.mark.parametrize("initial_decision", ["approve", "review", ""])
+def test_final_coercion_block_updates_preflight_and_decision(initial_decision):
+    preflight = {
+        "passed": True,
+        "gates": [{"id": "g1", "status": "pass"}],
+        "blockers": [],
+        "proof_bundle": {
+            "passed": True,
+            "transfer_decision": {"decision": initial_decision, "reason": "No blocking issues detected"},
+        },
+    }
+    mapping = {"coercion_issues": [
+        {"source": "ts", "target": "ts", "severity": "block", "message": "ts narrows"},
+        {"source": "other", "severity": "warn", "message": "warning only"},
+    ]}
+    out = _apply_final_coercion_blockers(preflight, mapping, dest_kind="oracle", validation_mode="strict")
+    assert out["passed"] is False
+    assert any("ts narrows" in b["message"] for b in out["blockers"])
+    decision = out["proof_bundle"]["transfer_decision"]
+    assert decision["decision"] == "block"
+    assert "ts narrows" in decision["reason"]
+    assert not _is_execute_cleared(out)
+
+
+def test_final_coercion_warnings_do_not_block_preflight():
+    preflight = {"passed": True, "proof_bundle": {"transfer_decision": {"decision": "approve"}}}
+    out = _apply_final_coercion_blockers(
+        preflight, {"coercion_issues": [{"severity": "warn", "message": "warning"}]},
+        dest_kind="oracle", validation_mode="strict",
+    )
+    assert out == preflight
+    assert _is_execute_cleared(out)

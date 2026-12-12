@@ -2081,7 +2081,9 @@ def stream_file_to_database(
     copy_started = time.perf_counter()
     from services.copy_fast_path import (
         begin_copy_decline_capture,
+        note_copy_decline,
         reset_copy_decline_capture,
+        shape_copy_decline_reason,
     )
 
     copy_declines: list[str] = []
@@ -2104,9 +2106,22 @@ def stream_file_to_database(
         # Identity COPY creates the table without a key. A key the operator
         # declared ("Use sku as the key") must land in that CREATE TABLE, and
         # only the row path's fidelity planner renders it.
-        csv_fast = None if (
-            in_file_dedupe == "keep_last" or hold_manifest or keyed_insert_copy
-        ) else try_copy_local_csv(
+        skipped_copy = in_file_dedupe == "keep_last" or hold_manifest or keyed_insert_copy
+        if skipped_copy:
+            from services.copy_csv_local import csv_local_copy_enabled, identity_file_copy_route
+
+            if csv_local_copy_enabled() and identity_file_copy_route(file_type, dest_type):
+                if in_file_dedupe == "keep_last":
+                    note_copy_decline("COPY fast path declined: keep-last file dedupe requires the row path")
+                if hold_manifest:
+                    note_copy_decline("COPY fast path declined: the file manifest requires the row path")
+                if keyed_insert_copy:
+                    note_copy_decline("COPY fast path declined: the declared key requires the row path")
+                if shape_runner is not None:
+                    note_copy_decline(shape_copy_decline_reason(shape_runner))
+                if source_filter:
+                    note_copy_decline("COPY fast path declined: source filter requires the row path")
+        csv_fast = None if skipped_copy else try_copy_local_csv(
             content=content,
             filename=filename,
             file_type=file_type,
@@ -2134,6 +2149,10 @@ def stream_file_to_database(
         )
     finally:
         reset_copy_decline_capture(copy_decline_token)
+    if csv_fast is None and copy_declines:
+        dest_summary["copy_fast_path"] = "declined"
+        dest_summary["copy_decline_reason"] = copy_declines[0]
+        dest_summary["copy_decline_reasons"] = copy_declines[:8]
     if csv_fast is not None:
         rows_before_copy = dest_summary.get(PRECOUNT_KEY)
         rows_copied, copy_ddl, dest_summary, columns = csv_fast
@@ -2551,7 +2570,7 @@ def stream_file_to_database(
         )
 
     def _spool_aligned(
-        spool: Any, skipped: set[str] | None = None
+        spool: Any, skipped: set[str] | None = None, *, dest_types: dict[str, str]
     ) -> tuple[list[tuple[str, str]], list[tuple | None]]:
         from connectors.engine_record_spill import iter_mapped_fingerprints_from_spool
 
@@ -2564,7 +2583,7 @@ def stream_file_to_database(
             headers=list(getattr(spool, "headers", None) or columns or []),
             column_types=column_types,
             dest_db_type=dest_type,
-            dest_types=fingerprint_dest_types,
+            dest_types=dest_types,
             error_policy=stream_error_policy,
             destination_pk_columns=list(pk_target_cols or []) or None,
             empty_cells_as_null=True,
@@ -2575,7 +2594,9 @@ def stream_file_to_database(
             identities.append(_identity(row, list(pk_target_cols or []), target_cols))
         return fingerprints, identities
 
-    def _spool_fingerprints(spool: Any, skipped: set[str] | None = None) -> list[tuple[str, str]]:
+    def _spool_fingerprints(
+        spool: Any, skipped: set[str] | None = None, *, dest_types: dict[str, str]
+    ) -> list[tuple[str, str]]:
         return fingerprints_from_spool(
             spool,
             mappings,
@@ -2583,7 +2604,7 @@ def stream_file_to_database(
             headers=list(getattr(spool, "headers", None) or columns or []),
             column_types=column_types,
             dest_db_type=dest_type,
-            dest_types=fingerprint_dest_types,
+            dest_types=dest_types,
             error_policy=stream_error_policy,
             destination_pk_columns=list(pk_target_cols or []) or None,
             empty_cells_as_null=True,
@@ -2595,6 +2616,8 @@ def stream_file_to_database(
         headers: list[str],
         data_rows: list[list[Any]],
         skipped: set[str] | None = None,
+        *,
+        dest_types: dict[str, str],
     ) -> list[tuple[str, str]]:
         mapped_rows, _ = map_rows_for_fingerprint(
             headers=headers,
@@ -2603,7 +2626,7 @@ def stream_file_to_database(
             target_cols=target_cols,
             column_types=column_types,
             error_policy=stream_error_policy,
-            dest_types=fingerprint_dest_types,
+            dest_types=dest_types,
             preserve_case=True,
             dest_kind=dest_type,
             destination_pk_columns=list(pk_target_cols or []) or None,
@@ -2616,7 +2639,7 @@ def stream_file_to_database(
                 mapped_rows,
                 target_cols,
                 dest_db_type=dest_type,
-                dest_types=fingerprint_dest_types,
+                dest_types=dest_types,
             )
             if mapped_rows
             else []
@@ -2627,6 +2650,8 @@ def stream_file_to_database(
         headers: list[str],
         data_rows: list[list[Any]],
         skipped: set[str] | None = None,
+        *,
+        dest_types: dict[str, str],
     ) -> tuple[list[tuple[str, str]], list[tuple | None]]:
         mapped_rows, _ = map_rows_for_fingerprint(
             headers=headers,
@@ -2635,7 +2660,7 @@ def stream_file_to_database(
             target_cols=target_cols,
             column_types=column_types,
             error_policy=stream_error_policy,
-            dest_types=fingerprint_dest_types,
+            dest_types=dest_types,
             preserve_case=True,
             dest_kind=dest_type,
             destination_pk_columns=list(pk_target_cols or []) or None,
@@ -2648,7 +2673,7 @@ def stream_file_to_database(
                 mapped_rows,
                 target_cols,
                 dest_db_type=dest_type,
-                dest_types=fingerprint_dest_types,
+                dest_types=dest_types,
             )
             if mapped_rows
             else []
@@ -2834,16 +2859,23 @@ def stream_file_to_database(
                     batch_written, last_checksum, dest_summary = _run_file_write(
                         idx, headers, [], source_spool=spill.spool
                     )
+                    actual_types = (dest_summary or {}).get("writer_dest_types")
+                    batch_types = {
+                        **fingerprint_dest_types,
+                        **(actual_types if isinstance(actual_types, dict) else {}),
+                    }
                     skipped_keys = {
                         str(key)
                         for key in ((dest_summary or {}).get("skipped_identity_keys") or [])
                     }
                     if fp_book.active:
                         fingerprints, fingerprint_identities = _spool_aligned(
-                            spill.spool, skipped_keys
+                            spill.spool, skipped_keys, dest_types=batch_types
                         )
                     else:
-                        fingerprints = _spool_fingerprints(spill.spool, skipped_keys)
+                        fingerprints = _spool_fingerprints(
+                            spill.spool, skipped_keys, dest_types=batch_types
+                        )
                         fingerprint_identities = None
                     batch_rows = spill.unexpanded_row_count
                 finally:
@@ -2855,16 +2887,23 @@ def stream_file_to_database(
                 batch_written, last_checksum, dest_summary = _run_file_write(
                     idx, headers, data_rows
                 )
+                actual_types = (dest_summary or {}).get("writer_dest_types")
+                batch_types = {
+                    **fingerprint_dest_types,
+                    **(actual_types if isinstance(actual_types, dict) else {}),
+                }
                 skipped_keys = {
                     str(key)
                     for key in ((dest_summary or {}).get("skipped_identity_keys") or [])
                 }
                 if fp_book.active:
                     fingerprints, fingerprint_identities = _matrix_aligned(
-                        headers, data_rows, skipped_keys
+                        headers, data_rows, skipped_keys, dest_types=batch_types
                     )
                 else:
-                    fingerprints = _matrix_fingerprints(headers, data_rows, skipped_keys)
+                    fingerprints = _matrix_fingerprints(
+                        headers, data_rows, skipped_keys, dest_types=batch_types
+                    )
                     fingerprint_identities = None
                 batch_rows = len(data_rows)
         except Exception:
@@ -2880,6 +2919,7 @@ def stream_file_to_database(
             "batch_written": batch_written,
             "last_checksum": last_checksum,
             "dest_summary": dest_summary,
+            "fingerprint_dest_types": batch_types,
             "fingerprints": fingerprints,
             "fingerprint_identities": fingerprint_identities,
             "policy_sample": policy_sample,
@@ -2894,9 +2934,19 @@ def stream_file_to_database(
 
     first_index = chunk_idx + 1
     batch_enum = enumerate(batch_iter, start=first_index)
+    observed_fingerprint_types: dict[str, str] | None = None
 
     def _apply_file_result(idx: int, result: dict[str, Any]) -> None:
         nonlocal written, rejected_total, coerced_null_total, last_checksum, dest_summary, source_rows_seen
+        nonlocal observed_fingerprint_types
+        batch_types = result.get("fingerprint_dest_types")
+        if isinstance(batch_types, dict):
+            if observed_fingerprint_types is not None and batch_types != observed_fingerprint_types:
+                raise ValueError(
+                    "Destination column types changed between file batches; "
+                    "cannot verify the run on a consistent type basis."
+                )
+            observed_fingerprint_types = dict(batch_types)
         if overwrite_keys_acc is not None:
             if "overwrite_keys" in result:
                 overwrite_keys_acc.observe_tuples(result.get("overwrite_keys"))
@@ -3168,6 +3218,8 @@ def stream_file_to_database(
             with OrderedChunkRunner(max_workers=max_workers) as runner:
                 for idx, result in runner.run(batch_enum, _process_file_chunk):
                     _apply_file_result(idx, result)
+        if observed_fingerprint_types is not None:
+            fingerprint_dest_types = observed_fingerprint_types
         if not written and rejected_total and not dest_summary.get("skipped_identity_keys"):
             # Every row was held out: refused inside the write so the undo
             # below runs and a held overwrite rolls back instead of

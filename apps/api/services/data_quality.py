@@ -395,7 +395,10 @@ def run_integrity_audit(
     column_types = column_types or {}
     required_targets = {t.lower() for t in (required_targets or [])}
     mappings = mappings or []
-    source_to_target = {m.get("source"): m.get("target") for m in mappings if m.get("source")}
+    source_to_target = {
+        m["source"]: m.get("target") or m["source"]
+        for m in mappings if m.get("source")
+    }
 
     total = len(rows)
     header_index = {h: i for i, h in enumerate(headers)}

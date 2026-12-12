@@ -609,7 +609,9 @@ TOOL_DEFINITIONS: list[dict] = [
             "CDC/SCD2/mirror are refused for procedure/query sources. "
             "Read-only — it never moves data. Use whenever the operator asks what a transfer "
             "would do, or before starting one. When a contract_id is supplied, the plan "
-            "names the bind and breaker (Confirm still fail-closed on SIGNED / OPEN)."
+            "names the bind and breaker (Confirm still fail-closed on SIGNED / OPEN). "
+            "A separate start_transfer call replans from its own arguments: repeat all "
+            "planned rules, including dedupe_key, filters and transforms."
         ),
         "input_schema": {
             "type": "object",
@@ -802,6 +804,8 @@ TOOL_DEFINITIONS: list[dict] = [
             "Stage a transfer between two saved connectors for the operator to Confirm. "
             "Runs the plan and preflight first and refuses when any gate blocks. "
             "This never moves data on its own — execution happens only after confirm_action. "
+            "A prior plan_transfer is not automatically bound: include the planned "
+            "dedupe_key, filters and transforms again in this call. "
             "An uploaded file uses start_dataset_transfer, not this tool."
         ),
         "input_schema": {

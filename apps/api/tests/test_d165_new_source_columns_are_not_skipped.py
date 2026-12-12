@@ -119,6 +119,38 @@ def test_schedule_guard_treats_backfill_as_propagate(backfill):
     assert _unmapped_added_columns(sched, request, verdict) == ([] if backfill else ["extra"])
 
 
+@pytest.mark.xfail(
+    strict=True,
+    reason="D456: the schedule guard advances the source baseline before the run succeeds",
+)
+def test_scheduled_addition_keeps_baseline_until_the_run_succeeds(monkeypatch):
+    import services.schedule_runner as runner
+
+    previous = {"id": "INTEGER", "name": "TEXT"}
+    current = {**previous, "extra": "TEXT"}
+    sched = SimpleNamespace(
+        id="d456", source_schema=previous, source_primary_key=[],
+        schema_policy="propagate_columns", backfill_new_fields=False,
+        cursor_column="", workspace_id="",
+    )
+    request = SimpleNamespace(
+        source=SimpleNamespace(format="sqlite"),
+        mappings=_stored_maps("id", "name"),
+    )
+    recorded = []
+    monkeypatch.setattr(
+        runner, "probe_schedule_source_schema",
+        lambda source: {"schema": current, "columns": list(current)},
+    )
+    monkeypatch.setattr(
+        runner, "_remember_source_schema",
+        lambda *args, **kwargs: recorded.append((args, kwargs)),
+    )
+
+    assert runner._guard_source_schema_drift(sched, request) is False
+    assert not recorded, "a failed or unstarted run must retain its old source baseline"
+
+
 # ── SQLite streaming route (cached reflection) ───────────────────────────
 
 
@@ -188,6 +220,28 @@ def test_scheduled_replay_of_stored_mappings_adds_the_new_column(tmp_path, isola
     cols, rows = _sqlite_dest(dst)
     assert cols == ["id", "name", "extra"]
     assert [r[2] for r in rows] == [None, None, "x3", "x4"]
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="D456: first-run propagation does not adopt columns missing from stored mappings",
+)
+def test_scheduled_first_run_propagates_column_added_after_mapping(tmp_path, isolated):
+    conn, src = _sqlite_source(tmp_path)
+    dst = tmp_path / "dst.sqlite"
+    stored = _stored_maps("id", "name")
+    _grow_sqlite_source(conn)
+    conn.close()
+
+    result = _run(
+        isolated,
+        _sqlite_request(src, dst, mappings=stored, schema_policy="propagate_columns"),
+    )
+
+    assert result.success, result.error
+    cols, rows = _sqlite_dest(dst)
+    assert cols == ["id", "name", "extra"]
+    assert rows == [(1, "a", None), (2, "b", None), (3, "c", "x3"), (4, "d", "x4")]
 
 
 def test_scheduled_replay_without_approval_still_blocks_and_leaves_the_table(tmp_path, isolated):

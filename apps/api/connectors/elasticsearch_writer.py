@@ -1065,6 +1065,7 @@ def write_mapped_rows(
             meta=(
                 {
                     **gate8_writer_meta(mapped_rows, target_cols),
+                    "writer_dest_types": dict(dest_types),
                     **({TRUNCATED_KEY: dict(ms_guard.truncated)} if ms_guard.truncated else {}),
                     **({"skipped_identity_keys": kept_markers} if kept_markers else {}),
                 }
