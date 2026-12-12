@@ -297,9 +297,41 @@ def test_mysql_fetch_unique_keys_primary_and_unique():
     ]
     meta = _mysql_fetch_unique_keys(cur, "app", "users")
     assert meta["primary_key_columns"] == ["id"]
+    assert meta["primary_key_observed"] is True
     assert any(
         u["name"] == "uq_email" and u["columns"] == ["email"] for u in meta["unique_keys"]
     )
+
+
+@pytest.mark.parametrize("rows, observed", [
+    ([], True),
+    ([("PRIMARY", "tenant", 1, 0, None), ("PRIMARY", "id", 2, 0, None)], True),
+    ([("PRIMARY", None, 1, 0, None)], False),
+    ([("PRIMARY", "id", 2, 0, None)], False),
+    ([("PRIMARY", "id", 1, 0, None), ("PRIMARY", "id", 2, 0, None)], False),
+    ([("PRIMARY", "id", 1, 1, None)], False),
+])
+def test_mysql_primary_key_observation_requires_complete_ordered_parts(rows, observed):
+    cur = MagicMock()
+    cur.fetchall.return_value = rows
+    meta = _mysql_fetch_unique_keys(cur, "app", "users")
+    assert meta["primary_key_observed"] is observed
+
+
+def test_mysql_failed_key_catalog_is_not_an_observed_empty_key():
+    cur = MagicMock()
+    cur.execute.side_effect = RuntimeError("catalog unavailable")
+    meta = _mysql_fetch_unique_keys(cur, "app", "users")
+    assert meta["primary_key_observed"] is False
+
+
+def test_mysql_legacy_catalog_fallback_observes_primary_key():
+    cur = MagicMock()
+    cur.execute.side_effect = [RuntimeError("EXPRESSION unavailable"), None]
+    cur.fetchall.return_value = [("PRIMARY", "id", 1, 0)]
+    meta = _mysql_fetch_unique_keys(cur, "app", "users")
+    assert meta["primary_key_observed"] is True
+    assert meta["primary_key_columns"] == ["id"]
 
 
 def test_pg_fetch_foreign_keys_groups_columns():

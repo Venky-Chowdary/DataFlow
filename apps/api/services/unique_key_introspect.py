@@ -917,6 +917,7 @@ def _mysql_fetch_unique_keys(cur: Any, schema: str, table: str) -> dict[str, Any
 
     pk: list[str] = []
     unique_keys: list[dict[str, Any]] = []
+    primary_parts: list[tuple[Any, Any, Any, Any]] = []
     try:
         # MySQL 8.0.13+ exposes EXPRESSION for functional indexes; older builds
         # lack the column — fall back to COLUMN_NAME only.
@@ -950,9 +951,11 @@ def _mysql_fetch_unique_keys(cur: Any, schema: str, table: str) -> dict[str, Any
             has_expr = False
         grouped: dict[str, dict[str, Any]] = {}
         for row in rows:
-            idx_name, col, _seq, _nu = row[0], row[1], row[2], row[3]
+            idx_name, col, seq, non_unique = row[0], row[1], row[2], row[3]
             expr = row[4] if has_expr and len(row) > 4 else None
             key = str(idx_name)
+            if key.upper() == "PRIMARY":
+                primary_parts.append((col, seq, non_unique, expr))
             bucket = grouped.setdefault(
                 key,
                 {
@@ -984,9 +987,25 @@ def _mysql_fetch_unique_keys(cur: Any, schema: str, table: str) -> dict[str, Any
             if bucket["primary"]:
                 pk = list(bucket["columns"])
             unique_keys.append(bucket)
-    except Exception:
-        return {"primary_key_columns": [], "unique_keys": []}
-    return {"primary_key_columns": pk, "unique_keys": unique_keys}
+    except Exception as exc:
+        logger.warning("MySQL unique-key catalog unavailable for %s.%s: %s", schema, table, exc)
+        return {"primary_key_columns": [], "unique_keys": [], "primary_key_observed": False}
+    names = [col for col, _seq, _non_unique, _expr in primary_parts]
+    primary_observed = all(
+        isinstance(col, str)
+        and bool(col.strip())
+        and not isinstance(seq, bool)
+        and str(seq) == str(index)
+        and not isinstance(non_unique, bool)
+        and str(non_unique) == "0"
+        and not expr
+        for index, (col, seq, non_unique, expr) in enumerate(primary_parts, 1)
+    ) and len({name.lower() for name in names if isinstance(name, str)}) == len(names)
+    return {
+        "primary_key_columns": pk,
+        "unique_keys": unique_keys,
+        "primary_key_observed": primary_observed,
+    }
 
 
 def _sqlite_index_is_partial(row: Any) -> bool | None:

@@ -11,7 +11,8 @@ from src.transfer.models import EndpointConfig
 
 
 @pytest.mark.parametrize("observed", [True, False])
-def test_source_catalog_preserves_primary_key_observation(monkeypatch, observed):
+@pytest.mark.parametrize("dialect", ["postgresql", "mysql"])
+def test_source_catalog_preserves_primary_key_observation(monkeypatch, observed, dialect):
     from src.transfer.adapters_introspect import _introspect_table_schema_rich
 
     monkeypatch.setattr(
@@ -21,14 +22,14 @@ def test_source_catalog_preserves_primary_key_observation(monkeypatch, observed)
             "primary_key_columns": [], "primary_key_observed": observed,
         },
     )
-    rich = _introspect_table_schema_rich("postgresql", {}, "orders", [])
+    rich = _introspect_table_schema_rich(dialect, {}, "orders", [])
     assert rich[2]["primary_key_observed"] is observed
     out = {"kind": "database", "format": "postgresql", "objects": [],
            "columns": [], "schema": {}, "message": "ok"}
-    endpoint = EndpointConfig(kind="database", format="postgresql", table="orders")
+    endpoint = EndpointConfig(kind="database", format=dialect, table="orders")
     with patch(
         "src.transfer.endpoint_intelligence.resolve_connector_config",
-        return_value={"type": "postgresql"},
+        return_value={"type": dialect},
     ), patch(
         "src.transfer.endpoint_intelligence._introspect_table_schema_rich",
         return_value=rich,

@@ -1547,6 +1547,7 @@ def _introspect_mysql(**kwargs) -> dict[str, Any]:
             )
             tables = [r[0] for r in cur.fetchall()]
             columns: list[dict] = []
+            key_table_verified = False
             # Case-insensitive match — Linux MySQL is case-sensitive for table
             # filesystem names but operators often type lowercase.
             requested = (table or "").strip()
@@ -1573,6 +1574,7 @@ def _introspect_mysql(**kwargs) -> dict[str, Any]:
                     (db_name, target),
                 )
                 rows = cur.fetchall()
+                key_table_verified = bool(rows)
                 if not rows:
                     cur.execute(
                         """
@@ -1683,6 +1685,14 @@ def _introspect_mysql(**kwargs) -> dict[str, Any]:
             "columns": columns,
             "schema": db_name,
             "primary_key_columns": unique_meta.get("primary_key_columns") or [],
+            "primary_key_observed": (
+                unique_meta.get("primary_key_observed") is True
+                and key_table_verified
+                and all(
+                    str(pk).lower() in {str(c.get("name") or "").lower() for c in columns}
+                    for pk in unique_meta.get("primary_key_columns") or []
+                )
+            ),
             "unique_keys": unique_meta.get("unique_keys") or [],
             "foreign_keys": foreign_keys,
             "foreign_keys_meta": foreign_keys_meta,

@@ -285,9 +285,15 @@ constraint/index reads are not treated as an observed empty key. A live
 schema acceptance with a previously observed key also refuses when the new
 key could not be verified. This is intentionally conservative: catalog
 disagreements, including a primary index with included columns, may require
-operator intervention. Local mocked tests cover the provenance chain; live
-catalog behavior is unverified. Other catalog adapters can still normalize
-unavailable key metadata to an empty list and need equivalent provenance.
+operator intervention. MySQL now also carries key-observation status from the
+unique-index catalog through the schedule probe. Catalog failures, malformed
+or non-contiguous primary-key parts and a case-insensitive-only table lookup do
+not claim an observed empty key. A successfully read empty catalog remains an
+observed absence, subject to the source user's metadata visibility. Local mocked
+tests cover the catalog-to-schedule chain; live catalog behavior, visibility
+and whether a truncated result can be detected remain unverified. Other catalog
+adapters can still normalize unavailable key
+metadata to an empty list and need equivalent provenance.
 Local tests cover success, failure, schedule edits, grant replacement and these
 acceptance paths.
 The original connector pair and other named acceptance cases remain unverified.
