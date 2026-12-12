@@ -177,6 +177,10 @@ starts. A separate strict expected-failure regression demonstrates that the
 old baseline is not retained for a failed or unstarted run. A fix must retain
 the approved evidence through retries without advancing it on failed runs; the
 original connector pair and other named acceptance cases remain unverified.
+The same premature baseline update also occurs when breaking drift proceeds
+under delegated authority; a separate strict expected-failure regression
+covers that path. Success finalization must avoid overwriting newer schedule
+edits or a later run's baseline.
 
 ## D459: COPY fallback disclosure for recipes
 

@@ -151,6 +151,55 @@ def test_scheduled_addition_keeps_baseline_until_the_run_succeeds(monkeypatch):
     assert not recorded, "a failed or unstarted run must retain its old source baseline"
 
 
+@pytest.mark.xfail(
+    strict=True,
+    reason="D456: delegated drift authority also advances the baseline before the job starts",
+)
+def test_authorized_drift_keeps_baseline_until_the_run_succeeds(monkeypatch):
+    import services.schedule_runner as runner
+    import services.source_schema_memory as memory
+    import services.standing_authorization as authorization
+
+    previous = {"id": "INTEGER", "name": "TEXT"}
+    current = {"id": "INTEGER"}
+    sched = SimpleNamespace(
+        id="d456-authorized", source_schema=previous, source_primary_key=[],
+        schema_policy="manual_review", backfill_new_fields=False,
+        cursor_column="", workspace_id="",
+    )
+    request = SimpleNamespace(
+        source=SimpleNamespace(format="sqlite"),
+        mappings=_stored_maps("id", "name"),
+    )
+    recorded = []
+    monkeypatch.setattr(
+        runner, "probe_schedule_source_schema",
+        lambda source: {"schema": current, "columns": list(current)},
+    )
+    monkeypatch.setattr(
+        memory, "evaluate_source_drift",
+        lambda **kwargs: SimpleNamespace(
+            blocks=True, breaking=[{"kind": "drop_column"}],
+            summary="column dropped", fingerprint="current",
+        ),
+    )
+    monkeypatch.setattr(
+        authorization, "scopes_for_drift_kinds",
+        lambda kinds: {runner.SCOPE_NET_ADDITIVE_DRIFT},
+    )
+    monkeypatch.setattr(
+        runner, "authorization_for",
+        lambda schedule: SimpleNamespace(allows=lambda scope: True, grant_id="grant"),
+    )
+    monkeypatch.setattr(
+        runner, "_remember_source_schema",
+        lambda *args, **kwargs: recorded.append((args, kwargs)),
+    )
+
+    assert runner._guard_source_schema_drift(sched, request) is True
+    assert not recorded, "delegated approval must not mark an unstarted run successful"
+
+
 # ── SQLite streaming route (cached reflection) ───────────────────────────
 
 
