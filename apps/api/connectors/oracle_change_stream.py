@@ -281,18 +281,17 @@ class OracleFlashbackCdc:
                         cols = [d[0] for d in (cur.description or [])]
                         if not rows:
                             break
-                        # Drop synthetic rn column
-                        clean_cols = [c for c in cols if str(c).upper() != "DF_RN"]
-                        rn_idx = next(
-                            (i for i, c in enumerate(cols) if str(c).upper() == "DF_RN"),
-                            None,
-                        )
+                        if mode == "offset":
+                            if not cols or str(cols[-1]).upper() != "DF_RN":
+                                raise RuntimeError("Oracle Flashback snapshot row-number metadata is missing.")
+                            clean_cols = cols[:-1]
+                        else:
+                            clean_cols = cols
                         records = []
                         for row in rows:
-                            if rn_idx is not None:
-                                values = [row[i] for i in range(len(cols)) if i != rn_idx]
-                            else:
-                                values = list(row)
+                            if len(row) != len(cols):
+                                raise RuntimeError("Oracle Flashback snapshot row shape is invalid.")
+                            values = row[:-1] if mode == "offset" else row
                             records.append(self._row_to_record(clean_cols, tuple(values)))
                         offset += len(rows)
                         last_pk = last_pk_from_ordered_records(records, pk_cols)
@@ -366,6 +365,8 @@ class OracleFlashbackCdc:
                     )
                     cols = [d[0] for d in (cur.description or [])]
                     rows = cur.fetchall() or []
+                    if len(cols) < 2 or [str(c).upper() for c in cols[-2:]] != ["DF_OP", "DF_SCN"]:
+                        raise RuntimeError("Oracle Flashback CDC version metadata columns are missing.")
                     # Full page without compound SCN+PK continuation would advance
                     # the watermark to head_scn and silently skip remaining changes.
                     if len(rows) >= self.batch_size:
@@ -376,13 +377,10 @@ class OracleFlashbackCdc:
                             "SCN+PK continuation."
                         )
                     for row in rows:
-                        rec = {cols[i]: row[i] for i in range(len(cols))}
-                        op = rec.pop("DF_OP", None)
-                        if op is None:
-                            op = rec.pop("df_op", None)
-                        scn_val = rec.pop("DF_SCN", None)
-                        if scn_val is None:
-                            scn_val = rec.pop("df_scn", None)
+                        if len(row) != len(cols):
+                            raise RuntimeError("Oracle Flashback CDC version row shape is invalid.")
+                        rec = {cols[i]: row[i] for i in range(len(cols) - 2)}
+                        op, scn_val = row[-2:]
                         try:
                             version_scn = int(scn_val)
                         except (TypeError, ValueError, OverflowError) as exc:

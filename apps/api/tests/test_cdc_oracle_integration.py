@@ -168,23 +168,33 @@ def test_flashback_poll_excludes_unchanged_rows_and_preserves_deletes(monkeypatc
     try:
         with connect() as conn:
             with conn.cursor() as cur:
-                cur.execute(f"CREATE TABLE {qualified} (ID NUMBER PRIMARY KEY, VAL VARCHAR2(30))")
+                cur.execute(
+                    f"CREATE TABLE {qualified} (ID NUMBER PRIMARY KEY, VAL VARCHAR2(30), "
+                    "DF_OP VARCHAR2(30), DF_SCN VARCHAR2(30), DF_RN VARCHAR2(30))"
+                )
                 created = True
-                cur.execute(f"INSERT INTO {qualified} VALUES (1, 'old')")
-                cur.execute(f"INSERT INTO {qualified} VALUES (2, 'delete')")
-                cur.execute(f"INSERT INTO {qualified} VALUES (3, 'unchanged')")
+                cur.execute(
+                    f"INSERT INTO {qualified} VALUES (1, 'old', 'source-op', 'source-scn', 'source-rn')"
+                )
+                cur.execute(f"INSERT INTO {qualified} (ID, VAL) VALUES (2, 'delete')")
+                cur.execute(f"INSERT INTO {qualified} (ID, VAL) VALUES (3, 'unchanged')")
                 conn.commit()
         cdc = OracleFlashbackCdc(CFG, table=table, primary_key="ID", batch_size=20)
-        list(cdc.snapshot())
+        initial = [r for batch in cdc.snapshot() for r in batch.inserts]
+        assert initial[0]["DF_RN"] == "source-rn"
         with connect() as conn:
             with conn.cursor() as cur:
                 cur.execute(f"UPDATE {qualified} SET VAL = 'new' WHERE ID = 1")
                 cur.execute(f"DELETE FROM {qualified} WHERE ID = 2")
-                cur.execute(f"INSERT INTO {qualified} VALUES (4, 'insert')")
+                cur.execute(f"INSERT INTO {qualified} (ID, VAL) VALUES (4, 'insert')")
                 conn.commit()
         changes = list(cdc.poll())
         assert [(r["ID"], r["VAL"]) for b in changes for r in b.inserts] == [("4", "insert")]
         assert [(r["ID"], r["VAL"]) for b in changes for r in b.updates] == [("1", "new")]
+        updated = [r for batch in changes for r in batch.updates][0]
+        assert (updated["DF_OP"], updated["DF_SCN"], updated["DF_RN"]) == (
+            "source-op", "source-scn", "source-rn"
+        )
         assert [key for b in changes for key in b.deletes] == ["2"]
     finally:
         if created:

@@ -90,6 +90,11 @@ unknown operations, or SCNs outside the requested window fail without
 advancing the watermark. Local tests verify the query and refusal behavior;
 an opt-in live test for unchanged rows, updates, inserts and deletes has not
 been run against Oracle.
+Snapshot and version metadata are now extracted by their expected position
+rather than deleting every source field named `DF_RN`, `DF_OP`, or `DF_SCN`.
+Mocked tests cover these name collisions and malformed metadata shapes. Oracle
+may reject a duplicate alias in a legacy offset query; such an error propagates
+without a handoff. Live acceptance of these names remains outstanding.
 Flashback polling now also propagates source read failures rather than logging
 and returning an empty poll. Tests inject failures while reading the SCN,
 querying versions and fetching rows, and verify that no batch is applied and

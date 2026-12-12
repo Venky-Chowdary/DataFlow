@@ -160,10 +160,10 @@ def test_oracle_resume_token_and_snapshot() -> None:
     )
     conn = MagicMock()
     cur = MagicMock()
-    cur.description = [("ID",), ("AMOUNT",), ("DF_RN",)]
+    cur.description = [("ID",), ("AMOUNT",)]
     cur.fetchone.side_effect = [(9000,)]
     cur.fetchall.side_effect = [
-        [("1", "10", 1), ("2", "20", 2)],
+        [("1", "10"), ("2", "20")],
         [],
     ]
     conn.__enter__ = MagicMock(return_value=conn)
@@ -187,6 +187,68 @@ def test_oracle_resume_token_and_snapshot() -> None:
     assert dump_sql
     assert all("ROW_NUMBER" not in s.upper() for s in dump_sql)
     assert all("OFFSET" not in s.upper() for s in dump_sql)
+
+
+@pytest.mark.parametrize("mode", ["scan", "keyset", "offset"])
+def test_oracle_snapshot_preserves_source_column_named_df_rn(mode) -> None:
+    token = None
+    if mode != "scan":
+        token = encode_oracle_resume_token(
+            100, table="orders", phase="snapshot", offset=1,
+            last_pk="1" if mode == "keyset" else "", snapshot_pinned=True,
+        )
+    cdc = OracleFlashbackCdc(
+        {"username": "APP"}, table="orders", primary_key="id", resume_token=token,
+    )
+    conn, cur = MagicMock(), MagicMock()
+    conn.__enter__.return_value = conn
+    conn.cursor.return_value.__enter__.return_value = cur
+    cur.fetchone.return_value = (100,)
+    cur.description = [("ID",), ("DF_RN",)] + ([("DF_RN",)] if mode == "offset" else [])
+    row = (2, "source-value") + ((2,) if mode == "offset" else ())
+    cur.fetchmany.return_value = [row]
+    cur.fetchall.return_value = [row]
+    with patch.object(cdc, "_conn", return_value=conn), patch.object(cdc, "_acquire_cdc_lease"):
+        batch = next(cdc.snapshot())
+    assert batch.inserts[0]["DF_RN"] == "source-value"
+
+
+def test_oracle_poll_preserves_source_columns_named_like_version_metadata() -> None:
+    token = encode_oracle_resume_token(10, table="orders", phase="streaming")
+    cdc = OracleFlashbackCdc(
+        {"username": "APP"}, table="orders", primary_key="id", resume_token=token,
+    )
+    conn, cur = MagicMock(), MagicMock()
+    conn.__enter__.return_value = conn
+    conn.cursor.return_value.__enter__.return_value = cur
+    cur.fetchone.return_value = (20,)
+    cur.description = [("ID",), ("DF_OP",), ("DF_SCN",), ("DF_OP",), ("DF_SCN",)]
+    cur.fetchall.return_value = [(1, "source-op", "source-scn", "I", 12)]
+    with patch.object(cdc, "_conn", return_value=conn), patch.object(cdc, "_acquire_cdc_lease"):
+        batch, = list(cdc.poll())
+    assert batch.inserts[0]["DF_OP"] == "source-op"
+    assert batch.inserts[0]["DF_SCN"] == "source-scn"
+
+
+@pytest.mark.parametrize(("description", "row"), [
+    ([("ID",), ("DF_OP",)], (1, "I")),
+    ([("ID",), ("DF_OP",), ("DF_SCN",)], (1, "I")),
+])
+def test_oracle_poll_refuses_invalid_version_row_shape(description, row) -> None:
+    token = encode_oracle_resume_token(10, table="orders", phase="streaming")
+    cdc = OracleFlashbackCdc(
+        {"username": "APP"}, table="orders", primary_key="id", resume_token=token,
+    )
+    conn, cur = MagicMock(), MagicMock()
+    conn.__enter__.return_value = conn
+    conn.cursor.return_value.__enter__.return_value = cur
+    cur.fetchone.return_value = (20,)
+    cur.description = description
+    cur.fetchall.return_value = [row]
+    with patch.object(cdc, "_conn", return_value=conn), patch.object(cdc, "_acquire_cdc_lease"):
+        with pytest.raises(RuntimeError, match="version (metadata|row)"):
+            list(cdc.poll())
+    assert cdc.scn == 10
 
 
 @pytest.mark.parametrize("primary_key", ["region,id", ["region", "id"], ("region", "id")])
@@ -444,8 +506,8 @@ def test_oracle_flashback_snapshot_reads_at_handoff_scn(mode) -> None:
     conn.__enter__.return_value = conn
     conn.cursor.return_value.__enter__.return_value = cur
     cur.fetchone.return_value = (100,)
-    cur.description = [("ID",)]
-    cur.fetchall.return_value = [(3,)]
+    cur.description = [("ID",)] + ([("DF_RN",)] if mode == "offset" else [])
+    cur.fetchall.return_value = [(3, 3)] if mode == "offset" else [(3,)]
     with patch.object(cdc, "_conn", return_value=conn), patch.object(cdc, "_acquire_cdc_lease"):
         batches = list(cdc.snapshot())
     query = next(c for c in cur.execute.call_args_list if "ORDER BY" in str(c.args[0]))
