@@ -293,6 +293,43 @@ def test_oracle_cross_owner_recovery():
     assert result["ok"] is True
     assert result["schema"] == "APP"
     assert [c["name"] for c in result["columns"]] == ["ID", "TITLE"]
+    assert result["primary_key_observed"] is True
+
+
+@pytest.mark.parametrize("key_meta, expected", [
+    ({"primary_key_columns": [], "unique_keys": [], "primary_key_observed": False}, False),
+    ({"primary_key_columns": [], "unique_keys": [], "primary_key_observed": True}, True),
+    ({"primary_key_columns": ["ID"], "unique_keys": [], "primary_key_observed": True}, True),
+    ({"primary_key_columns": ["id"], "unique_keys": [], "primary_key_observed": True}, False),
+])
+def test_oracle_introspection_propagates_exact_key_observation(key_meta, expected):
+    class FakeResult:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def fetchall(self):
+            return self.rows
+
+    def execute(stmt, params=None):
+        if "FROM ALL_TAB_COL" in str(stmt).upper():
+            return FakeResult([("ID", "NUMBER", None, None, "N")])
+        return FakeResult([])
+
+    conn = MagicMock()
+    conn.execute.side_effect = execute
+    engine = MagicMock()
+    engine.connect.return_value.__enter__.return_value = conn
+    with (
+        patch("connectors.generic_sql._engine", return_value=engine),
+        patch("services.schema_introspect_enterprise._oracle_fetch_unique_keys",
+              return_value=key_meta) as keys,
+    ):
+        result = _introspect_oracle(
+            database="ORCL", username="APP", schema="APP", table="orders"
+        )
+    assert result["ok"] is True
+    assert result["primary_key_observed"] is expected
+    assert keys.call_args.kwargs["exact_identity"] is True
 
 
 def test_bigquery_cross_dataset_recovery():

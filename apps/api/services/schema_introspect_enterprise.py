@@ -578,7 +578,7 @@ def _introspect_oracle_once(**kwargs) -> dict[str, Any]:
             if columns:
                 apply_identity_probe("oracle", conn, owner, resolved_table, columns)
             unique_meta = (
-                _oracle_fetch_unique_keys(conn, owner, resolved_table)
+                _oracle_fetch_unique_keys(conn, owner, resolved_table, exact_identity=True)
                 if columns
                 else {"primary_key_columns": [], "unique_keys": []}
             )
@@ -593,6 +593,13 @@ def _introspect_oracle_once(**kwargs) -> dict[str, Any]:
                 "tables": tables,
                 "schema": owner,
                 "primary_key_columns": unique_meta.get("primary_key_columns") or [],
+                "primary_key_observed": (
+                    unique_meta.get("primary_key_observed") is True
+                    and all(
+                        pk in {column.get("name") for column in columns}
+                        for pk in unique_meta.get("primary_key_columns") or []
+                    )
+                ),
                 "unique_keys": unique_meta.get("unique_keys") or [],
                 "foreign_keys": foreign_keys,
                 "foreign_keys_meta": foreign_keys_meta,

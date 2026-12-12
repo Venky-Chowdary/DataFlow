@@ -659,7 +659,9 @@ def read_oracle_uniqueness_rows(conn: Any, owner: str, table: str) -> list[Any] 
         return None
 
 
-def _oracle_fetch_unique_keys(conn: Any, owner: str, table: str) -> dict[str, Any]:
+def _oracle_fetch_unique_keys(
+    conn: Any, owner: str, table: str, *, exact_identity: bool = False
+) -> dict[str, Any]:
     """Return PRIMARY/UNIQUE constraints + function-based unique indexes.
 
     ``CREATE UNIQUE INDEX … (UPPER(email))`` lives in ``ALL_IND_EXPRESSIONS``,
@@ -678,8 +680,10 @@ def _oracle_fetch_unique_keys(conn: Any, owner: str, table: str) -> dict[str, An
     owner_u = (owner or "").upper()
     table_u = (table or "").upper()
     attempts = [(str(owner or ""), str(table or ""))]
-    if (owner_u, table_u) != attempts[0]:
+    if not exact_identity and (owner_u, table_u) != attempts[0]:
         attempts.append((owner_u, table_u))
+    if exact_identity:
+        owner_u, table_u = attempts[0]
     try:
         rows: list[Any] = []
         for owner_try, table_try in attempts:
@@ -687,17 +691,37 @@ def _oracle_fetch_unique_keys(conn: Any, owner: str, table: str) -> dict[str, An
             if rows:
                 owner_u, table_u = owner_try, table_try
                 break
-    except Exception:
-        return {"primary_key_columns": [], "unique_keys": []}
+    except Exception as exc:
+        logger.warning("Oracle constraint catalog unavailable for %s.%s: %s", owner, table, exc)
+        return {"primary_key_columns": [], "unique_keys": [], "primary_key_observed": False}
 
     from services.foreign_key_metadata import (
         coerce_validated,
         oracle_constraint_enabled,
     )
 
+    observed = True
+    primary_name = ""
+    primary_columns: list[str] = []
     for row in rows or []:
         fields = tuple(row)
-        name, ctype, col, _pos = fields[:4]
+        if len(fields) < 4 or not fields[0] or fields[1] not in ("P", "U"):
+            observed = False
+            continue
+        name, ctype, col, pos = fields[:4]
+        if ctype == "P":
+            if (
+                (primary_name and primary_name != str(name))
+                or not isinstance(col, str)
+                or not col.strip()
+                or col in primary_columns
+                or isinstance(pos, bool)
+                or str(pos) != str(len(primary_columns) + 1)
+            ):
+                observed = False
+            primary_name = str(name)
+            if isinstance(col, str):
+                primary_columns.append(col)
         key = str(name)
         bucket = by_name.setdefault(
             key,
@@ -780,7 +804,11 @@ def _oracle_fetch_unique_keys(conn: Any, owner: str, table: str) -> dict[str, An
         if bucket.get("primary"):
             pk = list(bucket.get("columns") or [])
         unique_keys.append(bucket)
-    return {"primary_key_columns": pk, "unique_keys": unique_keys}
+    return {
+        "primary_key_columns": pk,
+        "unique_keys": unique_keys,
+        "primary_key_observed": observed,
+    }
 
 
 def _snowflake_fetch_unique_keys(cur: Any, schema: str, table: str) -> dict[str, Any]:

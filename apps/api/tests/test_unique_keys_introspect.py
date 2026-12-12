@@ -535,7 +535,43 @@ def test_oracle_fetch_unique_keys():
     ]
     meta = _oracle_fetch_unique_keys(conn, "APP", "USERS")
     assert meta["primary_key_columns"] == ["ID"]
+    assert meta["primary_key_observed"] is True
     assert any(u["name"] == "UQ_EMAIL" and u["columns"] == ["EMAIL"] for u in meta["unique_keys"])
+
+
+@pytest.mark.parametrize("rows, expected", [
+    ([], True),
+    ([("PK", "P", "TENANT", 1), ("PK", "P", "ID", 2)], True),
+    ([("PK", "P", None, 1)], False),
+    ([("PK", "P", "ID", 2)], False),
+    ([("PK", "P", "ID", 1), ("PK", "P", "ID", 2)], False),
+    ([("PK", "P", "ID", 1), ("PK2", "P", "ID2", 1)], False),
+    ([("PK", "X", "ID", 1)], False),
+    ([("PK",)], False),
+])
+def test_oracle_key_observation_requires_well_formed_parts(rows, expected):
+    conn = MagicMock()
+    conn.execute.return_value.fetchall.side_effect = [rows, []]
+    assert _oracle_fetch_unique_keys(conn, "APP", "USERS")["primary_key_observed"] is expected
+
+
+def test_oracle_key_catalog_failure_is_not_an_observed_empty_key():
+    conn = MagicMock()
+    conn.execute.side_effect = RuntimeError("catalog unavailable")
+    assert _oracle_fetch_unique_keys(conn, "APP", "USERS")["primary_key_observed"] is False
+
+
+def test_oracle_resolved_quoted_table_never_reads_uppercase_table_keys():
+    conn = MagicMock()
+    conn.execute.return_value.fetchall.side_effect = [
+        [],
+        [("UPPER_PK", "P", "ID", 1)],
+    ]
+    meta = _oracle_fetch_unique_keys(conn, "APP", "orders", exact_identity=True)
+    assert meta["primary_key_columns"] == []
+    assert meta["primary_key_observed"] is True
+    assert conn.execute.call_count == 2
+    assert conn.execute.call_args_list[1].args[1]["table"] == "orders"
 
 
 def test_expression_unique_forces_casefold():

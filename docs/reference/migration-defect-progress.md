@@ -295,8 +295,12 @@ and whether a truncated result can be detected remain unverified. SQL Server
 now also reports catalog observation status, including a refusal to treat
 generic introspection fallback as verified key metadata. Malformed key parts
 are marked unavailable, and local mocked tests cover the schedule guard.
-SQL Server metadata visibility and live acceptance remain unverified. Other catalog
-adapters can still normalize unavailable key
+SQL Server metadata visibility and live acceptance remain unverified. Oracle
+now also reports constraint-catalog observation status and uses the resolved
+exact table identity, avoiding a different uppercase table's keys for quoted
+identifiers. Malformed key parts and catalog failures are marked unavailable.
+These are mocked tests, not live Oracle catalog or privilege acceptance. Other
+catalog adapters can still normalize unavailable key
 metadata to an empty list and need equivalent provenance.
 Local tests cover success, failure, schedule edits, grant replacement and these
 acceptance paths.

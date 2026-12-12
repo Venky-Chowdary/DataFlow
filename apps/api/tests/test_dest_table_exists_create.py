@@ -11,7 +11,7 @@ from src.transfer.models import EndpointConfig
 
 
 @pytest.mark.parametrize("observed", [True, False])
-@pytest.mark.parametrize("dialect", ["postgresql", "mysql", "sqlserver"])
+@pytest.mark.parametrize("dialect", ["postgresql", "mysql", "sqlserver", "oracle"])
 def test_source_catalog_preserves_primary_key_observation(monkeypatch, observed, dialect):
     from src.transfer.adapters_introspect import _introspect_table_schema_rich
 
@@ -41,7 +41,8 @@ def test_source_catalog_preserves_primary_key_observation(monkeypatch, observed,
 
 
 @pytest.mark.parametrize("observed", [True, False])
-def test_sqlserver_key_observation_drives_schedule_guard(monkeypatch, observed):
+@pytest.mark.parametrize("dialect", ["sqlserver", "oracle"])
+def test_key_observation_drives_schedule_guard(monkeypatch, observed, dialect):
     from types import SimpleNamespace
 
     from services.schedule_runner import _guard_source_schema_drift
@@ -54,13 +55,13 @@ def test_sqlserver_key_observation_drives_schedule_guard(monkeypatch, observed):
             "primary_key_columns": [], "primary_key_observed": observed,
         },
     )
-    rich = _introspect_table_schema_rich("sqlserver", {}, "orders", [])
-    endpoint = EndpointConfig(kind="database", format="sqlserver", table="orders")
-    out = {"kind": "database", "format": "sqlserver", "objects": [], "columns": [],
+    rich = _introspect_table_schema_rich(dialect, {}, "orders", [])
+    endpoint = EndpointConfig(kind="database", format=dialect, table="orders")
+    out = {"kind": "database", "format": dialect, "objects": [], "columns": [],
            "schema": {}, "message": "ok"}
     with (
         patch("src.transfer.endpoint_intelligence.resolve_connector_config",
-              return_value={"type": "sqlserver"}),
+              return_value={"type": dialect}),
         patch("src.transfer.endpoint_intelligence._introspect_table_schema_rich",
               return_value=rich),
         patch("src.transfer.endpoint_intelligence._attach_sql_sample_rows"),
