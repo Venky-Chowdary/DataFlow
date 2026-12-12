@@ -160,6 +160,50 @@ def test_failed_schema_run_retains_evidence_for_next_success(store, runner):
     assert store.get_schedule(sched.id).source_schema == after
 
 
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"dest_schema": "other"},
+        {"shape_recipe": {"version": 1, "steps": [{"op": "trim", "column": "id"}]}},
+        {"approved_ddl_identity_hash": "different"},
+        {"source_filter": {"column": "id", "operator": "eq", "value": "1"}},
+    ],
+)
+def test_schema_observation_does_not_override_a_changed_plan(store, runner, change):
+    from services import schedule_run_lifecycle as life
+
+    before = {"id": "INTEGER"}
+    sched, run_id = _claimed(
+        store, "changed-" + next(iter(change)), "job-plan",
+        source_schema=before, source_schema_fingerprint="old",
+    )
+    observation = runner._source_schema_observation(
+        sched, {"id": "INTEGER", "extra": "TEXT"}, "new", []
+    )
+    life.mark_running(sched.id, run_id, "job-plan", source_schema_observation=observation)
+    store.update_schedule(sched.id, change)
+    runner.jobs["job-plan"] = COMPLETED
+    runner._finalize_run(sched.id, "job-plan", 0, _now())
+    assert store.get_schedule(sched.id).source_schema == before
+
+
+def test_legacy_observation_without_plan_context_does_not_advance_baseline(store, runner):
+    from services import schedule_run_lifecycle as life
+
+    sched, run_id = _claimed(
+        store, "legacy-observation", "job-legacy",
+        source_schema={"id": "INTEGER"}, source_schema_fingerprint="old",
+    )
+    observation = runner._source_schema_observation(
+        sched, {"id": "INTEGER", "extra": "TEXT"}, "new", []
+    )
+    del observation["plan_context"]
+    life.mark_running(sched.id, run_id, "job-legacy", source_schema_observation=observation)
+    runner.jobs["job-legacy"] = COMPLETED
+    runner._finalize_run(sched.id, "job-legacy", 0, _now())
+    assert store.get_schedule(sched.id).source_schema_fingerprint == "old"
+
+
 @pytest.fixture(params=["file", "mongo"])
 def store(request, tmp_path, monkeypatch):
     """The schedule store on each backend (the Mongo one needs a live MongoDB)."""

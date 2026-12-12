@@ -992,16 +992,30 @@ def _unmapped_added_columns(sched: Any, request: Any, verdict: Any) -> list[str]
 def _source_schema_observation(
     sched: Any, schema: dict[str, str], fingerprint: str, primary_key: list[str]
 ) -> dict[str, Any]:
+    import copy
+
     return {
         "schema": dict(schema),
         "fingerprint": fingerprint,
         "primary_key": list(primary_key),
         "observed_at": schedule_clock.utc_now().isoformat(),
         "binding": binding_from_schedule(sched),
+        "plan_context": copy.deepcopy(_schema_observation_plan_context(sched)),
         "previous_schema": dict(getattr(sched, "source_schema", None) or {}),
         "previous_primary_key": list(getattr(sched, "source_primary_key", None) or []),
         "previous_observed_at": str(getattr(sched, "source_schema_observed_at", "") or ""),
     }
+
+
+def _schema_observation_plan_context(sched: Any) -> dict[str, Any]:
+    """Plan fields not represented by the standing-authorization binding."""
+    fields = (
+        "dest_schema", "dest_database", "shape_recipe", "approved_shape_recipe_hash",
+        "approved_set_hash", "approved_decision_artifact_hash", "approved_ddl_identity_hash",
+        "source_filter", "date_locale", "number_locale", "transform_recipe_id",
+        "transform_recipe_version", "transform_recipe_version_mode", "transform_recipe_params",
+    )
+    return {field: getattr(sched, field, None) for field in fields}
 
 
 def _successful_schema_patch(sched: Any, job_id: str) -> dict[str, Any]:
@@ -1016,6 +1030,7 @@ def _successful_schema_patch(sched: Any, job_id: str) -> dict[str, Any]:
         return {}
     if (
         observation.get("binding") != binding_from_schedule(sched)
+        or observation.get("plan_context") != _schema_observation_plan_context(sched)
         or observation.get("previous_schema") != dict(getattr(sched, "source_schema", None) or {})
         or observation.get("previous_primary_key") != list(getattr(sched, "source_primary_key", None) or [])
         or observation.get("previous_observed_at") != str(getattr(sched, "source_schema_observed_at", "") or "")

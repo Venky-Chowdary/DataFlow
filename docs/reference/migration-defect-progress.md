@@ -179,6 +179,9 @@ by delegation. Successful finalization applies it in the same store write as
 the outcome, only if the schedule binding and prior baseline still match.
 Failed or unstarted runs retain the old baseline. A grant used for delegated
 drift is rebound only after success and only if it is still the same grant.
+The comparison also guards recipe, filter, destination namespace, approval
+hashes and locale changes that the authorization binding does not include.
+Runs started before that extra evidence was recorded retain the old baseline.
 Local tests cover success, failure, schedule edits and grant replacement.
 The original connector pair and other named acceptance cases remain unverified.
 
