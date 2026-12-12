@@ -216,6 +216,10 @@ holds when the probe cannot supply key metadata instead of inventing a key
 removal. Callable-source samples also do not claim to observe an empty key.
 This intentionally requires an accessible primary-key catalog (or a plan
 change) for affected schedules; an explicit empty key remains a real removal.
+Some catalog adapters currently normalize absent key metadata to an empty
+list before the schedule guard receives it, so this guard alone cannot
+distinguish an unavailable key from an observed removal on those routes.
+Preserving probe provenance across those adapters remains necessary.
 Local tests cover success, failure, schedule edits, grant replacement and these
 acceptance paths.
 The original connector pair and other named acceptance cases remain unverified.
