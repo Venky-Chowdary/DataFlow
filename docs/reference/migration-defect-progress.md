@@ -162,7 +162,7 @@ PostgreSQL, Oracle or SFTP connectors.
 
 ## D456: schema propagation before the first successful run
 
-**Status: open.** A local SQLite engine regression reproduces the failure:
+**Status: partial.** A local SQLite engine regression reproduces the failure:
 with stored mappings for `id` and `name`, an added source column and a new
 destination, `propagate_columns` still refuses the run as an unaccounted
 column. The regression is marked strict expected-failure in
@@ -171,16 +171,16 @@ scheduler or the original MySQL-to-SQL Server route.
 
 A safe fix must distinguish columns added after the schedule was approved from
 columns that were already unaccounted for, preserve explicit omissions, and
-keep the decision consistent across retries, validation and execution. The
-schedule's source-schema baseline is advanced by the guard before the job
-starts. A separate strict expected-failure regression demonstrates that the
-old baseline is not retained for a failed or unstarted run. A fix must retain
-the approved evidence through retries without advancing it on failed runs; the
-original connector pair and other named acceptance cases remain unverified.
-The same premature baseline update also occurs when breaking drift proceeds
-under delegated authority; a separate strict expected-failure regression
-covers that path. Success finalization must avoid overwriting newer schedule
-edits or a later run's baseline.
+keep the decision consistent across retries, validation and execution.
+
+The schedule guard now retains the probed source shape with the run rather
+than immediately updating the baseline, including when drift is authorized
+by delegation. Successful finalization applies it in the same store write as
+the outcome, only if the schedule binding and prior baseline still match.
+Failed or unstarted runs retain the old baseline. A grant used for delegated
+drift is rebound only after success and only if it is still the same grant.
+Local tests cover success, failure, schedule edits and grant replacement.
+The original connector pair and other named acceptance cases remain unverified.
 
 ## D459: COPY fallback disclosure for recipes
 

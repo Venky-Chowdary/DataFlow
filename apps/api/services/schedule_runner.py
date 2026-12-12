@@ -788,7 +788,9 @@ def authorization_for(sched: Any) -> AuthorizationDecision:
         )
 
 
-def _guard_source_schema_drift(sched: Any, request: Any) -> bool:
+def _guard_source_schema_drift(
+    sched: Any, request: Any, *, observed: dict[str, Any] | None = None
+) -> bool:
     """Refuse a scheduled run whose source changed shape since the last one.
 
     Returns whether the run proceeded *on delegated authority* rather than because
@@ -866,9 +868,9 @@ def _guard_source_schema_drift(sched: Any, request: Any) -> bool:
                 decision.grant_id,
                 verdict.summary,
             )
-            _remember_source_schema(
-                sched, current, verdict.fingerprint, primary_key=current_pk
-            )
+            if observed is not None:
+                observed.update(_source_schema_observation(sched, current, verdict.fingerprint, current_pk))
+                observed["authorization_id"] = decision.grant_id
             return True
         raise ApprovalRequired(
             f"{verdict.summary} Review the mapping and re-approve, or set "
@@ -922,9 +924,8 @@ def _guard_source_schema_drift(sched: Any, request: Any) -> bool:
                 "current_primary_key": list(current_pk),
             },
         )
-    _remember_source_schema(
-        sched, current, verdict.fingerprint, primary_key=current_pk
-    )
+    if observed is not None:
+        observed.update(_source_schema_observation(sched, current, verdict.fingerprint, current_pk))
     return False
 
 
@@ -988,34 +989,51 @@ def _unmapped_added_columns(sched: Any, request: Any, verdict: Any) -> list[str]
     return names
 
 
-def _remember_source_schema(
-    sched: Any,
-    schema: dict[str, str],
-    fingerprint: str,
-    *,
-    primary_key: list[str] | None = None,
-) -> None:
-    """Record the shape this run read, so the next one has something to compare."""
-    pk = [str(p).strip() for p in (primary_key or []) if str(p).strip()]
-    same_fp = fingerprint == getattr(sched, "source_schema_fingerprint", "")
-    same_pk = pk == list(getattr(sched, "source_primary_key", None) or [])
-    if not fingerprint or (same_fp and same_pk):
-        return
-    try:
-        from services.schedule_store import update_schedule
+def _source_schema_observation(
+    sched: Any, schema: dict[str, str], fingerprint: str, primary_key: list[str]
+) -> dict[str, Any]:
+    return {
+        "schema": dict(schema),
+        "fingerprint": fingerprint,
+        "primary_key": list(primary_key),
+        "observed_at": schedule_clock.utc_now().isoformat(),
+        "binding": binding_from_schedule(sched),
+        "previous_schema": dict(getattr(sched, "source_schema", None) or {}),
+        "previous_primary_key": list(getattr(sched, "source_primary_key", None) or []),
+        "previous_observed_at": str(getattr(sched, "source_schema_observed_at", "") or ""),
+    }
 
-        update_schedule(
-            str(getattr(sched, "id", "")),
-            {
-                "source_schema": dict(schema),
-                "source_schema_fingerprint": fingerprint,
-                "source_schema_observed_at": schedule_clock.utc_now().isoformat(),
-                "source_primary_key": pk,
-            },
-        )
-    except Exception as exc:
-        # Losing the baseline costs a later comparison, never this run.
-        logger.info("Schedule source schema not recorded: %s", exc)
+
+def _successful_schema_patch(sched: Any, job_id: str) -> dict[str, Any]:
+    """Apply the job's observation only to the same unchanged schedule binding."""
+    row = next(
+        (r for r in reversed(getattr(sched, "run_history", None) or [])
+         if isinstance(r, dict) and str(r.get("job_id") or "") == job_id),
+        {},
+    )
+    observation = row.get("source_schema_observation")
+    if not isinstance(observation, dict) or not observation.get("fingerprint"):
+        return {}
+    if (
+        observation.get("binding") != binding_from_schedule(sched)
+        or observation.get("previous_schema") != dict(getattr(sched, "source_schema", None) or {})
+        or observation.get("previous_primary_key") != list(getattr(sched, "source_primary_key", None) or [])
+        or observation.get("previous_observed_at") != str(getattr(sched, "source_schema_observed_at", "") or "")
+    ):
+        logger.info("Schedule %s source baseline unchanged: schedule changed during job %s", sched.id, job_id)
+        return {}
+    if (
+        observation["fingerprint"] == getattr(sched, "source_schema_fingerprint", "")
+        and observation["schema"] == dict(getattr(sched, "source_schema", None) or {})
+        and observation["primary_key"] == list(getattr(sched, "source_primary_key", None) or [])
+    ):
+        return {}
+    return {
+        "source_schema": dict(observation["schema"]),
+        "source_schema_fingerprint": str(observation["fingerprint"]),
+        "source_schema_observed_at": str(observation["observed_at"]),
+        "source_primary_key": list(observation["primary_key"]),
+    }
 
 
 def _run_entry(job_id: str, status: str, attempt: int, started_at: datetime, job_doc: dict | None) -> dict:
@@ -1645,7 +1663,34 @@ def _finalize_run(schedule_id: str, job_id: str, attempt: int, started_at: datet
             if ok:
                 from services.schedule_approvals import finding_closed_by_success
 
-                return finding_closed_by_success(after)
+                patch = dict(finding_closed_by_success(after) or {})
+                schema_patch = _successful_schema_patch(after, job_id)
+                if schema_patch:
+                    patch.update(schema_patch)
+                    row = next(
+                        (r for r in reversed(after.run_history or [])
+                         if str(r.get("job_id") or "") == job_id),
+                        {},
+                    )
+                    observation = row.get("source_schema_observation") or {}
+                    if observation.get("authorization_id"):
+                        from services.schedule_store import PipelineSchedule
+                        from services.standing_authorization import (
+                            AuthorizationRefused,
+                            StandingAuthorization,
+                            rebind_authorization,
+                        )
+
+                        grant = StandingAuthorization.from_dict(after.standing_authorization)
+                        if grant is not None and grant.id == observation["authorization_id"]:
+                            updated = PipelineSchedule.from_dict({**after.to_dict(), **schema_patch})
+                            try:
+                                patch["standing_authorization"] = rebind_authorization(
+                                    grant, binding_now=binding_from_schedule(updated)
+                                ).to_dict()
+                            except AuthorizationRefused:
+                                logger.info("Schedule %s grant was not rebound after schema change", schedule_id)
+                return patch
             if backs_off:
                 at = schedule_clock.utc_now()
                 due, backoff["delay"] = _transient_backoff(after, at)
@@ -2024,6 +2069,7 @@ def _dispatch_transfer(
         return None
 
     authorized_drift = False
+    source_observation: dict[str, Any] = {}
     try:
         from services.local_file_policy import (
             local_destination_refusal,
@@ -2078,7 +2124,9 @@ def _dispatch_transfer(
         )
         if out_of_region:
             raise ValueError(out_of_region)
-        authorized_drift = _guard_source_schema_drift(sched, request)
+        authorized_drift = _guard_source_schema_drift(
+            sched, request, observed=source_observation
+        )
     except ValueError as exc:
         emit_event(logger, "schedule.run.fire", outcome="held", reason_code="preflight_refused", schedule_id=schedule_id, attempt=attempt + 1, error=exc)
         _park_on_decision(schedule_id, exc, attempt=attempt,
@@ -2175,12 +2223,15 @@ def _dispatch_transfer(
                 set_running_job(schedule_id, job_id)
     from services.schedule_run_lifecycle import current_run_id, mark_running
 
-    mark_running(schedule_id, current_run_id(schedule_id), job_id)
+    mark_running(
+        schedule_id, current_run_id(schedule_id), job_id,
+        source_schema_observation=source_observation,
+    )
     if request.acknowledgment_actor or authorized_drift:
         # Delegated authority was exercised, and only now that a run actually
         # exists to exercise it: counting earlier would spend a single-use
         # approval on a job that never started.
-        _record_authorization_use(schedule_id, rebind=authorized_drift)
+        _record_authorization_use(schedule_id)
     future = run_transfer_async(job_id, request)
     # Claim-queue enqueue returns an already-completed future. Treating that
     # as "the transfer finished" recorded the run while the job was still

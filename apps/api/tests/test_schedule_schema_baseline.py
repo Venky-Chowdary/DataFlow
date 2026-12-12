@@ -60,12 +60,10 @@ def _guard(monkeypatch, sched, introspected: dict[str, Any] | None, recorded: li
         fake_introspect,
         raising=False,
     )
-    monkeypatch.setattr(
-        runner,
-        "_remember_source_schema",
-        lambda s, schema, fp, **_k: recorded.append((schema, fp)),
-    )
-    runner._guard_source_schema_drift(sched, _Request())
+    observed = {}
+    runner._guard_source_schema_drift(sched, _Request(), observed=observed)
+    if observed:
+        recorded.append((observed["schema"], observed["fingerprint"]))
 
 
 def test_a_read_column_changing_type_refuses_the_run(monkeypatch):
@@ -156,12 +154,10 @@ def test_callable_drift_peeks_and_never_introspects_a_table(monkeypatch):
     monkeypatch.setattr("services.procedure_source.close_callable_spool", lambda *a, **k: None)
 
     recorded: list = []
-    monkeypatch.setattr(
-        runner,
-        "_remember_source_schema",
-        lambda s, schema, fp, **_k: recorded.append(schema),
-    )
-    runner._guard_source_schema_drift(_Sched(None), _CallableRequest())
+    observed = {}
+    runner._guard_source_schema_drift(_Sched(None), _CallableRequest(), observed=observed)
+    if observed:
+        recorded.append(observed["schema"])
     assert recorded
     assert recorded[0]["order_id"] == "INTEGER"
     assert "amount" in recorded[0]
@@ -198,12 +194,10 @@ def test_dest_mysql_does_not_invent_source_ntz_narrow(monkeypatch):
         lambda _e: {"schema": dict(ntz), "columns": list(ntz)},
         raising=False,
     )
-    monkeypatch.setattr(
-        runner,
-        "_remember_source_schema",
-        lambda s, schema, fp, **_k: recorded.append((schema, fp)),
-    )
-    runner._guard_source_schema_drift(_Sched(ntz), _Cross())
+    observed = {}
+    runner._guard_source_schema_drift(_Sched(ntz), _Cross(), observed=observed)
+    if observed:
+        recorded.append((observed["schema"], observed["fingerprint"]))
     assert recorded, "unchanged source must record the baseline, not park"
 
 

@@ -63,11 +63,6 @@ def test_unmapped_sftp_column_opens_source_drift_before_the_run(monkeypatch):
     import services.schedule_runner as runner
 
     recorded: list = []
-    monkeypatch.setattr(
-        runner,
-        "_remember_source_schema",
-        lambda *a, **k: recorded.append(True),
-    )
     base = {"order_id": "string", "amount": "string"}
     drifted = {**base, "currency": "string"}
     # Nested file types are what an SFTP sample returns when the type is an object.
@@ -101,11 +96,6 @@ def test_propagate_policy_keeps_an_unmapped_column_moving(monkeypatch):
 
     recorded: list = []
     monkeypatch.setattr(
-        runner,
-        "_remember_source_schema",
-        lambda *a, **k: recorded.append(True),
-    )
-    monkeypatch.setattr(
         "src.transfer.endpoint_intelligence.introspect_endpoint",
         lambda _endpoint: {
             "schema": {"order_id": "string", "currency": "string"},
@@ -113,11 +103,13 @@ def test_propagate_policy_keeps_an_unmapped_column_moving(monkeypatch):
         },
         raising=False,
     )
+    observed = {}
     runner._guard_source_schema_drift(
         _Sched({"order_id": "string"}, policy="propagate_columns"),
         _Request([{"source": "order_id", "target": "order_id"}]),
+        observed=observed,
     )
-    assert recorded
+    assert observed["schema"] == {"order_id": "string", "currency": "string"}
 
 
 def test_field_reduction_sentence_parks_source_drift_without_a_gate_id(tmp_path, monkeypatch):

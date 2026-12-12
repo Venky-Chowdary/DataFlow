@@ -837,6 +837,49 @@ def test_enqueue_ack_does_not_close_the_schedule(temp_store, monkeypatch):
     assert store.get_schedule(sched.id).running is True
 
 
+def test_dispatch_persists_observation_until_successful_finalization(temp_store, monkeypatch):
+    import concurrent.futures
+    from types import SimpleNamespace
+
+    sched = _make(
+        store, schema_policy="propagate_columns",
+        source_schema={"id": "INTEGER"}, source_schema_fingerprint="before",
+    )
+    assert store.mark_schedule_running(sched.id, "inst-1") is not None
+    monkeypatch.setattr(runner, "_resolve_connector", lambda cid: {"id": cid, "type": "postgresql"})
+    monkeypatch.setattr(
+        runner, "build_schedule_request",
+        lambda *_a, **_k: SimpleNamespace(
+            acknowledgment_actor="", source=SimpleNamespace(format="sqlite"),
+            mappings=[{"source": "id", "target": "id"}],
+        ),
+    )
+    monkeypatch.setattr(
+        runner, "probe_schedule_source_schema",
+        lambda source: {"schema": {"id": "INTEGER", "extra": "TEXT"}},
+    )
+
+    class _Engine:
+        def _create_pending_job(self, _request):
+            return "job-observation"
+
+    monkeypatch.setattr("src.transfer.engine.get_transfer_engine", lambda: _Engine())
+    future = concurrent.futures.Future()
+    future.set_result(None)
+    monkeypatch.setattr("src.transfer.background.run_transfer_async", lambda *_a, **_k: future)
+    assert runner._dispatch_transfer(sched.id) == "job-observation"
+    running = store.get_schedule(sched.id)
+    assert running.source_schema == {"id": "INTEGER"}
+    row = next(r for r in running.run_history if r.get("job_id") == "job-observation")
+    assert row["source_schema_observation"]["schema"] == {"id": "INTEGER", "extra": "TEXT"}
+
+    monkeypatch.setattr(runner, "_job_doc", lambda job_id: {"status": "completed"})
+    monkeypatch.setattr(runner, "_notify_schedule", lambda *_a, **_k: None)
+    monkeypatch.setattr(runner, "_observe_parallel_run", lambda *_a, **_k: None)
+    runner._finalize_run(sched.id, "job-observation", 0, datetime.now(timezone.utc))
+    assert store.get_schedule(sched.id).source_schema == {"id": "INTEGER", "extra": "TEXT"}
+
+
 def test_overrun_schedules_one_catch_up_instead_of_skipping_the_slot(temp_store, frozen_schedule_clock):
     """A run that finishes after later */5 slots counts them and waits for the next boundary.
 

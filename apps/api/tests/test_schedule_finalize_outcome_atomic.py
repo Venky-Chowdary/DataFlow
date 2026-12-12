@@ -59,6 +59,107 @@ TRANSIENT = {
 COMPLETED = {"status": "completed", "phase": "completed", "records_processed": 3}
 
 
+@pytest.mark.parametrize("outcome,edited", [
+    ("completed", False), ("failed", False), ("completed", True),
+])
+def test_source_baseline_advances_only_on_success_without_schedule_edits(
+    store, runner, outcome, edited,
+):
+    from services import schedule_run_lifecycle as life
+
+    before = {"id": "INTEGER"}
+    after = {"id": "INTEGER", "extra": "TEXT"}
+    sched, run_id = _claimed(
+        store, "schema-" + outcome + str(edited), "job-schema",
+        source_schema=before, source_schema_fingerprint="old",
+    )
+    observation = runner._source_schema_observation(sched, after, "new", [])
+    life.mark_running(
+        sched.id, run_id, "job-schema", source_schema_observation=observation,
+    )
+    if edited:
+        store.update_schedule(sched.id, {"source_table": "other_source"})
+    runner.jobs["job-schema"] = (
+        COMPLETED if outcome == "completed" else REFUSED_BY_GATE
+    )
+    runner._finalize_run(sched.id, "job-schema", 0, _now())
+    saved = store.get_schedule(sched.id)
+    if outcome == "completed" and not edited:
+        assert saved.source_schema == after
+        assert saved.source_schema_fingerprint == "new"
+    else:
+        assert saved.source_schema == before
+        assert saved.source_schema_fingerprint == "old"
+
+
+@pytest.mark.parametrize("replace_grant", [False, True])
+def test_authorized_schema_success_rebinds_only_the_grant_used(
+    store, runner, replace_grant,
+):
+    from services import schedule_run_lifecycle as life
+    from services.standing_authorization import (
+        SCOPE_NET_ADDITIVE_DRIFT,
+        binding_from_schedule,
+        grant_authorization,
+    )
+
+    sched, run_id = _claimed(
+        store, "authorized-" + str(replace_grant), "job-authorized",
+        source_schema={"id": "INTEGER", "old": "TEXT"},
+        source_schema_fingerprint="old",
+    )
+
+    def grant():
+        return grant_authorization(
+            actor="reviewer", reason="Approve additive drift",
+            scopes=[SCOPE_NET_ADDITIVE_DRIFT],
+            binding=binding_from_schedule(sched),
+            acknowledgments={"schema_drift": True},
+        )
+
+    original = grant()
+    store.update_schedule(sched.id, {"standing_authorization": original.to_dict()})
+    observation = runner._source_schema_observation(sched, {"id": "INTEGER"}, "new", [])
+    observation["authorization_id"] = original.id
+    life.mark_running(
+        sched.id, run_id, "job-authorized", source_schema_observation=observation,
+    )
+    replacement = grant() if replace_grant else None
+    if replacement:
+        store.update_schedule(sched.id, {"standing_authorization": replacement.to_dict()})
+    runner.jobs["job-authorized"] = COMPLETED
+    runner._finalize_run(sched.id, "job-authorized", 0, _now())
+    saved = store.get_schedule(sched.id)
+    assert saved.source_schema_fingerprint == "new"
+    binding = saved.standing_authorization["binding"]
+    assert binding["source_schema_fingerprint"] == ("old" if replace_grant else "new")
+
+
+def test_failed_schema_run_retains_evidence_for_next_success(store, runner):
+    from services import schedule_run_lifecycle as life
+
+    before = {"id": "INTEGER"}
+    after = {"id": "INTEGER", "extra": "TEXT"}
+    sched, run_id = _claimed(
+        store, "schema-retry", "job-failed",
+        source_schema=before, source_schema_fingerprint="old",
+    )
+    observation = runner._source_schema_observation(sched, after, "new", [])
+    life.mark_running(sched.id, run_id, "job-failed", source_schema_observation=observation)
+    runner.jobs["job-failed"] = REFUSED_BY_GATE
+    runner._finalize_run(sched.id, "job-failed", 0, _now())
+    assert store.get_schedule(sched.id).source_schema == before
+
+    retry_id = life.begin_run(sched.id, trigger=life.TRIGGER_RETRY, attempt=1)
+    assert store.mark_schedule_running(sched.id, "beat-a", "job-retry")
+    current = store.get_schedule(sched.id)
+    retry_observation = runner._source_schema_observation(current, after, "new", [])
+    life.mark_running(sched.id, retry_id, "job-retry", source_schema_observation=retry_observation)
+    runner.jobs["job-retry"] = COMPLETED
+    runner._finalize_run(sched.id, "job-retry", 1, _now())
+    assert store.get_schedule(sched.id).source_schema == after
+
+
 @pytest.fixture(params=["file", "mongo"])
 def store(request, tmp_path, monkeypatch):
     """The schedule store on each backend (the Mongo one needs a live MongoDB)."""

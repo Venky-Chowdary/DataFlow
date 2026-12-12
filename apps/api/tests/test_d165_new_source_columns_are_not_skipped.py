@@ -119,10 +119,6 @@ def test_schedule_guard_treats_backfill_as_propagate(backfill):
     assert _unmapped_added_columns(sched, request, verdict) == ([] if backfill else ["extra"])
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="D456: the schedule guard advances the source baseline before the run succeeds",
-)
 def test_scheduled_addition_keeps_baseline_until_the_run_succeeds(monkeypatch):
     import services.schedule_runner as runner
 
@@ -137,24 +133,16 @@ def test_scheduled_addition_keeps_baseline_until_the_run_succeeds(monkeypatch):
         source=SimpleNamespace(format="sqlite"),
         mappings=_stored_maps("id", "name"),
     )
-    recorded = []
+    observed = {}
     monkeypatch.setattr(
         runner, "probe_schedule_source_schema",
         lambda source: {"schema": current, "columns": list(current)},
     )
-    monkeypatch.setattr(
-        runner, "_remember_source_schema",
-        lambda *args, **kwargs: recorded.append((args, kwargs)),
-    )
-
-    assert runner._guard_source_schema_drift(sched, request) is False
-    assert not recorded, "a failed or unstarted run must retain its old source baseline"
+    assert runner._guard_source_schema_drift(sched, request, observed=observed) is False
+    assert sched.source_schema == previous
+    assert observed["schema"] == current
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="D456: delegated drift authority also advances the baseline before the job starts",
-)
 def test_authorized_drift_keeps_baseline_until_the_run_succeeds(monkeypatch):
     import services.schedule_runner as runner
     import services.source_schema_memory as memory
@@ -171,7 +159,7 @@ def test_authorized_drift_keeps_baseline_until_the_run_succeeds(monkeypatch):
         source=SimpleNamespace(format="sqlite"),
         mappings=_stored_maps("id", "name"),
     )
-    recorded = []
+    observed = {}
     monkeypatch.setattr(
         runner, "probe_schedule_source_schema",
         lambda source: {"schema": current, "columns": list(current)},
@@ -191,13 +179,9 @@ def test_authorized_drift_keeps_baseline_until_the_run_succeeds(monkeypatch):
         runner, "authorization_for",
         lambda schedule: SimpleNamespace(allows=lambda scope: True, grant_id="grant"),
     )
-    monkeypatch.setattr(
-        runner, "_remember_source_schema",
-        lambda *args, **kwargs: recorded.append((args, kwargs)),
-    )
-
-    assert runner._guard_source_schema_drift(sched, request) is True
-    assert not recorded, "delegated approval must not mark an unstarted run successful"
+    assert runner._guard_source_schema_drift(sched, request, observed=observed) is True
+    assert sched.source_schema == previous
+    assert observed["schema"] == current
 
 
 # ── SQLite streaming route (cached reflection) ───────────────────────────

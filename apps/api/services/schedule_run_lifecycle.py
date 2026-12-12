@@ -359,9 +359,14 @@ def begin_run(schedule_id: str, *, trigger: str, attempt: int = 0, **fields: Any
     return run_id
 
 
-def mark_running(schedule_id: str, run_id: str, job_id: str) -> None:
+def mark_running(
+    schedule_id: str, run_id: str, job_id: str, *,
+    source_schema_observation: dict[str, Any] | None = None,
+) -> None:
     """The job exists and was submitted: ``pending -> running``."""
     entry = {"run_id": run_id, "status": RUNNING, "job_id": str(job_id or "")}
+    if source_schema_observation:
+        entry["source_schema_observation"] = source_schema_observation
     if not run_id:
         entry.pop("run_id")
         entry["trigger"] = TRIGGER_CADENCE
