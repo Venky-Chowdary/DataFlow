@@ -302,7 +302,6 @@ def probe_schedule_source_schema(source) -> dict[str, Any]:
         return {
             "schema": schema,
             "columns": headers or list(schema.keys()),
-            "primary_key_columns": [],
         }
 
     from src.transfer.endpoint_intelligence import introspect_endpoint
@@ -831,11 +830,28 @@ def _guard_source_schema_drift(
     current = _schema_types_from_probe(info)
     if not current:
         return False
-    current_pk = [
-        str(p).strip()
-        for p in (info.get("primary_key_columns") or [])
-        if str(p).strip()
-    ]
+    raw_pk = info.get("primary_key_columns")
+    if raw_pk is not None and (
+        not isinstance(raw_pk, (list, tuple))
+        or any(not isinstance(p, str) or not p.strip() for p in raw_pk)
+    ):
+        raise ApprovalRequired(
+            "Source primary-key metadata is invalid; the key cannot be verified.",
+            kind=KIND_SOURCE_DRIFT,
+            code="SOURCE_PRIMARY_KEY_UNAVAILABLE",
+            corrective_action="Fix the source metadata probe and retry the schedule.",
+            scopes=(),
+        )
+    if raw_pk is None and previous_pk:
+        raise ApprovalRequired(
+            "Source primary-key metadata is unavailable; the previously observed key "
+            "cannot be verified. No key change has been inferred.",
+            kind=KIND_SOURCE_DRIFT,
+            code="SOURCE_PRIMARY_KEY_UNAVAILABLE",
+            corrective_action="Restore primary-key catalog access and retry the schedule.",
+            scopes=(),
+        )
+    current_pk = [str(p).strip() for p in (raw_pk or []) if str(p).strip()]
     cursor = str(getattr(sched, "cursor_column", "") or "").strip()
 
     verdict = evaluate_source_drift(

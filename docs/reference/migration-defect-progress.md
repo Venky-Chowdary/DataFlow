@@ -211,6 +211,11 @@ observation, and a live acceptance records the key from that same live probe.
 Previously key removal retained the old key, and a live probe could combine a
 new schema with an old key; both caused an incorrect baseline. Missing key
 evidence still retains the previous key, and malformed evidence is refused.
+If a schedule has a previously observed primary key, its drift check now
+holds when the probe cannot supply key metadata instead of inventing a key
+removal. Callable-source samples also do not claim to observe an empty key.
+This intentionally requires an accessible primary-key catalog (or a plan
+change) for affected schedules; an explicit empty key remains a real removal.
 Local tests cover success, failure, schedule edits, grant replacement and these
 acceptance paths.
 The original connector pair and other named acceptance cases remain unverified.

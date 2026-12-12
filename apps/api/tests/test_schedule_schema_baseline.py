@@ -106,6 +106,59 @@ def test_an_empty_schema_is_not_read_as_every_column_dropped(monkeypatch):
     assert recorded == []
 
 
+@pytest.mark.parametrize("key_metadata", [{}, {"primary_key_columns": None}])
+def test_missing_primary_key_metadata_refuses_without_inventing_a_removal(monkeypatch, key_metadata):
+    import services.schedule_runner as runner
+
+    sched = _Sched(BASE)
+    sched.source_primary_key = ["id"]
+    monkeypatch.setattr(
+        runner, "probe_schedule_source_schema",
+        lambda _: {"schema": dict(BASE), "columns": list(BASE), **key_metadata},
+    )
+    observed = {}
+    with pytest.raises(ValueError) as excinfo:
+        runner._guard_source_schema_drift(sched, _Request(), observed=observed)
+    assert "primary-key metadata" in str(excinfo.value)
+    assert excinfo.value.code == "SOURCE_PRIMARY_KEY_UNAVAILABLE"
+    assert "current_primary_key" not in excinfo.value.evidence
+    assert excinfo.value.scopes == ()
+    assert observed == {}
+
+
+@pytest.mark.parametrize("key_metadata", ["id", [None], [""], [1]])
+def test_invalid_primary_key_metadata_refuses_without_recording_it(monkeypatch, key_metadata):
+    import services.schedule_runner as runner
+
+    sched = _Sched(BASE)
+    monkeypatch.setattr(
+        runner, "probe_schedule_source_schema",
+        lambda _: {"schema": dict(BASE), "primary_key_columns": key_metadata},
+    )
+    observed = {}
+    with pytest.raises(ValueError) as excinfo:
+        runner._guard_source_schema_drift(sched, _Request(), observed=observed)
+    assert excinfo.value.code == "SOURCE_PRIMARY_KEY_UNAVAILABLE"
+    assert excinfo.value.scopes == ()
+    assert observed == {}
+
+
+def test_observed_empty_primary_key_still_refuses_key_removal(monkeypatch):
+    import services.schedule_runner as runner
+
+    sched = _Sched(BASE)
+    sched.source_primary_key = ["id"]
+    monkeypatch.setattr(
+        runner, "probe_schedule_source_schema",
+        lambda _: {"schema": dict(BASE), "columns": list(BASE), "primary_key_columns": []},
+    )
+    observed = {}
+    with pytest.raises(ValueError) as excinfo:
+        runner._guard_source_schema_drift(sched, _Request(), observed=observed)
+    assert any(e["kind"] == "primary_key_change" for e in excinfo.value.evidence["breaking"])
+    assert observed == {}
+
+
 def test_accepting_the_new_shape_clears_the_finding():
     """After re-baselining, the same shape no longer blocks."""
     assert evaluate_source_drift(
@@ -161,6 +214,12 @@ def test_callable_drift_peeks_and_never_introspects_a_table(monkeypatch):
     assert recorded
     assert recorded[0]["order_id"] == "INTEGER"
     assert "amount" in recorded[0]
+
+    sched = _Sched({"order_id": "INTEGER", "amount": "NUMERIC"})
+    sched.source_primary_key = ["order_id"]
+    with pytest.raises(ValueError) as excinfo:
+        runner._guard_source_schema_drift(sched, _CallableRequest(), observed={})
+    assert excinfo.value.code == "SOURCE_PRIMARY_KEY_UNAVAILABLE"
 
 
 def test_the_accept_endpoint_is_registered():

@@ -1403,7 +1403,10 @@ async def accept_source_schema(
             detail="Source returned no schema — nothing to record as a baseline.",
         )
     fingerprint = fingerprint_source(columns or list(schema.keys()), schema)
-    if observed_pk is not None and not isinstance(observed_pk, (list, tuple)):
+    if observed_pk is not None and (
+        not isinstance(observed_pk, (list, tuple))
+        or any(not isinstance(p, str) or not p.strip() for p in observed_pk)
+    ):
         raise HTTPException(status_code=502, detail="Source returned invalid primary-key evidence.")
     pk = [
         str(p).strip()

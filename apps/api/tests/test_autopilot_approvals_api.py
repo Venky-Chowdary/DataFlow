@@ -536,7 +536,8 @@ def test_accept_source_schema_records_live_probed_primary_key(client, monkeypatc
     assert store.get_schedule(sched.id).source_primary_key == expected
 
 
-def test_accept_source_schema_rejects_malformed_primary_key_evidence(client):
+@pytest.mark.parametrize("key_metadata", ["id", [None], [""], [1]])
+def test_accept_source_schema_rejects_malformed_primary_key_evidence(client, key_metadata):
     sched = store.create_schedule({
         "name": "invalid primary key evidence",
         "source_connector_id": "src",
@@ -552,7 +553,7 @@ def test_accept_source_schema_rejects_malformed_primary_key_evidence(client):
         finding="Primary key changed.",
         corrective_action="Review the source schema.",
         binding=binding_from_schedule(sched),
-        evidence={"current_schema": {"id": "INTEGER"}, "current_primary_key": "id"},
+        evidence={"current_schema": {"id": "INTEGER"}, "current_primary_key": key_metadata},
     )
     open_approval_request(sched.id, finding)
 
