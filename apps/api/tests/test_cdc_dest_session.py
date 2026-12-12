@@ -265,10 +265,7 @@ def test_sequential_cdc_runs_session_hooks_once_for_two_tables(monkeypatch) -> N
 
     monkeypatch.setattr("src.transfer.adapters._run_dest_procedure_hook", _hook)
     monkeypatch.setattr("src.transfer.cdc_transfer._run_cdc_single_stream", _fake_single)
-    monkeypatch.setattr(
-        "src.transfer.cdc_transfer._run_cdc_shared_multi_table",
-        MagicMock(side_effect=RuntimeError("force sequential path")),
-    )
+    monkeypatch.setattr("services.cdc_multi_table.can_share_log_reader", lambda *_args: False)
     selected = [
         SyncContract(name="customers", sync_mode="cdc", primary_key="id"),
         SyncContract(name="orders", sync_mode="cdc", primary_key="id"),

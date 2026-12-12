@@ -20,6 +20,17 @@ including explicit typed casts and canonicalization, rather than pretending
 to apply the transform to tombstones. An existing destination is not repaired
 and other inferred or destination-specific conversions are not proven safe.
 
+Shared-reader failure can no longer trigger independent per-table readers if a
+shared checkpoint was already present, the checkpoint has not yet been checked,
+or exactly-once uses destination-owned checkpoint state. The earlier guard
+checked only whether this attempt wrote rows or changed the shared watermark;
+it could resnapshot tables even when earlier runs had already advanced the
+shared log cursor. Fresh at-least-once routes may still fall back if their
+checkpoint is confirmed empty and the attempt left no trace. This restriction
+can stop workloads that previously switched readers automatically. Local tests
+cover stored and job-checkpoint resumes; live multi-connector recovery remains
+unverified.
+
 The same restriction covers declared primary-key code crosswalks and omitted
 key mappings. A write-path regression confirms a crosswalk can change `abc`
 to `ABC` even when the transform says `none`; deletes do not use that

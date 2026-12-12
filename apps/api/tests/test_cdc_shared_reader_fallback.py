@@ -92,9 +92,18 @@ def _empty():
     return iter(())
 
 
-def _run(tmp_path, monkeypatch, reader, *, health=None):
+def _run(tmp_path, monkeypatch, reader, *, health=None, stored=None, checkpoint=None):
     monkeypatch.setattr("services.sync_cursor.STORE_PATH", tmp_path / "cursors.json")
     monkeypatch.setattr("services.sync_cursor._mongo_cursors", lambda: None)
+    if stored is not None:
+        from services.cdc_multi_table import shared_route_cursor_key
+        from services.sync_cursor import set_watermark
+
+        key = shared_route_cursor_key(
+            engine="postgresql", database="app", tables=[TABLE, "users"],
+            dest_type="sqlite", dest_database=str(tmp_path / "d.db"),
+        )
+        set_watermark(key, stored)
     sequential = []
 
     def fake_sequential(*a, **k):
@@ -128,7 +137,7 @@ def _run(tmp_path, monkeypatch, reader, *, health=None):
                 SyncContract(name=TABLE, primary_key="id", sync_mode="cdc"),
                 SyncContract(name="users", primary_key="id", sync_mode="cdc"),
             ],
-            job_id="job-fb", checkpoint=None, checkpoint_service=None,
+            job_id="job-fb", checkpoint=checkpoint, checkpoint_service=None,
             backfill_new_fields=False, validation_mode="strict", limit=0,
             workspace_id="ws-1",
         )
@@ -157,6 +166,37 @@ def test_a_failure_before_any_write_falls_back_once_with_an_event(tmp_path, monk
     assert event.reason_code == "shared_reader_failed_before_write"
     assert event.job_id == "job-fb"
     _clean(capture.records)
+
+
+@pytest.mark.parametrize("origin", ["store", "checkpoint", "empty_store"])
+def test_existing_shared_cursor_never_falls_back_to_independent_readers(
+    tmp_path, monkeypatch, capture, origin
+):
+    boom = RuntimeError(SECRET)
+    kwargs = {
+        "store": {"stored": TOKEN},
+        "checkpoint": {"checkpoint": {"watermark": TOKEN, "cdc_shared_reader": True}},
+        "empty_store": {"stored": ""},
+    }[origin]
+    reader = _reader(_raise(boom), _raise(boom))
+    with pytest.raises(RuntimeError) as raised:
+        _run(tmp_path, monkeypatch, reader, **kwargs)
+    assert raised.value is boom
+    assert capture.named("cdc.reader.fallback") == []
+
+
+def test_shared_failure_before_cursor_is_checked_cannot_fallback():
+    assert not cdc_transfer._shared_reader_left_no_trace({})
+
+
+def test_destination_owned_cursor_cannot_fallback_even_if_empty():
+    assert not cdc_transfer._shared_reader_left_no_trace({
+        "fallback_checkpoint_checked": True,
+        "resume_at_entry": None,
+        "destination_owned_checkpoint": True,
+        "cursor_key": "shared",
+        "watermark_at_entry": None,
+    })
 
 
 def test_b_failure_after_rows_written_reraises_without_fallback(tmp_path, monkeypatch, capture):

@@ -2522,11 +2522,17 @@ def _run_cdc_multi_stream(
 
 
 def _shared_reader_left_no_trace(progress: dict[str, Any]) -> bool:
-    """True when a failed shared reader applied nothing and moved no watermark."""
+    """True only for a fresh, checked shared route with no applied progress."""
+    if not progress.get("fallback_checkpoint_checked") or progress.get("resume_at_entry"):
+        return False
+    if progress.get("watermark_at_entry") is not None:
+        return False
+    if progress.get("destination_owned_checkpoint"):
+        return False
     if any(int(v or 0) for v in (progress.get("counts") or {}).values()):
         return False
     if "cursor_key" not in progress:
-        return True
+        return False
     try:
         return get_watermark(progress["cursor_key"]) == progress.get("watermark_at_entry")
     except Exception as exc:
@@ -2726,6 +2732,12 @@ def _run_cdc_shared_multi_table(
     # from the job checkpoint when that record is the shared log position.
     # A token that names one table is that table's keyset, not this route.
     shared_wm = resume_watermark(shared_wm, checkpoint, shared=True)
+    if progress is not None:
+        progress.update(
+            fallback_checkpoint_checked=True,
+            resume_at_entry=shared_wm,
+            destination_owned_checkpoint=eos_active,
+        )
 
     cdc: Any
     ddl_log: list[str] = [

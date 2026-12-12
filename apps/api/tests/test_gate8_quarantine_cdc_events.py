@@ -498,9 +498,17 @@ def test_shared_reader_fallback_warning_logs_the_class_not_the_message(monkeypat
     boom = RuntimeError(_SECRET_ERR)
 
     def shared(*_a, **_k):
+        _k["progress"].update(
+            fallback_checkpoint_checked=True,
+            resume_at_entry=None,
+            destination_owned_checkpoint=False,
+            cursor_key="fresh-route",
+            watermark_at_entry=None,
+        )
         raise boom
 
     monkeypatch.setattr(cdc_transfer, "_run_cdc_shared_multi_table", shared)
+    monkeypatch.setattr(cdc_transfer, "get_watermark", lambda _key: None)
     monkeypatch.setattr(
         cdc_transfer, "_run_cdc_multi_stream_sequential", lambda *a, **k: (0, [], {}, [])
     )

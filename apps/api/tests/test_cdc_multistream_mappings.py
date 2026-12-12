@@ -39,10 +39,7 @@ def test_multi_stream_uses_per_stream_mappings() -> None:
         return 1, [], {"cdc": {}}, ["id"]
 
     with patch("src.transfer.cdc_transfer._run_cdc_single_stream", side_effect=_fake_single), \
-         patch(
-             "src.transfer.cdc_transfer._run_cdc_shared_multi_table",
-             side_effect=RuntimeError("force sequential path for mapping unit test"),
-         ):
+         patch("services.cdc_multi_table.can_share_log_reader", return_value=False):
         _run_cdc_multi_stream(
             source,
             destination,
@@ -96,10 +93,7 @@ def test_undeclared_cdc_stream_does_not_inherit_another_tables_map() -> None:
         return 1, [], {"cdc": {}}, ["id"]
 
     with patch("src.transfer.cdc_transfer._run_cdc_single_stream", side_effect=_fake_single), \
-         patch(
-             "src.transfer.cdc_transfer._run_cdc_shared_multi_table",
-             side_effect=RuntimeError("force sequential path for mapping unit test"),
-         ):
+         patch("services.cdc_multi_table.can_share_log_reader", return_value=False):
         _run_cdc_multi_stream(
             source,
             destination,
