@@ -473,28 +473,49 @@ def _sqlserver_fetch_unique_keys(conn: Any, schema: str, table: str) -> dict[str
     unique_keys: list[dict[str, Any]] = []
     rows = read_sqlserver_uniqueness_rows(conn, schema, table)
     if rows is None:
-        return {"primary_key_columns": [], "unique_keys": []}
+        logger.warning("SQL Server unique-key catalog unavailable for %s.%s", schema, table)
+        return {"primary_key_columns": [], "unique_keys": [], "primary_key_observed": False}
 
     grouped: dict[str, dict[str, Any]] = {}
+    observed = True
+    primary_name = ""
+    primary_columns: list[str] = []
     for row in rows or []:
         fields = tuple(row)
         if len(fields) < 6 or not fields[0]:
+            observed = False
             continue
-        idx_name, is_pk, col, _ord, computed_def, filter_def = fields[:6]
+        idx_name, is_pk, col, ordinal, computed_def, filter_def = fields[:6]
+        primary_flag = _sqlserver_flag(is_pk)
+        if primary_flag is None:
+            observed = False
+        elif primary_flag:
+            if (
+                (primary_name and primary_name != str(idx_name))
+                or not isinstance(col, str)
+                or not col.strip()
+                or col.casefold() in primary_columns
+                or isinstance(ordinal, bool)
+                or str(ordinal) != str(len(primary_columns) + 1)
+            ):
+                observed = False
+            primary_name = str(idx_name)
+            if isinstance(col, str):
+                primary_columns.append(col.casefold())
         key = str(idx_name)
         bucket = grouped.setdefault(
             key,
             {
                 "name": key,
                 "columns": [],
-                "primary": bool(is_pk),
+                "primary": primary_flag is True,
                 "expression": "",
                 "expression_columns": [],
                 "case_insensitive": False,
                 "filter_predicate": "",
             },
         )
-        bucket["primary"] = bool(is_pk) or bool(bucket.get("primary"))
+        bucket["primary"] = primary_flag is True or bool(bucket.get("primary"))
         bucket["columns"].append(str(col))
         # A six-column fixture did not ask. Do not invent is_disabled.
         if len(fields) > 6 and _sqlserver_index_disabled(fields[6]) is True:
@@ -525,7 +546,11 @@ def _sqlserver_fetch_unique_keys(conn: Any, schema: str, table: str) -> dict[str
         if bucket.get("primary"):
             pk = list(bucket.get("columns") or [])
         unique_keys.append(bucket)
-    return {"primary_key_columns": pk, "unique_keys": unique_keys}
+    return {
+        "primary_key_columns": pk,
+        "unique_keys": unique_keys,
+        "primary_key_observed": observed,
+    }
 
 
 def _oracle_unique_constraint_rows(conn: Any, owner: str, table: str) -> list[Any]:

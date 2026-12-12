@@ -914,6 +914,15 @@ def _introspect_sqlserver(**kwargs) -> dict[str, Any]:
                 "tables": tables,
                 "schema": schema,
                 "primary_key_columns": unique_meta.get("primary_key_columns") or [],
+                "primary_key_observed": (
+                    unique_meta.get("primary_key_observed") is True
+                    and all(
+                        str(pk).casefold() in {
+                            str(column.get("name") or "").casefold() for column in columns
+                        }
+                        for pk in unique_meta.get("primary_key_columns") or []
+                    )
+                ),
                 "unique_keys": unique_meta.get("unique_keys") or [],
                 "foreign_keys": foreign_keys,
                 "foreign_keys_meta": foreign_keys_meta,
@@ -938,7 +947,9 @@ def _introspect_sqlserver(**kwargs) -> dict[str, Any]:
         try:
             from connectors.generic_sql import introspect_table_schema
 
-            return introspect_table_schema(cfg, table)
+            fallback = introspect_table_schema(cfg, table)
+            fallback["primary_key_observed"] = False
+            return fallback
         except Exception:
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "columns": [], "tables": []}
     finally:

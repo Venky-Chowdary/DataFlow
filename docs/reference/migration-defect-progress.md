@@ -291,7 +291,11 @@ or non-contiguous primary-key parts and a case-insensitive-only table lookup do
 not claim an observed empty key. A successfully read empty catalog remains an
 observed absence, subject to the source user's metadata visibility. Local mocked
 tests cover the catalog-to-schedule chain; live catalog behavior, visibility
-and whether a truncated result can be detected remain unverified. Other catalog
+and whether a truncated result can be detected remain unverified. SQL Server
+now also reports catalog observation status, including a refusal to treat
+generic introspection fallback as verified key metadata. Malformed key parts
+are marked unavailable, and local mocked tests cover the schedule guard.
+SQL Server metadata visibility and live acceptance remain unverified. Other catalog
 adapters can still normalize unavailable key
 metadata to an empty list and need equivalent provenance.
 Local tests cover success, failure, schedule edits, grant replacement and these

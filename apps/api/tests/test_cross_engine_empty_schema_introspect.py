@@ -197,6 +197,59 @@ def test_sqlserver_cross_schema_recovery():
     assert result["ok"] is True
     assert result["schema"] == "dbo"
     assert [c["name"] for c in result["columns"]] == ["id", "title"]
+    assert result["primary_key_observed"] is True
+
+
+@pytest.mark.parametrize("key_meta, expected", [
+    ({"primary_key_columns": [], "unique_keys": [], "primary_key_observed": False}, False),
+    ({"primary_key_columns": [], "unique_keys": [], "primary_key_observed": True}, True),
+    ({"primary_key_columns": ["id"], "unique_keys": [], "primary_key_observed": True}, True),
+    ({"primary_key_columns": ["missing"], "unique_keys": [], "primary_key_observed": True}, False),
+])
+def test_sqlserver_introspection_propagates_key_observation(key_meta, expected):
+    class FakeResult:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def fetchall(self):
+            return self.rows
+
+    def execute(stmt, params=None):
+        sql = str(stmt).upper()
+        if "INFORMATION_SCHEMA.TABLES" in sql:
+            return FakeResult([("jobs",)])
+        if "INFORMATION_SCHEMA.COLUMNS" in sql:
+            return FakeResult([("id", "int", None, None, None, None, None, "NO")])
+        return FakeResult([])
+
+    conn = MagicMock()
+    conn.execute.side_effect = execute
+    engine = MagicMock()
+    engine.connect.return_value.__enter__.return_value = conn
+    with (
+        patch("connectors.generic_sql._engine", return_value=engine),
+        patch("services.schema_introspect_enterprise._sqlserver_fetch_unique_keys",
+              return_value=key_meta),
+    ):
+        result = _introspect_sqlserver(database="db", schema="dbo", table="jobs")
+    assert result["ok"] is True
+    assert result["primary_key_observed"] is expected
+
+
+def test_sqlserver_generic_fallback_does_not_claim_key_observation():
+    engine = MagicMock()
+    engine.connect.side_effect = RuntimeError("SQL Server catalog unavailable")
+    generic = {
+        "ok": True, "columns": [{"name": "id", "inferred_type": "INTEGER"}],
+        "primary_key_columns": [], "primary_key_observed": True,
+    }
+    with (
+        patch("connectors.generic_sql._engine", return_value=engine),
+        patch("connectors.generic_sql.introspect_table_schema", return_value=generic),
+    ):
+        result = _introspect_sqlserver(database="db", schema="dbo", table="jobs")
+    assert result["ok"] is True
+    assert result["primary_key_observed"] is False
 
 
 def test_oracle_cross_owner_recovery():

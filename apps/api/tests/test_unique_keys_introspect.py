@@ -373,10 +373,27 @@ def test_sqlserver_fetch_unique_keys():
     ]
     meta = _sqlserver_fetch_unique_keys(conn, "dbo", "users")
     assert meta["primary_key_columns"] == ["id"]
+    assert meta["primary_key_observed"] is True
     names = {u["name"]: u for u in meta["unique_keys"]}
     assert "UQ_users_email" in names
     assert names["UQ_email_ci"]["case_insensitive"] is True
     assert names["UQ_email_ci"]["filter_predicate"] == "([active]=(1))"
+
+
+@pytest.mark.parametrize("rows, observed", [
+    ([], True),
+    ([("pk", True, "tenant", 1, None, None), ("pk", True, "id", 2, None, None)], True),
+    ([("pk", True, None, 1, None, None)], False),
+    ([("pk", True, "id", 2, None, None)], False),
+    ([("pk", True, "id", 1, None, None), ("pk", True, "ID", 2, None, None)], False),
+    ([("pk", "unknown", "id", 1, None, None)], False),
+    ([("pk", True, "id", 1, None, None), ("pk2", True, "id2", 1, None, None)], False),
+    ([("pk",)], False),
+])
+def test_sqlserver_key_observation_requires_well_formed_parts(rows, observed):
+    conn = MagicMock()
+    conn.execute.return_value.fetchall.return_value = rows
+    assert _sqlserver_fetch_unique_keys(conn, "dbo", "users")["primary_key_observed"] is observed
 
 
 def test_sqlserver_disabled_unique_index_does_not_block():
@@ -438,6 +455,7 @@ def test_sqlserver_disabled_unique_index_does_not_block():
     assert _sqlserver_fetch_unique_keys(_Broken(), "dbo", "users") == {
         "primary_key_columns": [],
         "unique_keys": [],
+        "primary_key_observed": False,
     }
 
     assert _unique_constraint_enforced(

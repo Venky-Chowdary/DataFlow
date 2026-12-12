@@ -11,7 +11,7 @@ from src.transfer.models import EndpointConfig
 
 
 @pytest.mark.parametrize("observed", [True, False])
-@pytest.mark.parametrize("dialect", ["postgresql", "mysql"])
+@pytest.mark.parametrize("dialect", ["postgresql", "mysql", "sqlserver"])
 def test_source_catalog_preserves_primary_key_observation(monkeypatch, observed, dialect):
     from src.transfer.adapters_introspect import _introspect_table_schema_rich
 
@@ -38,6 +38,46 @@ def test_source_catalog_preserves_primary_key_observation(monkeypatch, observed,
 
     assert out["primary_key_observed"] is observed
     assert out["primary_key_columns"] == []
+
+
+@pytest.mark.parametrize("observed", [True, False])
+def test_sqlserver_key_observation_drives_schedule_guard(monkeypatch, observed):
+    from types import SimpleNamespace
+
+    from services.schedule_runner import _guard_source_schema_drift
+    from src.transfer.adapters_introspect import _introspect_table_schema_rich
+
+    monkeypatch.setattr(
+        "services.schema_introspect.introspect_schema",
+        lambda *_args, **_kwargs: {
+            "ok": True, "columns": [{"name": "id", "inferred_type": "INTEGER"}],
+            "primary_key_columns": [], "primary_key_observed": observed,
+        },
+    )
+    rich = _introspect_table_schema_rich("sqlserver", {}, "orders", [])
+    endpoint = EndpointConfig(kind="database", format="sqlserver", table="orders")
+    out = {"kind": "database", "format": "sqlserver", "objects": [], "columns": [],
+           "schema": {}, "message": "ok"}
+    with (
+        patch("src.transfer.endpoint_intelligence.resolve_connector_config",
+              return_value={"type": "sqlserver"}),
+        patch("src.transfer.endpoint_intelligence._introspect_table_schema_rich",
+              return_value=rich),
+        patch("src.transfer.endpoint_intelligence._attach_sql_sample_rows"),
+    ):
+        _attach_db_sample(out, endpoint)
+    sched = SimpleNamespace(
+        id="sqlserver-guard", source_schema=out["schema"], source_primary_key=["id"],
+        schema_policy="manual_review", backfill_new_fields=False,
+        cursor_column="", workspace_id="",
+    )
+    request = SimpleNamespace(source=endpoint, mappings=[{"source": "id", "target": "id"}])
+    monkeypatch.setattr("services.schedule_runner.probe_schedule_source_schema", lambda _: out)
+    with pytest.raises(ValueError) as error:
+        _guard_source_schema_drift(sched, request)
+    assert error.value.code == (
+        "SOURCE_SCHEMA_DRIFT" if observed else "SOURCE_PRIMARY_KEY_UNAVAILABLE"
+    )
 
 
 def test_missing_sql_table_sets_table_exists_false_and_auto_create():
