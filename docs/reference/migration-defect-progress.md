@@ -82,6 +82,14 @@ availability restriction, not ordered-change support: an affected watermark
 cannot progress until the operator uses another supported capture method or
 plans a consistent recovery. Live Flashback ordering, primary-key changes and
 undo-window completeness remain unverified.
+The version query now excludes rows with neither a version-start SCN nor an
+operation before applying its page limit. Oracle documents a null start SCN
+as a version created before the requested interval; previously these rows
+were treated as updates. Rows with an operation but missing or invalid SCN,
+unknown operations, or SCNs outside the requested window fail without
+advancing the watermark. Local tests verify the query and refusal behavior;
+an opt-in live test for unchanged rows, updates, inserts and deletes has not
+been run against Oracle.
 Flashback polling now also propagates source read failures rather than logging
 and returning an empty poll. Tests inject failures while reading the SCN,
 querying versions and fetching rows, and verify that no batch is applied and

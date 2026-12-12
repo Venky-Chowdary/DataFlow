@@ -232,6 +232,49 @@ def test_oracle_flashback_preserves_valid_delete_and_advances_scn() -> None:
     assert decode_oracle_resume_token(batches[0].resume_token)["scn"] == 20
 
 
+def test_oracle_flashback_excludes_pre_window_versions_before_limiting() -> None:
+    token = encode_oracle_resume_token(10, table="orders", phase="streaming")
+    cdc = OracleFlashbackCdc(
+        {"username": "APP"}, table="orders", primary_key="id", resume_token=token,
+    )
+    conn, cur = MagicMock(), MagicMock()
+    conn.__enter__.return_value = conn
+    conn.cursor.return_value.__enter__.return_value = cur
+    cur.fetchone.return_value = (20,)
+    cur.description = [("ID",), ("DF_OP",), ("DF_SCN",)]
+    cur.fetchall.return_value = [(1, "I", 12)]
+    with patch.object(cdc, "_conn", return_value=conn), patch.object(cdc, "_acquire_cdc_lease"):
+        list(cdc.poll())
+    sql = " ".join(str(cur.execute.call_args.args[0]).upper().split())
+    assert "WHERE VERSIONS_STARTSCN IS NOT NULL OR VERSIONS_OPERATION IS NOT NULL" in sql
+    assert sql.index("WHERE VERSIONS_STARTSCN IS NOT NULL") < sql.index("ROWNUM <= :LIM")
+
+
+@pytest.mark.parametrize(("op", "scn"), [
+    (None, 12), ("X", 12), ("", 12), ("U", None),
+    ("U", 10), ("U", 21), ("U", "invalid"),
+])
+def test_oracle_flashback_refuses_invalid_version_metadata(op, scn) -> None:
+    from src.transfer.cdc_transfer import _drain_log_reader
+
+    token = encode_oracle_resume_token(10, table="orders", phase="streaming")
+    cdc = OracleFlashbackCdc(
+        {"username": "APP"}, table="orders", primary_key="id", resume_token=token,
+    )
+    conn, cur = MagicMock(), MagicMock()
+    conn.__enter__.return_value = conn
+    conn.cursor.return_value.__enter__.return_value = cur
+    cur.fetchone.return_value = (20,)
+    cur.description = [("ID",), ("DF_OP",), ("DF_SCN",)]
+    cur.fetchall.return_value = [(1, op, scn)]
+    apply_one = MagicMock()
+    with patch.object(cdc, "_conn", return_value=conn), patch.object(cdc, "_acquire_cdc_lease"):
+        with pytest.raises(RuntimeError, match="version metadata"):
+            _drain_log_reader(cdc, apply_one, max_idle=1, max_rounds=1, sleep_sec=0)
+    apply_one.assert_not_called()
+    assert cdc.scn == 10
+
+
 @pytest.mark.parametrize("operations", [("D", "I"), ("I", "D"), ("I", "U"), ("U", "U")])
 def test_oracle_flashback_refuses_multiple_versions_for_same_key(operations) -> None:
     from src.transfer.cdc_transfer import _drain_log_reader

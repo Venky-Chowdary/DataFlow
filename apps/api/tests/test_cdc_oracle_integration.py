@@ -149,6 +149,51 @@ def test_flashback_resumed_snapshot_reads_original_scn_after_source_changes(monk
 
 
 @pytest.mark.skipif(not _ORACLE_LIVE, reason=_ORACLE_SKIP)
+def test_flashback_poll_excludes_unchanged_rows_and_preserves_deletes(monkeypatch):
+    from connectors.generic_sql import get_connection
+    from connectors.oracle_change_stream import OracleFlashbackCdc
+
+    table = f"CDC_WIN_{uuid.uuid4().hex[:8].upper()}"
+    qualified = f'"{CFG["schema"]}"."{table}"'
+
+    def connect():
+        return get_connection(
+            host=CFG["host"], port=CFG["port"], database=CFG["database"],
+            username=CFG["username"], password=CFG["password"],
+            connection_string="", ssl=False, db_type="oracle",
+        )
+
+    monkeypatch.setattr(OracleFlashbackCdc, "_acquire_cdc_lease", lambda self: None)
+    created = False
+    try:
+        with connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(f"CREATE TABLE {qualified} (ID NUMBER PRIMARY KEY, VAL VARCHAR2(30))")
+                created = True
+                cur.execute(f"INSERT INTO {qualified} VALUES (1, 'old')")
+                cur.execute(f"INSERT INTO {qualified} VALUES (2, 'delete')")
+                cur.execute(f"INSERT INTO {qualified} VALUES (3, 'unchanged')")
+                conn.commit()
+        cdc = OracleFlashbackCdc(CFG, table=table, primary_key="ID", batch_size=20)
+        list(cdc.snapshot())
+        with connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(f"UPDATE {qualified} SET VAL = 'new' WHERE ID = 1")
+                cur.execute(f"DELETE FROM {qualified} WHERE ID = 2")
+                cur.execute(f"INSERT INTO {qualified} VALUES (4, 'insert')")
+                conn.commit()
+        changes = list(cdc.poll())
+        assert [(r["ID"], r["VAL"]) for b in changes for r in b.inserts] == [("4", "insert")]
+        assert [(r["ID"], r["VAL"]) for b in changes for r in b.updates] == [("1", "new")]
+        assert [key for b in changes for key in b.deletes] == ["2"]
+    finally:
+        if created:
+            with connect() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(f"DROP TABLE {qualified} PURGE")
+
+
+@pytest.mark.skipif(not _ORACLE_LIVE, reason=_ORACLE_SKIP)
 def test_oracle_logminer_or_flashback_snapshot_poll():
     """Prefer LogMiner; fall back to flashback when LogMiner probe fails."""
     from connectors.oracle_change_stream import OracleFlashbackCdc

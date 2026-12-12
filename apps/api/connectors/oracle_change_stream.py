@@ -358,6 +358,7 @@ class OracleFlashbackCdc:
                           SELECT t.*, VERSIONS_OPERATION AS df_op, VERSIONS_STARTSCN AS df_scn
                           FROM {self._qualified()} t
                           VERSIONS BETWEEN SCN :start_scn AND :end_scn
+                          WHERE VERSIONS_STARTSCN IS NOT NULL OR VERSIONS_OPERATION IS NOT NULL
                           ORDER BY VERSIONS_STARTSCN
                         ) WHERE ROWNUM <= :lim
                         """,  # nosec B608
@@ -376,9 +377,26 @@ class OracleFlashbackCdc:
                         )
                     for row in rows:
                         rec = {cols[i]: row[i] for i in range(len(cols))}
-                        op = rec.pop("DF_OP", None) or rec.pop("df_op", None) or "U"
-                        scn_val = rec.pop("DF_SCN", None) or rec.pop("df_scn", None) or head_scn
-                        next_scn = max(next_scn, int(scn_val or 0))
+                        op = rec.pop("DF_OP", None)
+                        if op is None:
+                            op = rec.pop("df_op", None)
+                        scn_val = rec.pop("DF_SCN", None)
+                        if scn_val is None:
+                            scn_val = rec.pop("df_scn", None)
+                        try:
+                            version_scn = int(scn_val)
+                        except (TypeError, ValueError, OverflowError) as exc:
+                            raise RuntimeError(
+                                "Oracle Flashback CDC returned invalid version metadata; "
+                                "refusing to advance the SCN watermark."
+                            ) from exc
+                        op = str(op or "").upper()
+                        if op not in {"I", "U", "D"} or not self.scn < version_scn <= head_scn:
+                            raise RuntimeError(
+                                "Oracle Flashback CDC returned invalid version metadata; "
+                                "refusing to advance the SCN watermark."
+                            )
+                        next_scn = max(next_scn, version_scn)
                         self._last_event_at = datetime.now(timezone.utc)
                         clean = {str(k).upper(): wire_cell(v) for k, v in rec.items()}
                         key = clean.get(pk, "")
