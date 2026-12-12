@@ -117,6 +117,17 @@ previous plan, so tool descriptions now explicitly require repeating its rules.
 The chat consent promotion retains the proposal's arguments in a local test;
 that is not a durable plan binding and does not close the direct MCP gap.
 
+## D443: dropped document fields and MongoDB identity
+
+**Status: partial; original production route unverified.** Local regression
+coverage verifies that recipe drops use the reader's flattening lineage, so
+descendants are removed without dropping an unrelated field with a similar
+name. It also covers sparse documents, later pages and proof re-parsing.
+The focused suite passed 23 tests and skipped 8 live-dependent cases. The
+MongoDB-to-PostgreSQL test for an unmapped `_id` was among the skipped cases,
+so neither that acceptance criterion nor the original connector routes are
+established by this run.
+
 ## D449: omitted columns in vector destinations
 
 **Status: partial mitigation; production acceptance remains open.** Vector
