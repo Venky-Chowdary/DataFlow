@@ -214,6 +214,8 @@ evidence still retains the previous key, and malformed evidence is refused.
 If a schedule has a previously observed primary key, its drift check now
 holds when the probe cannot supply key metadata instead of inventing a key
 removal. Callable-source samples also do not claim to observe an empty key.
+Failed or empty source probes likewise hold schedules with a previously
+observed key, rather than bypassing that key check.
 This intentionally requires an accessible primary-key catalog (or a plan
 change) for affected schedules; an explicit empty key remains a real removal.
 PostgreSQL and Redshift catalog reads now carry primary-key observation

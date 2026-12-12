@@ -800,9 +800,9 @@ def _guard_source_schema_drift(
     would otherwise succeed: a column that keeps its name and changes type loads
     cleanly and writes wrong values, and nothing downstream reports an error.
 
-    A source that cannot be introspected is left alone. Refusing a nightly load
-    because a probe timed out is the false alarm that gets the check switched
-    off, and an unread schema is not evidence of a change.
+    An unavailable source probe is not evidence of a change. When a previous
+    primary key is known, however, the run cannot verify that identity and
+    must wait for a usable probe rather than bypassing the key check.
     """
     from services.schedule_approvals import KIND_SOURCE_DRIFT, ApprovalRequired
     from services.source_schema_memory import evaluate_source_drift
@@ -814,6 +814,17 @@ def _guard_source_schema_drift(
         for p in (getattr(sched, "source_primary_key", None) or [])
         if str(p).strip()
     ]
+
+    def _key_unavailable() -> ApprovalRequired:
+        return ApprovalRequired(
+            "Source primary-key metadata is unavailable; the previously observed key "
+            "cannot be verified. No key change has been inferred.",
+            kind=KIND_SOURCE_DRIFT,
+            code="SOURCE_PRIMARY_KEY_UNAVAILABLE",
+            corrective_action="Restore primary-key catalog access and retry the schedule.",
+            scopes=(),
+        )
+
     from services.export_paths import connector_export_scope
 
     try:
@@ -826,9 +837,13 @@ def _guard_source_schema_drift(
             getattr(sched, "id", ""),
             exc,
         )
+        if previous_pk:
+            raise _key_unavailable() from exc
         return False
     current = _schema_types_from_probe(info)
     if not current:
+        if previous_pk:
+            raise _key_unavailable()
         return False
     raw_pk = info.get("primary_key_columns")
     if info.get("primary_key_observed") is False:
@@ -845,14 +860,7 @@ def _guard_source_schema_drift(
             scopes=(),
         )
     if raw_pk is None and previous_pk:
-        raise ApprovalRequired(
-            "Source primary-key metadata is unavailable; the previously observed key "
-            "cannot be verified. No key change has been inferred.",
-            kind=KIND_SOURCE_DRIFT,
-            code="SOURCE_PRIMARY_KEY_UNAVAILABLE",
-            corrective_action="Restore primary-key catalog access and retry the schedule.",
-            scopes=(),
-        )
+        raise _key_unavailable()
     current_pk = [str(p).strip() for p in (raw_pk or []) if str(p).strip()]
     cursor = str(getattr(sched, "cursor_column", "") or "").strip()
 

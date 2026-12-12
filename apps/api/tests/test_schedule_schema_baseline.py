@@ -106,6 +106,27 @@ def test_an_empty_schema_is_not_read_as_every_column_dropped(monkeypatch):
     assert recorded == []
 
 
+@pytest.mark.parametrize("probe", [None, {}, {"schema": {}}])
+def test_unreadable_source_cannot_bypass_previously_observed_key(monkeypatch, probe):
+    import services.schedule_runner as runner
+
+    sched = _Sched(BASE)
+    sched.source_primary_key = ["id"]
+
+    def failing_probe(_):
+        if probe is None:
+            raise RuntimeError("source unavailable")
+        return probe
+
+    monkeypatch.setattr(runner, "probe_schedule_source_schema", failing_probe)
+    observed = {}
+    with pytest.raises(ValueError) as excinfo:
+        runner._guard_source_schema_drift(sched, _Request(), observed=observed)
+    assert excinfo.value.code == "SOURCE_PRIMARY_KEY_UNAVAILABLE"
+    assert excinfo.value.scopes == ()
+    assert observed == {}
+
+
 @pytest.mark.parametrize("key_metadata", [
     {}, {"primary_key_columns": None},
     {"primary_key_columns": [], "primary_key_observed": False},
