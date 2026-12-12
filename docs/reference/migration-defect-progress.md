@@ -206,7 +206,13 @@ drift is rebound only after success and only if it is still the same grant.
 The comparison also guards recipe, filter, destination namespace, approval
 hashes and locale changes that the authorization binding does not include.
 Runs started before that extra evidence was recorded retain the old baseline.
-Local tests cover success, failure, schedule edits and grant replacement.
+Accepting a source-schema finding now retains an explicitly empty primary-key
+observation, and a live acceptance records the key from that same live probe.
+Previously key removal retained the old key, and a live probe could combine a
+new schema with an old key; both caused an incorrect baseline. Missing key
+evidence still retains the previous key, and malformed evidence is refused.
+Local tests cover success, failure, schedule edits, grant replacement and these
+acceptance paths.
 The original connector pair and other named acceptance cases remain unverified.
 
 ## D459: COPY fallback disclosure for recipes

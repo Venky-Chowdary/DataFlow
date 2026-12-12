@@ -1361,11 +1361,13 @@ async def accept_source_schema(
 
     schema = _flat_schema_map(evidence.get("current_schema"))
     columns = [str(c) for c in (evidence.get("current_columns") or schema.keys()) if str(c).strip()]
+    observed_pk = evidence.get("current_primary_key")
     source = "finding"
 
     if not schema and is_same_declaration_narrow(evidence.get("breaking")):
         schema = _flat_schema_map(getattr(sched, "source_schema", None) or {})
         columns = list(schema.keys())
+        observed_pk = None
         source = "unchanged-declaration"
 
     if not schema:
@@ -1392,6 +1394,7 @@ async def accept_source_schema(
             ) from exc
         schema = _flat_schema_map(info.get("schema"))
         columns = [str(c) for c in (info.get("columns") or schema.keys())]
+        observed_pk = info.get("primary_key_columns")
         source = "live-probe"
 
     if not schema:
@@ -1400,9 +1403,14 @@ async def accept_source_schema(
             detail="Source returned no schema — nothing to record as a baseline.",
         )
     fingerprint = fingerprint_source(columns or list(schema.keys()), schema)
+    if observed_pk is not None and not isinstance(observed_pk, (list, tuple)):
+        raise HTTPException(status_code=502, detail="Source returned invalid primary-key evidence.")
     pk = [
         str(p).strip()
-        for p in (evidence.get("current_primary_key") or getattr(sched, "source_primary_key", None) or [])
+        for p in (
+            observed_pk if observed_pk is not None
+            else (getattr(sched, "source_primary_key", None) or [])
+        )
         if str(p).strip()
     ]
     from services.schedule_store import has_open_approval

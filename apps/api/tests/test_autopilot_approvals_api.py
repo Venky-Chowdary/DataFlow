@@ -468,6 +468,101 @@ def test_accept_records_finding_schema_without_a_live_probe(client, tmp_path, mo
     assert reloaded.source_schema["joining_date"] == "TIMESTAMP_NTZ"
 
 
+@pytest.mark.parametrize("current_key", [[], ["new_id"]])
+def test_accept_source_schema_records_finding_primary_key(client, current_key):
+    sched = store.create_schedule({
+        "name": "primary key drift",
+        "source_connector_id": "src",
+        "source_table": "orders",
+        "dest_connector_id": "dst",
+        "dest_table": "orders",
+        "source_schema": {"id": "INTEGER", "new_id": "INTEGER"},
+        "source_primary_key": ["id"],
+    })
+    finding = build_approval_request(
+        kind="source_drift",
+        code="SOURCE_SCHEMA_DRIFT",
+        finding="Primary key changed.",
+        corrective_action="Review and accept the source schema.",
+        binding=binding_from_schedule(sched),
+        evidence={
+            "current_schema": {"id": "INTEGER", "new_id": "INTEGER"},
+            "current_columns": ["id", "new_id"],
+            "current_primary_key": current_key,
+        },
+    )
+    open_approval_request(sched.id, finding)
+
+    res = client.post(f"/api/v1/schedules/{sched.id}/accept-source-schema")
+    assert res.status_code == 200, res.text
+    assert store.get_schedule(sched.id).source_primary_key == current_key
+
+
+@pytest.mark.parametrize("current_key", [[], ["new_id"], None])
+def test_accept_source_schema_records_live_probed_primary_key(client, monkeypatch, current_key):
+    sched = store.create_schedule({
+        "name": "live primary key",
+        "source_connector_id": "src",
+        "source_table": "orders",
+        "dest_connector_id": "dst",
+        "dest_table": "orders",
+        "source_schema": {"id": "INTEGER", "new_id": "INTEGER"},
+        "source_primary_key": ["id"],
+    })
+    finding = build_approval_request(
+        kind="source_drift",
+        code="SOURCE_SCHEMA_DRIFT",
+        finding="Primary key changed.",
+        corrective_action="Review the source schema.",
+        binding=binding_from_schedule(sched),
+        evidence={"current_primary_key": ["stale_id"]},
+    )
+    open_approval_request(sched.id, finding)
+    monkeypatch.setattr("services.schedule_runner._resolve_connector", lambda *_: object())
+    monkeypatch.setattr("services.schedule_runner._endpoint_from_connector", lambda *_: object())
+    monkeypatch.setattr("services.schedule_runner._apply_callable_schedule_source", lambda *_: None)
+    monkeypatch.setattr(
+        "src.routers.schedules_router._probe_source_schema_timed",
+        lambda *_: {
+            "schema": {"id": "INTEGER", "new_id": "INTEGER"},
+            "columns": ["id", "new_id"],
+            "primary_key_columns": current_key,
+        },
+    )
+
+    res = client.post(f"/api/v1/schedules/{sched.id}/accept-source-schema")
+    assert res.status_code == 200, res.text
+    expected = current_key if current_key is not None else ["id"]
+    assert store.get_schedule(sched.id).source_primary_key == expected
+
+
+def test_accept_source_schema_rejects_malformed_primary_key_evidence(client):
+    sched = store.create_schedule({
+        "name": "invalid primary key evidence",
+        "source_connector_id": "src",
+        "source_table": "orders",
+        "dest_connector_id": "dst",
+        "dest_table": "orders",
+        "source_schema": {"id": "INTEGER"},
+        "source_primary_key": ["id"],
+    })
+    finding = build_approval_request(
+        kind="source_drift",
+        code="SOURCE_SCHEMA_DRIFT",
+        finding="Primary key changed.",
+        corrective_action="Review the source schema.",
+        binding=binding_from_schedule(sched),
+        evidence={"current_schema": {"id": "INTEGER"}, "current_primary_key": "id"},
+    )
+    open_approval_request(sched.id, finding)
+
+    res = client.post(f"/api/v1/schedules/{sched.id}/accept-source-schema")
+    assert res.status_code == 502
+    reloaded = store.get_schedule(sched.id)
+    assert reloaded.source_primary_key == ["id"]
+    assert reloaded.approval_request["status"] == "open"
+
+
 def test_same_declaration_park_is_released_for_the_next_beat(client):
     """The hourly cadence must not stay suppressed after a false NTZ narrow."""
     from datetime import datetime, timedelta, timezone
