@@ -274,6 +274,28 @@ def test_oracle_preflight_skips_transaction_grant_check_when_buffer_is_on(
     assert probe.reader == "logminer"
 
 
+def test_oracle_preflight_names_unsupported_flashback_composite_key(monkeypatch):
+    from connectors.oracle_change_stream import OracleFlashbackCompositeKeyUnsupported
+
+    def try_reader(cls, *_args, **_kwargs):
+        if cls.__name__ == "OracleLogMinerCdc":
+            return False, None
+        return None, OracleFlashbackCompositeKeyUnsupported(
+            "Oracle Flashback CDC cannot safely capture a composite primary key"
+        )
+
+    monkeypatch.setattr(probe_mod, "_try_reader", try_reader)
+    probe = probe_mod.probe_log_capture(
+        "oracle", {"host": "oracle"}, table="orders", schema="APP",
+        primary_key="region,id",
+    )
+    gate = _gate(probe)
+    assert probe.available is False
+    assert "composite primary key" in probe.detail
+    assert gate is not None and gate["status"] == "block"
+    assert "composite primary key" in gate["message"]
+
+
 def test_runtime_fallback_messages_classify_as_server_not_configured() -> None:
     sqlserver = classify_log_capture_failure(
         "sqlserver",

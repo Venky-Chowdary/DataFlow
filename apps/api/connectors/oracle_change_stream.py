@@ -1,8 +1,8 @@
 """Oracle flashback CDC — full initial snapshot + SCN-versioned incremental.
 
 Uses ``FLASHBACK VERSION QUERY`` for incremental changes after a consistent
-table dump. LogMiner/XStream remain future depth; this path is production-usable
-when the source grants FLASHBACK and undo retention covers the lag window.
+table dump. This reader requires FLASHBACK privileges and sufficient undo
+retention; it does not support composite-key streaming identities.
 
 Apply semantics: **at-least-once** upsert (watermark advances only after apply).
 """
@@ -69,6 +69,10 @@ def decode_oracle_resume_token(token: str | None) -> dict[str, Any]:
         return {"scn": 0, "phase": "initial", "offset": 0, "table": ""}
 
 
+class OracleFlashbackCompositeKeyUnsupported(ValueError):
+    """Flashback does not yet preserve composite identities for streaming deletes."""
+
+
 class OracleFlashbackCdc:
     """SCN-watermarked change capture with real initial table dump."""
 
@@ -77,7 +81,7 @@ class OracleFlashbackCdc:
         cfg: dict[str, Any],
         *,
         table: str,
-        primary_key: str,
+        primary_key: str | list[str] | tuple[str, ...],
         schema: str = "",
         batch_size: int = 500,
         resume_token: str | None = None,
@@ -95,7 +99,13 @@ class OracleFlashbackCdc:
         self.schema = (resolved_schema or "").upper()
         from services.cdc_identity import require_cdc_primary_key
 
-        self.primary_key = require_cdc_primary_key(primary_key, table=table).upper()
+        resolved_key = require_cdc_primary_key(primary_key, table=table)
+        if isinstance(resolved_key, list):
+            raise OracleFlashbackCompositeKeyUnsupported(
+                "Oracle Flashback CDC cannot safely capture a composite primary key; "
+                "enable LogMiner or use a supported single-column primary key."
+            )
+        self.primary_key = resolved_key.upper()
         self.batch_size = max(1, int(batch_size or 500))
         self.columns = columns
         state = decode_oracle_resume_token(resume_token)
@@ -334,8 +344,12 @@ class OracleFlashbackCdc:
                         if str(op).upper() == "D":
                             from services.cdc_identity import is_present_cdc_row_key
 
-                            if is_present_cdc_row_key(key):
-                                deletes.append(key)
+                            if not is_present_cdc_row_key(key):
+                                raise RuntimeError(
+                                    "Oracle Flashback CDC delete has no usable primary key; "
+                                    "refusing to advance the SCN watermark."
+                                )
+                            deletes.append(key)
                         elif str(op).upper() == "I":
                             inserts.append(clean)
                         else:

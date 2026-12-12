@@ -31,7 +31,10 @@ from typing import Any
 from bson import json_util
 from connectors.mongodb_change_stream import MongodbChangeStreamCdc
 from connectors.mysql_change_stream import MySqlChangeStreamCdc
-from connectors.oracle_change_stream import OracleFlashbackCdc
+from connectors.oracle_change_stream import (
+    OracleFlashbackCdc,
+    OracleFlashbackCompositeKeyUnsupported,
+)
 from connectors.oracle_logminer import (
     OracleLogMinerCdc,
     is_unparsed_sql_redo,
@@ -4133,7 +4136,7 @@ def _run_cdc_single_stream(
             except Exception as exc:
                 from services.cdc_lease import CdcLeaseConflict
 
-                if isinstance(exc, CdcLeaseConflict):
+                if isinstance(exc, (CdcLeaseConflict, OracleFlashbackCompositeKeyUnsupported)):
                     raise
                 capture_downgrade = _query_cdc_downgrade(exc, "oracle")
                 cdc = CdcEngine(

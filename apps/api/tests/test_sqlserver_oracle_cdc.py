@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from connectors.oracle_change_stream import (
     OracleFlashbackCdc,
     decode_oracle_resume_token,
@@ -185,6 +187,87 @@ def test_oracle_resume_token_and_snapshot() -> None:
     assert dump_sql
     assert all("ROW_NUMBER" not in s.upper() for s in dump_sql)
     assert all("OFFSET" not in s.upper() for s in dump_sql)
+
+
+@pytest.mark.parametrize("primary_key", ["region,id", ["region", "id"], ("region", "id")])
+def test_oracle_flashback_rejects_composite_identity_explicitly(primary_key) -> None:
+    with pytest.raises(ValueError, match="Flashback.*composite primary key"):
+        OracleFlashbackCdc(
+            {"username": "APP"}, table="orders", primary_key=primary_key,
+        )
+
+
+@pytest.mark.parametrize("key", [None, ""])
+def test_oracle_flashback_refuses_delete_without_key_without_advancing_scn(key) -> None:
+    token = encode_oracle_resume_token(10, table="orders", phase="streaming")
+    cdc = OracleFlashbackCdc(
+        {"username": "APP"}, table="orders", primary_key="id", resume_token=token,
+    )
+    conn, cur = MagicMock(), MagicMock()
+    conn.__enter__.return_value = conn
+    conn.cursor.return_value.__enter__.return_value = cur
+    cur.fetchone.return_value = (20,)
+    cur.description = [("ID",), ("DF_OP",), ("DF_SCN",)]
+    cur.fetchall.return_value = [(1, "I", 12), (key, "D", 15)]
+    with patch.object(cdc, "_conn", return_value=conn), patch.object(cdc, "_acquire_cdc_lease"):
+        with pytest.raises(RuntimeError, match="delete.*primary key"):
+            list(cdc.poll())
+    assert cdc.scn == 10
+
+
+def test_oracle_flashback_preserves_valid_delete_and_advances_scn() -> None:
+    token = encode_oracle_resume_token(10, table="orders", phase="streaming")
+    cdc = OracleFlashbackCdc(
+        {"username": "APP"}, table="orders", primary_key="id", resume_token=token,
+    )
+    conn, cur = MagicMock(), MagicMock()
+    conn.__enter__.return_value = conn
+    conn.cursor.return_value.__enter__.return_value = cur
+    cur.fetchone.return_value = (20,)
+    cur.description = [("ID",), ("DF_OP",), ("DF_SCN",)]
+    cur.fetchall.return_value = [(0, "D", 15)]
+    with patch.object(cdc, "_conn", return_value=conn), patch.object(cdc, "_acquire_cdc_lease"):
+        batches = list(cdc.poll())
+    assert batches[0].deletes == ["0"]
+    assert decode_oracle_resume_token(batches[0].resume_token)["scn"] == 20
+
+
+def test_oracle_composite_flashback_refusal_never_falls_back_to_query() -> None:
+    from connectors.oracle_change_stream import OracleFlashbackCompositeKeyUnsupported
+    from src.transfer.cdc_transfer import run_cdc_database_transfer
+    from src.transfer.models import EndpointConfig
+
+    source = EndpointConfig(kind="database", format="oracle", table="orders", schema="APP")
+    destination = EndpointConfig(kind="database", format="sqlite", database="unused", table="dst")
+
+    class UnavailableLogMiner:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def is_available(self):
+            return False
+
+    with (
+        patch("src.transfer.cdc_transfer.OracleLogMinerCdc", UnavailableLogMiner),
+        patch("src.transfer.cdc_transfer.CdcEngine") as query,
+        patch("src.transfer.cdc_transfer.get_watermark", return_value=None),
+        patch("src.transfer.cdc_transfer.set_watermark") as watermark,
+    ):
+        with pytest.raises(OracleFlashbackCompositeKeyUnsupported):
+            run_cdc_database_transfer(
+                source, destination,
+                mappings=[
+                    {"source": "region", "target": "region"},
+                    {"source": "id", "target": "id"},
+                ],
+                schema={"region": "VARCHAR", "id": "INTEGER"},
+                stream_contracts=[
+                    {"sync_mode": "cdc", "primary_key": ["region", "id"], "cursor_field": "id"}
+                ],
+                job_id="oracle-composite",
+            )
+    query.assert_not_called()
+    watermark.assert_not_called()
 
 
 def test_cdc_transfer_sqlserver_branch_end_to_end() -> None:

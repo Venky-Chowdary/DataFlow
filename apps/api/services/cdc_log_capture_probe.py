@@ -235,7 +235,10 @@ def probe_log_capture(
             f"change data capture is not enabled for {ss_schema}.{bare} and Change Tracking is off",
         )
         return LogCaptureProbe(dialect, False, "", refusal.cause, refusal.detail)
-    from connectors.oracle_change_stream import OracleFlashbackCdc
+    from connectors.oracle_change_stream import (
+        OracleFlashbackCdc,
+        OracleFlashbackCompositeKeyUnsupported,
+    )
     from connectors.oracle_logminer import OracleLogMinerCdc
 
     logminer, reader = _try_reader(OracleLogMinerCdc, cfg, schema=schema, **common)
@@ -277,9 +280,14 @@ def probe_log_capture(
                     detail,
                 )
         return LogCaptureProbe(dialect, True, "logminer")
-    flashback, _ = _try_reader(OracleFlashbackCdc, cfg, schema=schema, **common)
+    flashback, flashback_reader = _try_reader(OracleFlashbackCdc, cfg, schema=schema, **common)
     if flashback:
         return LogCaptureProbe(dialect, True, "flashback")
+    if logminer is False and isinstance(flashback_reader, OracleFlashbackCompositeKeyUnsupported):
+        return LogCaptureProbe(
+            dialect, False, "flashback", CAUSE_SERVER_NOT_CONFIGURED,
+            str(flashback_reader), "Enable Oracle LogMiner or use a supported single-column primary key.",
+        )
     if logminer is None and flashback is None:
         return LogCaptureProbe(dialect, None)
     refusal = classify_log_capture_failure(

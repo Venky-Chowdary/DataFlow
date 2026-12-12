@@ -65,10 +65,15 @@ repair already skipped data. Full support requires source-order-aware
 comparisons through the entire resume and apply path. Live connector acceptance
 remains outstanding.
 
-Oracle Flashback currently rejects composite keys with an attribute error
-during construction; its streaming path also handles only a single key. Full
-composite-key support remains open rather than being inferred from the snapshot
-query change.
+Oracle Flashback's streaming path handles only a single key. Composite keys
+now receive an explicit refusal instead of an attribute error or fallback to
+query capture; LogMiner can still be selected separately. When LogMiner is
+known unavailable, preflight names the composite-key limitation instead of
+incorrectly attributing the refusal solely to supplemental logging. A Flashback delete
+without a usable key now fails without advancing the SCN rather than silently
+discarding the delete. Local mocked-reader and transfer-routing tests cover
+these safeguards; they do not prove live Oracle behavior or implement composite
+Flashback support.
 
 **Story:** As an operator using CDC with mapped keys, I need inserts, updates,
 key-changing updates, deletes, census and verification to address the same
