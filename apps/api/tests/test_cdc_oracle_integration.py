@@ -180,7 +180,9 @@ def test_flashback_poll_excludes_unchanged_rows_and_preserves_deletes(monkeypatc
                 cur.execute(f"INSERT INTO {qualified} (ID, VAL) VALUES (3, 'unchanged')")
                 conn.commit()
         cdc = OracleFlashbackCdc(CFG, table=table, primary_key="ID", batch_size=20)
-        initial = [r for batch in cdc.snapshot() for r in batch.inserts]
+        snapshot_batches = list(cdc.snapshot())
+        initial = [r for batch in snapshot_batches for r in batch.inserts]
+        cdc.ack(snapshot_batches[-1].resume_token)
         assert initial[0]["DF_RN"] == "source-rn"
         with connect() as conn:
             with conn.cursor() as cur:
@@ -262,6 +264,7 @@ def test_oracle_logminer_or_flashback_snapshot_poll():
         inserts = [r for b in batches for r in b.inserts]
         assert len(inserts) >= 2, (engine, inserts)
         assert batches[-1].resume_token
+        cdc.ack(batches[-1].resume_token)
 
         with get_connection(
             host=CFG["host"],
@@ -370,7 +373,8 @@ def test_oracle_cdc_update_delete_poll():
             )
             assert cdc.is_available() is True
 
-        list(cdc.snapshot())
+        batches = list(cdc.snapshot())
+        cdc.ack(batches[-1].resume_token)
 
         with get_connection(
             host=CFG["host"],

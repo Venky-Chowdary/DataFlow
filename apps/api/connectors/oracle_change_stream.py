@@ -313,13 +313,9 @@ class OracleFlashbackCdc:
             logger.warning("Oracle flashback snapshot failed for %s: %s", qualified, exc)
             raise
 
-        self.scn = handoff_scn
-        self.phase = "streaming"
-        self.snapshot_offset = 0
-        self.snapshot_last_pk = ""
         yield ChangeBatch(
             resume_token=encode_oracle_resume_token(
-                self.scn, table=self.table, phase="streaming", offset=0
+                handoff_scn, table=self.table, phase="streaming", offset=0
             ),
         )
 
@@ -438,6 +434,9 @@ class OracleFlashbackCdc:
             state = decode_oracle_resume_token(str(resume_token))
             self.scn = int(state.get("scn") or self.scn)
             self.phase = str(state.get("phase") or self.phase)
+            self.snapshot_offset = int(state.get("offset") or 0)
+            self.snapshot_last_pk = str(state.get("last_pk") or "")
+            self.snapshot_pinned = state.get("snapshot_pinned") is True
 
     def lag_seconds(self) -> float | None:
         if self._last_event_at is None:

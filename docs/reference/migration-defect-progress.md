@@ -100,6 +100,11 @@ acknowledges its batch. Previously a failed destination apply left the same
 reader at the later SCN, so retrying it could skip that batch. Local tests
 exercise failure, replay and acknowledgment; durable-checkpoint and live Oracle
 recovery still require integration acceptance.
+The snapshot-to-streaming handoff similarly remains uncommitted in memory
+until acknowledged, and acknowledging an intermediate snapshot page retains
+its SCN, position and pinned marker for a retry on the same reader. Mocked
+tests cover handoff replay and page-state restoration; live Oracle and durable
+checkpoint recovery remain unverified.
 Flashback polling now also propagates source read failures rather than logging
 and returning an empty poll. Tests inject failures while reading the SCN,
 querying versions and fetching rows, and verify that no batch is applied and

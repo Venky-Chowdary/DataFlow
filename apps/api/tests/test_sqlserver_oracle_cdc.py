@@ -619,6 +619,48 @@ def test_oracle_flashback_snapshot_too_old_does_not_emit_streaming_handoff() -> 
     assert cdc.scn == 0
 
 
+def test_oracle_snapshot_handoff_remains_uncommitted_until_ack() -> None:
+    token = encode_oracle_resume_token(
+        100, table="orders", phase="snapshot", offset=1, last_pk="1", snapshot_pinned=True
+    )
+    cdc = OracleFlashbackCdc(
+        {"username": "APP"}, table="orders", primary_key="id", resume_token=token,
+    )
+    conn, cur = MagicMock(), MagicMock()
+    conn.__enter__.return_value = conn
+    conn.cursor.return_value.__enter__.return_value = cur
+    cur.description = [("ID",)]
+    cur.fetchall.return_value = []
+    with patch.object(cdc, "_conn", return_value=conn), patch.object(cdc, "_acquire_cdc_lease"):
+        handoff, = list(cdc.snapshot())
+        assert decode_oracle_resume_token(handoff.resume_token)["phase"] == "streaming"
+        assert (cdc.phase, cdc.scn, cdc.snapshot_offset, cdc.snapshot_last_pk) == (
+            "snapshot", 100, 1, "1"
+        )
+        replay, = list(cdc.poll())
+        assert replay.resume_token == handoff.resume_token
+        cdc.ack(replay.resume_token)
+        assert (cdc.phase, cdc.scn, cdc.snapshot_offset, cdc.snapshot_last_pk) == (
+            "streaming", 100, 0, ""
+        )
+
+
+def test_oracle_acknowledged_snapshot_page_preserves_resume_position() -> None:
+    token = encode_oracle_resume_token(
+        100, table="orders", phase="snapshot", offset=1, last_pk="1", snapshot_pinned=True
+    )
+    cdc = OracleFlashbackCdc(
+        {"username": "APP"}, table="orders", primary_key="id", resume_token=token,
+    )
+    page = encode_oracle_resume_token(
+        100, table="orders", phase="snapshot", offset=2, last_pk="2", snapshot_pinned=True
+    )
+    cdc.ack(page)
+    assert (cdc.phase, cdc.scn, cdc.snapshot_offset, cdc.snapshot_last_pk, cdc.snapshot_pinned) == (
+        "snapshot", 100, 2, "2", True
+    )
+
+
 def test_oracle_composite_flashback_refusal_never_falls_back_to_query() -> None:
     from connectors.oracle_change_stream import OracleFlashbackCompositeKeyUnsupported
     from src.transfer.cdc_transfer import run_cdc_database_transfer
