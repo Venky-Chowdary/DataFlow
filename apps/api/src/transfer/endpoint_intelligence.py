@@ -1647,6 +1647,8 @@ def _attach_db_sample(out: dict, endpoint: EndpointConfig, sample_limit: int = 1
             out["primary_key_columns"] = list(
                 (schema_keys or {}).get("primary_key_columns") or []
             )
+            if "primary_key_observed" in (schema_keys or {}):
+                out["primary_key_observed"] = schema_keys["primary_key_observed"]
             out["unique_keys"] = list((schema_keys or {}).get("unique_keys") or [])
             # Every index, plain ones included: a keyed column widens by the
             # key budget (schema_drift.dest_key_groups).

@@ -1002,6 +1002,7 @@ def _mark_unique_keys_advisory(unique_meta: dict[str, Any]) -> dict[str, Any]:
     return {
         "primary_key_columns": list(unique_meta.get("primary_key_columns") or []),
         "unique_keys": keys,
+        "primary_key_observed": unique_meta.get("primary_key_observed") is True,
     }
 
 
@@ -1110,6 +1111,7 @@ def _introspect_postgresql(**kwargs) -> dict[str, Any]:
             "columns": columns,
             "schema": resolved_schema if table else schema,
             "primary_key_columns": unique_meta.get("primary_key_columns") or [],
+            "primary_key_observed": unique_meta.get("primary_key_observed") is True,
             "unique_keys": unique_meta.get("unique_keys") or [],
             "foreign_keys": foreign_keys,
             "foreign_keys_meta": foreign_keys_meta,

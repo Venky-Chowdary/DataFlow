@@ -6,6 +6,8 @@ import sys
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import pytest
+
 _API_ROOT = Path(__file__).resolve().parents[1]
 if str(_API_ROOT) not in sys.path:
     sys.path.insert(0, str(_API_ROOT))
@@ -77,6 +79,53 @@ def test_pg_fetch_unique_keys_groups_pk_and_unique():
     assert names["users_active_email"]["nulls_not_distinct"] is True
     assert "index_valid" not in names["users_email_key"]
     assert "index_ready" not in names["users_email_key"]
+
+
+@pytest.mark.parametrize("failure_call", [1, 2, 3])
+def test_pg_failed_key_catalog_probe_reports_unavailable(failure_call):
+    cur = MagicMock()
+    cur.execute.side_effect = [None] * (failure_call - 1) + [
+        RuntimeError("catalog unavailable"), RuntimeError("catalog unavailable")
+    ]
+    cur.fetchall.return_value = []
+
+    meta = _pg_fetch_unique_keys(cur, "public", "users")
+
+    assert meta["primary_key_observed"] is False
+
+
+def test_pg_successful_empty_key_catalog_is_observed():
+    cur = MagicMock()
+    cur.fetchall.return_value = []
+    meta = _pg_fetch_unique_keys(cur, "public", "users")
+    assert meta["primary_key_observed"] is True
+    assert meta["primary_key_columns"] == []
+
+
+def test_pg_unresolved_composite_index_is_not_complete_primary_key_evidence():
+    cur = MagicMock()
+    cur.fetchall.side_effect = [
+        [("users_pkey", "PRIMARY KEY", "id", 1)],
+        [(1, "id")],
+        [("users_pkey", True, "", "", "", "1 2", False)],
+    ]
+    meta = _pg_fetch_unique_keys(cur, "public", "users")
+    assert meta["primary_key_observed"] is False
+
+
+@pytest.mark.parametrize(
+    ("constraints", "attributes", "indexes"),
+    [
+        ([], [(1, "id")], [("pk", True, "", "", "", "1", False)]),
+        ([("pk", "PRIMARY KEY", "id", 1)], [(1, "id")], []),
+        ([("pk", "PRIMARY KEY", "id", 1)], [(1, "id"), (2, "payload")],
+         [("pk", True, "", "", "", "1 2", False)]),
+    ],
+)
+def test_pg_primary_key_catalog_disagreement_is_unobserved(constraints, attributes, indexes):
+    cur = MagicMock()
+    cur.fetchall.side_effect = [constraints, attributes, indexes]
+    assert _pg_fetch_unique_keys(cur, "public", "users")["primary_key_observed"] is False
 
 
 def test_pg_invalid_unique_index_stays_visible_and_splits_the_write_rule():

@@ -831,6 +831,8 @@ def _guard_source_schema_drift(
     if not current:
         return False
     raw_pk = info.get("primary_key_columns")
+    if info.get("primary_key_observed") is False:
+        raw_pk = None
     if raw_pk is not None and (
         not isinstance(raw_pk, (list, tuple))
         or any(not isinstance(p, str) or not p.strip() for p in raw_pk)

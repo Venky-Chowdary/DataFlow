@@ -1394,7 +1394,18 @@ async def accept_source_schema(
             ) from exc
         schema = _flat_schema_map(info.get("schema"))
         columns = [str(c) for c in (info.get("columns") or schema.keys())]
-        observed_pk = info.get("primary_key_columns")
+        observed_pk = (
+            info.get("primary_key_columns")
+            if info.get("primary_key_observed") is not False else None
+        )
+        if observed_pk is None and getattr(sched, "source_primary_key", None):
+            raise HTTPException(
+                status_code=502,
+                detail=(
+                    "Source primary-key metadata is unavailable; the existing key cannot "
+                    "be verified. Restore catalog access before accepting this schema."
+                ),
+            )
         source = "live-probe"
 
     if not schema:

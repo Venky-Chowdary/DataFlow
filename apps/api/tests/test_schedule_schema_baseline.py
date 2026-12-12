@@ -106,7 +106,10 @@ def test_an_empty_schema_is_not_read_as_every_column_dropped(monkeypatch):
     assert recorded == []
 
 
-@pytest.mark.parametrize("key_metadata", [{}, {"primary_key_columns": None}])
+@pytest.mark.parametrize("key_metadata", [
+    {}, {"primary_key_columns": None},
+    {"primary_key_columns": [], "primary_key_observed": False},
+])
 def test_missing_primary_key_metadata_refuses_without_inventing_a_removal(monkeypatch, key_metadata):
     import services.schedule_runner as runner
 

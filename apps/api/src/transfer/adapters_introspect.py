@@ -151,6 +151,8 @@ def _introspect_table_schema_rich(
                 charsets[name] = cs
         return {
             "primary_key_columns": list(payload.get("primary_key_columns") or []),
+            **({"primary_key_observed": payload["primary_key_observed"]}
+               if "primary_key_observed" in payload else {}),
             "unique_keys": list(payload.get("unique_keys") or []),
             "defaults": dict(defaults or {}),
             "identity_columns": list(identity_columns or []),

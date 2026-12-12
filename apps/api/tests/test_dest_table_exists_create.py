@@ -4,8 +4,39 @@ from __future__ import annotations
 
 from unittest.mock import patch
 
+import pytest
+
 from src.transfer.endpoint_intelligence import _attach_db_sample
 from src.transfer.models import EndpointConfig
+
+
+@pytest.mark.parametrize("observed", [True, False])
+def test_source_catalog_preserves_primary_key_observation(monkeypatch, observed):
+    from src.transfer.adapters_introspect import _introspect_table_schema_rich
+
+    monkeypatch.setattr(
+        "services.schema_introspect.introspect_schema",
+        lambda *_args, **_kwargs: {
+            "ok": True, "columns": [{"name": "id", "type": "INTEGER"}],
+            "primary_key_columns": [], "primary_key_observed": observed,
+        },
+    )
+    rich = _introspect_table_schema_rich("postgresql", {}, "orders", [])
+    assert rich[2]["primary_key_observed"] is observed
+    out = {"kind": "database", "format": "postgresql", "objects": [],
+           "columns": [], "schema": {}, "message": "ok"}
+    endpoint = EndpointConfig(kind="database", format="postgresql", table="orders")
+    with patch(
+        "src.transfer.endpoint_intelligence.resolve_connector_config",
+        return_value={"type": "postgresql"},
+    ), patch(
+        "src.transfer.endpoint_intelligence._introspect_table_schema_rich",
+        return_value=rich,
+    ), patch("src.transfer.endpoint_intelligence._attach_sql_sample_rows"):
+        _attach_db_sample(out, endpoint)
+
+    assert out["primary_key_observed"] is observed
+    assert out["primary_key_columns"] == []
 
 
 def test_missing_sql_table_sets_table_exists_false_and_auto_create():

@@ -67,10 +67,13 @@ def _pg_fetch_unique_keys(cur: Any, schema: str, table: str) -> dict[str, Any]:
                 },
             )
             bucket["columns"].append(str(col))
-    except Exception:
-        return {"primary_key_columns": [], "unique_keys": []}
+    except Exception as exc:
+        logger.warning("PostgreSQL constraint catalog unavailable for %s.%s: %s", schema, table, exc)
+        return {"primary_key_columns": [], "unique_keys": [], "primary_key_observed": False}
 
     # Unique indexes (including expression / functional indexes).
+    index_catalog_read = False
+    seen_primary_indexes: set[str] = set()
     try:
         cur.execute(
             """
@@ -132,9 +135,12 @@ def _pg_fetch_unique_keys(cur: Any, schema: str, table: str) -> dict[str, Any]:
                 """,
                 (schema, table),
             )
-        for row in cur.fetchall() or []:
+        index_rows = cur.fetchall() or []
+        index_catalog_read = True
+        for row in index_rows:
             fields = tuple(row)
             if len(fields) < 7:
+                index_catalog_read = False
                 continue
             (
                 idx_name,
@@ -145,6 +151,20 @@ def _pg_fetch_unique_keys(cur: Any, schema: str, table: str) -> dict[str, Any]:
                 indkey,
                 nulls_not_distinct,
             ) = fields[:7]
+            if is_primary:
+                seen_primary_indexes.add(str(idx_name))
+                parts = str(indkey or "").split()
+                if (
+                    not parts
+                    or any(not part.isdigit() or int(part) <= 0 or int(part) not in attmap
+                           for part in parts)
+                ):
+                    index_catalog_read = False
+                else:
+                    constraint = by_name.get(str(idx_name)) or {}
+                    index_columns = [attmap[int(part)] for part in parts]
+                    if not constraint.get("primary") or constraint.get("columns") != index_columns:
+                        index_catalog_read = False
             key = str(idx_name)
             bucket = by_name.setdefault(
                 key,
@@ -192,15 +212,21 @@ def _pg_fetch_unique_keys(cur: Any, schema: str, table: str) -> dict[str, Any]:
                     attname = attmap.get(attnum)
                     if attname and attname not in bucket["columns"]:
                         bucket["columns"].append(attname)
-    except Exception:
+    except Exception as exc:
         # Constraints alone are still useful when pg_index probe fails.
-        pass
+        index_catalog_read = False
+        logger.warning("PostgreSQL index catalog unavailable for %s.%s: %s", schema, table, exc)
 
     for bucket in by_name.values():
         if bucket.get("primary"):
             pk = list(bucket.get("columns") or [])
         unique_keys.append(bucket)
-    return {"primary_key_columns": pk, "unique_keys": unique_keys}
+    observed = index_catalog_read and not any(
+        bucket.get("primary")
+        and (not bucket.get("columns") or str(name) not in seen_primary_indexes)
+        for name, bucket in by_name.items()
+    )
+    return {"primary_key_columns": pk, "unique_keys": unique_keys, "primary_key_observed": observed}
 
 
 def _pg_index_bool(value: Any) -> bool | None:

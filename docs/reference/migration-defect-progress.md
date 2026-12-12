@@ -216,10 +216,15 @@ holds when the probe cannot supply key metadata instead of inventing a key
 removal. Callable-source samples also do not claim to observe an empty key.
 This intentionally requires an accessible primary-key catalog (or a plan
 change) for affected schedules; an explicit empty key remains a real removal.
-Some catalog adapters currently normalize absent key metadata to an empty
-list before the schedule guard receives it, so this guard alone cannot
-distinguish an unavailable key from an observed removal on those routes.
-Preserving probe provenance across those adapters remains necessary.
+PostgreSQL and Redshift catalog reads now carry primary-key observation
+status through introspection to the schedule guard: failed or inconsistent
+constraint/index reads are not treated as an observed empty key. A live
+schema acceptance with a previously observed key also refuses when the new
+key could not be verified. This is intentionally conservative: catalog
+disagreements, including a primary index with included columns, may require
+operator intervention. Local mocked tests cover the provenance chain; live
+catalog behavior is unverified. Other catalog adapters can still normalize
+unavailable key metadata to an empty list and need equivalent provenance.
 Local tests cover success, failure, schedule edits, grant replacement and these
 acceptance paths.
 The original connector pair and other named acceptance cases remain unverified.

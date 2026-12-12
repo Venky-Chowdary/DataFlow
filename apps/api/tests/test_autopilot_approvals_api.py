@@ -498,8 +498,12 @@ def test_accept_source_schema_records_finding_primary_key(client, current_key):
     assert store.get_schedule(sched.id).source_primary_key == current_key
 
 
-@pytest.mark.parametrize("current_key", [[], ["new_id"], None])
-def test_accept_source_schema_records_live_probed_primary_key(client, monkeypatch, current_key):
+@pytest.mark.parametrize(("current_key", "observed"), [
+    ([], True), (["new_id"], True), (None, None), ([], False),
+])
+def test_accept_source_schema_records_live_probed_primary_key(
+    client, monkeypatch, current_key, observed
+):
     sched = store.create_schedule({
         "name": "live primary key",
         "source_connector_id": "src",
@@ -527,13 +531,18 @@ def test_accept_source_schema_records_live_probed_primary_key(client, monkeypatc
             "schema": {"id": "INTEGER", "new_id": "INTEGER"},
             "columns": ["id", "new_id"],
             "primary_key_columns": current_key,
+            "primary_key_observed": observed,
         },
     )
 
     res = client.post(f"/api/v1/schedules/{sched.id}/accept-source-schema")
+    if current_key is None or observed is False:
+        assert res.status_code == 502, res.text
+        assert store.get_schedule(sched.id).source_primary_key == ["id"]
+        assert store.get_schedule(sched.id).approval_request["status"] == "open"
+        return
     assert res.status_code == 200, res.text
-    expected = current_key if current_key is not None else ["id"]
-    assert store.get_schedule(sched.id).source_primary_key == expected
+    assert store.get_schedule(sched.id).source_primary_key == current_key
 
 
 @pytest.mark.parametrize("key_metadata", ["id", [None], [""], [1]])
