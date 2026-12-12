@@ -1432,6 +1432,9 @@ def _introspect_snowflake(**kwargs) -> dict[str, Any]:
                     unique_meta = {
                         "primary_key_columns": desc_pk,
                         "unique_keys": [],
+                        "primary_key_observed": (
+                            getattr(cur, "_dataflow_desc_pk_observed", False) is True
+                        ),
                     }
                 else:
                     unique_meta = _snowflake_fetch_unique_keys(
@@ -1446,6 +1449,7 @@ def _introspect_snowflake(**kwargs) -> dict[str, Any]:
             "columns": columns,
             "schema": schema,
             "primary_key_columns": unique_meta.get("primary_key_columns") or [],
+            "primary_key_observed": unique_meta.get("primary_key_observed") is True,
             "unique_keys": unique_meta.get("unique_keys") or [],
         }
         if "table_kind" in unique_meta:

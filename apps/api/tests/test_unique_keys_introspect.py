@@ -334,6 +334,37 @@ def test_mysql_legacy_catalog_fallback_observes_primary_key():
     assert meta["primary_key_columns"] == ["id"]
 
 
+@pytest.mark.parametrize("rows, expected", [
+    ([], True),
+    ([("PK", "PRIMARY KEY", "TENANT", 1, "NO"),
+      ("PK", "PRIMARY KEY", "ID", 2, "NO")], True),
+    ([("PK", "PRIMARY KEY", None, 1, "NO")], False),
+    ([("PK", "PRIMARY KEY", "ID", 2, "NO")], False),
+    ([("PK", "PRIMARY KEY", "ID", 1, "NO"),
+      ("PK", "PRIMARY KEY", "ID", 2, "NO")], False),
+    ([("PK", "UNKNOWN", "ID", 1, "NO")], False),
+    ([("PK",)], False),
+])
+def test_snowflake_key_observation_requires_well_formed_parts(rows, expected):
+    from services.unique_key_introspect import _snowflake_fetch_unique_keys
+
+    cur = MagicMock()
+    cur.fetchall.return_value = rows
+    meta = _snowflake_fetch_unique_keys(cur, "Mixed", "ORDERS")
+    assert meta["primary_key_observed"] is expected
+    statement = str(cur.execute.call_args_list[0].args[0]).upper()
+    assert "TC.TABLE_SCHEMA = %S" in statement
+    assert "UPPER(TC.TABLE_SCHEMA)" not in statement
+
+
+def test_snowflake_catalog_failure_is_not_an_observed_empty_key():
+    from services.unique_key_introspect import _snowflake_fetch_unique_keys
+
+    cur = MagicMock()
+    cur.execute.side_effect = RuntimeError("catalog unavailable")
+    assert _snowflake_fetch_unique_keys(cur, "PUBLIC", "ORDERS")["primary_key_observed"] is False
+
+
 def test_pg_fetch_foreign_keys_groups_columns():
     cur = MagicMock()
     # pg_constraint row: name, col, ref schema, ref table, ref col,

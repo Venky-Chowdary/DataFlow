@@ -799,6 +799,11 @@ def snowflake_physical_column_rows(
     that is the SAMPLE_DATA hang. IS is only a fallback when DESC is empty
     without a missing-object error (compatible engines without DESC).
     """
+    try:
+        cur._dataflow_desc_pk_observed = False
+        cur._dataflow_desc_pk = []
+    except (AttributeError, TypeError):
+        logger.debug("Snowflake cursor does not support DESC key observation metadata")
     desc, desc_missing = _snowflake_desc_column_rows(cur, schema, table)
     if desc:
         return desc
@@ -843,8 +848,10 @@ def _snowflake_desc_column_rows(
     out: list[tuple[Any, ...]] = []
     pk_cols: list[str] = []
     unique_cols: list[str] = []
+    pk_observed = True
     for row in rows:
         if len(row) < 2:
+            pk_observed = False
             continue
         kind = str(row[2]).upper() if len(row) > 2 and row[2] is not None else "COLUMN"
         if kind != "COLUMN":
@@ -852,6 +859,7 @@ def _snowflake_desc_column_rows(
         name = str(row[0] or "")
         ddl = str(row[1] or "").strip()
         if not name or not ddl:
+            pk_observed = False
             continue
         nullable = "YES"
         if len(row) > 3 and row[3] is not None:
@@ -859,7 +867,10 @@ def _snowflake_desc_column_rows(
         # DESC carries the width inside the type text, so the typmod columns
         # stay None rather than being invented as zero.
         out.append((name, ddl, nullable, None, None, None, None))
-        if len(row) > 5 and str(row[5] or "").upper().startswith("Y"):
+        pk_flag = str(row[5] or "").strip().upper() if len(row) > 5 else ""
+        if pk_flag not in {"Y", "YES", "N", "NO"}:
+            pk_observed = False
+        if pk_flag in {"Y", "YES"}:
             pk_cols.append(name)
         if len(row) > 6 and str(row[6] or "").upper().startswith("Y"):
             unique_cols.append(name)
@@ -868,6 +879,7 @@ def _snowflake_desc_column_rows(
     try:
         cur._dataflow_desc_pk = pk_cols
         cur._dataflow_desc_unique = unique_cols
+        cur._dataflow_desc_pk_observed = bool(out) and pk_observed and len(pk_cols) <= 1
     except Exception:
         pass
     return out, False

@@ -11,7 +11,7 @@ from src.transfer.models import EndpointConfig
 
 
 @pytest.mark.parametrize("observed", [True, False])
-@pytest.mark.parametrize("dialect", ["postgresql", "mysql", "sqlserver", "oracle"])
+@pytest.mark.parametrize("dialect", ["postgresql", "mysql", "sqlserver", "oracle", "snowflake"])
 def test_source_catalog_preserves_primary_key_observation(monkeypatch, observed, dialect):
     from src.transfer.adapters_introspect import _introspect_table_schema_rich
 
@@ -41,7 +41,7 @@ def test_source_catalog_preserves_primary_key_observation(monkeypatch, observed,
 
 
 @pytest.mark.parametrize("observed", [True, False])
-@pytest.mark.parametrize("dialect", ["sqlserver", "oracle"])
+@pytest.mark.parametrize("dialect", ["sqlserver", "oracle", "snowflake"])
 def test_key_observation_drives_schedule_guard(monkeypatch, observed, dialect):
     from types import SimpleNamespace
 

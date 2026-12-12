@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from connectors.snowflake_conn import snowflake_physical_column_rows
 from services.schema_introspect import _introspect_snowflake
 
@@ -36,6 +38,33 @@ def test_physical_columns_use_desc_not_information_schema():
     assert [r[0] for r in rows] == ["C_CUSTKEY", "C_NAME"]
     assert any("DESC TABLE" in s.upper() for s in executed)
     assert not any("INFORMATION_SCHEMA.COLUMNS" in s.upper() for s in executed)
+    assert cur._dataflow_desc_pk_observed is True
+
+
+@pytest.mark.parametrize("rows, observed", [
+    ([("ID", "NUMBER", "COLUMN", "N", None, "Y")], True),
+    ([("ID", "NUMBER", "COLUMN", "N", None, "N")], True),
+    ([("ID", "NUMBER", "COLUMN", "N", None)], False),
+    ([("ID", "NUMBER", "COLUMN", "N", None, "?")], False),
+    ([("ID", "NUMBER", "COLUMN", "N", None, "Y"),
+      ("TENANT", "NUMBER", "COLUMN", "N", None, "Y")], False),
+])
+def test_desc_only_claims_key_when_flag_and_order_are_known(rows, observed):
+    cur = MagicMock()
+    cur.fetchall.return_value = rows
+    snowflake_physical_column_rows(cur, "PUBLIC", "ORDERS")
+    assert cur._dataflow_desc_pk_observed is observed
+
+
+def test_information_schema_fallback_clears_previous_desc_key():
+    cur = MagicMock()
+    cur._dataflow_desc_pk_observed = True
+    cur._dataflow_desc_pk = ["OLD"]
+    cur.fetchall.side_effect = [[], [("ID", "NUMBER", "NO")]]
+    rows = snowflake_physical_column_rows(cur, "PUBLIC", "ORDERS")
+    assert rows[0][0] == "ID"
+    assert cur._dataflow_desc_pk_observed is False
+    assert cur._dataflow_desc_pk == []
 
 
 def test_missing_table_desc_does_not_scan_information_schema():
@@ -87,9 +116,36 @@ def test_named_dest_introspect_skips_constraints_join_and_sets_timeout():
         )
     assert out["ok"] is True
     assert [c["name"] for c in out["columns"]] == ["ID"]
+    assert out["primary_key_observed"] is True
     joined = "\n".join(executed).upper()
     assert "STATEMENT_TIMEOUT_IN_SECONDS" in joined
     assert "DESC TABLE" in joined
     assert "TABLE_CONSTRAINTS" not in joined
     assert "KEY_COLUMN_USAGE" not in joined
     assert any("SNOWFLAKE_SAMPLE_DATA" in w for w in (out.get("warnings") or []))
+
+
+@pytest.mark.parametrize("rows, observed, keys", [
+    ([("ID", "NUMBER", "COLUMN", "N", None, "Y")], True, ["ID"]),
+    ([("ID", "NUMBER", "COLUMN", "N", None, "N")], True, []),
+    ([("ID", "NUMBER", "COLUMN", "N", None)], False, []),
+    ([("ID", "NUMBER", "COLUMN", "N", None, "Y"),
+      ("TENANT", "NUMBER", "COLUMN", "N", None, "Y")], False, ["ID", "TENANT"]),
+])
+def test_named_source_propagates_desc_key_observation(rows, observed, keys):
+    conn = MagicMock()
+    cur = MagicMock()
+    conn.cursor.return_value.__enter__.return_value = cur
+    cur.fetchall.return_value = rows
+    with (
+        patch("connectors.snowflake_conn.get_connection", return_value=conn),
+        patch("connectors.snowflake_conn.normalize_account", return_value="acct"),
+        patch("services.schema_introspect._snowflake_resolve_schema",
+              return_value=("PUBLIC", [], "")),
+    ):
+        out = _introspect_snowflake(
+            host="acct", database="db", username="u", schema="PUBLIC", table="orders"
+        )
+    assert out["ok"] is True
+    assert out["primary_key_observed"] is observed
+    assert out["primary_key_columns"] == keys

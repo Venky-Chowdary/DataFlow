@@ -824,6 +824,9 @@ def _snowflake_fetch_unique_keys(cur: Any, schema: str, table: str) -> dict[str,
     unique_keys: list[dict[str, Any]] = []
     by_name: dict[str, dict[str, Any]] = {}
     row_has_rely = False
+    observed = True
+    primary_name = ""
+    primary_columns: list[str] = []
     try:
         try:
             cur.execute(
@@ -841,7 +844,7 @@ def _snowflake_fetch_unique_keys(cur: Any, schema: str, table: str) -> dict[str,
                  AND tc.constraint_name = kcu.constraint_name
                  AND tc.table_schema = kcu.table_schema
                  AND tc.table_name = kcu.table_name
-                WHERE UPPER(tc.table_schema) = UPPER(%s)
+                WHERE tc.table_schema = %s
                   AND tc.table_name = %s
                   AND tc.constraint_type IN ('PRIMARY KEY', 'UNIQUE')
                 ORDER BY tc.constraint_type, tc.constraint_name, kcu.ordinal_position
@@ -865,7 +868,7 @@ def _snowflake_fetch_unique_keys(cur: Any, schema: str, table: str) -> dict[str,
                      AND tc.constraint_name = kcu.constraint_name
                      AND tc.table_schema = kcu.table_schema
                      AND tc.table_name = kcu.table_name
-                    WHERE UPPER(tc.table_schema) = UPPER(%s)
+                    WHERE tc.table_schema = %s
                       AND tc.table_name = %s
                       AND tc.constraint_type IN ('PRIMARY KEY', 'UNIQUE')
                     ORDER BY tc.constraint_type, tc.constraint_name, kcu.ordinal_position
@@ -888,7 +891,7 @@ def _snowflake_fetch_unique_keys(cur: Any, schema: str, table: str) -> dict[str,
                  AND tc.constraint_name = kcu.constraint_name
                  AND tc.table_schema = kcu.table_schema
                  AND tc.table_name = kcu.table_name
-                WHERE UPPER(tc.table_schema) = UPPER(%s)
+                WHERE tc.table_schema = %s
                   AND tc.table_name = %s
                   AND tc.constraint_type IN ('PRIMARY KEY', 'UNIQUE')
                 ORDER BY tc.constraint_type, tc.constraint_name, kcu.ordinal_position
@@ -898,11 +901,28 @@ def _snowflake_fetch_unique_keys(cur: Any, schema: str, table: str) -> dict[str,
         for raw in cur.fetchall() or []:
             fields = tuple(raw)
             if len(fields) < 5:
+                observed = False
                 continue
-            name, ctype, col, _ord, enforced = fields[:5]
+            name, ctype, col, ordinal, enforced = fields[:5]
+            if not name or ctype not in ("PRIMARY KEY", "UNIQUE"):
+                observed = False
+                continue
             rely = _snowflake_rely(fields[5]) if row_has_rely and len(fields) > 5 else None
             key = str(name)
             is_primary = str(ctype).upper() == "PRIMARY KEY"
+            if is_primary:
+                if (
+                    (primary_name and primary_name != key)
+                    or not isinstance(col, str)
+                    or not col.strip()
+                    or col in primary_columns
+                    or isinstance(ordinal, bool)
+                    or str(ordinal) != str(len(primary_columns) + 1)
+                ):
+                    observed = False
+                primary_name = key
+                if isinstance(col, str):
+                    primary_columns.append(col)
             bucket = by_name.setdefault(
                 key,
                 {
@@ -925,8 +945,12 @@ def _snowflake_fetch_unique_keys(cur: Any, schema: str, table: str) -> dict[str,
                 bucket["rely"] = False
             if col:
                 bucket["columns"].append(str(col))
-    except Exception:
-        return {"primary_key_columns": [], "unique_keys": [], "table_kind": ""}
+    except Exception as exc:
+        logger.warning("Snowflake constraint catalog unavailable for %s.%s: %s", schema, table, exc)
+        return {
+            "primary_key_columns": [], "unique_keys": [], "table_kind": "",
+            "primary_key_observed": False,
+        }
 
     table_kind = _snowflake_table_kind(cur, schema, table)
     for bucket in by_name.values():
@@ -939,6 +963,7 @@ def _snowflake_fetch_unique_keys(cur: Any, schema: str, table: str) -> dict[str,
         "primary_key_columns": pk,
         "unique_keys": unique_keys,
         "table_kind": table_kind,
+        "primary_key_observed": observed,
     }
 
 

@@ -299,7 +299,16 @@ SQL Server metadata visibility and live acceptance remain unverified. Oracle
 now also reports constraint-catalog observation status and uses the resolved
 exact table identity, avoiding a different uppercase table's keys for quoted
 identifiers. Malformed key parts and catalog failures are marked unavailable.
-These are mocked tests, not live Oracle catalog or privilege acceptance. Other
+These are mocked tests, not live Oracle catalog or privilege acceptance.
+Snowflake's named-table probe now carries explicit DESC key-observation
+status and clears stale cursor metadata before each probe. Missing or invalid
+key flags, an information-schema fallback and composite DESC keys are not
+treated as verified: DESC lists columns in table order, not necessarily
+primary-key order. Consequently a schedule with an established composite key
+may hold until key order can be verified; this is a conservative restriction,
+not composite-key support. The separate constraint catalog uses the exact
+resolved schema, and its malformed results are marked unavailable. Live
+Snowflake role visibility and catalog behavior remain unverified. Other
 catalog adapters can still normalize unavailable key
 metadata to an empty list and need equivalent provenance.
 Local tests cover success, failure, schedule edits, grant replacement and these
