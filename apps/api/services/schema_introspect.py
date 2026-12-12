@@ -4032,6 +4032,7 @@ def _introspect_sqlite(
                 "columns": columns,
                 "schema": "",
                 "primary_key_columns": unique_meta.get("primary_key_columns") or [],
+                "primary_key_observed": unique_meta.get("primary_key_observed") is True,
                 "unique_keys": unique_meta.get("unique_keys") or [],
                 "foreign_keys": foreign_keys,
                 "foreign_keys_meta": foreign_keys_meta,

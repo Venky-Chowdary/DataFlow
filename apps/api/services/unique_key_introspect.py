@@ -1407,16 +1407,37 @@ def _sqlite_fetch_unique_keys(
     The key stays enforced.
     """
     pk_ord: list[tuple[int, str]] = []
+    observed = bool(info_rows)
     for row in info_rows or []:
         # PRAGMA table_info: cid, name, type, notnull, dflt_value, pk
         try:
-            name = str(row[1])
-            pk_flag = int(row[5] or 0)
-        except Exception:
+            name, raw_flag = row[1], row[5]
+            if (
+                not isinstance(name, str)
+                or not name.strip()
+                or isinstance(raw_flag, bool)
+                or not (
+                    isinstance(raw_flag, int)
+                    or (isinstance(raw_flag, str) and raw_flag.isdecimal())
+                )
+            ):
+                observed = False
+                continue
+            pk_flag = int(raw_flag)
+        except (IndexError, TypeError, ValueError, OverflowError):
+            observed = False
+            continue
+        if pk_flag < 0:
+            observed = False
             continue
         if pk_flag > 0:
             pk_ord.append((pk_flag, name))
     pk_ord.sort(key=lambda x: x[0])
+    observed = (
+        observed
+        and [ordinal for ordinal, _name in pk_ord] == list(range(1, len(pk_ord) + 1))
+        and len({name.casefold() for _ordinal, name in pk_ord}) == len(pk_ord)
+    )
     pk_cols = [name for _, name in pk_ord]
 
     unique_keys: list[dict[str, Any]] = []
@@ -1488,4 +1509,8 @@ def _sqlite_fetch_unique_keys(
             )
     except Exception as exc:
         logger.debug("sqlite unique index introspect failed: %s", exc, exc_info=exc)
-    return {"primary_key_columns": pk_cols, "unique_keys": unique_keys}
+    return {
+        "primary_key_columns": pk_cols,
+        "unique_keys": unique_keys,
+        "primary_key_observed": observed,
+    }

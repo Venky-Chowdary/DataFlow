@@ -309,7 +309,9 @@ may hold until key order can be verified; this is a conservative restriction,
 not composite-key support. The separate constraint catalog uses the exact
 resolved schema, and its malformed results are marked unavailable. Live
 Snowflake role visibility and catalog behavior remain unverified. Other
-catalog adapters can still normalize unavailable key
+SQLite PRAGMA primary-key order and catalog completeness are also tracked;
+local SQLite tests verify that removing a single or composite key blocks the
+next schedule run. Other catalog adapters can still normalize unavailable key
 metadata to an empty list and need equivalent provenance.
 Local tests cover success, failure, schedule edits, grant replacement and these
 acceptance paths.

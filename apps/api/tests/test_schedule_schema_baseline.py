@@ -13,6 +13,8 @@ their behalf.
 
 from __future__ import annotations
 
+import sqlite3
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -181,6 +183,37 @@ def test_observed_empty_primary_key_still_refuses_key_removal(monkeypatch):
         runner._guard_source_schema_drift(sched, _Request(), observed=observed)
     assert any(e["kind"] == "primary_key_change" for e in excinfo.value.evidence["breaking"])
     assert observed == {}
+
+
+@pytest.mark.parametrize("primary_key", ["id", "tenant, id"])
+def test_sqlite_live_key_removal_holds_schedule(tmp_path, primary_key):
+    import services.schedule_runner as runner
+    from src.transfer.models import EndpointConfig
+
+    path = tmp_path / "source.db"
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            f"CREATE TABLE orders (id INTEGER, tenant INTEGER, PRIMARY KEY ({primary_key}))"
+        )
+    endpoint = EndpointConfig(kind="database", format="sqlite", database=str(path), table="orders")
+    first = runner.probe_schedule_source_schema(endpoint)
+    assert first["primary_key_observed"] is True
+    assert first["primary_key_columns"] == [part.strip() for part in primary_key.split(",")]
+    sched = SimpleNamespace(
+        id="sqlite-live", source_schema=first["schema"], source_primary_key=first["primary_key_columns"],
+        schema_policy="manual_review", backfill_new_fields=False, cursor_column="", workspace_id="",
+    )
+    request = SimpleNamespace(
+        source=endpoint, mappings=[{"source": "id", "target": "id"},
+                                   {"source": "tenant", "target": "tenant"}],
+    )
+    with sqlite3.connect(path) as conn:
+        conn.execute("DROP TABLE orders")
+        conn.execute("CREATE TABLE orders (id INTEGER, tenant INTEGER)")
+    with pytest.raises(ValueError) as error:
+        runner._guard_source_schema_drift(sched, request)
+    assert error.value.code == "SOURCE_SCHEMA_DRIFT"
+    assert any(item["kind"] == "primary_key_change" for item in error.value.evidence["breaking"])
 
 
 def test_accepting_the_new_shape_clears_the_finding():

@@ -148,6 +148,7 @@ def test_sqlite_fetch_unique_keys_from_pragma():
     ]
     meta = _sqlite_fetch_unique_keys(cur, '"users"', info_rows)
     assert meta["primary_key_columns"] == ["id"]
+    assert meta["primary_key_observed"] is True
     names = {u["name"]: u for u in meta["unique_keys"]}
     assert names["PRIMARY"]["enforced"] is True
     assert names["uq_email"]["columns"] == ["email"]
@@ -155,6 +156,23 @@ def test_sqlite_fetch_unique_keys_from_pragma():
     assert names["uq_email"]["case_insensitive"] is False
     executed = " ".join(str(call.args[0]) for call in cur.execute.call_args_list)
     assert "sqlite_master" not in executed
+
+
+def test_sqlite_unreadable_primary_key_part_is_not_observed():
+    cur = MagicMock()
+    cur.fetchall.return_value = []
+    invalid_rows = [
+        [],
+        [(0, "id", "INTEGER", 1, None, "invalid")],
+        [(0, "id", "INTEGER", 1, None, None)],
+        [(0, "id", "INTEGER", 1, None, -1)],
+        [(0, "id", "INTEGER", 1, None, 2)],
+        [(0, "id", "INTEGER", 1, None, 1), (1, "other", "INTEGER", 1, None, 1)],
+        [(0, "id", "INTEGER", 1, None, 1), (1, "ID", "INTEGER", 1, None, 2)],
+    ]
+    for rows in invalid_rows:
+        meta = _sqlite_fetch_unique_keys(cur, '"users"', rows)
+        assert meta["primary_key_observed"] is False
 
 
 def test_sqlite_short_index_list_does_not_invent_a_partial_predicate():
