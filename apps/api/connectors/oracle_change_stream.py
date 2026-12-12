@@ -419,7 +419,7 @@ class OracleFlashbackCdc:
                         else:
                             updates.append(clean)
                     # Incomplete page means the SCN window was fully drained.
-                    self.scn = max(next_scn, head_scn)
+                    next_scn = max(next_scn, head_scn)
         except RuntimeError:
             raise
         except Exception as exc:
@@ -427,7 +427,7 @@ class OracleFlashbackCdc:
             raise
 
         self.phase = "streaming"
-        token = encode_oracle_resume_token(self.scn, table=self.table, phase="streaming")
+        token = encode_oracle_resume_token(next_scn, table=self.table, phase="streaming")
         if inserts or updates or deletes:
             yield ChangeBatch(inserts=inserts, updates=updates, deletes=deletes, resume_token=token)
         else:

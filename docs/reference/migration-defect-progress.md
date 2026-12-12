@@ -95,6 +95,11 @@ rather than deleting every source field named `DF_RN`, `DF_OP`, or `DF_SCN`.
 Mocked tests cover these name collisions and malformed metadata shapes. Oracle
 may reject a duplicate alias in a legacy offset query; such an error propagates
 without a handoff. Live acceptance of these names remains outstanding.
+The Flashback poll now advances its in-memory SCN only after the consumer
+acknowledges its batch. Previously a failed destination apply left the same
+reader at the later SCN, so retrying it could skip that batch. Local tests
+exercise failure, replay and acknowledgment; durable-checkpoint and live Oracle
+recovery still require integration acceptance.
 Flashback polling now also propagates source read failures rather than logging
 and returning an empty poll. Tests inject failures while reading the SCN,
 querying versions and fetching rows, and verify that no batch is applied and

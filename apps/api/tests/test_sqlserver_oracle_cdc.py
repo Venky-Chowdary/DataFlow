@@ -294,6 +294,62 @@ def test_oracle_flashback_preserves_valid_delete_and_advances_scn() -> None:
     assert decode_oracle_resume_token(batches[0].resume_token)["scn"] == 20
 
 
+def test_oracle_flashback_replays_batch_until_acknowledged() -> None:
+    from src.transfer.cdc_transfer import _drain_log_reader
+
+    token = encode_oracle_resume_token(10, table="orders", phase="streaming")
+    cdc = OracleFlashbackCdc(
+        {"username": "APP"}, table="orders", primary_key="id", resume_token=token,
+    )
+    conn, cur = MagicMock(), MagicMock()
+    conn.__enter__.return_value = conn
+    conn.cursor.return_value.__enter__.return_value = cur
+    cur.fetchone.return_value = (20,)
+    cur.description = [("ID",), ("DF_OP",), ("DF_SCN",)]
+    cur.fetchall.return_value = [(1, "I", 12)]
+    with patch.object(cdc, "_conn", return_value=conn), patch.object(cdc, "_acquire_cdc_lease"):
+        with pytest.raises(OSError, match="destination failed"):
+            _drain_log_reader(
+                cdc, MagicMock(side_effect=OSError("destination failed")),
+                max_idle=1, max_rounds=1, sleep_sec=0,
+            )
+        assert cdc.scn == 10
+        replay, = list(cdc.poll())
+        assert replay.inserts[0]["ID"] == "1"
+        assert cdc.scn == 10
+        cdc.ack(replay.resume_token)
+        assert cdc.scn == 20
+        idle, = list(cdc.poll())
+        assert not idle.inserts
+
+
+def test_oracle_flashback_drain_acknowledges_after_apply() -> None:
+    from src.transfer.cdc_transfer import _drain_log_reader
+
+    token = encode_oracle_resume_token(10, table="orders", phase="streaming")
+    cdc = OracleFlashbackCdc(
+        {"username": "APP"}, table="orders", primary_key="id", resume_token=token,
+    )
+    conn, cur = MagicMock(), MagicMock()
+    conn.__enter__.return_value = conn
+    conn.cursor.return_value.__enter__.return_value = cur
+    cur.fetchone.return_value = (20,)
+    cur.description = [("ID",), ("DF_OP",), ("DF_SCN",)]
+    cur.fetchall.return_value = [(1, "I", 12)]
+    seen = []
+
+    def apply(change):
+        seen.append((cdc.scn, list(change.inserts)))
+        cdc.ack(change.resume_token)
+        return bool(change.inserts)
+
+    with patch.object(cdc, "_conn", return_value=conn), patch.object(cdc, "_acquire_cdc_lease"):
+        _drain_log_reader(cdc, apply, max_idle=1, max_rounds=2, sleep_sec=0)
+    assert [scn for scn, _ in seen] == [10, 20]
+    assert seen[0][1][0]["ID"] == "1"
+    assert cdc.scn == 20
+
+
 def test_oracle_flashback_excludes_pre_window_versions_before_limiting() -> None:
     token = encode_oracle_resume_token(10, table="orders", phase="streaming")
     cdc = OracleFlashbackCdc(
