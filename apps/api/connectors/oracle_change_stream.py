@@ -335,6 +335,7 @@ class OracleFlashbackCdc:
         deletes: list[str] = []
         next_scn = self.scn
         pk = self.primary_key
+        seen_keys: set[str] = set()
         try:
             with self._conn() as conn:
                 with conn.cursor() as cur:
@@ -381,14 +382,21 @@ class OracleFlashbackCdc:
                         self._last_event_at = datetime.now(timezone.utc)
                         clean = {str(k).upper(): wire_cell(v) for k, v in rec.items()}
                         key = clean.get(pk, "")
-                        if str(op).upper() == "D":
-                            from services.cdc_identity import is_present_cdc_row_key
+                        from services.cdc_identity import is_present_cdc_row_key
 
-                            if not is_present_cdc_row_key(key):
-                                raise RuntimeError(
-                                    "Oracle Flashback CDC delete has no usable primary key; "
-                                    "refusing to advance the SCN watermark."
-                                )
+                        if not is_present_cdc_row_key(key):
+                            raise RuntimeError(
+                                f"Oracle Flashback CDC {str(op).upper()} event has no usable primary key; "
+                                "refusing to advance the SCN watermark."
+                            )
+                        if key in seen_keys:
+                            raise RuntimeError(
+                                "Oracle Flashback CDC found multiple versions of the same primary key "
+                                "in one poll; refusing to apply reordered changes or advance the SCN. "
+                                "Use LogMiner or recover with a consistent resnapshot."
+                            )
+                        seen_keys.add(key)
+                        if str(op).upper() == "D":
                             deletes.append(key)
                         elif str(op).upper() == "I":
                             inserts.append(clean)

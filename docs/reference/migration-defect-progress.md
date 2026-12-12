@@ -74,6 +74,14 @@ without a usable key now fails without advancing the SCN rather than silently
 discarding the delete. Local mocked-reader and transfer-routing tests cover
 these safeguards; they do not prove live Oracle behavior or implement composite
 Flashback support.
+The reader also refuses a poll containing multiple versions of the same key:
+separate insert/update/delete lists cannot preserve their source order, so a
+delete followed by a recreation could otherwise leave the row deleted. Missing
+keys on inserts and updates are refused as well. This is a conservative
+availability restriction, not ordered-change support: an affected watermark
+cannot progress until the operator uses another supported capture method or
+plans a consistent recovery. Live Flashback ordering, primary-key changes and
+undo-window completeness remain unverified.
 Flashback polling now also propagates source read failures rather than logging
 and returning an empty poll. Tests inject failures while reading the SCN,
 querying versions and fetching rows, and verify that no batch is applied and

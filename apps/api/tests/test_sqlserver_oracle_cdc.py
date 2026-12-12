@@ -210,7 +210,7 @@ def test_oracle_flashback_refuses_delete_without_key_without_advancing_scn(key) 
     cur.description = [("ID",), ("DF_OP",), ("DF_SCN",)]
     cur.fetchall.return_value = [(1, "I", 12), (key, "D", 15)]
     with patch.object(cdc, "_conn", return_value=conn), patch.object(cdc, "_acquire_cdc_lease"):
-        with pytest.raises(RuntimeError, match="delete.*primary key"):
+        with pytest.raises(RuntimeError, match="D event.*primary key"):
             list(cdc.poll())
     assert cdc.scn == 10
 
@@ -230,6 +230,65 @@ def test_oracle_flashback_preserves_valid_delete_and_advances_scn() -> None:
         batches = list(cdc.poll())
     assert batches[0].deletes == ["0"]
     assert decode_oracle_resume_token(batches[0].resume_token)["scn"] == 20
+
+
+@pytest.mark.parametrize("operations", [("D", "I"), ("I", "D"), ("I", "U"), ("U", "U")])
+def test_oracle_flashback_refuses_multiple_versions_for_same_key(operations) -> None:
+    from src.transfer.cdc_transfer import _drain_log_reader
+
+    token = encode_oracle_resume_token(10, table="orders", phase="streaming")
+    cdc = OracleFlashbackCdc(
+        {"username": "APP"}, table="orders", primary_key="id", resume_token=token,
+    )
+    conn, cur = MagicMock(), MagicMock()
+    conn.__enter__.return_value = conn
+    conn.cursor.return_value.__enter__.return_value = cur
+    cur.fetchone.return_value = (20,)
+    cur.description = [("ID",), ("VAL",), ("DF_OP",), ("DF_SCN",)]
+    cur.fetchall.return_value = [(1, "old", operations[0], 12), (1, "new", operations[1], 15)]
+    apply_one = MagicMock()
+    with patch.object(cdc, "_conn", return_value=conn), patch.object(cdc, "_acquire_cdc_lease"):
+        with pytest.raises(RuntimeError, match="multiple versions.*primary key"):
+            _drain_log_reader(cdc, apply_one, max_idle=1, max_rounds=1, sleep_sec=0)
+    apply_one.assert_not_called()
+    assert cdc.scn == 10
+
+
+@pytest.mark.parametrize("operation", ["I", "U"])
+def test_oracle_flashback_refuses_unkeyed_write(operation) -> None:
+    token = encode_oracle_resume_token(10, table="orders", phase="streaming")
+    cdc = OracleFlashbackCdc(
+        {"username": "APP"}, table="orders", primary_key="id", resume_token=token,
+    )
+    conn, cur = MagicMock(), MagicMock()
+    conn.__enter__.return_value = conn
+    conn.cursor.return_value.__enter__.return_value = cur
+    cur.fetchone.return_value = (20,)
+    cur.description = [("ID",), ("DF_OP",), ("DF_SCN",)]
+    cur.fetchall.return_value = [(None, operation, 12)]
+    with patch.object(cdc, "_conn", return_value=conn), patch.object(cdc, "_acquire_cdc_lease"):
+        with pytest.raises(RuntimeError, match="no usable primary key"):
+            list(cdc.poll())
+    assert cdc.scn == 10
+
+
+def test_oracle_flashback_allows_mixed_events_for_distinct_exact_keys() -> None:
+    token = encode_oracle_resume_token(10, table="orders", phase="streaming")
+    cdc = OracleFlashbackCdc(
+        {"username": "APP"}, table="orders", primary_key="id", resume_token=token,
+    )
+    conn, cur = MagicMock(), MagicMock()
+    conn.__enter__.return_value = conn
+    conn.cursor.return_value.__enter__.return_value = cur
+    cur.fetchone.return_value = (20,)
+    cur.description = [("ID",), ("DF_OP",), ("DF_SCN",)]
+    cur.fetchall.return_value = [("1", "D", 12), (" 1", "I", 13), ("2", "U", 14)]
+    with patch.object(cdc, "_conn", return_value=conn), patch.object(cdc, "_acquire_cdc_lease"):
+        batch, = list(cdc.poll())
+    assert batch.deletes == ["1"]
+    assert batch.inserts[0]["ID"] == " 1"
+    assert batch.updates[0]["ID"] == "2"
+    assert decode_oracle_resume_token(batch.resume_token)["scn"] == 20
 
 
 @pytest.mark.parametrize("stage", ["head", "versions", "fetch"])
