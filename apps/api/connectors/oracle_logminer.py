@@ -367,6 +367,10 @@ def encode_logminer_token(
     return json.dumps(payload, separators=(",", ":"))
 
 
+class OracleLogMinerResumeTokenInvalid(ValueError):
+    """A LogMiner checkpoint cannot safely identify a resume position."""
+
+
 def decode_logminer_token(token: Any) -> dict[str, Any]:
     empty = {
         "scn": 0,
@@ -387,52 +391,57 @@ def decode_logminer_token(token: Any) -> dict[str, Any]:
         "txn_buffer": False,
         "scn_complete": False,
     }
-    if not token:
+    if token is None or token == "":
         return empty
-    try:
-        from services.cdc_resume_tokens import unwrap_resume_token
+    from services.cdc_resume_tokens import unwrap_resume_token
 
-        data = unwrap_resume_token(token)
-        if not isinstance(data, dict):
-            parsed = json.loads(str(data))
-            data = unwrap_resume_token(parsed)
-        if isinstance(data, dict) and data.get("kind") != "oracle-logminer":
-            logger.warning(
-                "Ignoring resume token with unexpected kind=%r",
-                data.get("kind"),
-            )
-        if isinstance(data, dict) and data.get("kind") == "oracle-logminer":
-            scn = int(data.get("scn") or 0)
-            phase = str(data.get("phase") or "streaming")
-            rs_id = str(data.get("rs_id") or "")
-            scn_complete = (
-                bool(data.get("scn_complete"))
-                if "scn_complete" in data
-                else phase == "streaming" and not rs_id and scn > 0
-            )
-            return {
-                "scn": scn,
-                "phase": phase,
-                "table": str(data.get("table") or ""),
-                "rs_id": rs_id,
-                "ssn": int(data.get("ssn") or 0),
-                "offset": int(data.get("offset") or 0),
-                "last_pk": str(data.get("last_pk") or ""),
-                # Legacy tokens predate the buffer: no open txns to re-mine.
-                "low_scn": int(data.get("low_scn") or 0) or scn,
-                "poll_scn": int(data.get("poll_scn") or 0),
-                "poll_rs_id": str(data.get("poll_rs_id") or ""),
-                "poll_ssn": int(data.get("poll_ssn") or 0),
-                "commit_scn": int(data.get("commit_scn") or 0),
-                "commit_rs_id": str(data.get("commit_rs_id") or ""),
-                "commit_ssn": int(data.get("commit_ssn") or 0),
-                "commit_xid": str(data.get("commit_xid") or ""),
-                "txn_buffer": bool(data.get("txn_buffer")),
-                "scn_complete": scn_complete,
-            }
-    except Exception as exc:
-        logger.warning("Exception suppressed: %s", exc, exc_info=exc)
-    return dict(empty)
+    data = unwrap_resume_token(token)
+    if not isinstance(data, dict) or data.get("kind") != "oracle-logminer":
+        raise OracleLogMinerResumeTokenInvalid("Invalid Oracle LogMiner checkpoint kind or format.")
+    phase = data.get("phase", "streaming")
+    if not isinstance(phase, str) or phase not in {"snapshot", "streaming"}:
+        raise OracleLogMinerResumeTokenInvalid("Invalid Oracle LogMiner checkpoint phase.")
+    if "scn" not in data:
+        raise OracleLogMinerResumeTokenInvalid("Oracle LogMiner checkpoint is missing its SCN.")
+    numbers: dict[str, int] = {}
+    for field in ("scn", "ssn", "offset", "low_scn", "poll_scn", "poll_ssn", "commit_scn", "commit_ssn"):
+        value = data.get(field, 0)
+        if (
+            isinstance(value, bool)
+            or not (isinstance(value, int) or (isinstance(value, str) and value.isdecimal()))
+        ):
+            raise OracleLogMinerResumeTokenInvalid(f"Invalid Oracle LogMiner checkpoint field: {field}.")
+        try:
+            numbers[field] = int(value)
+        except ValueError as exc:
+            raise OracleLogMinerResumeTokenInvalid(
+                f"Invalid Oracle LogMiner checkpoint field: {field}."
+            ) from exc
+        if numbers[field] < 0:
+            raise OracleLogMinerResumeTokenInvalid(f"Invalid Oracle LogMiner checkpoint field: {field}.")
+    if phase == "streaming" and numbers["scn"] == 0:
+        raise OracleLogMinerResumeTokenInvalid("Invalid Oracle LogMiner streaming SCN.")
+    for field in ("scn_complete", "txn_buffer"):
+        if field in data and not isinstance(data[field], bool):
+            raise OracleLogMinerResumeTokenInvalid(f"Invalid Oracle LogMiner checkpoint field: {field}.")
+    for field in ("table", "rs_id", "last_pk", "poll_rs_id", "commit_rs_id", "commit_xid"):
+        if field in data and not isinstance(data[field], str):
+            raise OracleLogMinerResumeTokenInvalid(f"Invalid Oracle LogMiner checkpoint field: {field}.")
+    scn = numbers["scn"]
+    rs_id = data.get("rs_id", "")
+    return {
+        **numbers,
+        "phase": phase,
+        "table": data.get("table", ""),
+        "rs_id": rs_id,
+        "last_pk": data.get("last_pk", ""),
+        "low_scn": numbers["low_scn"] or scn,
+        "poll_rs_id": data.get("poll_rs_id", ""),
+        "commit_rs_id": data.get("commit_rs_id", ""),
+        "commit_xid": data.get("commit_xid", ""),
+        "txn_buffer": data.get("txn_buffer", False),
+        "scn_complete": data.get("scn_complete", phase == "streaming" and not rs_id and scn > 0),
+    }
 
 
 def _logminer_options_sql(*, committed_only: bool = True) -> str:

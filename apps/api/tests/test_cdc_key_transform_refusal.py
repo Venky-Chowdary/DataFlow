@@ -83,9 +83,10 @@ def test_changed_key_delete_leaves_existing_destination_unchanged(tmp_path, monk
         assert conn.execute("SELECT id FROM docs").fetchall() == [("ABC",)]
 
 
-@pytest.mark.parametrize("refusal", ["key_transform", "bookmark_order"])
+@pytest.mark.parametrize("refusal", ["key_transform", "bookmark_order", "oracle_checkpoint"])
 def test_shared_reader_does_not_fallback_after_safety_refusal(refusal):
     from unittest.mock import MagicMock
+    from connectors.oracle_logminer import OracleLogMinerResumeTokenInvalid
     from services.sync_cursor import SyncContract
     from src.transfer.cdc_transfer import CdcKeyTransformUnsupported, _run_cdc_multi_stream
     from services.cdc_exactly_once import CdcSnapshotBookmarkOrderAmbiguous
@@ -96,11 +97,12 @@ def test_shared_reader_does_not_fallback_after_safety_refusal(refusal):
         SyncContract(name="a", sync_mode="cdc", primary_key="id"),
         SyncContract(name="b", sync_mode="cdc", primary_key="id"),
     ]
-    error = (
-        CdcKeyTransformUnsupported("CDC primary-key transform refused")
-        if refusal == "key_transform"
-        else CdcSnapshotBookmarkOrderAmbiguous("CDC bookmark ordering ambiguous")
-    )
+    errors = {
+        "key_transform": CdcKeyTransformUnsupported("CDC primary-key transform refused"),
+        "bookmark_order": CdcSnapshotBookmarkOrderAmbiguous("CDC bookmark ordering ambiguous"),
+        "oracle_checkpoint": OracleLogMinerResumeTokenInvalid("invalid checkpoint"),
+    }
+    error = errors[refusal]
     with (
         patch("src.transfer.cdc_transfer._judge_cdc_tables", return_value=[]),
         patch("src.transfer.cdc_transfer._run_cdc_shared_multi_table", side_effect=error),

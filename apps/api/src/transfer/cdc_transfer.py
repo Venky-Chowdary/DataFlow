@@ -39,6 +39,7 @@ from connectors.oracle_change_stream import (
 )
 from connectors.oracle_logminer import (
     OracleLogMinerCdc,
+    OracleLogMinerResumeTokenInvalid,
     is_unparsed_sql_redo,
     sql_redo_reject_detail,
 )
@@ -2484,6 +2485,7 @@ def _run_cdc_multi_stream(
                     CdcLeaseConflict, CdcDestinationSessionError, TransferCancelled,
                     CdcAddedColumnRefused, CdcKeyTransformUnsupported,
                     CdcSnapshotBookmarkOrderAmbiguous,
+                    OracleLogMinerResumeTokenInvalid,
                 ),
             ):
                 raise
@@ -4094,9 +4096,10 @@ def _run_cdc_single_stream(
             "oracle", src_cfg.get("schema"), username=src_cfg.get("username")
         ) or ""
         token_data = unwrap_resume_token(watermark)
-        flashback_resume = bool(watermark) and not (
+        logminer_resume = bool(watermark) and (
             isinstance(token_data, dict) and token_data.get("kind") == "oracle-logminer"
         )
+        flashback_resume = bool(watermark) and not logminer_resume
         if flashback_resume:
             decode_oracle_resume_token(watermark)
         cdc = None
@@ -4120,10 +4123,15 @@ def _run_cdc_single_stream(
         except Exception as exc:
             from services.cdc_lease import CdcLeaseConflict
 
-            if isinstance(exc, CdcLeaseConflict):
+            if logminer_resume or isinstance(exc, (CdcLeaseConflict, OracleLogMinerResumeTokenInvalid)):
                 raise
             cdc = None
         if cdc is None:
+            if logminer_resume:
+                raise RuntimeError(
+                    "Oracle LogMiner is unavailable; the existing LogMiner checkpoint "
+                    "cannot be switched to another capture mode automatically."
+                )
             try:
                 cdc = OracleFlashbackCdc(
                     {**src_cfg, "job_id": job_id},

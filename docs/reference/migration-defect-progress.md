@@ -75,6 +75,15 @@ choosing a consistent recovery; do not simply erase the watermark. These
 checks do not validate all LogMiner token formats or establish live Oracle
 recovery behavior.
 
+LogMiner also previously treated malformed or foreign nonempty checkpoints as
+an initial cursor, potentially restarting a snapshot. Its decoder now rejects
+invalid kinds, phases, positions and encoded flags, including on acknowledgment.
+An existing LogMiner checkpoint cannot automatically fall back to Flashback or
+query polling; a shared-reader checkpoint refusal cannot fall back to separate
+readers. Wrapped and legacy valid LogMiner token forms remain accepted in local
+tests. This is a conservative safety restriction, not proof of complete
+checkpoint identity validation or live Oracle recovery.
+
 Oracle Flashback's streaming path handles only a single key. Composite keys
 now receive an explicit refusal instead of an attribute error or fallback to
 query capture; LogMiner can still be selected separately. When LogMiner is

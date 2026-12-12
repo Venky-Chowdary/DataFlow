@@ -43,10 +43,8 @@ from services.cdc_snapshot_resume import (
 )
 
 
-def test_logminer_decoder_accepts_dict_and_wrapped_tokens_but_rejects_wrong_kind(
-    caplog,
-) -> None:
-    from connectors.oracle_logminer import decode_logminer_token
+def test_logminer_decoder_accepts_dict_and_wrapped_tokens_but_rejects_wrong_kind() -> None:
+    from connectors.oracle_logminer import OracleLogMinerResumeTokenInvalid, decode_logminer_token
 
     token = {
         "kind": "oracle-logminer",
@@ -77,8 +75,42 @@ def test_logminer_decoder_accepts_dict_and_wrapped_tokens_but_rejects_wrong_kind
         "scn_complete": False,
     }
     assert decode_logminer_token(json.dumps(json.dumps(token)))["scn"] == 1234
-    assert decode_logminer_token({"kind": "mssql-cdc", "lsn": "0abc"})["scn"] == 0
-    assert "unexpected kind" in caplog.text
+    with pytest.raises(OracleLogMinerResumeTokenInvalid):
+        decode_logminer_token({"kind": "mssql-cdc", "lsn": "0abc"})
+
+
+@pytest.mark.parametrize("token", [
+    "broken",
+    {},
+    '{"kind":"oracle-logminer","phase":"streaming"}',
+    '{"kind":"oracle-logminer","scn":"invalid"}',
+    '{"kind":"oracle-logminer","scn":12,"phase":"typo"}',
+    '{"kind":"oracle-logminer","scn":12,"phase":"streaming","ssn":-1}',
+    '{"kind":"oracle-logminer","scn":12.5}',
+    '{"kind":"oracle-logminer","scn":true}',
+    '{"kind":"oracle-logminer","scn":0,"phase":"streaming"}',
+    '{"kind":"oracle-logminer","scn":12,"scn_complete":"false"}',
+])
+def test_logminer_refuses_invalid_nonempty_checkpoints(token) -> None:
+    from connectors.oracle_logminer import OracleLogMinerCdc, OracleLogMinerResumeTokenInvalid
+
+    with pytest.raises(OracleLogMinerResumeTokenInvalid):
+        OracleLogMinerCdc({}, table="orders", primary_key="id", resume_token=token)
+
+
+def test_logminer_invalid_ack_does_not_change_cursor() -> None:
+    from connectors.oracle_logminer import (
+        OracleLogMinerCdc,
+        OracleLogMinerResumeTokenInvalid,
+        encode_logminer_token,
+    )
+
+    token = encode_logminer_token(1234, table="orders", rs_id="r", ssn=2)
+    reader = OracleLogMinerCdc({}, table="orders", primary_key="id", resume_token=token)
+    before = (reader.scn, reader.rs_id, reader.ssn, reader.resume_token)
+    with pytest.raises(OracleLogMinerResumeTokenInvalid):
+        reader.ack('{"kind":"oracle-logminer","scn":"invalid"}')
+    assert (reader.scn, reader.rs_id, reader.ssn, reader.resume_token) == before
 
 
 def test_mssql_decoder_accepts_dict_and_wrapped_tokens_but_rejects_wrong_kind(
