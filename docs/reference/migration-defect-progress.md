@@ -149,6 +149,17 @@ verify all existing destination points, or remove omitted data from records
 not touched by a run. Qdrant fast-copy, CDC, nested document and other live
 vector routes still require end-to-end acceptance.
 
+## D452: pgvector JSONB transform-proof reread
+
+**Status: partial; live route acceptance unverified.** The independent proof
+now uses the PostgreSQL reader's text projection for pgvector sources, matching
+the writer's JSONB representation instead of hashing a driver-decoded object.
+Local fake-connection tests cover PostgreSQL and pgvector JSONB text, escaped
+quotes, Unicode, empty objects and SQL NULL. A pinned transform-proof test
+verifies a correct HMAC and rejects a tampered destination hash. These tests
+do not establish end-to-end behavior against live pgvector, SQL Server,
+PostgreSQL, Oracle or SFTP connectors.
+
 ## D456: schema propagation before the first successful run
 
 **Status: open.** A local SQLite engine regression reproduces the failure:

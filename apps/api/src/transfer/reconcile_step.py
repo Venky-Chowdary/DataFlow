@@ -372,6 +372,9 @@ def _proof_source_batches(
     )
     from services.reconciliation import iter_select_row_dicts
 
+    from .connector_capabilities import source_read_driver
+
+    reader_type = source_read_driver(src_type)
     table_ref = warehouse_sql_table_ref(
         src_type,
         src_cfg,
@@ -390,7 +393,7 @@ def _proof_source_batches(
                 qcols = _snowflake_projection(
                     conn, source_endpoint, src_cfg, read_cols
                 )[0]
-            elif src_type in {"postgresql", "postgres"}:
+            elif reader_type in {"postgresql", "postgres"}:
                 # D331: see what the write's reader saw. It carries inet,
                 # interval, json, ranges… as engine text; the driver's decode
                 # renders them differently ('10.0.0.1' vs '10.0.0.1/32'), so
