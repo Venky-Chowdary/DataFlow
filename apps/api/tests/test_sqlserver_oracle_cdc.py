@@ -327,6 +327,78 @@ def test_oracle_flashback_snapshot_resume_refuses_missing_original_scn() -> None
     assert cdc.scn == 0
 
 
+@pytest.mark.parametrize("mode", ["scan", "keyset", "offset"])
+def test_oracle_flashback_snapshot_reads_at_handoff_scn(mode) -> None:
+    token = None
+    if mode != "scan":
+        token = encode_oracle_resume_token(
+            100, table="orders", phase="snapshot", offset=2,
+            last_pk="2" if mode == "keyset" else "", snapshot_pinned=True,
+        )
+    cdc = OracleFlashbackCdc(
+        {"username": "APP"}, table="orders", primary_key="id", resume_token=token,
+    )
+    conn, cur = MagicMock(), MagicMock()
+    conn.__enter__.return_value = conn
+    conn.cursor.return_value.__enter__.return_value = cur
+    cur.fetchone.return_value = (100,)
+    cur.description = [("ID",)]
+    cur.fetchall.return_value = [(3,)]
+    with patch.object(cdc, "_conn", return_value=conn), patch.object(cdc, "_acquire_cdc_lease"):
+        batches = list(cdc.snapshot())
+    query = next(c for c in cur.execute.call_args_list if "ORDER BY" in str(c.args[0]))
+    assert "AS OF SCN :SNAPSHOT_SCN" in str(query.args[0]).upper()
+    assert query.args[1]["snapshot_scn"] == 100
+    assert decode_oracle_resume_token(batches[0].resume_token)["snapshot_pinned"] is True
+
+
+def test_oracle_flashback_rejects_legacy_unpinned_snapshot_resume() -> None:
+    token = encode_oracle_resume_token(100, table="orders", phase="snapshot", last_pk="2")
+    cdc = OracleFlashbackCdc(
+        {"username": "APP"}, table="orders", primary_key="id", resume_token=token,
+    )
+    with patch.object(cdc, "_conn") as conn, patch.object(cdc, "_acquire_cdc_lease"):
+        with pytest.raises(RuntimeError, match="unpinned snapshot"):
+            list(cdc.snapshot())
+    conn.assert_not_called()
+
+
+def test_oracle_pinned_snapshot_marker_survives_token_persistence() -> None:
+    from services.cdc_resume_tokens import serialize_resume_token
+
+    token = encode_oracle_resume_token(
+        100, table="orders", phase="snapshot", offset=2, last_pk="2", snapshot_pinned=True
+    )
+    saved = serialize_resume_token(token)
+    cdc = OracleFlashbackCdc(
+        {"username": "APP"}, table="orders", primary_key="id", resume_token=saved
+    )
+    assert cdc.snapshot_pinned is True
+    assert (cdc.scn, cdc.phase, cdc.snapshot_offset, cdc.snapshot_last_pk) == (
+        100, "snapshot", 2, "2"
+    )
+
+
+def test_oracle_flashback_snapshot_too_old_does_not_emit_streaming_handoff() -> None:
+    cdc = OracleFlashbackCdc(
+        {"username": "APP"}, table="orders", primary_key="id", batch_size=1,
+    )
+    conn, cur = MagicMock(), MagicMock()
+    conn.__enter__.return_value = conn
+    conn.cursor.return_value.__enter__.return_value = cur
+    cur.fetchone.return_value = (100,)
+    cur.description = [("ID",)]
+    cur.fetchmany.side_effect = [[(1,)], OSError("ORA-01555: snapshot too old")]
+    with patch.object(cdc, "_conn", return_value=conn), patch.object(cdc, "_acquire_cdc_lease"):
+        batches = cdc.snapshot()
+        first = next(batches)
+        assert decode_oracle_resume_token(first.resume_token)["snapshot_pinned"] is True
+        with pytest.raises(OSError, match="ORA-01555"):
+            next(batches)
+    assert cdc.phase == "initial"
+    assert cdc.scn == 0
+
+
 def test_oracle_composite_flashback_refusal_never_falls_back_to_query() -> None:
     from connectors.oracle_change_stream import OracleFlashbackCompositeKeyUnsupported
     from src.transfer.cdc_transfer import run_cdc_database_transfer

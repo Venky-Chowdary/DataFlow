@@ -82,8 +82,17 @@ Flashback snapshots and streaming polls now refuse a missing or invalid current
 SCN, and a snapshot resume without its original SCN refuses rather than
 substituting a later handoff. A streaming head below the stored watermark is
 also refused; an unchanged head returns an idle batch without querying an
-inverted SCN range. These checks do not prove snapshot consistency under
-concurrent source changes or live Oracle recovery behavior.
+inverted SCN range. Fresh Flashback snapshots and their resumed pages now use
+`AS OF SCN` at the handoff SCN. Snapshot progress tokens mark this guarantee;
+older unpinned snapshot tokens are refused with recovery guidance rather than
+mixing two different source images. Before restarting, operators must reconcile
+or remove previously written snapshot rows using a destination-appropriate
+recovery plan; simply restarting can duplicate rows in append destinations.
+Oracle must retain sufficient undo for the entire snapshot and any resume;
+an expired snapshot must be recovered and restarted, not handed off to CDC.
+A mocked undo-retention failure is
+propagated without a streaming handoff. Live Oracle snapshot consistency,
+undo retention and recovery behavior remain unverified.
 
 **Story:** As an operator using CDC with mapped keys, I need inserts, updates,
 key-changing updates, deletes, census and verification to address the same

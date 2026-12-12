@@ -551,7 +551,7 @@ def test_sqlserver_native_keyset_resume_keeps_lsn() -> None:
 
 def test_oracle_keyset_resume_keeps_scn_and_skips_row_number() -> None:
     token = encode_oracle_resume_token(
-        1000, table="ORDERS", phase="snapshot", offset=2, last_pk="2"
+        1000, table="ORDERS", phase="snapshot", offset=2, last_pk="2", snapshot_pinned=True
     )
     assert decode_oracle_resume_token(token)["last_pk"] == "2"
     cdc = OracleFlashbackCdc(
@@ -584,7 +584,9 @@ def test_oracle_keyset_resume_keeps_scn_and_skips_row_number() -> None:
 
 
 def test_oracle_legacy_offset_resume_uses_row_number() -> None:
-    token = encode_oracle_resume_token(1000, table="ORDERS", phase="snapshot", offset=2)
+    token = encode_oracle_resume_token(
+        1000, table="ORDERS", phase="snapshot", offset=2, snapshot_pinned=True
+    )
     cdc = OracleFlashbackCdc(
         {"host": "localhost", "username": "APP"},
         table="orders",
@@ -971,7 +973,9 @@ def test_initial_snapshot_bookmark_uses_source_order(connector) -> None:
         cur.description = [("id",)]
         decode = decode_sqlserver_resume_token
     elif connector == "oracle_flashback":
-        token = encode_oracle_resume_token(1000, table="orders", phase="snapshot", last_pk="0")
+        token = encode_oracle_resume_token(
+            1000, table="orders", phase="snapshot", last_pk="0", snapshot_pinned=True
+        )
         cdc = OracleFlashbackCdc(
             {"username": "APP"}, table="orders", primary_key="id", batch_size=3, resume_token=token
         )

@@ -28,6 +28,7 @@ def encode_oracle_resume_token(
     phase: str = "streaming",
     offset: int = 0,
     last_pk: str = "",
+    snapshot_pinned: bool = False,
 ) -> str:
     payload: dict[str, Any] = {
         "kind": "oracle-scn",
@@ -38,6 +39,8 @@ def encode_oracle_resume_token(
     }
     if last_pk and phase == "snapshot":
         payload["last_pk"] = str(last_pk)
+    if phase == "snapshot" and snapshot_pinned:
+        payload["snapshot_pinned"] = True
     return json.dumps(payload, separators=(",", ":"))
 
 
@@ -60,6 +63,7 @@ def decode_oracle_resume_token(token: str | None) -> dict[str, Any]:
                 "offset": int(data.get("offset") or 0),
                 "table": str(data.get("table") or ""),
                 "last_pk": str(data.get("last_pk") or ""),
+                "snapshot_pinned": data.get("snapshot_pinned") is True,
             }
     except Exception as exc:
         logger.warning("Exception suppressed: %s", exc, exc_info=exc)
@@ -124,6 +128,7 @@ class OracleFlashbackCdc:
         self.phase = str(state.get("phase") or "initial")
         self.snapshot_offset = int(state.get("offset") or 0)
         self.snapshot_last_pk = str(state.get("last_pk") or "")
+        self.snapshot_pinned = state.get("snapshot_pinned") is True
         self._last_event_at: datetime | None = None
         self.cursor_key = (
             cursor_key or f"oracle-flashback:{self.schema}.{self.table.upper()}"
@@ -206,6 +211,11 @@ class OracleFlashbackCdc:
                 "Oracle Flashback CDC snapshot resume has no original SCN; "
                 "refusing to resume without its original handoff watermark."
             )
+        if self.phase == "snapshot" and not self.snapshot_pinned:
+            raise RuntimeError(
+                "Oracle Flashback CDC cannot safely resume an unpinned snapshot; "
+                "restart the snapshot with a recovery plan for previously written rows."
+            )
         self._acquire_cdc_lease()
         from connectors.sql_snapshot_scan import fetch_scan_page
         from services.cdc_snapshot_resume import (
@@ -236,31 +246,36 @@ class OracleFlashbackCdc:
                         # before the first page returns, and the rank itself is
                         # unused — resume seeks on the last PK.
                         cur.execute(
-                            f"SELECT t.* FROM {qualified} t ORDER BY {order_sql}"  # nosec B608
+                            f"SELECT t.* FROM {qualified} AS OF SCN :snapshot_scn t "  # nosec B608
+                            f"ORDER BY {order_sql}",
+                            {"snapshot_scn": handoff_scn},
                         )
                     while True:
                         if mode == "scan":
                             rows = fetch_scan_page(cur, self.batch_size)
                         elif mode == "keyset":
                             sql, params = snapshot_keyset_sql(
-                                table_ref=qualified,
+                                table_ref=f"{qualified} AS OF SCN :snapshot_scn",
                                 quoted_pk_columns=quoted,
                                 last_pk=last_pk,
                                 limit=self.batch_size,
                                 dialect="oracle",
                             )
-                            cur.execute(sql, params)
+                            if not isinstance(params, dict):
+                                raise TypeError("Oracle snapshot keyset parameters must use named binds")
+                            cur.execute(sql, {**params, "snapshot_scn": handoff_scn})
                             rows = cur.fetchall() or []
                         else:
                             cur.execute(
                                 f"""
                                 SELECT * FROM (
                                   SELECT t.*, ROW_NUMBER() OVER (ORDER BY {order_sql}) AS df_rn
-                                  FROM {qualified} t
+                                  FROM {qualified} AS OF SCN :snapshot_scn t
                                 )
                                 WHERE df_rn > :off AND df_rn <= :lim
                                 """,  # nosec B608
-                                {"off": offset, "lim": offset + self.batch_size},
+                                {"off": offset, "lim": offset + self.batch_size,
+                                 "snapshot_scn": handoff_scn},
                             )
                             rows = cur.fetchall() or []
                         cols = [d[0] for d in (cur.description or [])]
@@ -290,6 +305,7 @@ class OracleFlashbackCdc:
                                 phase="snapshot",
                                 offset=offset,
                                 last_pk=last_pk,
+                                snapshot_pinned=True,
                             ),
                         )
                         if len(rows) < self.batch_size:
