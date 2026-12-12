@@ -73,6 +73,17 @@ class OracleFlashbackCompositeKeyUnsupported(ValueError):
     """Flashback does not yet preserve composite identities for streaming deletes."""
 
 
+def _current_scn(cur: Any) -> int:
+    cur.execute("SELECT current_scn FROM v$database")
+    head = cur.fetchone()
+    if not head or head[0] is None or int(head[0]) <= 0:
+        raise RuntimeError(
+            "Oracle Flashback CDC could not read a valid current SCN; "
+            "refusing to continue without a safe watermark."
+        )
+    return int(head[0])
+
+
 class OracleFlashbackCdc:
     """SCN-watermarked change capture with real initial table dump."""
 
@@ -190,6 +201,11 @@ class OracleFlashbackCdc:
 
     def snapshot(self) -> Iterator[ChangeBatch]:
         """Full table dump at current SCN, then hand off to flashback versions."""
+        if self.phase == "snapshot" and self.scn <= 0:
+            raise RuntimeError(
+                "Oracle Flashback CDC snapshot resume has no original SCN; "
+                "refusing to resume without its original handoff watermark."
+            )
         self._acquire_cdc_lease()
         from connectors.sql_snapshot_scan import fetch_scan_page
         from services.cdc_snapshot_resume import (
@@ -213,9 +229,7 @@ class OracleFlashbackCdc:
             with self._conn() as conn:
                 with conn.cursor() as cur:
                     if not handoff_scn:
-                        cur.execute("SELECT current_scn FROM v$database")
-                        head = cur.fetchone()
-                        handoff_scn = int(head[0] or 0) if head else 0
+                        handoff_scn = _current_scn(cur)
                     if mode == "scan":
                         # Held scan: one ordered SELECT paged with fetchmany.
                         # ROW_NUMBER() here would rank every row of the table
@@ -308,9 +322,19 @@ class OracleFlashbackCdc:
         try:
             with self._conn() as conn:
                 with conn.cursor() as cur:
-                    cur.execute("SELECT current_scn FROM v$database")
-                    head = cur.fetchone()
-                    head_scn = int(head[0] or self.scn) if head else self.scn
+                    head_scn = _current_scn(cur)
+                    if head_scn < self.scn:
+                        raise RuntimeError(
+                            "Oracle Flashback CDC current SCN is behind the stored watermark; "
+                            "refusing to continue against a different or restored source."
+                        )
+                    if head_scn == self.scn:
+                        yield ChangeBatch(
+                            resume_token=encode_oracle_resume_token(
+                                self.scn, table=self.table, phase="streaming"
+                            ),
+                        )
+                        return
                     cur.execute(
                         f"""
                         SELECT * FROM (

@@ -40,7 +40,7 @@ class _Cur:
         self.sink.append(str(sql))
 
     def fetchone(self):
-        return (0,)
+        return (1,)
 
     def fetchall(self):
         return []

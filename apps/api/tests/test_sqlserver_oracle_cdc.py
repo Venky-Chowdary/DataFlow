@@ -260,6 +260,73 @@ def test_oracle_flashback_poll_errors_are_not_treated_as_idle(stage) -> None:
     assert cdc.scn == 10
 
 
+@pytest.mark.parametrize("head", [None, (None,), (0,), (9,)])
+def test_oracle_flashback_refuses_missing_or_regressed_head(head) -> None:
+    token = encode_oracle_resume_token(10, table="orders", phase="streaming")
+    cdc = OracleFlashbackCdc(
+        {"username": "APP"}, table="orders", primary_key="id", resume_token=token,
+    )
+    conn, cur = MagicMock(), MagicMock()
+    conn.__enter__.return_value = conn
+    conn.cursor.return_value.__enter__.return_value = cur
+    cur.fetchone.return_value = head
+    with patch.object(cdc, "_conn", return_value=conn), patch.object(cdc, "_acquire_cdc_lease"):
+        with pytest.raises(RuntimeError, match="current SCN"):
+            list(cdc.poll())
+    assert cur.execute.call_count == 1
+    assert cdc.scn == 10
+
+
+def test_oracle_flashback_unchanged_head_returns_idle_without_invalid_range() -> None:
+    token = encode_oracle_resume_token(10, table="orders", phase="streaming")
+    cdc = OracleFlashbackCdc(
+        {"username": "APP"}, table="orders", primary_key="id", resume_token=token,
+    )
+    conn, cur = MagicMock(), MagicMock()
+    conn.__enter__.return_value = conn
+    conn.cursor.return_value.__enter__.return_value = cur
+    cur.fetchone.return_value = (10,)
+    with patch.object(cdc, "_conn", return_value=conn), patch.object(cdc, "_acquire_cdc_lease"):
+        batches = list(cdc.poll())
+    assert cur.execute.call_count == 1
+    assert len(batches) == 1
+    assert not batches[0].inserts and not batches[0].updates and not batches[0].deletes
+    assert decode_oracle_resume_token(batches[0].resume_token)["scn"] == 10
+
+
+@pytest.mark.parametrize("head", [None, (None,), (0,)])
+def test_oracle_flashback_snapshot_refuses_missing_handoff_scn(head) -> None:
+    cdc = OracleFlashbackCdc({"username": "APP"}, table="orders", primary_key="id")
+    conn, cur = MagicMock(), MagicMock()
+    conn.__enter__.return_value = conn
+    conn.cursor.return_value.__enter__.return_value = cur
+    cur.fetchone.return_value = head
+    with patch.object(cdc, "_conn", return_value=conn), patch.object(cdc, "_acquire_cdc_lease"):
+        with pytest.raises(RuntimeError, match="current SCN"):
+            list(cdc.snapshot())
+    assert cur.execute.call_count == 1
+    assert cdc.scn == 0
+    assert cdc.phase == "initial"
+
+
+def test_oracle_flashback_snapshot_resume_refuses_missing_original_scn() -> None:
+    token = encode_oracle_resume_token(
+        0, table="orders", phase="snapshot", offset=4, last_pk="4"
+    )
+    cdc = OracleFlashbackCdc(
+        {"username": "APP"}, table="orders", primary_key="id", resume_token=token,
+    )
+    conn, cur = MagicMock(), MagicMock()
+    conn.__enter__.return_value = conn
+    conn.cursor.return_value.__enter__.return_value = cur
+    cur.fetchone.return_value = (20,)
+    with patch.object(cdc, "_conn", return_value=conn), patch.object(cdc, "_acquire_cdc_lease"):
+        with pytest.raises(RuntimeError, match="snapshot.*SCN"):
+            list(cdc.snapshot())
+    assert cur.execute.call_count == 0
+    assert cdc.scn == 0
+
+
 def test_oracle_composite_flashback_refusal_never_falls_back_to_query() -> None:
     from connectors.oracle_change_stream import OracleFlashbackCompositeKeyUnsupported
     from src.transfer.cdc_transfer import run_cdc_database_transfer

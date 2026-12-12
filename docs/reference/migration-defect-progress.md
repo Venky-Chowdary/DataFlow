@@ -78,6 +78,12 @@ Flashback polling now also propagates source read failures rather than logging
 and returning an empty poll. Tests inject failures while reading the SCN,
 querying versions and fetching rows, and verify that no batch is applied and
 the in-memory SCN remains unchanged.
+Flashback snapshots and streaming polls now refuse a missing or invalid current
+SCN, and a snapshot resume without its original SCN refuses rather than
+substituting a later handoff. A streaming head below the stored watermark is
+also refused; an unchanged head returns an idle batch without querying an
+inverted SCN range. These checks do not prove snapshot consistency under
+concurrent source changes or live Oracle recovery behavior.
 
 **Story:** As an operator using CDC with mapped keys, I need inserts, updates,
 key-changing updates, deletes, census and verification to address the same
