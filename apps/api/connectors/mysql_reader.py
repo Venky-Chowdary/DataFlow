@@ -293,12 +293,15 @@ def read_table_scan_batch(
     conn: Any | None = None,
     filter_column: str = "",
     filter_after: str | None = None,
+    order_columns: list[str] | None = None,
 ) -> ReadBatch:
     """Page one ``SELECT … ORDER BY`` with ``fetchmany`` — no OFFSET, one login.
 
     ``filter_column`` / ``filter_after`` bound the scan to ``cursor > watermark``
     (COUNT and SELECT alike) and order it by the cursor first — the incremental
     read for a table with no unique tie-break to seek on.
+    ``order_columns`` overrides the catalog-derived ordering when a caller must
+    resume against a particular key.
     """
     from connectors.sql_snapshot_scan import (
         close_table_scan,
@@ -349,7 +352,13 @@ def read_table_scan_batch(
                 username=username,
                 connection_string=connection_string,
             )
-            order_cols = _order_by_columns(cur, safe_table, columns, identity=identity)
+            order_cols = (
+                list(order_columns)
+                if order_columns is not None
+                else _order_by_columns(cur, safe_table, columns, identity=identity)
+            )
+            if order_columns is not None and not order_cols:
+                raise ValueError("MySQL snapshot scan requires at least one ordering column")
             order_by = _order_by_sql(order_cols)
             if filter_q:
                 order_by = f"{filter_q}, {order_by}"

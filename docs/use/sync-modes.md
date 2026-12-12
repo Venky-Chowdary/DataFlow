@@ -190,6 +190,15 @@ SCD2 is for SQL destinations. It is not exactly-once.
 CDC reads the source's change log instead of its tables, so it carries
 inserts, updates and deletes.
 
+- **Key mappings**: CDC refuses explicitly configured transforms, code
+  crosswalks, and omission on primary-key columns because delete keys do not
+  follow those rules. Use an untransformed key; changing the mapping does not
+  repair data written by earlier runs. Inferred or destination-specific key
+  conversions still require verification.
+- **Exactly-once snapshot bookmarks**: execution refuses a comparison when
+  inferred ordering and text ordering disagree, including some numeric keys
+  such as `2` and `10`. This prevents a known silent skip but can stop valid
+  numeric snapshots. Other source types and collations are not yet proven.
 - **Sources**: PostgreSQL (logical decoding), MySQL (binlog), MongoDB (change
   streams), Oracle (LogMiner) and SQL Server (CDC or change tracking). Validate
   refuses CDC for any other source.

@@ -270,6 +270,22 @@ strongest form is a five-layer ladder:
   failure path only; it is not a general check.
 - On some routes the full compare does not run at all. The job records the
   reason and the report says so.
+- If a population re-read or source row filter fails, the ladder declines
+  rather than comparing incomplete or unfiltered rows. Count-only evidence
+  is marked unproven; an independent measured failure or value digest retains
+  its own result.
+- An unexpected ladder error is logged and recorded as a decline; a run with
+  only count evidence is unproven.
+- When one of those errors leaves a count-only engine copy without value
+  proof, strict or maximum validation fails the job. Balanced validation can
+  complete but remains unproven.
+- The same applies when the ladder's row budget is exceeded and no value
+  proof is available: strict and maximum fail; balanced remains unproven.
+- For a requested dedupe key on a file export, a missing, NULL/ambiguous, or
+  uncomparable key makes the uniqueness check unverified unless a duplicate
+  was already found. Empty JSON strings are values and duplicate empty keys
+  fail the check. CSV read-back can represent an empty field as NULL, so it
+  cannot certify uniqueness for that key.
 - **Multi-table runs.** In a run that writes several tables, Gate-8 compares
   values for the last table only. Every other table has its row count, not
   its values, compared, so the Trust Report of a multi-table run is

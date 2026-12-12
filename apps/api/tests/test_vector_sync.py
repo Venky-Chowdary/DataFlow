@@ -63,6 +63,58 @@ def test_cdc_vector_delete_zero_is_an_idempotent_success(dest_type):
     assert result[3] == 0
 
 
+@pytest.mark.parametrize("dest_type", ["pgvector", "qdrant", "weaviate", "pinecone"])
+@pytest.mark.parametrize(
+    ("columns", "keys"),
+    [
+        (["id"], ["001", "1", "part\x1fkey"]),
+        (["tenant", "id"], ["west\x1f001", "west\x1f1"]),
+    ],
+)
+def test_cdc_vector_delete_preserves_exact_written_identity(dest_type, columns, keys):
+    from connectors.table_manager import delete_by_primary_keys
+
+    with (
+        patch("services.vector_sync.pgvector_delete_doc_keys", return_value=1) as pg,
+        patch("services.vector_sync.qdrant_delete_doc_keys", return_value=1) as qdrant,
+        patch("services.vector_sync.vector_engine_delete_doc_keys", return_value=1) as other,
+    ):
+        delete_by_primary_keys(dest_type, {}, "docs", columns, keys)
+    called = {"pgvector": pg, "qdrant": qdrant}.get(dest_type, other)
+    assert called.call_args.args[-1] == keys
+
+
+@pytest.mark.parametrize("dest_type", ["pgvector", "qdrant", "weaviate", "pinecone"])
+@pytest.mark.parametrize("bad_key", ["west", "west\x1fa\x1fb", "west\x1f", "\x1f1"])
+def test_cdc_vector_delete_refuses_entire_batch_with_invalid_key(dest_type, bad_key):
+    from connectors.table_manager import DestinationDeleteError, delete_by_primary_keys
+
+    with (
+        patch("services.vector_sync.pgvector_delete_doc_keys") as pg,
+        patch("services.vector_sync.qdrant_delete_doc_keys") as qdrant,
+        patch("services.vector_sync.vector_engine_delete_doc_keys") as other,
+    ):
+        with pytest.raises(DestinationDeleteError):
+            delete_by_primary_keys(dest_type, {}, "docs", ["tenant", "id"], ["ok\x1f1", bad_key])
+    pg.assert_not_called()
+    qdrant.assert_not_called()
+    other.assert_not_called()
+
+
+def test_cdc_delete_surfaces_invalid_vector_key_without_dispatch():
+    from connectors.table_manager import DestinationDeleteError
+    from services.cdc_engine import ChangeBatch
+    from src.transfer.cdc_transfer import _apply_cdc_deletes
+
+    with patch("services.vector_sync.qdrant_delete_doc_keys") as delete:
+        with pytest.raises(DestinationDeleteError):
+            _apply_cdc_deletes(
+                "qdrant", {}, "docs", ChangeBatch(deletes=["west\x1fa\x1fb"]),
+                ["tenant", "id"],
+            )
+    delete.assert_not_called()
+
+
 def test_document_chunk_ids_ignore_text_edits_and_share_document_identity():
     from services.document_chunking import _record
 
@@ -123,6 +175,133 @@ def test_canonical_document_key_preserves_unit_separator(destination):
     assert vector_doc_key((destination, 0, "0")) == f"{destination}\x1f0\x1f0"
 
 
+@pytest.mark.parametrize("value", [None, "", "   "])
+def test_incomplete_composite_key_cannot_be_used_or_vectorized(value):
+    from services.vector_sync import vector_record_key
+    from services.vectorization import vectorize_records
+
+    record = {"tenant": "west", "doc_id": value, "content": "data"}
+    assert vector_record_key(record, ["tenant", "doc_id"]) == ""
+    with pytest.raises(ValueError, match="identity.*doc_id"):
+        vectorize_records([record], identity_columns=["tenant", "doc_id"], model="hash/2")
+
+
+@pytest.mark.parametrize("dest", ["qdrant", pytest.param("pgvector", id="postgres-vector"), "weaviate", "pinecone", "milvus"])
+def test_incomplete_mapped_identity_aborts_vector_batch(dest):
+    from connectors.writer_common import prepare_records_for_vector_write
+
+    records, _, abort = prepare_records_for_vector_write(
+        headers=["tenant", "doc_id", "content"],
+        data_rows=[["west", None, "one"], ["west", "", "two"]],
+        mappings=[{"source": k, "target": k} for k in ("tenant", "doc_id", "content")],
+        destination_pk_columns=["tenant", "doc_id"],
+        dest_kind=dest,
+    )
+    assert records == []
+    assert abort and "doc_id" in abort and "identity" in abort.lower()
+
+
+def test_composite_identity_accepts_zero_and_does_not_fall_back():
+    from services.vector_sync import vector_record_key
+    assert vector_record_key({"tenant": 0, "doc_id": "0"}, ["tenant", "doc_id"]) == "0\x1f0"
+    assert vector_record_key({"id": "fallback", "tenant": "west"}, ["tenant", "doc_id"]) == ""
+
+
+def test_vector_mapped_identity_checks_target_values_and_accepts_zero():
+    from connectors.writer_common import prepare_records_for_vector_write
+    from services.vectorization import vector_identity_columns, vectorize_records
+
+    mappings = [
+        {"source": "tenant", "target": "tenant_key"},
+        {"source": "doc_id", "target": "doc_key"},
+        {"source": "content", "target": "content"},
+    ]
+    records, _, abort = prepare_records_for_vector_write(
+        headers=["tenant", "doc_id", "content"],
+        data_rows=[["west", 0, "data"]],
+        mappings=mappings,
+        destination_pk_columns=["tenant_key", "doc_key"],
+        dest_kind="qdrant",
+    )
+    assert abort is None
+    identity = vector_identity_columns(["tenant_key", "doc_key"], mappings, records)
+    rows = vectorize_records(records, identity_columns=identity, model="hash/2")
+    assert rows[0]["source_id"] == "west\x1f0"
+
+
+def test_vector_identity_accepts_complete_keys_without_explicit_mappings():
+    from connectors.writer_common import prepare_records_for_vector_write
+
+    records, _, abort = prepare_records_for_vector_write(
+        headers=["tenant", "id", "content"],
+        data_rows=[["west", "0", "valid"]],
+        mappings=[],
+        destination_pk_columns=["tenant", "id"],
+        dest_kind="qdrant",
+    )
+    assert abort is None
+    assert records[0]["tenant"] == "west"
+    assert records[0]["id"] == "0"
+
+
+@pytest.mark.parametrize("value", [None, "", "west\x1feu"])
+def test_vector_identity_rejects_bad_keys_without_explicit_mappings(value):
+    from connectors.writer_common import prepare_records_for_vector_write
+
+    records, _, abort = prepare_records_for_vector_write(
+        headers=["tenant", "id", "content"],
+        data_rows=[[value, "1", "invalid"]],
+        mappings=[],
+        destination_pk_columns=["tenant", "id"],
+        dest_kind="qdrant",
+    )
+    assert records == []
+    assert abort and "identity" in abort.lower()
+
+
+def test_rejected_rows_do_not_reconstruct_partial_document_keys():
+    from services.vector_sync import _rejected_doc_keys
+
+    keys = _rejected_doc_keys(
+        ["tenant", "id"], [["west", None], ["west", 0]],
+        ["tenant", "id"], [], [{"row": 1}, {"row": 2}],
+    )
+    assert keys == {"west\x1f0"}
+
+
+def test_composite_separator_collision_is_refused_before_vector_write():
+    from connectors.writer_common import prepare_records_for_vector_write
+    from services.vector_sync import vector_record_key
+    from services.vectorization import vectorize_records
+
+    record = {"tenant": "west\x1fregion", "doc_id": "42", "content": "data"}
+    assert vector_record_key(record, ["tenant", "doc_id"]) == ""
+    with pytest.raises(ValueError, match="identity.*separator"):
+        vectorize_records([record], identity_columns=["tenant", "doc_id"], model="hash/2")
+    records, _, abort = prepare_records_for_vector_write(
+        headers=["tenant", "doc_id", "content"],
+        data_rows=[["west\x1fregion", "42", "data"]],
+        mappings=[{"source": k, "target": k} for k in ("tenant", "doc_id", "content")],
+        destination_pk_columns=["tenant", "doc_id"],
+        dest_kind="qdrant",
+    )
+    assert records == []
+    assert abort and "separator" in abort.lower()
+
+
+def test_single_key_can_contain_composite_separator():
+    from services.vector_sync import vector_record_key
+    assert vector_record_key({"id": "west\x1fregion"}, ["id"]) == "west\x1fregion"
+
+
+def test_rejected_ambiguous_composite_key_is_not_reconstructed():
+    from services.vector_sync import _rejected_doc_keys
+    assert _rejected_doc_keys(
+        ["tenant", "id"], [["west\x1fregion", "42"], ["west", "42"]],
+        ["tenant", "id"], [], [{"row": 1}, {"row": 2}],
+    ) == {"west\x1f42"}
+
+
 def test_stale_cleanup_reporting_helpers():
     from services.vector_sync import (
         log_stale_cleanup_skipped,
@@ -149,3 +328,12 @@ def test_stale_cleanup_reporting_helpers():
         "vector_stale_cleanup_skipped_docs": 2,
     }
     log_stale_cleanup_skipped("Qdrant", "collection demo", 2, "chunk rejected")
+
+
+def test_stale_cleanup_is_deferred_if_any_mapping_row_was_rejected():
+    from services.vector_sync import defer_stale_cleanup_for_mapping_rejections
+
+    keep = {"ABC": {"chunk-0"}, "other": {"chunk-1"}}
+    assert defer_stale_cleanup_for_mapping_rejections(keep, [{"row": 2}]) == {}
+    assert defer_stale_cleanup_for_mapping_rejections(keep, []) == keep
+    assert keep == {"ABC": {"chunk-0"}, "other": {"chunk-1"}}

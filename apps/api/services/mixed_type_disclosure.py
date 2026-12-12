@@ -45,12 +45,18 @@ def _column_finding(column: str, values: list[str]) -> dict[str, Any] | None:
     typed = Counter(c for c in classes if c in _TYPED_CLASSES)
     if not typed:
         return None
-    dominant, hits = typed.most_common(1)[0]
-    if dominant in {"INTEGER", "DECIMAL"}:
-        hits = typed.get("INTEGER", 0) + typed.get("DECIMAL", 0)
-        dominant = "DECIMAL" if typed.get("DECIMAL") else "INTEGER"
-    strays = [v for v, c in zip(values, classes) if c not in _TYPED_CLASSES]
-    if not strays or hits + len(strays) != len(values):
+    numeric_hits = typed.get("INTEGER", 0) + typed.get("DECIMAL", 0)
+    candidates = [(count, name) for name, count in typed.items() if name not in {"INTEGER", "DECIMAL"}]
+    if numeric_hits:
+        candidates.append((numeric_hits, "DECIMAL" if typed.get("DECIMAL") else "INTEGER"))
+    hits, dominant = max(candidates)
+    if dominant in {"DATE", "TIMESTAMP", "TIMESTAMPTZ"} and len(
+        set(typed) & {"DATE", "TIMESTAMP", "TIMESTAMPTZ"}
+    ) > 1:
+        return None
+    accepted = {"INTEGER", "DECIMAL"} if dominant == "DECIMAL" else {dominant}
+    strays = [v for v, c in zip(values, classes) if c not in accepted]
+    if not strays:
         return None
     if len(strays) >= INVALID_CALENDAR_MAX_SHARE * len(values):
         return None  # a column this mixed is text, not a typed column with strays
@@ -90,15 +96,16 @@ def mixed_type_text_warnings(
         kind = _TYPED_CLASSES[finding["dominant_type"]]
         target = str(m.get("target") or source)
         shown = ", ".join(repr(v) for v in finding["examples"])
+        article = "an" if kind == "integer" else "a"
         out.append({
             "id": "mixed_type_text",
             "message": (
-                f"{target}: written as text because {finding['stray_values']} of "
-                f"{finding['sampled_values']} sampled value(s) are not a {kind} "
-                f"({shown}); the other {finding['typed_values']} are. Every value "
-                f"is kept as text. To keep {target} a {kind} column, remap it to "
+                f"{target}: mapped to text; {finding['stray_values']} of "
+                f"{finding['sampled_values']} sampled value(s) are not {article} {kind} "
+                f"({shown}); the other {finding['typed_values']} are. "
+                f"To use {article} {kind} destination column, remap {target} to "
                 f"{finding['dominant_type']} in Map and accept cast & continue: "
-                "the rows holding those values are then quarantined with their reason."
+                "rows that fail the cast can be quarantined according to the run's rejection policy."
             ),
             "details": {**finding, "target": target, "target_type": m.get("target_type")},
         })

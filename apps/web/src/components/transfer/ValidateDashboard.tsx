@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { PlanConflictNote } from "./PlanConflictNote";
 import { ComplianceAdvisories } from "./ComplianceAdvisories";
+import { MixedTypeWarnings } from "./MixedTypeWarnings";
 import { FkRouteNotices } from "./FkRouteNotices";
 import { DtIcon, type IconName } from "../DtIcon";
 import { SchemaDriftDialog, schemaDriftReportFromDetails } from "../SchemaDriftDialog";
@@ -1664,6 +1665,9 @@ export function ValidateDashboard({
             </Button>
           </div>
         </div>
+      )}
+      {!running && preflight && (
+        <MixedTypeWarnings warnings={preflight.warnings} />
       )}
       <header className={`df2-vd-hero${running ? " is-glass-live" : ""}`}>
         {running ? <span className="df2-vd-hero-glow" aria-hidden /> : null}

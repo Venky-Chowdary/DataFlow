@@ -29,7 +29,7 @@ SnapshotResumeMode = Literal["keyset", "offset", "scan"]
 
 def classify_snapshot_resume(*, last_pk: str = "", offset: int = 0) -> SnapshotResumeMode:
     """Pick the snapshot page algorithm from the persisted resume token."""
-    if str(last_pk or "").strip():
+    if last_pk is not None and str(last_pk) != "":
         return "keyset"
     if int(offset or 0) > 0:
         return "offset"
@@ -61,6 +61,21 @@ def last_pk_from_records(
         return ""
     rows = [[rec.get(h) for h in headers] for rec in records]
     return max_keyset_bookmark(rows, headers, resolved) or ""
+
+
+def last_pk_from_ordered_records(
+    records: list[dict[str, Any]],
+    pk_columns: Sequence[str],
+) -> str:
+    """Use the source-ordered page boundary without guessing the key's type."""
+    if not records:
+        return ""
+    from services.cdc_snapshot_window import _pk_value
+
+    key = _pk_value(records[-1], pk_columns)
+    if key is None or key == "":
+        raise ValueError("CDC snapshot page has no usable primary-key boundary")
+    return key
 
 
 def quoted_pk_columns(pk_columns: Sequence[str], quote_char: str) -> list[str]:

@@ -151,6 +151,12 @@ def test_typed_columns_quarantine_the_row_listing_both_issues(monkeypatch):
     [
         ([str(i) for i in range(29)] + ["NOTANUMBER"], "VARCHAR", "INTEGER"),
         ([f"{i}.5" for i in range(19)] + ["n/a?"], "VARCHAR", "DECIMAL"),
+        ([str(i + 2) for i in range(29)] + ["2024-01-01"], "VARCHAR", "INTEGER"),
+        ([str(i + 2) for i in range(14)] + [f"{i}.5" for i in range(15)] + ["2024-01-01"], "VARCHAR", "DECIMAL"),
+        (["2024-01-02"] * 29 + ["42"], "VARCHAR", "DATE"),
+        ([str(i + 2) for i in range(20)] + ["2024-01-01"] * 10, "VARCHAR", None),
+        ([str(i + 2) for i in range(24)] + ["2024-01-01"] * 6, "VARCHAR", None),
+        (["2024-01-02"] * 29 + ["2024-01-02T12:30:45"], "VARCHAR", None),
         # A genuinely mixed code column is text, not an integer column with strays.
         ([str(i) for i in range(6)] + ["A1", "B2", "C3", "D4"], "VARCHAR", None),
         # Plain text, and a column whose source declares its own type.
@@ -166,3 +172,54 @@ def test_disclosure_only_for_a_typed_column_with_a_few_strays(values, source_typ
         [{"source": "c", "target": "c", "source_type": source_type, "target_type": "TEXT"}], rows
     )
     assert [w["details"]["dominant_type"] for w in found] == ([expect] if expect else []), found
+
+
+def test_disclosure_counts_and_names_a_different_typed_stray():
+    from services.mixed_type_disclosure import mixed_type_text_warnings
+
+    rows = [{"qty": str(i + 2)} for i in range(29)] + [{"qty": "2024-01-01"}]
+    warnings = mixed_type_text_warnings(
+        [{"source": "qty", "target": "quantity", "source_type": "VARCHAR", "target_type": "TEXT"}],
+        rows,
+    )
+    assert len(warnings) == 1
+    details = warnings[0]["details"]
+    assert details["typed_values"] == 29
+    assert details["stray_values"] == 1
+    assert details["sampled_values"] == 30
+    assert details["examples"] == ["2024-01-01"]
+    assert details["target"] == "quantity"
+    assert "mapped to text" in warnings[0]["message"]
+    assert "rejection policy" in warnings[0]["message"]
+
+
+@pytest.mark.parametrize(
+    "source_kind, source_format, expect_warning",
+    [("file", "csv", True), ("database", "sftp", True), ("cloud", "s3", True),
+     ("database", "sqlite", False), ("database", "postgresql", False),
+     ("database", "mongodb", False)],
+)
+def test_preflight_returns_mixed_type_warning_for_studio(source_kind, source_format, expect_warning):
+    from services.preflight_service import run_file_preflight
+
+    sample = [{"qty": str(i + 2)} for i in range(29)] + [{"qty": "2024-01-01"}]
+    preflight = run_file_preflight(
+        columns=["qty"],
+        column_types={"qty": "VARCHAR"},
+        row_count=len(sample),
+        mappings=[{"source": "qty", "target": "qty", "source_type": "VARCHAR",
+                   "target_type": "TEXT", "confidence": 1.0, "user_override": True}],
+        destination_connected=True,
+        sample_rows=sample,
+        source_kind=source_kind,
+        source_format=source_format,
+        destination_db_type="sqlite",
+        destination_table_exists=False,
+        destination_can_create=True,
+        destination_can_write=True,
+        sync_mode="full_refresh_overwrite",
+    )
+    warnings = [w for w in preflight.get("warnings", []) if w.get("id") == "mixed_type_text"]
+    assert len(warnings) == int(expect_warning)
+    if expect_warning:
+        assert warnings[0]["details"]["examples"] == ["2024-01-01"]

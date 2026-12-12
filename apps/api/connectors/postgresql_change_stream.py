@@ -1453,12 +1453,11 @@ class PostgreSqlChangeStreamCdc:
         3. Persist ``phase=streaming`` + LSN so poll resumes without a gap window
            outside the slot (duplicates during the dump are possible; upserts OK).
         """
-        from connectors.postgresql_reader import _order_by_clause
         from connectors.sql_identifiers import quote_column_list, quote_table_ref
         from connectors.sql_snapshot_scan import fetch_scan_page
         from services.cdc_snapshot_resume import (
             classify_snapshot_resume,
-            last_pk_from_records,
+            last_pk_from_ordered_records,
             quoted_pk_columns,
             snapshot_keyset_sql,
         )
@@ -1499,9 +1498,7 @@ class PostgreSqlChangeStreamCdc:
                         mode = classify_snapshot_resume(last_pk=table_last_pk, offset=0)
                         pk_cols = self._pk_columns_for(table_name)
                         quoted = quoted_pk_columns(pk_cols, '"')
-                        order_by = _order_by_clause(
-                            cur, self.schema, table_name, self.columns
-                        )
+                        order_by = ", ".join(quoted)
                         table_ref = quote_table_ref(
                             table_name,
                             self.schema,
@@ -1537,9 +1534,7 @@ class PostgreSqlChangeStreamCdc:
                                 {headers[i]: wire_cell(v) for i, v in enumerate(row)}
                                 for row in fetched
                             ]
-                            table_last_pk = (
-                                last_pk_from_records(records, pk_cols) or table_last_pk
-                            )
+                            table_last_pk = last_pk_from_ordered_records(records, pk_cols)
                             yield ChangeBatch(
                                 inserts=records,
                                 resume_token=self._resume_token(

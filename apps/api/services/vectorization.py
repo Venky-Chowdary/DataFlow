@@ -699,9 +699,20 @@ def vectorize_records(
     from services.vector_sync import (
         vector_document_hash,
         vector_document_is_unchanged,
+        vector_identity_issue,
         vector_metadata_hash,
         vector_record_key,
     )
+    if identity_columns:
+        from services.cdc_identity import is_present_cdc_row_key
+
+        for record in records:
+            missing = [col for col in identity_columns if not is_present_cdc_row_key(record.get(col))]
+            if missing:
+                raise ValueError(f"Vector identity is missing or blank for column(s): {', '.join(missing)}")
+            issue = vector_identity_issue([record.get(col) for col in identity_columns])
+            if issue:
+                raise ValueError(f"Vector identity refused: {issue}")
     from services.vector_template import (
         TemplateConfigError,
         TemplateFieldMissingError,
@@ -814,15 +825,7 @@ def vectorize_records(
         # text produced the same vector id and the ON CONFLICT batch failed
         # "cannot affect row a second time" (QA MX2-17). Composite keys join
         # with a unit separator so ("ab","c") never equals ("a","bc").
-        identity_values = [
-            rec[identity_col]
-            for identity_col in (identity_columns or [])
-            if rec.get(identity_col) is not None
-            and str(rec[identity_col]).strip()
-        ]
-        from services.vector_sync import vector_doc_key, vector_fallback_identity
-
-        source_id = vector_doc_key(identity_values) or vector_fallback_identity(rec)
+        source_id = vector_record_key(rec, identity_columns)
         metadata = (dict(record) if document_contract else rec.copy())
         if content_column and content_column in metadata and not document_contract:
             del metadata[content_column]
@@ -867,10 +870,12 @@ def vectorize_records(
             else 1
         )
         metadata_hash = vector_metadata_hash(metadata)
+        # The persisted document hash excludes supplied vector values.
         if (
             not template_error
             and not chunk_index_error
             and not embed_column_parse_failed
+            and not embedding_column
             and doc_fingerprint_digest
             and vector_document_is_unchanged(
                 (existing_vector_docs or {}).get(source_id),

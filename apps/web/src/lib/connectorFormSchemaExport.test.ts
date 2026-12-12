@@ -13,7 +13,7 @@ const SCHEMA_PATH = path.resolve(HERE, "..", "..", "..", "api", "data", "connect
 
 describe("connector form schema export", () => {
   it("committed apps/api/data/connector_form_schema.json matches connectorFormConfig.ts", () => {
-    const committed = readFileSync(SCHEMA_PATH, "utf8");
+    const committed = readFileSync(SCHEMA_PATH, "utf8").replace(/\r\n/g, "\n");
     assert.equal(
       committed,
       serializeConnectorFormSchema(),

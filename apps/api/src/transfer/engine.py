@@ -12,7 +12,7 @@ import sys
 import time
 from contextlib import nullcontext
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any, Iterator, Literal, Optional
 
 try:
     import resource  # Unix-only; unavailable on Windows
@@ -860,25 +860,31 @@ def _job_store() -> Any:
     """Module-level job store lookup (tests patch ``get_mongodb_service``)."""
     return get_mongodb_service()
 
-def takes_streaming_route(request: Any) -> bool:
-    """True when this run uses the streaming runner rather than the buffered path.
-
-    Mirror / SCD2 streaming is a staging merge only some destinations can
-    drive; every other destination takes the buffered merge, which supports
-    them, instead of failing in the streaming runner (D250).
-    """
+def _database_streaming_disqualification(request: Any) -> str | None:
     from services.multi_stream_plan import staging_merge_dest_refusal
 
     if not supports_streaming(request.source, request.destination):
-        return False
+        return (
+            f"no streaming reader and writer for {request.source.format or request.source.kind}"
+            f" to {request.destination.format or request.destination.kind}"
+        )
     from services.duplicate_policy import keep_last_reads_whole
-    if request.priority_column or getattr(request, "write_via_staging", False) or keep_last_reads_whole(request):
-        return False
+    if request.priority_column:
+        return "priority ordering sorts the whole source before writing"
+    if getattr(request, "write_via_staging", False):
+        return "stage-then-promote writes the whole batch to staging first"
+    if keep_last_reads_whole(request):
+        return "keep-last dedupe needs every row of a key before writing"
     contract = resolve_sync_contract(request.stream_contracts)
     sync = resolve_effective_sync_mode(
         request.sync_mode, contract.sync_mode if contract else None
     )
-    return not staging_merge_dest_refusal(sync, request.destination.format)
+    return staging_merge_dest_refusal(sync, request.destination.format) or None
+
+
+def takes_streaming_route(request: Any) -> bool:
+    """Whether the database streaming runner can handle this request."""
+    return _database_streaming_disqualification(request) is None
 
 
 #: The three execution routes a job can take (engine-refactor story A2).
@@ -887,47 +893,47 @@ ROUTE_FILE_STREAMING = "file_streaming"
 ROUTE_BUFFERED = "buffered"
 
 
-def buffered_route_reason(request: Any) -> str:
-    """Why this run loads in one buffered batch — said on the job (story A2).
+@dataclass(frozen=True)
+class RoutePlan:
+    route: Literal["buffered", "streaming", "file_streaming"]
+    reason: str
 
-    Explanation only: the dispatch in ``_execute_tracked_core`` decides the
-    route, and this names the first condition that kept the run off a
-    streaming route, in the order the dispatch checks them.
-    """
-    sync = str(getattr(request, "sync_mode", "") or "").strip().lower()
+
+def plan_route(request: TransferRequest) -> RoutePlan:
+    """Select the execution route and its reason together, once per dispatch."""
+    database_reason = _database_streaming_disqualification(request)
+    if database_reason is None:
+        return RoutePlan(ROUTE_STREAMING, "database source read and written in batches")
     if request.source.kind == "file":
-        if sync in ("full_refresh_mirror", "mirror", "scd2"):
-            return f"{sync} compares the whole file with the destination"
-        if request.priority_column:
-            return "priority ordering sorts the whole file before writing"
-        if int(getattr(request, "limit", 0) or 0):
-            return "a row limit picks rows from the whole file"
-        if getattr(request, "write_via_staging", False):
-            return "stage-then-promote writes the whole batch to staging first"
         if request.destination.kind != "database":
-            return "the destination is not a database"
-        return "the file is small enough to load in one batch"
-    if not supports_streaming(request.source, request.destination):
-        return (
-            f"no streaming reader and writer for {request.source.format or request.source.kind}"
-            f" to {request.destination.format or request.destination.kind}"
+            return RoutePlan(ROUTE_BUFFERED, "the destination is not a database")
+        if not (request.source_content or request.source_path):
+            return RoutePlan(ROUTE_BUFFERED, "no file content or path was supplied")
+        sync = request.sync_mode.lower()
+        if sync in ("full_refresh_mirror", "mirror", "scd2"):
+            return RoutePlan(ROUTE_BUFFERED, f"{sync} compares the whole file with the destination")
+        if request.priority_column:
+            return RoutePlan(ROUTE_BUFFERED, "priority ordering sorts the whole file before writing")
+        if request.limit != 0:
+            return RoutePlan(ROUTE_BUFFERED, "a row limit picks rows from the whole file")
+        if getattr(request, "write_via_staging", False):
+            return RoutePlan(ROUTE_BUFFERED, "stage-then-promote writes the whole batch to staging first")
+        if should_stream_file(
+            request.source_path or request.source_content,
+            request.source_filename or "upload.csv",
+            request.destination,
+            resolve_read_options(request),
+        ):
+            return RoutePlan(ROUTE_FILE_STREAMING, "file read and written in batches")
+        return RoutePlan(
+            ROUTE_BUFFERED, "the file streaming eligibility check did not pass"
         )
-    if request.priority_column:
-        return "priority ordering sorts the whole source before writing"
-    if getattr(request, "write_via_staging", False):
-        return "stage-then-promote writes the whole batch to staging first"
-    from services.duplicate_policy import keep_last_reads_whole
+    return RoutePlan(ROUTE_BUFFERED, database_reason)
 
-    if keep_last_reads_whole(request):
-        return "keep-last dedupe needs every row of a key before writing"
-    from services.multi_stream_plan import staging_merge_dest_refusal
 
-    contract = resolve_sync_contract(request.stream_contracts)
-    effective = resolve_effective_sync_mode(
-        request.sync_mode, contract.sync_mode if contract else None
-    )
-    refusal = staging_merge_dest_refusal(effective, request.destination.format)
-    return str(refusal or "buffered")
+def buffered_route_reason(request: TransferRequest) -> str:
+    """Return the planned reason; retained for callers of the earlier helper."""
+    return plan_route(request).reason
 
 
 def _record_route(mongo: Any, job_id: str, route: str, reason: str) -> None:
@@ -936,9 +942,12 @@ def _record_route(mongo: Any, job_id: str, route: str, reason: str) -> None:
     Evidence, not a gate: a store that cannot take the fields never fails a run.
     """
     try:
-        mongo.update_job_fields(job_id, {"route": route, "route_reason": reason})
+        updated = mongo.update_job_fields(job_id, {"route": route, "route_reason": reason})
     except Exception:  # noqa: BLE001 — the route record is evidence only
-        logger.debug("route record skipped for job %s", job_id, exc_info=True)
+        logger.warning("could not record route for job %s", job_id, exc_info=True)
+    else:
+        if updated is False:
+            logger.warning("could not record route for job %s: job store declined update", job_id)
 
 
 class UniversalTransferEngine:
@@ -1802,11 +1811,11 @@ class UniversalTransferEngine:
                 success=False, error=msg, operation=request.operation, job_id=job_id
             )
 
-        if takes_streaming_route(request):
-            # No fall-through: _execute_streaming fails its own job on any
-            # error (a NotImplementedError included), so a route it cannot run
-            # is refused, never silently re-run here on top of partial writes.
-            _record_route(mongo, job_id, ROUTE_STREAMING, "database source read and written in batches")
+        route_plan = plan_route(request)
+        _record_route(mongo, job_id, route_plan.route, route_plan.reason)
+        if route_plan.route == ROUTE_STREAMING:
+            # Never silently re-run a streaming attempt on the buffered route:
+            # it may already have written rows before an error is raised.
             return self._execute_streaming(
                 request,
                 job_id,
@@ -1817,27 +1826,7 @@ class UniversalTransferEngine:
                 checkpoint_service=checkpoint_service,
             )
 
-        non_streaming_mode = request.sync_mode.lower() in (
-            "full_refresh_mirror",
-            "mirror",
-            "scd2",
-        )
-        if (
-            request.source.kind == "file"
-            and request.destination.kind == "database"
-            and (request.source_content or request.source_path)
-            and not non_streaming_mode
-            and not request.priority_column
-            and request.limit == 0
-            and not getattr(request, "write_via_staging", False)
-            and should_stream_file(
-                request.source_path or request.source_content,
-                request.source_filename or "upload.csv",
-                request.destination,
-                resolve_read_options(request),
-            )
-        ):
-            _record_route(mongo, job_id, ROUTE_FILE_STREAMING, "large file read and written in batches")
+        if route_plan.route == ROUTE_FILE_STREAMING:
             return self._execute_file_streaming(
                 request,
                 job_id,
@@ -1847,8 +1836,6 @@ class UniversalTransferEngine:
                 checkpoint=checkpoint,
                 checkpoint_service=checkpoint_service,
             )
-
-        _record_route(mongo, job_id, ROUTE_BUFFERED, buffered_route_reason(request))
 
         pf = None
         contract_id = ""

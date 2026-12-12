@@ -611,7 +611,7 @@ class MongodbChangeStreamCdc:
 
         Reading ``region,id`` as one field name made every event keyless.
         """
-        from services.cdc_snapshot_window import _PK_SEP
+        from services.cdc_snapshot_window import _join_pk_parts
         from services.value_serializer import SQL_NULL_SENTINEL, cell_to_string
 
         parts: list[str] = []
@@ -622,7 +622,7 @@ class MongodbChangeStreamCdc:
             if value is None:
                 return SQL_NULL_SENTINEL
             parts.append(cell_to_string(value, preserve_sql_null=True))
-        return _PK_SEP.join(parts)
+        return _join_pk_parts(parts)
 
     def _row_events(
         self, change: dict[str, Any], op: str, record: dict[str, Any]
@@ -701,6 +701,8 @@ class MongodbChangeStreamCdc:
 
     def _peek_stream_events_during_chunk(self, sig: Any) -> list[dict[str, Any]]:
         """Non-acking change-stream peek for DDD-3 stream-wins during incremental snapshot."""
+        from services.cdc_snapshot_window import CdcIdentityEncodingError
+
         events: list[dict[str, Any]] = []
         peek_limit = min(int(sig.chunk_size or self.batch_size), 200)
         watch_kwargs: dict[str, Any] = self._watch_kwargs({
@@ -736,7 +738,7 @@ class MongodbChangeStreamCdc:
                             None, None, invalidated=True, cursor_key=self.cursor_key
                         )
                         self._raise_oplog_gap(probe, invalidated=True)
-        except CdcCursorGapError:
+        except (CdcCursorGapError, CdcIdentityEncodingError):
             raise
         except Exception as exc:
             if mongo_history_lost(exc):

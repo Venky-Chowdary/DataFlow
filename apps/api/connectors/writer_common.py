@@ -2873,6 +2873,13 @@ def prepare_records_for_vector_write(
 
     records: list[dict[str, Any]] = []
     mapped_i = 0
+    identity_indexes = {
+        key: target_cols.index(key) if key in target_cols else None
+        for key in destination_pk_columns or []
+    }
+    from services.cdc_identity import is_present_cdc_row_key
+    from services.vector_sync import vector_identity_issue
+
     for row_number, raw in enumerate(data_rows, start=1):
         if row_number in held_out_rows:
             continue
@@ -2917,6 +2924,27 @@ def prepare_records_for_vector_write(
             row[tgt] = val
             if src:
                 row[src] = val
+        identity_values = [
+            (tup[index] if index is not None and index < len(tup) else None)
+            if mappings else row.get(key)
+            for key, index in identity_indexes.items()
+        ]
+        missing_identity = [
+            key for key, value in zip(identity_indexes, identity_values)
+            if not is_present_cdc_row_key(value)
+        ]
+        if missing_identity:
+            return [], list(rejected), (
+                f"Vector identity is missing or blank for column(s): "
+                f"{', '.join(missing_identity)} (row {row_number}); "
+                "refusing the batch before writing."
+            )
+        issue = vector_identity_issue(identity_values)
+        if issue:
+            return [], list(rejected), (
+                f"Vector identity refused: {issue} (row {row_number}); "
+                "refusing the batch before writing."
+            )
         records.append(row)
     return records, list(rejected), None
 

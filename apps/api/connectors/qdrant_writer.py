@@ -684,6 +684,8 @@ def write_mapped_rows(
         )
 
     from services.vector_sync import (
+        MAPPING_REJECTION_CLEANUP_WARNING,
+        defer_stale_cleanup_for_mapping_rejections,
         log_stale_cleanup_skipped,
         stale_cleanup_meta,
         stale_cleanup_skipped_docs,
@@ -1474,18 +1476,21 @@ def write_mapped_rows(
             cleanup_keep.setdefault(source_id, set()).add(point["id"])
     skipped_docs = stale_cleanup_skipped_docs(
         rejected_source_ids,
-        (),
+        map_rejected,
         has_identityless=any(
             not str((point.get("payload") or {}).get("source_id") or "")
             for point in points
         ),
     )
+    if map_rejected:
+        skipped_docs = max(skipped_docs, len(cleanup_keep))
+        cleanup_keep = defer_stale_cleanup_for_mapping_rejections(cleanup_keep, map_rejected)
     if skipped_docs:
         log_stale_cleanup_skipped(
             "Qdrant",
             f"collection {collection}",
             skipped_docs,
-            "source identity was absent or a chunk was rejected",
+            "mapping was rejected or a source identity or chunk was unavailable",
         )
     try:
         from services.vector_sync import qdrant_delete_stale_chunks
@@ -1541,6 +1546,9 @@ def write_mapped_rows(
     meta.update(stale_cleanup_meta(stale_chunks_deleted, skipped_docs))
     meta.update(vector_skip_meta)
     meta.update(fingerprint_meta)
+    warnings = [r.get("reason") or "" for r in rejected[:10] if r.get("reason")]
+    if map_rejected:
+        warnings.append(MAPPING_REJECTION_CLEANUP_WARNING)
     return WriteResult(
         ok=True,
         rows_written=inserted,
@@ -1550,7 +1558,7 @@ def write_mapped_rows(
         chunks_completed=(inserted + 99) // 100,
         rejected_details=rejected,
         rejected_rows=len(rejected),
-        warnings=[r.get("reason") or "" for r in rejected[:10] if r.get("reason")],
+        warnings=warnings,
         meta=meta,
     )
 

@@ -1,5 +1,6 @@
 import { useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
 import { StatementHero } from "../components/marketing/StatementHero";
+import { MigrationJourney } from "../components/marketing/MigrationJourney";
 import { ConnectorStrip } from "../components/marketing/ConnectorStrip";
 import {
   McpScene,
@@ -366,6 +367,8 @@ export function LandingHome({ onGetStarted, onNavigate }: LandingHomeProps) {
       </section>
 
       <ConnectorStrip />
+
+      <MigrationJourney />
 
       <section className="mk-showcase mk-showcase--light" aria-labelledby="mk-showcase-title">
         <div className="mk-wrap">

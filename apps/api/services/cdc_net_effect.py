@@ -53,39 +53,39 @@ def coalesce_cdc_txn_events(
     - last insert → insert only (drops prior delete for that PK)
     - last update → update only (if a prior delete existed in-txn, treat as insert)
     """
-    # pk -> ("i"|"u"|"d", row|None)
-    net: dict[str, tuple[str, dict[str, Any] | None]] = {}
-    for ev in events:
-        pk = (ev.pk or "").strip()
+    # Keep synthetic row identifiers in a separate namespace from source keys.
+    net: dict[tuple[bool, str | int], tuple[str, dict[str, Any] | None]] = {}
+    for index, ev in enumerate(events):
+        pk = ev.pk or ""
         if not pk:
             # Unkeyed insert/update — keep as-is under synthetic key.
             if ev.op in {"i", "u"} and isinstance(ev.row, dict):
-                synthetic = f"__row_{id(ev.row)}"
-                net[synthetic] = (ev.op, dict(ev.row))
+                net[(False, index)] = (ev.op, dict(ev.row))
             continue
+        key = (True, pk)
         if ev.op == "d":
-            net[pk] = ("d", None)
+            net[key] = ("d", None)
         elif ev.op in {"i", "u"} and isinstance(ev.row, dict):
-            prior = net.get(pk)
+            prior = net.get(key)
             row = dict(ev.row)
             if prior and prior[0] == "d":
                 # DELETE then INSERT/UPDATE in same txn → recreation lands as insert.
-                net[pk] = ("i", row)
+                net[key] = ("i", row)
             elif ev.op == "i":
-                net[pk] = ("i", row)
+                net[key] = ("i", row)
             else:
                 # update: if no prior row in txn, keep as update; if prior insert, stay insert.
                 if prior and prior[0] == "i":
-                    net[pk] = ("i", row)
+                    net[key] = ("i", row)
                 else:
-                    net[pk] = ("u", row)
+                    net[key] = ("u", row)
 
     inserts: list[dict[str, Any]] = []
     updates: list[dict[str, Any]] = []
     deletes: list[str] = []
-    for pk, (op, row) in net.items():
+    for (keyed, pk), (op, row) in net.items():
         if op == "d":
-            if not pk.startswith("__row_"):
+            if keyed and isinstance(pk, str):
                 deletes.append(pk)
         elif op == "i" and row is not None:
             inserts.append(row)

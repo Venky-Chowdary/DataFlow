@@ -43,6 +43,22 @@ class TestCompositePkHelpers:
     def test_missing_part_returns_none_rather_than_partial_key(self) -> None:
         assert _pk_value({"order_id": "7"}, "order_id,line_id") is None
 
+    @pytest.mark.parametrize("row", [
+        {"order_id": "7\x1f3", "line_id": "4"},
+        {"order_id": "7", "line_id": "3\x1f4"},
+    ])
+    def test_composite_separator_in_component_is_refused(self, row) -> None:
+        with pytest.raises(ValueError, match="separator"):
+            _pk_value(row, "order_id,line_id")
+
+    def test_single_key_retains_separator(self) -> None:
+        assert _pk_value({"id": "7\x1f3"}, "id") == "7\x1f3"
+
+    @pytest.mark.parametrize("key", ["7", "7\x1f3\x1f4"])
+    def test_malformed_composite_key_is_not_truncated(self, key) -> None:
+        with pytest.raises(ValueError, match="composite"):
+            _pk_row_dict("order_id,line_id", key)
+
     def test_sync_contract_columns_agree_with_helper(self) -> None:
         c = SyncContract.from_dict(
             {"name": "lines", "primary_key": "order_id,line_id"}

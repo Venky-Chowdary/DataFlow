@@ -689,6 +689,8 @@ def write_mapped_rows(
         )
 
     from services.vector_sync import (
+        MAPPING_REJECTION_CLEANUP_WARNING,
+        defer_stale_cleanup_for_mapping_rejections,
         log_stale_cleanup_skipped,
         stale_cleanup_meta,
         stale_cleanup_skipped_docs,
@@ -1198,11 +1200,16 @@ def write_mapped_rows(
         )
         skipped_docs = stale_cleanup_skipped_docs(
             rejected_source_ids,
-            (),
+            map_rejected,
             has_identityless=any(
                 not str(row.get("source_id") or "") for row in vector_rows
             ),
         )
+        if map_rejected:
+            skipped_docs = max(skipped_docs, len(cleanup_keep))
+            cleanup_keep = defer_stale_cleanup_for_mapping_rejections(
+                cleanup_keep, map_rejected
+            )
         if skipped_docs:
             log_stale_cleanup_skipped(
                 "pgvector",
@@ -1672,7 +1679,7 @@ def write_mapped_rows(
                     "pgvector",
                     f"{schema or 'public'}.{table_name}",
                     skipped_docs,
-                    "source identity was absent or a chunk was rejected",
+                    "mapping was rejected or a source identity or chunk was unavailable",
                 )
             stale_chunks_deleted = pgvector_delete_stale_chunks(
                 cur, schema or "public", table_name, cleanup_keep
@@ -1712,6 +1719,11 @@ def write_mapped_rows(
     meta.update(stale_cleanup_meta(stale_chunks_deleted, skipped_docs))
     meta.update(vector_skip_meta)
     meta.update(fingerprint_meta)
+    warnings = [
+        r.get("reason") or "" for r in rejected_details[:10] if r.get("reason")
+    ]
+    if map_rejected:
+        warnings.append(MAPPING_REJECTION_CLEANUP_WARNING)
     from connectors.writer_common import reject_on_strict_policy as _reject_final
 
     _final_abort = _reject_final(error_policy, rejected_details, "pgvector")
@@ -1726,7 +1738,7 @@ def write_mapped_rows(
             error=_final_abort,
             rejected_details=rejected_details,
             rejected_rows=len(rejected_details),
-            warnings=[r.get("reason") or "" for r in rejected_details[:10] if r.get("reason")],
+            warnings=warnings,
             meta=meta,
         )
 
@@ -1739,7 +1751,7 @@ def write_mapped_rows(
         chunks_completed=(inserted + 999) // 1000,
         rejected_details=rejected_details,
         rejected_rows=len(rejected_details),
-        warnings=[r.get("reason") or "" for r in rejected_details[:10] if r.get("reason")],
+        warnings=warnings,
         meta=meta,
     )
 

@@ -59,6 +59,13 @@ its cause and a suggested fix. Fix it and validate again. Passing Validate
 does not prove every row will transfer correctly; that is what the check after
 the write is for.
 
+For file columns mapped to text, Validate can warn when a small minority of
+sampled values differs from an otherwise numeric or temporal column. The
+outlier may itself look like another type, such as a date in an integer
+column. Review the mapping and warning before deciding whether to keep text or
+choose a typed destination and the appropriate rejection policy. This is a
+sample-based warning, not proof that the rest of the file has the same shape.
+
 ### 5. Run and watch
 
 Start the run. The job page shows the current step and row counts. When it

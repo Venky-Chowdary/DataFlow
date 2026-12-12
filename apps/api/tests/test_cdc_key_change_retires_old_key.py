@@ -38,6 +38,52 @@ def test_multi_table_buffer_deletes_old_key_on_key_change() -> None:
     assert deletes == ["3"]
 
 
+def test_transaction_buffer_preserves_whitespace_and_reserved_looking_keys() -> None:
+    buf = TransactionBuffer()
+    buf.begin("x1")
+    buf.insert({"id": " x "}, pk=" x ")
+    buf.insert({"id": "x"}, pk="x")
+    buf.delete("__row_123")
+    batch = buf.commit(lsn="0/1")
+    assert batch is not None
+    assert [row["id"] for row in batch.inserts] == [" x ", "x"]
+    assert batch.deletes == ["__row_123"]
+
+
+def test_multi_table_buffer_preserves_exact_delete_keys() -> None:
+    buf = MultiTableTransactionBuffer()
+    buf.begin("x1")
+    buf.delete("t", " x ")
+    buf.delete("t", "x")
+    buf.delete("t", "__row_123")
+    batches = buf.commit(lsn="0/1")
+    assert [key for batch in batches for key in batch.deletes] == [
+        " x ", "x", "__row_123",
+    ]
+
+
+def test_buffered_delete_keeps_exact_identity_at_sqlite_destination(tmp_path) -> None:
+    import sqlite3
+    from contextlib import closing
+
+    from connectors.table_manager import delete_by_primary_keys
+
+    database = tmp_path / "keys.db"
+    with closing(sqlite3.connect(database)) as conn:
+        conn.execute("CREATE TABLE docs (id TEXT PRIMARY KEY)")
+        conn.executemany("INSERT INTO docs VALUES (?)", [(" x ",), ("x",), ("__row_123",)])
+        conn.commit()
+    buf = TransactionBuffer()
+    buf.begin("x1")
+    buf.delete(" x ")
+    buf.delete("__row_123")
+    batch = buf.commit(lsn="0/1")
+    assert batch is not None
+    assert delete_by_primary_keys("sqlite", {"database": str(database)}, "docs", "id", batch.deletes) == 2
+    with closing(sqlite3.connect(database)) as conn:
+        assert conn.execute("SELECT id FROM docs").fetchall() == [("x",)]
+
+
 def test_window_events_retire_composite_old_key() -> None:
     events = _retired_key_events("us\x1f3", "us\x1f30", ["region", "id"])
     assert events == [{"op": "d", "pk": "us\x1f3", "row": {"region": "us", "id": "3"}}]

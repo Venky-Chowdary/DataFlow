@@ -407,12 +407,13 @@ def test_dest_owned_chunk_closed_same_signal_new_window_id() -> None:
         incoming_last_pk="m",
         dest_last_pk="m",
     )
-    assert dest_owned_chunk_closed(
-        incoming_signal_id="sig-1",
-        dest_signal_id="sig-1",
-        incoming_last_pk="99",
-        dest_last_pk="200",
-    )
+    with pytest.raises(ValueError, match="snapshot.*bookmark.*ordering"):
+        dest_owned_chunk_closed(
+            incoming_signal_id="sig-1",
+            dest_signal_id="sig-1",
+            incoming_last_pk="99",
+            dest_last_pk="200",
+        )
     assert not dest_owned_chunk_closed(
         incoming_signal_id="sig-1",
         dest_signal_id="sig-1",
@@ -457,6 +458,105 @@ def test_dest_owned_chunk_closed_same_signal_new_window_id() -> None:
         incoming_last_pk="a\x1fb",
         dest_last_pk="m",
     )
+
+
+def test_snapshot_progress_preserves_exact_bookmark() -> None:
+    from connectors.postgresql_change_stream import encode_pg_resume_token
+    from services.cdc_exactly_once import (
+        extract_snapshot_last_pk,
+        next_dest_snapshot_progress,
+    )
+
+    token = encode_pg_resume_token("s", phase="snapshot", last_pk=" x | y ", table="t")
+    assert extract_snapshot_last_pk(token) == " x | y "
+    assert extract_snapshot_last_pk(
+        encode_pg_resume_token("s", phase="snapshot", last_pk="a\x1fb%", table="t")
+    ) == "a\x1fb%"
+    assert extract_snapshot_last_pk({"last_pk": " x "}) == " x "
+    assert extract_snapshot_last_pk({"last_pk": 0}) == "0"
+    assert extract_snapshot_last_pk({"phase": "snapshot", "last_id": " x "}) == " x "
+    assert extract_snapshot_last_pk({"snapshot_window": {"last_pk": " "}}) == " "
+    assert next_dest_snapshot_progress(
+        incoming_signal_id="sig",
+        dest_signal_id="",
+        incoming_last_pk=" x ",
+        dest_last_pk="",
+    ) == ("sig", " x ")
+    assert filter_snapshot_rows_after_dest_hi(
+        [{"id": " x "}, {"id": " x  "}, {"id": "x"}],
+        pk_cols=["id"],
+        dest_last_pk=" x ",
+    ) == [{"id": " x  "}, {"id": "x"}]
+
+
+def test_snapshot_progress_refuses_numeric_and_text_order_disagreement() -> None:
+    import sqlite3
+    from contextlib import closing
+
+    from services.cdc_exactly_once import next_dest_snapshot_progress
+
+    with closing(sqlite3.connect(":memory:")) as conn:
+        assert conn.execute("SELECT ? > ? COLLATE BINARY", ("2", "10")).fetchone()[0] == 1
+    with pytest.raises(ValueError, match="snapshot.*bookmark.*ordering"):
+        dest_owned_chunk_closed(
+            incoming_signal_id="sig", dest_signal_id="sig",
+            incoming_last_pk="2", dest_last_pk="10",
+        )
+    with pytest.raises(ValueError, match="snapshot.*bookmark.*ordering"):
+        filter_snapshot_rows_after_dest_hi(
+            [{"id": "2"}], pk_cols=["id"], dest_last_pk="10",
+        )
+    with pytest.raises(ValueError, match="snapshot.*bookmark.*ordering"):
+        next_dest_snapshot_progress(
+            incoming_signal_id="sig", dest_signal_id="sig",
+            incoming_last_pk="2", dest_last_pk="10",
+        )
+    with pytest.raises(ValueError, match="snapshot.*bookmark.*ordering"):
+        dest_owned_chunk_closed(
+            incoming_signal_id="sig", dest_signal_id="sig",
+            incoming_last_pk="west\x1f2", dest_last_pk="west\x1f10",
+        )
+    with pytest.raises(ValueError, match="snapshot.*bookmark.*ordering"):
+        dest_owned_chunk_closed(
+            incoming_signal_id="sig", dest_signal_id="sig",
+            incoming_last_pk="01", dest_last_pk="1",
+        )
+    assert not dest_owned_chunk_closed(
+        incoming_signal_id="new", dest_signal_id="old",
+        incoming_last_pk="2", dest_last_pk="10",
+    )
+    assert dest_owned_chunk_closed(
+        incoming_signal_id="sig", dest_signal_id="sig",
+        incoming_last_pk="10", dest_last_pk="20",
+    )
+
+
+def test_sqlite_eos_ambiguous_snapshot_does_not_advance(tmp_path) -> None:
+    cfg = {"database": str(tmp_path / "ambiguous.db")}
+    mappings = [{"source": "id", "target": "id"}]
+
+    def apply(key: str, window: str, lsn: str):
+        return apply_change_batch_exactly_once(
+            dest_type="sqlite", dest_cfg=cfg, dest_table="orders",
+            change=ChangeBatch(
+                inserts=[{"id": key}],
+                resume_token={
+                    "lsn": lsn, "phase": "snapshot", "incremental_snapshot": True,
+                    "signal_id": "sig", "last_pk": key,
+                    "snapshot_window": {"window_id": window, "signal_id": "sig"},
+                },
+            ),
+            mappings=mappings, column_types={"id": "string"}, headers=["id"],
+            pk_target_cols=["id"], cursor_key="ambiguous-orders",
+        )
+
+    apply("10", "sig:first", "0/50")
+    before = dest_watermark_view(cfg, "ambiguous-orders")
+    with pytest.raises(ValueError, match="snapshot.*bookmark.*ordering"):
+        apply("2", "sig:second", "0/60")
+    after = dest_watermark_view(cfg, "ambiguous-orders")
+    assert (after.window_hi_pk, after.committed_lsn) == (before.window_hi_pk, before.committed_lsn)
+    assert dest_engine_count(cfg, "orders") == 1
 
 
 def test_open_merges_dest_keyset_hi_into_resume() -> None:
@@ -1998,7 +2098,8 @@ def test_apply_dest_keyset_to_signal_never_regresses() -> None:
         last_pk: str = ""
 
     dest = {"signal_id": "sig-1", "last_pk": "200"}
-    assert apply_dest_keyset_to_signal(_Sig("sig-1", last_pk="99"), dest).last_pk == "200"
+    with pytest.raises(ValueError, match="snapshot.*bookmark.*ordering"):
+        apply_dest_keyset_to_signal(_Sig("sig-1", last_pk="99"), dest)
     assert apply_dest_keyset_to_signal(_Sig("sig-1", last_pk="300"), dest).last_pk == "300"
     assert apply_dest_keyset_to_signal(_Sig("sig-2", last_pk=""), dest).last_pk == ""
     assert apply_dest_keyset_to_signal(

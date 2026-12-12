@@ -7,7 +7,7 @@ import { describe, it } from "node:test";
 const stylesDir = dirname(fileURLToPath(import.meta.url));
 
 function sheet(name: string): string {
-  return readFileSync(join(stylesDir, name), "utf8");
+  return readFileSync(join(stylesDir, name), "utf8").replace(/\r\n/g, "\n");
 }
 
 describe("shared alert / jobs / studio surfaces use tokens", () => {

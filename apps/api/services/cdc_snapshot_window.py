@@ -24,6 +24,10 @@ from services.keyset_pagination import KEYSET_SEP as _PK_SEP
 from services.keyset_pagination import keyset_successor_predicate  # noqa: F401 — re-export SSOT
 
 
+class CdcIdentityEncodingError(ValueError):
+    """A CDC key cannot be encoded or decoded without ambiguity."""
+
+
 def _pk_columns(primary_key: str | Sequence[str]) -> list[str]:
     """Normalize a primary key declaration into an ordered column list.
 
@@ -57,6 +61,14 @@ def _row_get(row: dict[str, Any], col: str) -> Any:
     return lower.get(col.lower())
 
 
+def _join_pk_parts(parts: Sequence[str]) -> str:
+    if len(parts) > 1 and any(_PK_SEP in part for part in parts):
+        raise CdcIdentityEncodingError(
+            "Cannot encode composite CDC key: a component contains the key separator"
+        )
+    return _PK_SEP.join(parts)
+
+
 def _pk_value(row: dict[str, Any], primary_key: str | Sequence[str]) -> str | None:
     """The row's key, or ``None`` when any key column is NULL.
 
@@ -75,7 +87,7 @@ def _pk_value(row: dict[str, Any], primary_key: str | Sequence[str]) -> str | No
         if is_encoded_null(val):
             return None
         parts.append(str(val))
-    return _PK_SEP.join(parts) if len(parts) > 1 else parts[0]
+    return _join_pk_parts(parts)
 
 
 def _pk_row_dict(primary_key: str | Sequence[str], key: str) -> dict[str, Any]:
@@ -83,7 +95,9 @@ def _pk_row_dict(primary_key: str | Sequence[str], key: str) -> dict[str, Any]:
     if len(cols) == 1:
         return {cols[0]: key}
     parts = key.split(_PK_SEP)
-    return {cols[i]: (parts[i] if i < len(parts) else None) for i in range(len(cols))}
+    if len(parts) != len(cols):
+        raise CdcIdentityEncodingError("Malformed or ambiguous composite CDC key")
+    return dict(zip(cols, parts))
 
 
 def _retired_key_events(
@@ -180,12 +194,13 @@ class SnapshotWindow:
                 # Same as a NULL-key snapshot row: to the writer, never dropped.
                 self.null_key_rows.append(dict(row))
             return
+        key_row = _pk_row_dict(self.primary_key, key)
         existing = self.buffer.get(key)
         if existing and existing.source == "snapshot":
             self.stream_overrides += 1
         op_l = (op or "u").lower()
         if op_l in {"d", "delete"}:
-            tomb = _pk_row_dict(self.primary_key, key)
+            tomb = key_row
             tomb["__deleted"] = True
             tomb["__op"] = "d"
             self.buffer[key] = WindowRow(
@@ -197,7 +212,7 @@ class SnapshotWindow:
             return
         payload = dict(row or {})
         # Ensure all PK columns are present for composite keys.
-        for col, val in _pk_row_dict(self.primary_key, key).items():
+        for col, val in key_row.items():
             if col not in payload:
                 payload[col] = val
         payload["__op"] = "u" if op_l in {"u", "update"} else "c"

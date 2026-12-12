@@ -818,7 +818,7 @@ class MySqlChangeStreamCdc:
         from connectors.sql_snapshot_scan import close_table_scan
         from services.cdc_snapshot_resume import (
             classify_snapshot_resume,
-            last_pk_from_records,
+            last_pk_from_ordered_records,
         )
         from services.cdc_snapshot_window import _pk_columns
 
@@ -851,7 +851,7 @@ class MySqlChangeStreamCdc:
                     )
                     if mode == "scan":
                         batch = read_table_scan_batch(
-                            **_read_kw, scan_state=scan_state
+                            **_read_kw, scan_state=scan_state, order_columns=pk_cols
                         )
                     else:
                         batch = read_table_batch(**_read_kw)
@@ -864,7 +864,8 @@ class MySqlChangeStreamCdc:
                         for row in batch.rows
                     ]
                 table_offset += len(records)
-                table_last_pk = last_pk_from_records(records, pk_cols) or table_last_pk
+                if mode != "offset":
+                    table_last_pk = last_pk_from_ordered_records(records, pk_cols)
                 token = {
                     **start_pos,
                     "phase": "snapshot",
@@ -1637,6 +1638,7 @@ class MySqlChangeStreamCdc:
             return []
         from connectors.writer_common import gtid_set_contains
         from services.cdc_snapshot_window import (
+            CdcIdentityEncodingError,
             _pk_columns,
             _pk_row_dict,
             _retired_key_events,
@@ -1751,6 +1753,8 @@ class MySqlChangeStreamCdc:
                             count += 1
                 if count >= peek_limit:
                     break
+        except CdcIdentityEncodingError:
+            raise
         except Exception:
             return events
         finally:

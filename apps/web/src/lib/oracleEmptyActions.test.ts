@@ -164,14 +164,14 @@ test("an action kind Studio does not perform is never a button and never 'Applie
   for (const kind of ["oracle_fix_source_values", "open_advanced", "rename_destination", "made_up"]) {
     assert.ok(!studioPerforms(kind), kind);
   }
-  const dash = readFileSync(join(webRoot, "components/transfer/ValidateDashboard.tsx"), "utf8");
+  const dash = readFileSync(join(webRoot, "components/transfer/ValidateDashboard.tsx"), "utf8").replace(/\r\n/g, "\n");
   // The explain step's buttons are filtered to what Studio performs, and the
   // generic "Applied — re-running validation" branch is unreachable for others.
   assert.match(dash, /studioPerforms\(action\.kind\)\s*\n\s*&& action\.kind !== "open_mapping_proof"/);
   const generic = dash.indexOf('if (!studioPerforms(action.kind)) {');
   assert.ok(generic > 0 && generic < dash.indexOf('"Applied — re-running validation",\n      [\n        `Action:'));
   assert.match(dash, /data-testid="oracle-empty-actions"/);
-  const page = readFileSync(join(webRoot, "pages/TransferPage.tsx"), "utf8");
+  const page = readFileSync(join(webRoot, "pages/TransferPage.tsx"), "utf8").replace(/\r\n/g, "\n");
   assert.match(page, /STUDIO_ORACLE_EMPTY_KINDS\.has\(String\(action\.kind\)\)\) \{\n\s*void applyOracleEmptyAction\(action\)/);
   assert.match(page, /default:\n\s*\/\/ Nothing was done: say so, never "Applied"\./);
 });

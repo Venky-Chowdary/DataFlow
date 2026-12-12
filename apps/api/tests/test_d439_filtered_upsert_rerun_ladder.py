@@ -20,6 +20,8 @@ import sqlite3
 import sys
 from pathlib import Path
 
+import pytest
+
 _API_ROOT = Path(__file__).resolve().parents[1]
 if str(_API_ROOT) not in sys.path:
     sys.path.insert(0, str(_API_ROOT))
@@ -50,7 +52,7 @@ def _ep(path: Path, table: str) -> EndpointConfig:
     return EndpointConfig(kind="database", format="sqlite", database=str(path), table=table)
 
 
-def _ladder(tmp_path: Path, dest_rows: list[tuple], *, source_filter: dict | None):
+def _ladder(tmp_path: Path, dest_rows: list[tuple], *, source_filter: dict | None, report_fields: dict | None = None):
     src, dst = tmp_path / "src.db", tmp_path / "dst.db"
     _db(src, "src_t", _seed())
     _db(dst, "dst_t", dest_rows)
@@ -63,6 +65,7 @@ def _ladder(tmp_path: Path, dest_rows: list[tuple], *, source_filter: dict | Non
         "records_transferred": len(dest_rows),
         "passed": True,
     }
+    report.update(report_fields or {})
     out = _maybe_attach_verification_ladder(
         report,
         endpoint=_ep(dst, "dst_t"),
@@ -119,3 +122,76 @@ def test_the_same_request_twice_gives_the_same_verdict(tmp_path):
         (tmp_path / run).mkdir()
         verdicts.append(_ladder_passed(_ladder(tmp_path / run, exact, source_filter=_FILTER)))
     assert verdicts == [True, True]
+
+
+@pytest.mark.parametrize("failure_point", ["filter_columns", "apply_row_filter", "source_read"])
+def test_failed_source_reread_never_compares_unfiltered_rows(tmp_path, monkeypatch, failure_point):
+    import services.row_filter as row_filter
+    import src.transfer.reconcile_step as reconcile_step
+
+    def fail(*args, **kwargs):
+        raise ValueError("simulated source verification error")
+
+    if failure_point == "source_read":
+        original_read = reconcile_step._read_verify_rows
+
+        def read(db_type, cfg, *, table, **kwargs):
+            if table == "src_t":
+                fail()
+            return original_read(db_type, cfg, table=table, **kwargs)
+
+        monkeypatch.setattr(reconcile_step, "_read_verify_rows", read)
+    else:
+        monkeypatch.setattr(row_filter, failure_point, fail)
+
+    # The unfiltered source equals this destination. Comparing it after a filter
+    # failure would incorrectly certify rows outside the requested population.
+    out = _ladder(
+        tmp_path, _seed(), source_filter=_FILTER,
+        report_fields={"checksum": "dest_count:30", "target_checksum": "dest_count:30"},
+    )
+    assert not _ladder_passed(out)
+    assert out["unproven"] is True
+    assert out["ladder_declined_reason"] == "source_population_read_failed"
+
+
+@pytest.mark.parametrize("passed", [True, False])
+def test_source_filter_failure_preserves_independent_digest_result(tmp_path, monkeypatch, passed):
+    import services.row_filter as row_filter
+
+    def fail(*args, **kwargs):
+        raise ValueError("simulated source verification error")
+
+    monkeypatch.setattr(row_filter, "apply_row_filter", fail)
+    out = _ladder(
+        tmp_path, _seed(), source_filter=_FILTER,
+        report_fields={
+            "passed": passed,
+            "checksum": "source-digest",
+            "target_checksum": "source-digest" if passed else "different-digest",
+        },
+    )
+    assert out["passed"] is passed
+    assert not out.get("unproven")
+    assert out["ladder_declined_reason"] == "source_population_read_failed"
+    assert not _ladder_passed(out)
+
+
+def test_source_filter_failure_preserves_measured_count_mismatch(tmp_path, monkeypatch):
+    import services.row_filter as row_filter
+
+    def fail(*args, **kwargs):
+        raise ValueError("simulated source verification error")
+
+    monkeypatch.setattr(row_filter, "apply_row_filter", fail)
+    out = _ladder(
+        tmp_path, _seed(), source_filter=_FILTER,
+        report_fields={
+            "passed": False,
+            "checksum": "dest_count:29",
+            "target_checksum": "dest_count:30",
+        },
+    )
+    assert out["passed"] is False
+    assert not out.get("unproven")
+    assert out["ladder_declined_reason"] == "source_population_read_failed"

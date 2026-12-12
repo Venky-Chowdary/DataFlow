@@ -8,6 +8,7 @@ from connectors.oracle_logminer import OracleLogMinerReadError
 from connectors.sqlserver_cdc_native import SqlServerCdcReadError
 import services.cdc_incremental_snapshot as snap_mod
 from services.cdc_cursor_gap import CdcLsnGapError, CdcScnGapError
+from services.cdc_snapshot_window import CdcIdentityEncodingError
 from services.cdc_incremental_snapshot import (
     claim_next_signal,
     complete_signal,
@@ -94,8 +95,9 @@ def test_interleave_fast_forwards_signal_from_dest_open(tmp_path, monkeypatch) -
             min_lsn="0/20",
             cursor_key="sqlserver:dbo.orders",
         ),
+        lambda: CdcIdentityEncodingError("ambiguous composite CDC key"),
     ],
-    ids=["sqlserver-read", "oracle-read", "oracle-gap", "sqlserver-gap"],
+    ids=["sqlserver-read", "oracle-read", "oracle-gap", "sqlserver-gap", "identity"],
 )
 def test_incremental_snapshot_peek_propagates_typed_cdc_errors(
     tmp_path, monkeypatch, error_factory
@@ -127,6 +129,25 @@ def test_incremental_snapshot_peek_propagates_typed_cdc_errors(
     assert len(failed) == 1
     assert failed[0].id == sig.id
     assert failed[0].error == str(error)
+
+
+def test_incremental_snapshot_rejects_ambiguous_snapshot_key(tmp_path, monkeypatch) -> None:
+    from services.cdc_incremental_runner import interleave_incremental_snapshot
+
+    monkeypatch.setattr(snap_mod, "_PATH", str(tmp_path / "signals.json"))
+    monkeypatch.setattr(snap_mod, "_DATA_DIR", str(tmp_path))
+    sig = request_incremental_snapshot(
+        "src:pg", "orders", primary_key="region,id", chunk_size=10
+    )
+    with pytest.raises(CdcIdentityEncodingError):
+        list(interleave_incremental_snapshot(
+            "src:pg", table="orders",
+            fetch_chunk=lambda _: ([{"region": "west\x1feu", "id": "1"}], "1", True),
+        ))
+    failed = list_signals("src:pg", status="failed")
+    assert len(failed) == 1
+    assert failed[0].id == sig.id
+    assert failed[0].rows_snapshotted == 0
 
 
 def test_debezium_envelope_parse() -> None:

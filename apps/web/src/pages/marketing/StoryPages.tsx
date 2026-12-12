@@ -65,6 +65,7 @@ import { BentoSection, CodeBand, FeatureRow, RowPoints, RulesTable, StoryFrame, 
 import { FeatureLinks } from "../../components/marketing/kit/FeatureLinks";
 import { SplitHead } from "../../components/marketing/kit/SplitHead";
 import { JobsBento, McpBento, MigrationBento, PilotBento, QueryBento, SchedulesBento, SyncBento, TransferBento, WarehouseBento } from "../../components/marketing/StoryBentos";
+import { MigrationJourney } from "../../components/marketing/MigrationJourney";
 import {
   JOBS_FOLLOW,
   JOBS_PROOF_PACK,
@@ -638,6 +639,8 @@ export function MigrationsSolutionPage(p: PageProps) {
           { icon: Database, label: "Warehouse loading", body: "Bulk loads into Snowflake, BigQuery and Iceberg", route: "solution-warehouse" },
         ]}
       />
+
+      <MigrationJourney />
 
       <BentoSection
         id="mk-mig-rows"

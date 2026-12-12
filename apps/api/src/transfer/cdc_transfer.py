@@ -1725,6 +1725,45 @@ def _refuse_cdc_without_deletes(dest_type: str, destination: Any, dest_cfg: dict
     raise CdcDeletesUnsupported(unsupported_cdc_deletes_message(dest_type, table))
 
 
+class CdcKeyTransformUnsupported(ValueError):
+    """CDC cannot safely apply a key mapping to delete identities."""
+
+
+def _refuse_cdc_key_transforms(
+    mappings: list[dict[str, Any]],
+    source_keys: list[str],
+    target_keys: list[str],
+) -> None:
+    """Refuse key rules that delete identities cannot currently follow."""
+    from services.mapping_constraints import is_intentional_omit
+
+    source_names = {str(key).strip().lower() for key in source_keys}
+    target_names = {str(key).strip().lower() for key in target_keys}
+    for mapping in mappings:
+        source = str(mapping.get("source") or "").strip().lower()
+        target = str(mapping.get("target") or mapping.get("source") or "").strip().lower()
+        if source not in source_names and target not in target_names:
+            continue
+        if is_intentional_omit(mapping):
+            raise CdcKeyTransformUnsupported(
+                f"CDC primary-key mapping for {source!r} cannot be omitted. "
+                "The run was refused before applying this batch."
+            )
+        if mapping.get("code_crosswalk") is not None:
+            raise CdcKeyTransformUnsupported(
+                f"CDC primary-key code crosswalk on {source!r} cannot be safely "
+                "applied to delete identities. Use an untransformed key; "
+                "the run was refused before applying this batch."
+            )
+        transform = str(mapping.get("transform") or "").strip().lower()
+        if transform not in {"", "none", "null", "direct", "identity", "passthrough"}:
+            raise CdcKeyTransformUnsupported(
+                f"CDC primary-key transform {transform!r} on {source!r} cannot "
+                "be safely applied to delete identities. Use an untransformed key; "
+                "the run was refused before applying this batch."
+            )
+
+
 def _apply_cdc_deletes(
     dest_type: str,
     dest_cfg: dict[str, Any],
@@ -1818,6 +1857,11 @@ def _apply_change_batch(
     )
     from services.cdc_snapshot_window import _pk_columns
 
+    if not mappings_inherited:
+        _refuse_cdc_key_transforms(
+            mappings, list(pk_source_cols or []),
+            _pk_columns(pk_target_col) if pk_target_col else [],
+        )
     clean_inserts, rej_inserts = _split_unparsed_sql_redo(change.inserts)
     clean_updates, rej_updates = _split_unparsed_sql_redo(change.updates)
     rejected_details = [
@@ -1839,6 +1883,24 @@ def _apply_change_batch(
             unkeyed_deletes=list(change.unkeyed_deletes or []),
             truncated=bool(getattr(change, "truncated", False)),
         )
+    inherit_note = ""
+    if mappings_inherited:
+        mappings, headers, pk_target_col, inherit_note = _align_inherited_batch(
+            mappings,
+            headers,
+            change,
+            pk_target_col,
+            list(pk_source_cols or []),
+            align_lock,
+        )
+        column_types = dict(column_types or {})
+        for name in headers:
+            column_types.setdefault(name, "string")
+        _refuse_cdc_key_transforms(
+            mappings, list(pk_source_cols or []),
+            _pk_columns(pk_target_col) if pk_target_col else [],
+        )
+
     # C2: deletes with no key are recorded (DLQ + audit) before anything moves;
     # a failed record raises, so the position never passes them. A delete whose
     # key is NULL joins them (callers that count deletes park it first).
@@ -1864,20 +1926,6 @@ def _apply_change_batch(
     )
 
     truncated_rows = _apply_source_truncate(dest_type, dest_cfg, dest_table, change)
-    inherit_note = ""
-    if mappings_inherited:
-        mappings, headers, pk_target_col, inherit_note = _align_inherited_batch(
-            mappings,
-            headers,
-            change,
-            pk_target_col,
-            list(pk_source_cols or []),
-            align_lock,
-        )
-        column_types = dict(column_types or {})
-        for name in headers:
-            column_types.setdefault(name, "string")
-
     effective_delivery = delivery_for_batch(
         delivery_guarantee,
         change.resume_token,
@@ -2416,12 +2464,17 @@ def _run_cdc_multi_stream(
             from services.error_handling import TransferCancelled
 
             from .cdc_added_columns import CdcAddedColumnRefused
+            from services.cdc_exactly_once import CdcSnapshotBookmarkOrderAmbiguous
 
             # A refused added column (D344) is the answer, not a reader fault:
             # the sequential fallback would read the same held changes.
             if isinstance(
                 exc,
-                (CdcLeaseConflict, CdcDestinationSessionError, TransferCancelled, CdcAddedColumnRefused),
+                (
+                    CdcLeaseConflict, CdcDestinationSessionError, TransferCancelled,
+                    CdcAddedColumnRefused, CdcKeyTransformUnsupported,
+                    CdcSnapshotBookmarkOrderAmbiguous,
+                ),
             ):
                 raise
             if not _shared_reader_left_no_trace(shared_progress):
@@ -2573,6 +2626,14 @@ def _run_cdc_shared_multi_table(
         use_maps, stream_ack = prepare_stream_targets(
             destination, use_maps, "cdc", stream_name=name
         )
+        if declared:
+            from services.cdc_snapshot_window import _pk_columns
+
+            source_keys = _pk_columns(primary_keys[name])
+            _refuse_cdc_key_transforms(
+                use_maps, source_keys,
+                [map_source_to_target(key, use_maps) or key for key in source_keys],
+            )
         stream_cfg[name] = {
             "legacy_field_ack": stream_ack,
             "primary_key": _cdc_pk_str(
@@ -2916,10 +2977,6 @@ def _run_cdc_shared_multi_table(
         from services.cdc_snapshot_window import _pk_columns
 
         pk_source = _pk_columns(cfg["primary_key"])
-        # A NULL-key delete is parked before the EOS bundle or the counters see it.
-        from services.cdc_unkeyed_delete import park_null_key_deletes
-
-        park_null_key_deletes(change, list(pk_source), table=stream)
         if cfg.get("mappings_inherited"):
             use_maps, headers, pk_joined, inherit_note = _align_inherited_batch(
                 use_maps,
@@ -2932,6 +2989,7 @@ def _run_cdc_shared_multi_table(
             pk_target = _pk_columns(pk_joined)
         else:
             pk_target = [map_source_to_target(c, use_maps) or c for c in pk_source]
+        _refuse_cdc_key_transforms(use_maps, pk_source, pk_target)
         if cfg.get("started_columns") is not None and (change.inserts or change.updates):
             from .cdc_added_columns import propagation_note, shared_stream_mappings
 
@@ -2948,6 +3006,11 @@ def _run_cdc_shared_multi_table(
             )
             if new_here:
                 ddl_log.append(propagation_note(new_here, table=stream, dest_table=stream))
+        _refuse_cdc_key_transforms(use_maps, pk_source, pk_target)
+        # A NULL-key delete is parked before the EOS bundle or the counters see it.
+        from services.cdc_unkeyed_delete import park_null_key_deletes
+
+        park_null_key_deletes(change, list(pk_source), table=stream)
         if original_dest_table is not None or original_dest_collection is not None:
             bind_endpoint_to_stream(
                 destination,
@@ -3714,6 +3777,7 @@ def _run_cdc_single_stream(
             "CDC sync requires every primary-key column to map to a destination "
             f"column; unmapped sources={pk_source_cols!r}"
         )
+    _refuse_cdc_key_transforms(mappings, pk_source_cols, pk_target_cols)
     # Single-column shorthand kept for call sites that still take a string
     # (readers, cursor defaults). Composite deletes/upserts use the list.
     pk_target_col = pk_target_cols[0] if len(pk_target_cols) == 1 else ",".join(pk_target_cols)

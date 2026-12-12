@@ -41,6 +41,19 @@ def test_coalesce_insert_then_delete_emits_delete_only():
     assert deletes == ["1"]
 
 
+def test_synthetic_rows_do_not_collide_with_real_source_keys():
+    row = {"value": "unkeyed"}
+    events = [
+        CdcTxnEvent(op="i", pk="", row=row),
+        CdcTxnEvent(op="i", pk="", row=row),
+        CdcTxnEvent(op="d", pk="__row_123"),
+    ]
+    inserts, updates, deletes = coalesce_cdc_txn_events(events)
+    assert inserts == [{"value": "unkeyed"}, {"value": "unkeyed"}]
+    assert updates == []
+    assert deletes == ["__row_123"]
+
+
 def test_txn_buffer_delete_then_insert_same_pk():
     buf = TransactionBuffer(max_events=100)
     buf.begin("42")
@@ -65,6 +78,17 @@ def test_txn_buffer_spill_preserves_delete_insert_order(tmp_path: Path):
     by_id = {r["id"]: r for r in batch.inserts}
     assert by_id["1"]["v"] == "a"
     assert by_id["2"]["v"] == "b"
+
+
+def test_txn_buffer_spill_preserves_exact_source_keys(tmp_path: Path):
+    buf = TransactionBuffer(max_events=100, spill_after=2, spill_dir=tmp_path)
+    buf.begin("spill")
+    buf.delete(" x ")
+    buf.delete("x")
+    buf.delete("__row_123")
+    batch = buf.commit(resume_token={"lsn": "0/1"})
+    assert batch is not None
+    assert batch.deletes == [" x ", "x", "__row_123"]
 
 
 def test_multi_table_buffer_coalesce_per_table():

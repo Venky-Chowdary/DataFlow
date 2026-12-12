@@ -2634,7 +2634,7 @@ class OracleLogMinerCdc:
         from connectors.sql_snapshot_scan import fetch_scan_page
         from services.cdc_snapshot_resume import (
             classify_snapshot_resume,
-            last_pk_from_records,
+            last_pk_from_ordered_records,
             quoted_pk_columns,
             snapshot_keyset_sql,
         )
@@ -2666,11 +2666,10 @@ class OracleLogMinerCdc:
                 cur.execute(sql, params)
                 rows = cur.fetchall() or []
             else:
-                pk = quote_sql_identifier(self.primary_keys.get(table_name, self.primary_key))
                 cur.execute(
                     f"""
                     SELECT * FROM (
-                      SELECT t.*, ROW_NUMBER() OVER (ORDER BY t.{pk}) AS df_rn
+                      SELECT t.*, ROW_NUMBER() OVER (ORDER BY {order_sql}) AS df_rn
                       FROM {qualified} t
                     ) WHERE df_rn > :off AND df_rn <= :lim
                     """,  # nosec B608
@@ -2682,7 +2681,7 @@ class OracleLogMinerCdc:
                 break
             records = self._rows_to_records(cols, rows)
             offset += len(rows)
-            last_pk = last_pk_from_records(records, pk_cols) or last_pk
+            last_pk = last_pk_from_ordered_records(records, pk_cols)
             self.snapshot_offset = offset
             self.snapshot_last_pk = last_pk
             self._last_event_at = datetime.now(timezone.utc)
@@ -2705,7 +2704,7 @@ class OracleLogMinerCdc:
         """PK-ordered chunk for signal-driven incremental snapshots."""
         from services.cdc_snapshot_filter import signal_filter_sql
         from services.cdc_snapshot_resume import (
-            last_pk_from_records,
+            last_pk_from_ordered_records,
             quoted_pk_columns,
             snapshot_keyset_sql,
         )
@@ -2740,7 +2739,7 @@ class OracleLogMinerCdc:
                 cols = [d[0] for d in (cur.description or [])]
                 rows = cur.fetchall() or []
         records = self._rows_to_records(cols, rows)
-        new_last = last_pk_from_records(records, pk_cols) or last_pk
+        new_last = last_pk_from_ordered_records(records, pk_cols) or last_pk
         done = len(records) < limit
         return records, str(new_last) if new_last is not None else last_pk, done
 

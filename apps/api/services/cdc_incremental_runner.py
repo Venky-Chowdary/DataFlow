@@ -23,7 +23,7 @@ from services.cdc_incremental_snapshot import (
     mark_chunk,
     update_signal,
 )
-from services.cdc_snapshot_window import SnapshotWindow
+from services.cdc_snapshot_window import CdcIdentityEncodingError, SnapshotWindow
 
 logger = logging.getLogger(__name__)
 
@@ -113,7 +113,7 @@ def interleave_incremental_snapshot(
             if stream_events_during_chunk is not None:
                 try:
                     stream_events = list(stream_events_during_chunk(sig) or [])
-                except CdcCursorGapError:
+                except (CdcCursorGapError, CdcIdentityEncodingError):
                     raise
                 except Exception as exc:
                     if getattr(exc, "transient", False) or _is_typed_cdc_read_error(
@@ -139,7 +139,7 @@ def interleave_incremental_snapshot(
             update_signal(sig.id, status="failed", error=str(exc)[:500])
             if (
                 getattr(exc, "transient", False)
-                or isinstance(exc, CdcCursorGapError)
+                or isinstance(exc, (CdcCursorGapError, CdcIdentityEncodingError))
                 or _is_typed_cdc_read_error(exc)
             ):
                 raise

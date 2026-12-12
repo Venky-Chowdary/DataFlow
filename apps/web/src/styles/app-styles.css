@@ -67,6 +67,7 @@
 @import "./marketing-hero.css";
 /* Marketing theme — elevation, rhythm and motion over the ledger system. Last. */
 @import "./marketing-theme.css";
+@import "./marketing-journey.css";
 
 .df2-map-step-body {
   display: flex;

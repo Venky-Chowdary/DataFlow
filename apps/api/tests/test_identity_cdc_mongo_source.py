@@ -176,6 +176,34 @@ def test_composite_key_with_missing_component_is_keyless() -> None:
     assert cdc._pk_value({"id": 2}) == SQL_NULL_SENTINEL
 
 
+def test_composite_key_with_separator_is_refused() -> None:
+    cdc = MongodbChangeStreamCdc(CFG, collection="unit", primary_key="region,id")
+    with pytest.raises(ValueError, match="separator"):
+        cdc._pk_value({"region": "eu\x1fwest", "id": 2})
+
+
+def test_incremental_peek_propagates_ambiguous_delete_key() -> None:
+    from unittest.mock import MagicMock, patch
+    from services.cdc_snapshot_window import CdcIdentityEncodingError
+
+    cdc = MongodbChangeStreamCdc(CFG, collection="unit", primary_key="region,id")
+    stream = MagicMock()
+    stream.try_next.return_value = {
+        "operationType": "delete",
+        "documentKey": {"region": "eu\x1fwest", "id": 2},
+    }
+    watch = MagicMock()
+    watch.__enter__.return_value = stream
+    sig = MagicMock(chunk_size=10)
+    with (
+        patch.object(cdc, "_usable_resume", return_value=None),
+        patch.object(cdc, "_assert_resume_in_oplog"),
+        patch.object(cdc.coll, "watch", return_value=watch),
+    ):
+        with pytest.raises(CdcIdentityEncodingError):
+            cdc._peek_stream_events_during_chunk(sig)
+
+
 def test_key_change_with_pre_image_retires_old_key() -> None:
     cdc = MongodbChangeStreamCdc(CFG, collection="unit", primary_key="id")
     events = cdc._row_events(_change("update", {"id": 30}, {"id": 3}, ("id",)), "update", {"id": 30})

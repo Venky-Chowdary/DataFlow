@@ -1158,6 +1158,8 @@ export interface PreflightResult {
   elapsed_ms?: number;
   gates: PreflightGate[];
   blockers: { id: string; message: string; details?: Record<string, unknown>; suggested_actions?: ValidationSuggestedAction[]; guidance?: { gate?: string; title?: string; category?: string; why?: string; fix?: string; examples?: string[]; suggested_actions?: ValidationSuggestedAction[] } }[];
+  /** Advisory findings returned by the validation engine, separate from gates. */
+  warnings?: Array<{ id: string; message: string; details?: Record<string, unknown> } | string>;
   /**
    * Engine-level Root Cause Engine output — one explainable problem, many gates.
    * Prefer this over client-side collapse when present.

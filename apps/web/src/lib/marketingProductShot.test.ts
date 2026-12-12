@@ -39,6 +39,15 @@ describe("marketing product photography", () => {
     assert.equal(DEMO_ROUTE.dest, "Snowflake · DW_DEMO.SALES_ORDERS_REPORTING");
   });
 
+  it("the migration solution includes the illustrative WebGL journey", () => {
+    const stories = readFileSync(join(webRoot, "pages/marketing/StoryPages.tsx"), "utf8");
+    const migration = stories.split("export function MigrationsSolutionPage")[1]
+      ?.split("export function WarehouseSolutionPage")[0];
+    assert.ok(migration);
+    assert.match(migration, /<MigrationJourney \/>/);
+    assert.match(migration, /<TransferScene migration/);
+  });
+
   it("captures reserve their size, paint a placeholder, and disappear on error", () => {
     const shot = readFileSync(join(webRoot, "components/marketing/ProductShot.tsx"), "utf8");
     assert.match(shot, /width=\{size\.width\}/);

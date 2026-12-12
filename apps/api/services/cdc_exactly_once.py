@@ -982,23 +982,50 @@ def extract_snapshot_last_pk(resume_token: Any) -> str:
     resume_token = _decoded_token(resume_token)
     if isinstance(resume_token, dict):
         if resume_token.get("last_pk") not in (None, ""):
-            return str(resume_token.get("last_pk") or "").strip()
+            return str(resume_token["last_pk"])
         # The Mongo snapshot keyset bookmark is ``last_id`` (the ``_id``).
         if resume_token.get("phase") == "snapshot" and resume_token.get("last_id") not in (None, ""):
-            return str(resume_token.get("last_id") or "").strip()
+            return str(resume_token["last_id"])
         nested = resume_token.get("snapshot_window")
         if isinstance(nested, dict) and nested.get("last_pk") not in (None, ""):
-            return str(nested.get("last_pk") or "").strip()
+            return str(nested["last_pk"])
         token = resume_token.get("token")
         if isinstance(token, (dict, str)) and token:
             return extract_snapshot_last_pk(token)
         return ""
     text = str(resume_token or "")
+    if text.lower().startswith("slot="):
+        from connectors.postgresql_change_stream import decode_pg_snapshot_progress
+
+        return decode_pg_snapshot_progress(text)[1]
     if "last_pk=" in text.lower():
         for part in text.replace("|", " ").split():
             if part.lower().startswith("last_pk="):
                 return part.split("=", 1)[-1].strip()
     return ""
+
+
+class CdcSnapshotBookmarkOrderAmbiguous(ValueError):
+    """The available bookmark values do not prove a safe ordering."""
+
+
+def _compare_snapshot_bookmarks(left: str, right: str) -> int | None:
+    """Refuse a boundary when inferred and text order give different answers."""
+    from services.keyset_pagination import KEYSET_SEP, compare_keyset_bookmark
+
+    comparison = compare_keyset_bookmark(left, right)
+    if comparison is None:
+        return None
+    left_parts = left.split(KEYSET_SEP)
+    right_parts = right.split(KEYSET_SEP)
+    text_comparison = (left_parts > right_parts) - (left_parts < right_parts)
+    if comparison != text_comparison:
+        raise CdcSnapshotBookmarkOrderAmbiguous(
+            "CDC exactly-once snapshot bookmark ordering is ambiguous between "
+            "text and inferred types; refusing to advance or skip this batch. "
+            "Review the source key and snapshot configuration before resuming."
+        )
+    return comparison
 
 
 def dest_owned_chunk_closed(
@@ -1015,13 +1042,11 @@ def dest_owned_chunk_closed(
     (Debezium last_pk lives in connector offsets — job wipe re-snapshots).
     Incomparable bookmarks do not invent skip.
     """
-    from services.keyset_pagination import compare_keyset_bookmark
-
     inc_s = (incoming_signal_id or "").strip()
     dest_s = (dest_signal_id or "").strip()
     if not inc_s or not dest_s or inc_s != dest_s:
         return False
-    cmp = compare_keyset_bookmark(incoming_last_pk, dest_last_pk)
+    cmp = _compare_snapshot_bookmarks(incoming_last_pk, dest_last_pk)
     return cmp is not None and cmp <= 0
 
 
@@ -1033,17 +1058,15 @@ def next_dest_snapshot_progress(
     dest_last_pk: str,
 ) -> tuple[str, str]:
     """Advance dest keyset hi. Never regress. New signal replaces dest progress."""
-    from services.keyset_pagination import compare_keyset_bookmark
-
     inc_s = (incoming_signal_id or "").strip()
     dest_s = (dest_signal_id or "").strip()
-    inc_pk = (incoming_last_pk or "").strip()
-    dest_pk = (dest_last_pk or "").strip()
+    inc_pk = incoming_last_pk or ""
+    dest_pk = dest_last_pk or ""
     if inc_s and dest_s and inc_s != dest_s:
         return inc_s, inc_pk
     sig = inc_s or dest_s
     if inc_pk and dest_pk:
-        cmp = compare_keyset_bookmark(inc_pk, dest_pk)
+        cmp = _compare_snapshot_bookmarks(inc_pk, dest_pk)
         if cmp is None:
             return sig, dest_pk
         return sig, inc_pk if cmp >= 0 else dest_pk
@@ -1058,9 +1081,7 @@ def filter_snapshot_rows_after_dest_hi(
 ) -> list[dict[str, Any]]:
     """Keep rows with PK ``>`` dest hi. Unkeyed and incomparable rows are kept."""
     from services.cdc_snapshot_window import _pk_value
-    from services.keyset_pagination import compare_keyset_bookmark
-
-    hi = (dest_last_pk or "").strip()
+    hi = dest_last_pk or ""
     if not hi or not pk_cols:
         return list(rows)
     out: list[dict[str, Any]] = []
@@ -1071,7 +1092,7 @@ def filter_snapshot_rows_after_dest_hi(
         if not key:
             out.append(rec)
             continue
-        cmp = compare_keyset_bookmark(str(key), hi)
+        cmp = _compare_snapshot_bookmarks(str(key), hi)
         if cmp is None or cmp > 0:
             out.append(rec)
     return out
@@ -1111,9 +1132,7 @@ def apply_dest_keyset_to_signal(sig: Any, dest_resume: Any) -> Any:
         return sig
     job_pk = str(getattr(sig, "last_pk", "") or "")
     if job_pk:
-        from services.keyset_pagination import compare_keyset_bookmark
-
-        cmp = compare_keyset_bookmark(job_pk, dest_pk)
+        cmp = _compare_snapshot_bookmarks(job_pk, dest_pk)
         if cmp is None or cmp >= 0:
             return sig
     from dataclasses import replace
@@ -1542,8 +1561,6 @@ def snapshot_chunk_past_dest_hi(
     is still a redelivery and still has to match the committed checksum, and an
     incomparable bookmark never invents an apply.
     """
-    from services.keyset_pagination import compare_keyset_bookmark
-
     if incremental_snapshot:
         return False
     if (incoming_phase or "").strip().lower() != "snapshot":
@@ -1552,7 +1569,7 @@ def snapshot_chunk_past_dest_hi(
         return False
     if not dest_lsn or compare_lsn(incoming_lsn, dest_lsn) != 0:
         return False
-    cmp = compare_keyset_bookmark(incoming_last_pk, dest_last_pk)
+    cmp = _compare_snapshot_bookmarks(incoming_last_pk, dest_last_pk)
     return cmp is not None and cmp > 0
 
 

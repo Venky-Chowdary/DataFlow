@@ -2788,7 +2788,9 @@ def run_file_preflight(
         out.setdefault("warnings", []).append(_null_warning)
     from services.mixed_type_disclosure import mixed_type_text_warnings  # D319
 
-    out.setdefault("warnings", []).extend(mixed_type_text_warnings(list(mappings or []), sample_rows))
+    out.setdefault("warnings", [])
+    if source_is_record_batch(source_kind, source_format):
+        out["warnings"].extend(mixed_type_text_warnings(list(mappings or []), sample_rows))
     from services.risk_contract_store import reapproval_warnings  # pre-upgrade approvals to re-approve
 
     out["warnings"].extend(reapproval_warnings(mappings))

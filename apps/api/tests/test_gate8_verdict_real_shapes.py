@@ -154,3 +154,16 @@ def test_measured_mismatch_is_failed_at_error(capture):
     (event,) = capture.records
     assert (event.verdict, event.outcome, event.levelno) == ("failed", "failed", logging.ERROR)
     assert event.job_outcome == "failed"
+
+
+def test_ladder_error_does_not_hide_measured_mismatch(capture):
+    with patch(
+        "src.transfer.reconcile_step._maybe_attach_verification_ladder",
+        side_effect=RuntimeError("simulated ladder failure"),
+    ):
+        recon = _reconcile(target=(2, "zzz"))
+    assert recon["passed"] is False
+    assert not recon.get("unproven")
+    assert recon["ladder_declined_reason"] == "verification_ladder_error"
+    (event,) = capture.records
+    assert (event.verdict, event.outcome, event.levelno) == ("failed", "failed", logging.ERROR)

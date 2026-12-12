@@ -321,18 +321,26 @@ def _artifact_duplicate_keys(dest_summary: dict[str, Any], keys: list[str], fmt:
         return None
     seen: set[tuple] = set()
     repeated: set[tuple] = set()
+    unmeasured = False
     try:
         with open(path, "rb") as fh:
             for row in _iter_artifact_records(fh, name=os.path.basename(path), fmt=fmt,
                                               written_here=True,
                                               tsv_null=dest_summary.get("tsv_null")):
-                key = tuple(row.get(k) for k in keys)
-                if any(v is None or v == "" for v in key):
+                if not isinstance(row, dict) or any(k not in row for k in keys):
+                    unmeasured = True
                     continue
-                (repeated if key in seen else seen).add(key)
+                key = tuple(row.get(k) for k in keys)
+                if any(v is None for v in key):
+                    unmeasured = True
+                    continue
+                try:
+                    (repeated if key in seen else seen).add(key)
+                except TypeError:
+                    unmeasured = True
     except (UnmeasuredArtifact, OSError, ValueError):
-        return None
-    return len(repeated)
+        return len(repeated) if repeated else None
+    return len(repeated) if repeated or not unmeasured else None
 
 
 def artifact_dedupe_check(dest_summary: dict[str, Any], *, fmt: str) -> dict[str, Any] | None:
@@ -343,7 +351,7 @@ def artifact_dedupe_check(dest_summary: dict[str, Any], *, fmt: str) -> dict[str
     base: dict[str, Any] = {"check": "dedupe_key_unique", "keys": keys, "equality": EXACT_TEXT}
     dups = _artifact_duplicate_keys(dest_summary, keys, fmt)
     if dups is None:
-        return {**base, "status": "unverified", "reason": "export not readable back"}
+        return {**base, "status": "unverified", "reason": "export or dedupe keys could not be read and compared"}
     return _verdict(base, keys, dups)
 
 

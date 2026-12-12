@@ -3963,7 +3963,7 @@ def _maybe_attach_verification_ladder(
         (X-22 live). Every skip names itself so the next run shows which exit
         fired instead of looking like value proof."""
         report_["ladder_declined_reason"] = reason
-        if _report_is_count_proof_only(report_):
+        if report_.get("passed") is not False and _report_is_count_proof_only(report_):
             report_["unproven"] = True
         return report_
 
@@ -4076,7 +4076,7 @@ def _maybe_attach_verification_ladder(
         # value proof — a count-only green must not stamp "verified". A report
         # already carrying real digests is proven either way: a measured
         # mismatch is a failure, not an unproven verdict.
-        if not _report_has_value_digest(report):
+        if report.get("passed") is not False and not _report_has_value_digest(report):
             report["unproven"] = True
         return _return(report, "dest_population_read_failed")
 
@@ -4103,26 +4103,21 @@ def _maybe_attach_verification_ladder(
         from services.procedure_source import is_callable_source
 
         if not is_callable_source(source_endpoint):
-            src_type = resolve_driver_type(source_endpoint.format)
-            src_cfg = resolve_connector_config(source_endpoint)
-            _read_cols = _mapped_sources(mappings, target_cols) if rewrites else target_cols
-            # D439: the write kept only the rows the source filter keeps. A
-            # re-read of the raw table compared the rows the filter removed and
-            # reported them "among the source rows this run compared but not
-            # on the destination" — a red verdict over an exact destination.
-            # Read the filter's columns too, keep what the write kept, then
-            # drop the columns the ladder does not compare.
-            _ladder_filter = (dest_summary or {}).get("source_filter") or None
-            _filter_extra: list[str] = []
-            if _ladder_filter:
-                from services.row_filter import filter_columns
-
-                _filter_extra = [
-                    c for c in dict.fromkeys(filter_columns(_ladder_filter))
-                    if c and c not in _read_cols
-                ]
             try:
                 source_reread = True
+                src_type = resolve_driver_type(source_endpoint.format)
+                src_cfg = resolve_connector_config(source_endpoint)
+                _read_cols = _mapped_sources(mappings, target_cols) if rewrites else target_cols
+                # Filter before exposing the re-read population to the ladder.
+                _ladder_filter = (dest_summary or {}).get("source_filter") or None
+                _filter_extra: list[str] = []
+                if _ladder_filter:
+                    from services.row_filter import filter_columns
+
+                    _filter_extra = [
+                        c for c in dict.fromkeys(filter_columns(_ladder_filter))
+                        if c and c not in _read_cols
+                    ]
                 source_rows = _read_verify_rows(
                     src_type,
                     src_cfg,
@@ -4146,7 +4141,12 @@ def _maybe_attach_verification_ladder(
                     "source_population_exceeds_budget",
                 )
             except Exception as exc:
-                logging.getLogger(__name__).debug("ladder source load failed: %s", exc)
+                logging.getLogger(__name__).warning(
+                    "ladder source population read or filter failed: %s", exc, exc_info=True
+                )
+                if report.get("passed") is not False and not _report_has_value_digest(report):
+                    report["unproven"] = True
+                return _return(report, "source_population_read_failed")
 
     if not source_rows or not target_rows:
         # X-22: a covered source whose re-read attempted but came back empty
@@ -4155,6 +4155,7 @@ def _maybe_attach_verification_ladder(
         if (
             source_reread
             and target_rows
+            and report.get("passed") is not False
             and not _report_has_value_digest(report)
         ):
             report["unproven"] = True
@@ -7388,6 +7389,9 @@ def _run_reconciliation_impl(
             logging.getLogger(__name__).warning(
                 "verification ladder skipped: %s", exc, exc_info=exc
             )
+            stamped["ladder_declined_reason"] = "verification_ladder_error"
+            if stamped.get("passed") is not False and _report_is_count_proof_only(stamped):
+                stamped["unproven"] = True
         if physical_state:
             stamped["physical_state"] = dict(physical_state)
         stamped = _apply_n5_gate8_extensions(stamped, n5_ctx)
@@ -10297,6 +10301,28 @@ def run_reconciliation(
                 _ri_msg = str(_ri_gate.get("message") or "").strip()
                 if _ri_msg and _ri_msg not in str(recon.get("message") or ""):
                     recon["message"] = f"{str(recon.get('message') or '').rstrip()} {_ri_msg}".strip()
+    if (
+        _strict_count_only
+        and recon.get("passed")
+        and recon.get("unproven")
+        and not _report_has_proven_value_match(recon)
+        and recon.get("ladder_declined_reason")
+        in {
+            "verification_ladder_error",
+            "source_population_read_failed",
+            "dest_population_read_failed",
+            "source_or_dest_population_empty",
+            "population_exceeds_ladder_budget",
+            "source_population_exceeds_budget",
+            "dest_population_exceeds_budget",
+        }
+    ):
+        recon["passed"] = False
+        recon["message"] = (
+            "Verification could not prove source and destination values in strict mode: "
+            "the verification ladder did not complete. "
+            + str(recon.get("message") or "")
+        ).strip()
     _stamp_unmeasured_reread_alignment(recon, dest_summary)
     # Unshaped digest failures only: for shaped runs the transform_applied
     # proof names its own culprit keys via culprit_keys_by_kind; hashing raw

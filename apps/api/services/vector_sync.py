@@ -38,6 +38,20 @@ def stale_cleanup_meta(deleted: int, skipped: int) -> dict[str, int]:
     }
 
 
+def defer_stale_cleanup_for_mapping_rejections(
+    cleanup_keep: Mapping[str, set[Any]],
+    mapping_rejections: Sequence[Mapping[str, Any]],
+) -> dict[str, set[Any]]:
+    """Do not infer rejected document identities from untransformed source keys."""
+    return {} if mapping_rejections else dict(cleanup_keep)
+
+
+MAPPING_REJECTION_CLEANUP_WARNING = (
+    "Stale vector chunk cleanup was deferred because rows were rejected during "
+    "mapping. Correct the rejected rows and rerun to remove obsolete chunks."
+)
+
+
 def log_stale_cleanup_skipped(
     engine_label: str, target: str, skipped: int, reason: str
 ) -> None:
@@ -76,15 +90,26 @@ def vector_doc_key(values: Sequence[Any]) -> str:
     return "\x1f".join(str(value) for value in values)
 
 
+def vector_identity_issue(values: Sequence[Any]) -> str | None:
+    """Reject missing components and ambiguous composite-key encoding."""
+    from services.cdc_identity import is_present_cdc_row_key
+
+    if not all(is_present_cdc_row_key(value) for value in values):
+        return "missing or blank component"
+    if len(values) > 1 and any("\x1f" in str(value) for value in values):
+        return "component contains the composite identity separator"
+    return None
+
+
 def vector_record_key(
     record: Mapping[str, Any], identity_columns: Sequence[str] | None = None
 ) -> str:
-    values = [
-        record[column]
-        for column in (identity_columns or ())
-        if record.get(column) is not None and str(record[column]).strip()
-    ]
-    return vector_doc_key(values) or vector_fallback_identity(record)
+    if identity_columns:
+        values = [record.get(column) for column in identity_columns]
+        if vector_identity_issue(values):
+            return ""
+        return vector_doc_key(values)
+    return vector_fallback_identity(record)
 
 
 _FALLBACK_IDENTITY_FIELDS = ("id", "_id", "source_id")
@@ -401,9 +426,8 @@ def _rejected_doc_keys(
             header = name if name in header_indexes or not source else source
             index = header_indexes.get(header)
             value = row[index] if index is not None and index < len(row) else None
-            if value is not None and str(value).strip():
-                values.append(value)
-        key = vector_doc_key(values)
+            values.append(value)
+        key = vector_doc_key(values) if not vector_identity_issue(values) else ""
         if key:
             keys.add(key)
     return keys

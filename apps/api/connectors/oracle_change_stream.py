@@ -184,7 +184,7 @@ class OracleFlashbackCdc:
         from connectors.sql_snapshot_scan import fetch_scan_page
         from services.cdc_snapshot_resume import (
             classify_snapshot_resume,
-            last_pk_from_records,
+            last_pk_from_ordered_records,
             quoted_pk_columns,
             snapshot_keyset_sql,
         )
@@ -228,11 +228,10 @@ class OracleFlashbackCdc:
                             cur.execute(sql, params)
                             rows = cur.fetchall() or []
                         else:
-                            pk = quote_sql_identifier(self.primary_key)
                             cur.execute(
                                 f"""
                                 SELECT * FROM (
-                                  SELECT t.*, ROW_NUMBER() OVER (ORDER BY t.{pk}) AS df_rn
+                                  SELECT t.*, ROW_NUMBER() OVER (ORDER BY {order_sql}) AS df_rn
                                   FROM {qualified} t
                                 )
                                 WHERE df_rn > :off AND df_rn <= :lim
@@ -257,7 +256,7 @@ class OracleFlashbackCdc:
                                 values = list(row)
                             records.append(self._row_to_record(clean_cols, tuple(values)))
                         offset += len(rows)
-                        last_pk = last_pk_from_records(records, pk_cols) or last_pk
+                        last_pk = last_pk_from_ordered_records(records, pk_cols)
                         self._last_event_at = datetime.now(timezone.utc)
                         yield ChangeBatch(
                             inserts=records,

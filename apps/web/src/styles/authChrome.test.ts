@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { describe, it } from "node:test";
 
 const STYLES_DIR = dirname(fileURLToPath(import.meta.url));
-const EDITORIAL = readFileSync(join(STYLES_DIR, "marketing-editorial.css"), "utf8");
+const EDITORIAL = readFileSync(join(STYLES_DIR, "marketing-editorial.css"), "utf8").replace(/\r\n/g, "\n");
 const LANDING = readFileSync(join(STYLES_DIR, "landing.css"), "utf8");
 
 function ruleBody(css: string, selector: string): string | null {

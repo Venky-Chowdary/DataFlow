@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from services.cdc_snapshot_window import SnapshotWindow, merge_snapshot_chunk_with_stream
 
 
@@ -45,3 +47,11 @@ def test_merge_helper() -> None:
     )
     assert rows[0]["n"] == "2"
     assert stats["stream_overrides"] == 1
+
+
+def test_composite_window_refuses_ambiguous_explicit_stream_key():
+    window = SnapshotWindow("w", primary_key=["a", "b"])
+    window.open_window()
+    with pytest.raises(ValueError, match="composite"):
+        window.apply_stream_event(op="d", pk="x\x1fy\x1fz")
+    assert window.buffer == {}

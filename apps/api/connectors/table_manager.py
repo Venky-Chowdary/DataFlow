@@ -1535,18 +1535,30 @@ def delete_by_primary_keys(
         # Vector stores have no _df_lsn; deletes remain honest at-least-once.
         if incoming_lsn:
             logger.debug("Ignoring incoming_lsn for vector destination %s", dt)
-        from services.row_conservation import parse_delete_keys
         from services.vector_sync import (
             pgvector_delete_doc_keys,
             qdrant_delete_doc_keys,
-            vector_doc_key,
             vector_engine_delete_doc_keys,
+            vector_identity_issue,
         )
 
-        doc_keys = [
-            vector_doc_key(values)
-            for values in parse_delete_keys(list(keys), len(pk_cols))
-        ]
+        from services.cdc_snapshot_window import _PK_SEP
+
+        doc_keys: list[str] = []
+        for key in keys:
+            if not isinstance(key, str):
+                raise DestinationDeleteError(
+                    table_name, ValueError("Vector CDC delete key must be a string")
+                )
+            parts = key.split(_PK_SEP) if len(pk_cols) > 1 else [key]
+            issue = vector_identity_issue(parts)
+            if len(parts) != len(pk_cols) or issue:
+                raise DestinationDeleteError(
+                    table_name,
+                    ValueError("Invalid or ambiguous vector CDC delete identity"),
+                )
+            doc_keys.append(key)
+        doc_keys = list(dict.fromkeys(doc_keys))
         if dt == "pgvector":
             return pgvector_delete_doc_keys(cfg, table_name, schema, doc_keys)
         if dt == "qdrant":

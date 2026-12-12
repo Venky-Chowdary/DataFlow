@@ -74,7 +74,7 @@ describe("guard: no second verdict vocabulary", () => {
           if (entry.name !== "marketing" && entry.name !== "__fixtures__") walk(full);
         } else if (/\.tsx?$/.test(entry.name) && !/\.test\.tsx?$/.test(entry.name)) {
           const text = readFileSync(full, "utf8");
-          const rel = path.relative(SRC, full);
+          const rel = path.relative(SRC, full).split(path.sep).join("/");
           if (!skip.has(rel) && banned.some((re) => re.test(text))) offenders.push(rel);
         }
       }

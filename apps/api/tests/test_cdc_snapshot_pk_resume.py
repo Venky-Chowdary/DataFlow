@@ -11,6 +11,8 @@ from __future__ import annotations
 import json
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from connectors.mysql_change_stream import MySqlChangeStreamCdc
 from connectors.oracle_change_stream import (
     OracleFlashbackCdc,
@@ -35,6 +37,7 @@ from connectors.sqlserver_change_stream import (
 )
 from services.cdc_snapshot_resume import (
     classify_snapshot_resume,
+    last_pk_from_ordered_records,
     last_pk_from_records,
     snapshot_keyset_sql,
 )
@@ -138,6 +141,7 @@ def test_mssql_ct_decoder_accepts_dict_and_wrapped_tokens_but_rejects_wrong_kind
 
 def test_classify_snapshot_resume_prefers_last_pk() -> None:
     assert classify_snapshot_resume(last_pk="2", offset=50) == "keyset"
+    assert classify_snapshot_resume(last_pk=" ", offset=50) == "keyset"
     assert classify_snapshot_resume(last_pk="", offset=50) == "offset"
     assert classify_snapshot_resume(last_pk="", offset=0) == "scan"
 
@@ -147,6 +151,35 @@ def test_last_pk_from_records_uses_column_order_not_text_max() -> None:
     assert last_pk_from_records(records, ["id"]) == "200"
     oracle_case = [{"ID": "2", "AMOUNT": "20"}]
     assert last_pk_from_records(oracle_case, ["id"]) == "2"
+
+
+def test_ordered_snapshot_boundary_preserves_source_key_and_requires_complete_key() -> None:
+    assert last_pk_from_ordered_records([{"ID": "10"}, {"ID": "2"}], ["id"]) == "2"
+    assert last_pk_from_ordered_records(
+        [{"region": "west", "id": "10"}, {"region": "west", "id": "2"}],
+        ["region", "id"],
+    ) == "west\x1f2"
+    assert last_pk_from_ordered_records([], ["id"]) == ""
+    for row in ({"other": "2"}, {"id": None}, {"id": ""}):
+        with pytest.raises(ValueError, match="primary-key boundary"):
+            last_pk_from_ordered_records([row], ["id"])
+
+
+def test_ordered_text_snapshot_boundary_seeks_without_skipping_rows() -> None:
+    import sqlite3
+    from contextlib import closing
+
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.execute("CREATE TABLE source (id TEXT PRIMARY KEY)")
+        conn.executemany("INSERT INTO source VALUES (?)", [("10",), ("2",), ("20",), ("3",)])
+        rows = conn.execute("SELECT id FROM source ORDER BY id LIMIT 2").fetchall()
+        boundary = last_pk_from_ordered_records([{"id": row[0]} for row in rows], ["id"])
+        later = conn.execute(
+            "SELECT id FROM source WHERE id > ? ORDER BY id", (boundary,)
+        ).fetchall()
+    assert rows == [("10",), ("2",)]
+    assert boundary == "2"
+    assert later == [("20",), ("3",)]
 
 
 def test_snapshot_keyset_sql_dialects_bind_last_pk() -> None:
@@ -274,6 +307,85 @@ def test_mysql_keyset_resume_keeps_binlog_file_pos_gtid() -> None:
     assert batches[-1].resume_token["phase"] == "streaming"
     assert batches[-1].resume_token["file"] == "mysql-bin.000001"
     assert "last_pk" not in batches[-1].resume_token
+
+
+def test_mysql_snapshot_keyset_uses_database_ordered_page_boundary() -> None:
+    cdc = MySqlChangeStreamCdc(
+        {"database": "app"}, table="orders", primary_key="id", batch_size=2,
+    )
+    with patch.object(
+        cdc, "_mysql_keyset_page",
+        side_effect=[[{"id": "10"}, {"id": "2"}], [{"id": "20"}]],
+    ) as read:
+        batches = list(cdc._snapshot_table_pages(
+            "orders", start_pos={"file": "binlog.1", "pos": 4},
+            table_offset=0, table_last_pk="0", lock_conn=None,
+        ))
+    assert batches[0].resume_token["last_pk"] == "2"
+    assert read.call_args_list[1].args[2] == "2"
+    assert batches[1].resume_token["last_pk"] == "20"
+
+
+def test_mysql_fresh_snapshot_uses_declared_key_order_and_last_row() -> None:
+    cdc = MySqlChangeStreamCdc(
+        {"database": "app"}, table="orders", primary_key="business_id", batch_size=3,
+    )
+    page = MagicMock()
+    page.headers = ["business_id", "id"]
+    page.rows = [["10", "1"], ["2", "2"]]
+    with patch("connectors.mysql_change_stream.read_table_scan_batch", return_value=page) as read:
+        batches = list(cdc._snapshot_table_pages(
+            "orders", start_pos={"file": "binlog.1", "pos": 4},
+            table_offset=0, table_last_pk="", lock_conn=None,
+        ))
+    assert read.call_args.kwargs["order_columns"] == ["business_id"]
+    assert batches[0].resume_token["last_pk"] == "2"
+
+
+def test_mysql_reader_orders_held_scan_by_explicit_key() -> None:
+    from connectors.mysql_reader import read_table_scan_batch
+    from connectors.sql_snapshot_scan import close_table_scan
+
+    conn = MagicMock()
+    cur = MagicMock()
+    conn.cursor.return_value = cur
+    cur.description = [("business_id",), ("id",)]
+    cur.fetchmany.return_value = [("10", "1"), ("2", "2")]
+    state = {}
+    with (
+        patch("connectors.mysql_reader._column_types", return_value={}),
+        patch("connectors.mysql_reader._order_by_columns") as default_order,
+    ):
+        try:
+            batch = read_table_scan_batch(
+                host="localhost", port=3306, database="app", username="u", password="",
+                schema="", connection_string="", ssl=False, table="orders",
+                known_total_rows=2, scan_state=state, conn=conn,
+                order_columns=["business_id", "id"],
+            )
+            query = str(cur.execute.call_args.args[0])
+            assert "ORDER BY `business_id`, `id`" in query
+            assert state["order_cols"] == ["business_id", "id"]
+            assert [row[0] for row in batch.rows] == ["10", "2"]
+            default_order.assert_not_called()
+        finally:
+            close_table_scan(state)
+
+
+def test_mysql_legacy_offset_does_not_invent_keyset_bookmark() -> None:
+    cdc = MySqlChangeStreamCdc(
+        {"database": "app"}, table="orders", primary_key="business_id", batch_size=3,
+    )
+    page = MagicMock()
+    page.headers = ["business_id"]
+    page.rows = [["10"], ["2"]]
+    with patch("connectors.mysql_change_stream.read_table_batch", return_value=page):
+        batches = list(cdc._snapshot_table_pages(
+            "orders", start_pos={"file": "binlog.1", "pos": 4},
+            table_offset=5, table_last_pk="", lock_conn=None,
+        ))
+    assert batches[0].resume_token["offset"] == 7
+    assert "last_pk" not in batches[0].resume_token
 
 
 def test_mysql_legacy_offset_resume_still_uses_offset() -> None:
@@ -589,6 +701,73 @@ def test_pg_poll_continues_snapshot_instead_of_wal() -> None:
     assert cdc.phase == "streaming"
 
 
+@pytest.mark.parametrize("resume", [False, True])
+def test_pg_snapshot_orders_and_bookmarks_by_declared_key(resume) -> None:
+    token = encode_pg_resume_token(
+        "df_slot", lsn="0/16B3600", phase="snapshot",
+        last_pk="0" if resume else "", table="orders",
+    )
+    cdc = PostgreSqlChangeStreamCdc(
+        {"database": "test", "schema": "public"}, table="orders",
+        primary_key="business_id", cursor_key="snapshot-order",
+        columns=["business_id", "id"], resume_token=token if resume else None,
+        output_plugin="test_decoding", batch_size=3,
+    )
+    conn = MagicMock()
+    cur = MagicMock()
+    cur.description = [("business_id",), ("id",)]
+    cur.fetchone.return_value = ("0/16B3600",)
+    cur.fetchall.return_value = [("10", "1"), ("2", "2")]
+    cur.fetchmany.return_value = [("10", "1"), ("2", "2")]
+    conn.__enter__ = MagicMock(return_value=conn)
+    conn.__exit__ = MagicMock(return_value=False)
+    conn.cursor.return_value.__enter__ = MagicMock(return_value=cur)
+    conn.cursor.return_value.__exit__ = MagicMock(return_value=False)
+    conn.autocommit = True
+    with (
+        patch.object(cdc, "_conn", return_value=conn),
+        patch.object(cdc, "_ensure_slot"),
+        patch.object(cdc, "_ensure_decode_schema"),
+        patch.object(cdc, "heartbeat"),
+        patch("connectors.postgresql_reader._order_by_clause", return_value='"id"'),
+    ):
+        stream = cdc.snapshot()
+        try:
+            batch = next(stream)
+        finally:
+            stream.close()
+    query = next(str(call.args[0]) for call in cur.execute.call_args_list
+                 if call.args and "FROM" in str(call.args[0]).upper())
+    assert 'ORDER BY "business_id"' in query
+    assert decode_pg_snapshot_progress(batch.resume_token) == ("orders", "2")
+
+
+def test_pg_snapshot_missing_declared_key_fails_before_emitting_bookmark() -> None:
+    cdc = PostgreSqlChangeStreamCdc(
+        {"database": "test", "schema": "public"}, table="orders",
+        primary_key="business_id", cursor_key="snapshot-missing-key",
+        columns=["id"], output_plugin="test_decoding", batch_size=3,
+    )
+    conn = MagicMock()
+    cur = MagicMock()
+    cur.description = [("id",)]
+    cur.fetchone.return_value = ("0/16B3600",)
+    cur.fetchmany.return_value = [("1",)]
+    conn.__enter__ = MagicMock(return_value=conn)
+    conn.__exit__ = MagicMock(return_value=False)
+    conn.cursor.return_value.__enter__ = MagicMock(return_value=cur)
+    conn.cursor.return_value.__exit__ = MagicMock(return_value=False)
+    conn.autocommit = True
+    with (
+        patch.object(cdc, "_conn", return_value=conn),
+        patch.object(cdc, "_ensure_slot"),
+        patch.object(cdc, "_ensure_decode_schema"),
+        patch.object(cdc, "heartbeat"),
+    ):
+        with pytest.raises(ValueError, match="primary-key boundary"):
+            next(cdc.snapshot())
+
+
 def test_logminer_fresh_snapshot_is_held_scan_not_row_number() -> None:
     from connectors.oracle_logminer import OracleLogMinerCdc, decode_logminer_token
 
@@ -730,3 +909,111 @@ def test_logminer_incremental_chunk_uses_keyset_not_row_number() -> None:
     assert records[0]["ID"] == "3"
     assert new_last == "3"
     assert done is True
+
+
+@pytest.mark.parametrize("connector", ["oracle", "sqlserver"])
+def test_incremental_snapshot_uses_database_ordered_last_key(connector) -> None:
+    if connector == "oracle":
+        from connectors.oracle_logminer import OracleLogMinerCdc
+
+        cdc = OracleLogMinerCdc(
+            {"host": "localhost", "username": "APP"},
+            table="orders", primary_key="id", schema="APP", batch_size=2,
+        )
+        key = "ID"
+    else:
+        from connectors.sqlserver_cdc_native import SqlServerNativeCdc
+
+        cdc = SqlServerNativeCdc(
+            {"host": "localhost", "database": "app"},
+            table="orders", primary_key="id", batch_size=2,
+        )
+        key = "id"
+
+    class Signal:
+        primary_key = "id"
+        chunk_size = 2
+        last_pk = ""
+        table = "orders"
+
+    conn = MagicMock()
+    cur = MagicMock()
+    cur.description = [(key,)]
+    cur.fetchall.return_value = [("10",), ("2",)]
+    conn.__enter__ = MagicMock(return_value=conn)
+    conn.__exit__ = MagicMock(return_value=False)
+    conn.cursor.return_value.__enter__ = MagicMock(return_value=cur)
+    conn.cursor.return_value.__exit__ = MagicMock(return_value=False)
+    with patch.object(cdc, "_conn", return_value=conn):
+        records, new_last, done = cdc._fetch_incremental_chunk(Signal())
+    assert [record[key] for record in records] == ["10", "2"]
+    assert new_last == "2"
+    assert done is False
+
+
+@pytest.mark.parametrize("connector", ["sqlserver_ct", "sqlserver_native", "oracle_flashback", "oracle_logminer"])
+def test_initial_snapshot_bookmark_uses_source_order(connector) -> None:
+    from connectors.oracle_logminer import OracleLogMinerCdc, decode_logminer_token
+
+    conn = MagicMock()
+    cur = MagicMock()
+    cur.fetchall.return_value = [("10",), ("2",)]
+    conn.__enter__ = MagicMock(return_value=conn)
+    conn.__exit__ = MagicMock(return_value=False)
+    conn.cursor.return_value.__enter__ = MagicMock(return_value=cur)
+    conn.cursor.return_value.__exit__ = MagicMock(return_value=False)
+
+    if connector == "sqlserver_ct":
+        token = encode_sqlserver_resume_token(10, table="orders", phase="snapshot", last_pk="0")
+        cdc = SqlServerChangeTrackingCdc(
+            {"database": "app"}, table="orders", primary_key="id", batch_size=3, resume_token=token
+        )
+        cur.description = [("id",)]
+        decode = decode_sqlserver_resume_token
+    elif connector == "oracle_flashback":
+        token = encode_oracle_resume_token(1000, table="orders", phase="snapshot", last_pk="0")
+        cdc = OracleFlashbackCdc(
+            {"username": "APP"}, table="orders", primary_key="id", batch_size=3, resume_token=token
+        )
+        cur.description = [("ID",)]
+        decode = decode_oracle_resume_token
+    elif connector == "sqlserver_native":
+        cdc = SqlServerNativeCdc(
+            {"database": "app"}, table="orders", primary_key="id", batch_size=3
+        )
+        cur.description = [("id",)]
+        decode = decode_mssql_cdc_token
+    else:
+        cdc = OracleLogMinerCdc(
+            {"username": "APP"}, table="orders", primary_key="id", batch_size=3
+        )
+        cur.description = [("ID",)]
+        decode = decode_logminer_token
+
+    if connector in {"sqlserver_ct", "oracle_flashback"}:
+        with patch.object(cdc, "_conn", return_value=conn), patch.object(cdc, "_acquire_cdc_lease"):
+            batch = next(cdc.snapshot())
+    else:
+        batch = next(cdc._iter_snapshot_table(
+            cur, "orders", handoff="0abc" if connector == "sqlserver_native" else 1000,
+            offset=0, last_pk="0", ack_barrier=False,
+        ))
+    assert decode(batch.resume_token)["last_pk"] == "2"
+
+
+def test_logminer_legacy_snapshot_orders_by_every_composite_key() -> None:
+    from connectors.oracle_logminer import OracleLogMinerCdc, decode_logminer_token
+
+    cur = MagicMock()
+    cur.description = [("REGION",), ("ID",), ("DF_RN",)]
+    cur.fetchall.return_value = [("west", "2", 3)]
+    cdc = OracleLogMinerCdc(
+        {"username": "APP"}, table="orders", primary_key="REGION,ID", batch_size=3,
+    )
+    batch = next(cdc._iter_snapshot_table(
+        cur, "orders", handoff=1000, offset=2, last_pk="", ack_barrier=False,
+    ))
+    bookmark = decode_logminer_token(batch.resume_token)["last_pk"]
+    query = str(cur.execute.call_args.args[0]).upper()
+    assert 'ORDER BY "REGION", "ID"' in query
+    assert bookmark == "west\x1f2"

@@ -52,6 +52,12 @@ from tests.test_r13_precision_vector_decimal_exact_text import QdrantFake, _body
 BAK = f"{CLS}__df_bak"
 
 
+@pytest.fixture(autouse=True)
+def isolate_quality_history(monkeypatch, tmp_path):
+    monkeypatch.delenv("DATAWRAP_QUALITY_PROFILES_DIR", raising=False)
+    monkeypatch.setenv("DATAFLOW_QUALITY_PROFILES_DIR", str(tmp_path / "quality"))
+
+
 # ------------------------------------------------------------------ fakes
 
 
@@ -303,6 +309,36 @@ def _seed_qdrant(monkeypatch, tmp_path, qd, n=5):
 # ---------------------------------------------------------------- Weaviate
 
 
+@pytest.mark.parametrize("bad_id", ["", "west\x1feu"])
+def test_weaviate_invalid_identity_does_not_change_existing_class(monkeypatch, bad_id):
+    wv = VecWeaviate()
+    before = _seed_weaviate(monkeypatch, wv)
+    result = weaviate_writer.write_mapped_rows(
+        host="127.0.0.1",
+        port=8080,
+        database="",
+        username="",
+        password="",
+        schema="",
+        connection_string="",
+        ssl=False,
+        table_name=CLS,
+        headers=["tenant", "id", "content"],
+        data_rows=[["west", "1", "valid"], [bad_id, "2", "invalid"]],
+        mappings=[{"source": k, "target": k} for k in ("tenant", "id", "content")],
+        column_types={},
+        destination_column_types={"tenant": "TEXT", "id": "TEXT", "content": "TEXT"},
+        destination_pk_columns=["tenant", "id"],
+        content_column="content",
+        embedding_model="hash/32",
+        create_table=False,
+    )
+    assert not result.ok
+    assert result.rows_written == 0
+    assert "identity" in (result.error or "").lower()
+    assert _wv_state(wv) == before
+
+
 @pytest.mark.parametrize("fake", [VecWeaviate, TypedWeaviate], ids=["batch-delete", "per-object-delete"])
 def test_weaviate_overwrite_failing_mid_run_leaves_the_existing_class_byte_identical(monkeypatch, fake):
     wv = fake()
@@ -546,6 +582,124 @@ def test_weaviate_destination_probe_reads_the_class_property_types(monkeypatch):
 
 
 # ------------------------------------------------------------------ Qdrant
+
+
+@pytest.mark.parametrize("bad_id", ["", "west\x1feu"])
+@pytest.mark.parametrize("with_mappings", [True, False])
+def test_qdrant_invalid_identity_does_not_change_existing_collection(
+    monkeypatch, tmp_path, bad_id, with_mappings
+):
+    qd = VecQdrant()
+    _seed_qdrant(monkeypatch, tmp_path, qd)
+    before = qd.state(QD, "_df_vector_collections")
+    result = qdrant_writer.write_mapped_rows(
+        host="127.0.0.1",
+        port=6333,
+        database="",
+        username="",
+        password="",
+        schema="",
+        connection_string="",
+        ssl=False,
+        table_name=QD,
+        headers=["tenant", "id", "content"],
+        data_rows=[["west", "1", "valid"], [bad_id, "2", "invalid"]],
+        mappings=(
+            [{"source": k, "target": k} for k in ("tenant", "id", "content")]
+            if with_mappings else []
+        ),
+        column_types={},
+        destination_pk_columns=["tenant", "id"],
+        content_column="content",
+        embedding_model="hash/32",
+        create_table=False,
+    )
+    assert not result.ok
+    assert result.rows_written == 0
+    assert "identity" in (result.error or "").lower()
+    assert qd.state(QD, "_df_vector_collections") == before
+
+
+def test_qdrant_invalid_later_batch_preserves_prior_committed_batch(monkeypatch, tmp_path):
+    qd = VecQdrant()
+    _seed_qdrant(monkeypatch, tmp_path, qd)
+    options = dict(
+        host="127.0.0.1",
+        port=6333,
+        database="",
+        username="",
+        password="",
+        schema="",
+        connection_string="",
+        ssl=False,
+        table_name=QD,
+        headers=["tenant", "id", "content"],
+        mappings=[{"source": k, "target": k} for k in ("tenant", "id", "content")],
+        column_types={},
+        destination_pk_columns=["tenant", "id"],
+        content_column="content",
+        embedding_model="hash/32",
+        create_table=False,
+        skip_chunking=True,
+    )
+    first = qdrant_writer.write_mapped_rows(
+        data_rows=[["west", "1", "valid"]], **options
+    )
+    assert first.ok, first.error
+    assert first.rows_written == 1
+    before_invalid = qd.state(QD, "_df_vector_collections")
+    second = qdrant_writer.write_mapped_rows(
+        data_rows=[["west", "", "invalid"]], **options
+    )
+    assert not second.ok
+    assert second.rows_written == 0
+    assert "identity" in (second.error or "").lower()
+    assert qd.state(QD, "_df_vector_collections") == before_invalid
+
+
+def test_qdrant_quarantined_transformed_identity_keeps_old_chunks(monkeypatch, tmp_path):
+    qd = VecQdrant()
+    _seed_qdrant(monkeypatch, tmp_path, qd)
+    options = dict(
+        host="127.0.0.1", port=6333, database="", username="", password="",
+        schema="", connection_string="", ssl=False, table_name=QD,
+        headers=["id", "content", "qty"],
+        mappings=[
+            {"source": "id", "target": "id", "transform": "uppercase", "transform_override": True},
+            {"source": "content", "target": "content"},
+            {"source": "qty", "target": "qty", "target_type": "INTEGER"},
+        ],
+        column_types={}, destination_pk_columns=["id"], content_column="content",
+        embedding_model="hash/32", create_table=False, skip_chunking=True,
+        error_policy="quarantine", vector_skip_unchanged=False,
+    )
+    initial = qdrant_writer.write_mapped_rows(
+        data_rows=[["abc", "original", "1"]], **options
+    )
+    assert initial.ok, initial.error
+    existing = next(p for p in qd.points[QD].values() if p["payload"]["source_id"] == "ABC")
+    old_chunk = copy.deepcopy(existing)
+    old_chunk["id"] = str(uuid.uuid4())
+    old_chunk["payload"]["chunk_index"] = 1
+    qd.points[QD][old_chunk["id"]] = old_chunk
+
+    result = qdrant_writer.write_mapped_rows(
+        data_rows=[["abc", "updated", "1"], ["abc", "rejected", "broken"]],
+        **options,
+    )
+    assert result.ok, result.error
+    assert result.rejected_rows == 1
+    assert result.meta["vector_stale_cleanup_skipped_docs"] >= 1
+    assert result.meta["stale_chunks_deleted"] == 0
+    assert any("cleanup was deferred" in warning for warning in result.warnings)
+    assert old_chunk["id"] in qd.points[QD]
+    corrected = qdrant_writer.write_mapped_rows(
+        data_rows=[["abc", "updated", "1"]],
+        **options,
+    )
+    assert corrected.ok, corrected.error
+    assert corrected.meta["stale_chunks_deleted"] == 1
+    assert old_chunk["id"] not in qd.points[QD]
 
 
 def test_qdrant_overwrite_failing_mid_run_leaves_the_collection_byte_identical(monkeypatch, tmp_path):

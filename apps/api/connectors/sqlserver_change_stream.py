@@ -361,7 +361,7 @@ class SqlServerChangeTrackingCdc:
         from connectors.sql_snapshot_scan import fetch_scan_page
         from services.cdc_snapshot_resume import (
             classify_snapshot_resume,
-            last_pk_from_records,
+            last_pk_from_ordered_records,
             quoted_pk_columns,
             snapshot_keyset_sql,
         )
@@ -414,7 +414,7 @@ class SqlServerChangeTrackingCdc:
                             break
                         records = [self._row_to_record(cols, row) for row in rows]
                         offset += len(rows)
-                        last_pk = last_pk_from_records(records, pk_cols) or last_pk
+                        last_pk = last_pk_from_ordered_records(records, pk_cols)
                         self._last_event_at = datetime.now(timezone.utc)
                         yield ChangeBatch(
                             inserts=records,

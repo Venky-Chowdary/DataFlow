@@ -74,3 +74,33 @@ def test_peek_binlog_kwargs_include_table_map_and_rotate():
     assert UpdateRowsEvent in only
     assert DeleteRowsEvent in only
     assert GtidEvent in only
+
+
+def test_peek_propagates_ambiguous_composite_key():
+    import pytest
+
+    pytest.importorskip("pymysqlreplication")
+    from pymysqlreplication.row_event import DeleteRowsEvent
+    from connectors.mysql_change_stream import MySqlChangeStreamCdc
+    from services.cdc_snapshot_window import CdcIdentityEncodingError
+
+    source = MySqlChangeStreamCdc(
+        {"host": "localhost", "database": "app", "username": "u", "password": "p"},
+        table="orders",
+        primary_key="region,id",
+    )
+    event = MagicMock(spec=DeleteRowsEvent)
+    event.schema = "app"
+    event.table = "orders"
+    event.rows = [{"values": {"region": "west\x1feu", "id": "1"}}]
+    reader = MagicMock()
+    reader.__iter__.return_value = iter([event])
+    sig = MagicMock(primary_key="region,id", table="orders", chunk_size=50, gtid_low="")
+    with (
+        patch("pymysqlreplication.BinLogStreamReader", return_value=reader),
+        patch.object(source, "_binlog_kwargs", return_value={"server_id": 10000}),
+        patch.object(source, "_row_to_record", side_effect=lambda values, **_: values),
+    ):
+        with pytest.raises(CdcIdentityEncodingError):
+            source._peek_stream_events_during_chunk(sig)
+    reader.close.assert_called_once()
