@@ -74,6 +74,10 @@ without a usable key now fails without advancing the SCN rather than silently
 discarding the delete. Local mocked-reader and transfer-routing tests cover
 these safeguards; they do not prove live Oracle behavior or implement composite
 Flashback support.
+Flashback polling now also propagates source read failures rather than logging
+and returning an empty poll. Tests inject failures while reading the SCN,
+querying versions and fetching rows, and verify that no batch is applied and
+the in-memory SCN remains unchanged.
 
 **Story:** As an operator using CDC with mapped keys, I need inserts, updates,
 key-changing updates, deletes, census and verification to address the same

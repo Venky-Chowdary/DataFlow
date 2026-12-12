@@ -360,7 +360,7 @@ class OracleFlashbackCdc:
             raise
         except Exception as exc:
             logger.warning("Oracle flashback poll failed for %s: %s", self.table, exc)
-            return
+            raise
 
         self.phase = "streaming"
         token = encode_oracle_resume_token(self.scn, table=self.table, phase="streaming")

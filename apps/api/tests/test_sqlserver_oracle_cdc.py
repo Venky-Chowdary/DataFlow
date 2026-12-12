@@ -232,6 +232,34 @@ def test_oracle_flashback_preserves_valid_delete_and_advances_scn() -> None:
     assert decode_oracle_resume_token(batches[0].resume_token)["scn"] == 20
 
 
+@pytest.mark.parametrize("stage", ["head", "versions", "fetch"])
+def test_oracle_flashback_poll_errors_are_not_treated_as_idle(stage) -> None:
+    from src.transfer.cdc_transfer import _drain_log_reader
+
+    token = encode_oracle_resume_token(10, table="orders", phase="streaming")
+    cdc = OracleFlashbackCdc(
+        {"username": "APP"}, table="orders", primary_key="id", resume_token=token,
+    )
+    conn, cur = MagicMock(), MagicMock()
+    conn.__enter__.return_value = conn
+    conn.cursor.return_value.__enter__.return_value = cur
+    cur.fetchone.return_value = (20,)
+    failure = OSError("oracle read failed")
+    if stage == "head":
+        cur.execute.side_effect = failure
+    elif stage == "versions":
+        cur.execute.side_effect = [None, failure]
+    else:
+        cur.description = [("ID",), ("DF_OP",), ("DF_SCN",)]
+        cur.fetchall.side_effect = failure
+    apply_one = MagicMock()
+    with patch.object(cdc, "_conn", return_value=conn), patch.object(cdc, "_acquire_cdc_lease"):
+        with pytest.raises(OSError, match="oracle read failed"):
+            _drain_log_reader(cdc, apply_one, max_idle=1, max_rounds=1, sleep_sec=0)
+    apply_one.assert_not_called()
+    assert cdc.scn == 10
+
+
 def test_oracle_composite_flashback_refusal_never_falls_back_to_query() -> None:
     from connectors.oracle_change_stream import OracleFlashbackCompositeKeyUnsupported
     from src.transfer.cdc_transfer import run_cdc_database_transfer
