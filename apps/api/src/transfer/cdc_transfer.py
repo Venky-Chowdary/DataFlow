@@ -34,6 +34,8 @@ from connectors.mysql_change_stream import MySqlChangeStreamCdc
 from connectors.oracle_change_stream import (
     OracleFlashbackCdc,
     OracleFlashbackCompositeKeyUnsupported,
+    OracleFlashbackResumeTokenInvalid,
+    decode_oracle_resume_token,
 )
 from connectors.oracle_logminer import (
     OracleLogMinerCdc,
@@ -4085,28 +4087,36 @@ def _run_cdc_single_stream(
                 except Exception as exc:
                     logging.getLogger(__name__).warning("Exception suppressed: %s", exc, exc_info=exc)
     elif src_type == "oracle":
+        from services.cdc_resume_tokens import unwrap_resume_token
         from services.dialect_profiles import normalize_schema as _norm_schema
 
         ora_schema = _norm_schema(
             "oracle", src_cfg.get("schema"), username=src_cfg.get("username")
         ) or ""
+        token_data = unwrap_resume_token(watermark)
+        flashback_resume = bool(watermark) and not (
+            isinstance(token_data, dict) and token_data.get("kind") == "oracle-logminer"
+        )
+        if flashback_resume:
+            decode_oracle_resume_token(watermark)
         cdc = None
         try:
-            logminer = OracleLogMinerCdc(
-                {**src_cfg, "job_id": job_id},
-                table=table_name,
-                primary_key=primary_key,
-                schema=ora_schema,
-                resume_token=watermark,
-                batch_size=CHUNK_SIZE,
-                cursor_key=cursor_key,
-            )
-            if logminer.is_available():
-                cdc = logminer
-                ddl_log = [
-                    f"CDC(logminer) {src_type}.{table_name} → {dest_type}.{dest_table} "
-                    f"(pk={primary_key}, resume={'set' if watermark else 'initial'})"
-                ]
+            if not flashback_resume:
+                logminer = OracleLogMinerCdc(
+                    {**src_cfg, "job_id": job_id},
+                    table=table_name,
+                    primary_key=primary_key,
+                    schema=ora_schema,
+                    resume_token=watermark,
+                    batch_size=CHUNK_SIZE,
+                    cursor_key=cursor_key,
+                )
+                if logminer.is_available():
+                    cdc = logminer
+                    ddl_log = [
+                        f"CDC(logminer) {src_type}.{table_name} → {dest_type}.{dest_table} "
+                        f"(pk={primary_key}, resume={'set' if watermark else 'initial'})"
+                    ]
         except Exception as exc:
             from services.cdc_lease import CdcLeaseConflict
 
@@ -4125,6 +4135,12 @@ def _run_cdc_single_stream(
                     cursor_key=cursor_key,
                 )
                 if not cdc.is_available():
+                    if flashback_resume:
+                        raise RuntimeError(
+                            f"Oracle Flashback is unavailable for {cdc.schema}.{cdc.table}; "
+                            "the existing Flashback checkpoint cannot be switched to another "
+                            "capture mode automatically."
+                        )
                     raise RuntimeError(
                         "Oracle LogMiner and flashback are not available: supplemental "
                         f"logging is not enabled for {cdc.schema}.{cdc.table}"
@@ -4136,7 +4152,11 @@ def _run_cdc_single_stream(
             except Exception as exc:
                 from services.cdc_lease import CdcLeaseConflict
 
-                if isinstance(exc, (CdcLeaseConflict, OracleFlashbackCompositeKeyUnsupported)):
+                if flashback_resume or isinstance(exc, (
+                    CdcLeaseConflict,
+                    OracleFlashbackCompositeKeyUnsupported,
+                    OracleFlashbackResumeTokenInvalid,
+                )):
                     raise
                 capture_downgrade = _query_cdc_downgrade(exc, "oracle")
                 cdc = CdcEngine(

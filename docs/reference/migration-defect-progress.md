@@ -65,6 +65,16 @@ repair already skipped data. Full support requires source-order-aware
 comparisons through the entire resume and apply path. Live connector acceptance
 remains outstanding.
 
+Oracle Flashback now refuses malformed nonempty resume tokens instead of
+silently starting a new snapshot. Persisted Flashback tokens retain their
+capture route rather than being interpreted by LogMiner or downgraded to
+query polling; legacy numeric and `oracle-scn:` streaming tokens still resume
+through Flashback. If the token is corrupt or Flashback is unavailable, stop
+and investigate the persisted checkpoint and destination contents before
+choosing a consistent recovery; do not simply erase the watermark. These
+checks do not validate all LogMiner token formats or establish live Oracle
+recovery behavior.
+
 Oracle Flashback's streaming path handles only a single key. Composite keys
 now receive an explicit refusal instead of an attribute error or fallback to
 query capture; LogMiner can still be selected separately. When LogMiner is

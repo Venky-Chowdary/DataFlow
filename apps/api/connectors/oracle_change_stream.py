@@ -44,33 +44,60 @@ def encode_oracle_resume_token(
     return json.dumps(payload, separators=(",", ":"))
 
 
+class OracleFlashbackResumeTokenInvalid(ValueError):
+    """A stored Flashback watermark cannot safely identify a resume position."""
+
+
 def decode_oracle_resume_token(token: str | None) -> dict[str, Any]:
-    if not token:
+    if token is None or token == "":
         return {"scn": 0, "phase": "initial", "offset": 0, "table": ""}
+    from services.cdc_resume_tokens import unwrap_resume_token
+
     raw = str(token).strip()
-    if raw.startswith("oracle-scn:"):
+    value = unwrap_resume_token(raw)
+    if isinstance(value, dict):
+        data = value
+        if data.get("kind") != "oracle-scn":
+            raise OracleFlashbackResumeTokenInvalid("Invalid Oracle Flashback resume token kind.")
+        phase = data.get("phase", "streaming")
+        scn_value = data.get("scn", 0)
+        offset_value = data.get("offset", 0)
+        if any(
+            isinstance(item, bool)
+            or not (isinstance(item, int) or (isinstance(item, str) and item.isdecimal()))
+            for item in (scn_value, offset_value)
+        ):
+            raise OracleFlashbackResumeTokenInvalid("Invalid Oracle Flashback resume position.")
         try:
-            scn = int(raw.rsplit(":", 1)[-1])
-        except Exception:
-            scn = 0
-        return {"scn": scn, "phase": "streaming", "offset": 0, "table": ""}
+            scn = int(scn_value)
+            offset = int(offset_value)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise OracleFlashbackResumeTokenInvalid("Invalid Oracle Flashback resume position.") from exc
+        if (
+            not isinstance(phase, str)
+            or phase not in {"snapshot", "streaming"}
+            or offset < 0
+            or scn < 0
+            or (phase == "streaming" and scn == 0)
+        ):
+            raise OracleFlashbackResumeTokenInvalid("Invalid Oracle Flashback resume position.")
+        return {
+            "scn": scn,
+            "phase": phase,
+            "offset": offset,
+            "table": str(data.get("table") or ""),
+            "last_pk": str(data.get("last_pk") or ""),
+            "snapshot_pinned": data.get("snapshot_pinned") is True,
+        }
+    text = value if isinstance(value, str) else raw
+    text = text.rsplit(":", 1)[-1] if text.startswith("oracle-scn:") else text
     try:
-        data = json.loads(raw)
-        if isinstance(data, dict) and data.get("kind") == "oracle-scn":
-            return {
-                "scn": int(data.get("scn") or 0),
-                "phase": str(data.get("phase") or "streaming"),
-                "offset": int(data.get("offset") or 0),
-                "table": str(data.get("table") or ""),
-                "last_pk": str(data.get("last_pk") or ""),
-                "snapshot_pinned": data.get("snapshot_pinned") is True,
-            }
-    except Exception as exc:
-        logger.warning("Exception suppressed: %s", exc, exc_info=exc)
-    try:
-        return {"scn": int(raw), "phase": "streaming", "offset": 0, "table": ""}
-    except Exception:
-        return {"scn": 0, "phase": "initial", "offset": 0, "table": ""}
+        scn = int(text)
+    except ValueError as exc:
+        raise OracleFlashbackResumeTokenInvalid("Invalid Oracle Flashback resume token.") from exc
+    if scn <= 0:
+        raise OracleFlashbackResumeTokenInvalid("Invalid Oracle Flashback resume position.")
+    return {"scn": scn, "phase": "streaming", "offset": 0, "table": ""}
 
 
 class OracleFlashbackCompositeKeyUnsupported(ValueError):

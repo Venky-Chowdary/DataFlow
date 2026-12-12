@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -187,6 +188,105 @@ def test_oracle_resume_token_and_snapshot() -> None:
     assert dump_sql
     assert all("ROW_NUMBER" not in s.upper() for s in dump_sql)
     assert all("OFFSET" not in s.upper() for s in dump_sql)
+
+
+@pytest.mark.parametrize("token", [
+    "broken", "oracle-scn:orders:nope", '{"kind":"oracle-scn","scn":"oops"}',
+    '{"kind":"other","scn":10}', '{"kind":"oracle-scn","scn":10,"phase":"typo"}',
+    '{"kind":"oracle-scn","scn":0,"phase":"streaming"}',
+    '{"kind":"oracle-scn","scn":10,"phase":"snapshot","offset":-1}',
+    '{"kind":"oracle-scn","scn":10.5,"phase":"streaming"}',
+    '{"kind":"oracle-scn","scn":true,"phase":"streaming"}',
+])
+def test_oracle_refuses_invalid_nonempty_resume_token(token) -> None:
+    from connectors.oracle_change_stream import OracleFlashbackResumeTokenInvalid
+
+    with pytest.raises(OracleFlashbackResumeTokenInvalid):
+        OracleFlashbackCdc(
+            {"username": "APP"}, table="orders", primary_key="id", resume_token=token
+        )
+
+
+@pytest.mark.parametrize("token", ["17", "oracle-scn:orders:17"])
+def test_oracle_accepts_legacy_streaming_resume_tokens(token) -> None:
+    cdc = OracleFlashbackCdc(
+        {"username": "APP"}, table="orders", primary_key="id", resume_token=token
+    )
+    assert (cdc.scn, cdc.phase) == (17, "streaming")
+
+
+def test_oracle_invalid_resume_token_never_falls_back_to_query() -> None:
+    from connectors.oracle_change_stream import OracleFlashbackResumeTokenInvalid
+    from src.transfer.cdc_transfer import run_cdc_database_transfer
+    from src.transfer.models import EndpointConfig
+
+    class UnavailableLogMiner:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def is_available(self):
+            return False
+
+    source = EndpointConfig(kind="database", format="oracle", table="orders", schema="APP")
+    destination = EndpointConfig(kind="database", format="sqlite", database="unused", table="dst")
+    with (
+        patch("src.transfer.cdc_transfer.OracleLogMinerCdc", UnavailableLogMiner),
+        patch("src.transfer.cdc_transfer.CdcEngine") as query,
+        patch("src.transfer.cdc_transfer.get_watermark", return_value="corrupt-watermark"),
+        patch("src.transfer.cdc_transfer.set_watermark") as watermark,
+    ):
+        with pytest.raises(OracleFlashbackResumeTokenInvalid):
+            run_cdc_database_transfer(
+                source, destination,
+                mappings=[{"source": "id", "target": "id"}],
+                schema={"id": "INTEGER"},
+                stream_contracts=[
+                    {"sync_mode": "cdc", "primary_key": "id", "cursor_field": "id"}
+                ],
+                job_id="oracle-invalid-watermark",
+            )
+    query.assert_not_called()
+    watermark.assert_not_called()
+
+
+def test_oracle_flashback_watermark_keeps_capture_route() -> None:
+    from src.transfer.cdc_transfer import run_cdc_database_transfer
+    from src.transfer.models import EndpointConfig
+
+    source = EndpointConfig(kind="database", format="oracle", table="orders", schema="APP")
+    destination = EndpointConfig(kind="database", format="sqlite", database="unused", table="dst")
+    token = encode_oracle_resume_token(17, table="orders", phase="streaming")
+    with (
+        patch("src.transfer.cdc_transfer.OracleLogMinerCdc") as logminer,
+        patch("src.transfer.cdc_transfer.OracleFlashbackCdc") as flashback,
+        patch("src.transfer.cdc_transfer.CdcEngine") as query,
+        patch("src.transfer.cdc_transfer.get_watermark", return_value=token),
+        patch("src.transfer.cdc_transfer.set_watermark") as watermark,
+    ):
+        flashback.return_value.is_available.return_value = False
+        with pytest.raises(RuntimeError, match="existing Flashback checkpoint"):
+            run_cdc_database_transfer(
+                source, destination,
+                mappings=[{"source": "id", "target": "id"}],
+                schema={"id": "INTEGER"},
+                stream_contracts=[
+                    {"sync_mode": "cdc", "primary_key": "id", "cursor_field": "id"}
+                ],
+                job_id="oracle-flashback-watermark",
+            )
+    logminer.assert_not_called()
+    query.assert_not_called()
+    watermark.assert_not_called()
+
+
+def test_oracle_accepts_wrapped_flashback_resume_token() -> None:
+    token = encode_oracle_resume_token(
+        17, table="orders", phase="snapshot", offset=4, snapshot_pinned=True
+    )
+    state = decode_oracle_resume_token(json.dumps(json.dumps(token)))
+    assert (state["scn"], state["phase"], state["offset"], state["snapshot_pinned"]) == (
+        17, "snapshot", 4, True
+    )
 
 
 @pytest.mark.parametrize("mode", ["scan", "keyset", "offset"])
