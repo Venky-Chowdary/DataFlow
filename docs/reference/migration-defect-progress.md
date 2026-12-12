@@ -83,8 +83,10 @@ query polling; legacy numeric and `oracle-scn:` streaming tokens still resume
 through Flashback. If the token is corrupt or Flashback is unavailable, stop
 and investigate the persisted checkpoint and destination contents before
 choosing a consistent recovery; do not simply erase the watermark. These
-checks do not validate all LogMiner token formats or establish live Oracle
-recovery behavior.
+checks also reject non-string table or snapshot-key fields and non-boolean
+pin markers, including on acknowledgment, rather than converting a corrupted
+snapshot seek key to a different value. They do not establish live Oracle
+recovery behavior or complete checkpoint identity validation.
 
 LogMiner also previously treated malformed or foreign nonempty checkpoints as
 an initial cursor, potentially restarting a snapshot. Its decoder now rejects

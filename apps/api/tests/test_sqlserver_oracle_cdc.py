@@ -197,6 +197,10 @@ def test_oracle_resume_token_and_snapshot() -> None:
     '{"kind":"oracle-scn","scn":10,"phase":"snapshot","offset":-1}',
     '{"kind":"oracle-scn","scn":10.5,"phase":"streaming"}',
     '{"kind":"oracle-scn","scn":true,"phase":"streaming"}',
+    '{"kind":"oracle-scn","scn":10,"phase":"snapshot","snapshot_pinned":true,"last_pk":{"id":10}}',
+    '{"kind":"oracle-scn","scn":10,"phase":"snapshot","snapshot_pinned":true,"last_pk":10}',
+    '{"kind":"oracle-scn","scn":10,"phase":"snapshot","snapshot_pinned":"true"}',
+    '{"kind":"oracle-scn","scn":10,"phase":"streaming","table":["orders"]}',
 ])
 def test_oracle_refuses_invalid_nonempty_resume_token(token) -> None:
     from connectors.oracle_change_stream import OracleFlashbackResumeTokenInvalid
@@ -322,6 +326,22 @@ def test_oracle_accepts_wrapped_flashback_resume_token() -> None:
     assert (state["scn"], state["phase"], state["offset"], state["snapshot_pinned"]) == (
         17, "snapshot", 4, True
     )
+
+
+def test_oracle_refuses_malformed_ack_without_changing_snapshot_position() -> None:
+    from connectors.oracle_change_stream import OracleFlashbackResumeTokenInvalid
+
+    token = encode_oracle_resume_token(
+        17, table="orders", phase="snapshot", offset=4, last_pk="4", snapshot_pinned=True
+    )
+    reader = OracleFlashbackCdc(
+        {"username": "APP"}, table="orders", primary_key="id", resume_token=token
+    )
+    before = (reader.scn, reader.phase, reader.snapshot_offset, reader.snapshot_last_pk)
+    with pytest.raises(OracleFlashbackResumeTokenInvalid):
+        reader.ack('{"kind":"oracle-scn","scn":17,"phase":"snapshot",'
+                   '"snapshot_pinned":true,"last_pk":{"id":10}}')
+    assert (reader.scn, reader.phase, reader.snapshot_offset, reader.snapshot_last_pk) == before
 
 
 @pytest.mark.parametrize("mode", ["scan", "keyset", "offset"])

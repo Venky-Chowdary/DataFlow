@@ -59,6 +59,15 @@ def decode_oracle_resume_token(token: str | None) -> dict[str, Any]:
         data = value
         if data.get("kind") != "oracle-scn":
             raise OracleFlashbackResumeTokenInvalid("Invalid Oracle Flashback resume token kind.")
+        for field in ("table", "last_pk"):
+            if field in data and not isinstance(data[field], str):
+                raise OracleFlashbackResumeTokenInvalid(
+                    f"Invalid Oracle Flashback resume token field: {field}."
+                )
+        if "snapshot_pinned" in data and not isinstance(data["snapshot_pinned"], bool):
+            raise OracleFlashbackResumeTokenInvalid(
+                "Invalid Oracle Flashback resume token field: snapshot_pinned."
+            )
         phase = data.get("phase", "streaming")
         scn_value = data.get("scn", 0)
         offset_value = data.get("offset", 0)
