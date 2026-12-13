@@ -46,7 +46,7 @@ export function TransferBento({ points }: { points: { step: string; title: strin
             </span>
             <span className="mk-app-pill mk-app-pill--v-not-run">1 needs review</span>
           </div>
-          <table className="mk-tui-table">
+          <table className="mk-tui-table mk-tui-table--responsive">
             <caption className="mk-sr-only">Column mapping excerpt (example, from a recorded run)</caption>
             <thead>
               <tr>
@@ -64,14 +64,16 @@ export function TransferBento({ points }: { points: { step: string; title: strin
                     <th scope="row">
                       <code>{m.col}</code>
                     </th>
-                    <td>
+                    <td data-label={RECORDED_ROUTE.sourceEngine}>
                       <code>{m.from}</code>
                     </td>
-                    <td>
-                      <code>{m.to}</code>
-                      {m.transform ? <span className="mk-tui-muted"> · {m.transform}</span> : null}
+                    <td data-label={RECORDED_ROUTE.destEngine}>
+                      <span>
+                        <code>{m.to}</code>
+                        {m.transform ? <span className="mk-tui-muted"> · {m.transform}</span> : null}
+                      </span>
                     </td>
-                    <td>
+                    <td data-label="Status">
                       {review ? (
                         <span className="mk-app-pill mk-app-pill--v-not-run">Needs review</span>
                       ) : (
@@ -203,7 +205,7 @@ export function JobsBento() {
         bleed
       >
         <div className="mk-app-surface mk-tui">
-          <table className="mk-tui-table mk-tui-table--ladder">
+          <table className="mk-tui-table mk-tui-table--ladder mk-tui-table--responsive">
             <caption className="mk-sr-only">Which comparison ran, from weakest to strongest</caption>
             <thead>
               <tr>
@@ -218,8 +220,8 @@ export function JobsBento() {
                   <th scope="row">
                     <code>{r.id}</code>
                   </th>
-                  <td>{r.what}</td>
-                  <td>
+                  <td data-label="What is compared">{r.what}</td>
+                  <td data-label="What it shows">
                     {r.proof ? (
                       <span className="mk-tui-proof">
                         <Check size={14} aria-hidden />

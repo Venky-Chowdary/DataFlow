@@ -100,6 +100,33 @@ test.describe("accessibility gate", () => {
     await expectNoBlockingViolations(page, "sign-in");
   });
 
+  test("marketing example tables remain readable on mobile and desktop", async ({ page }) => {
+    for (const width of [320, 390, 1440]) {
+      await page.setViewportSize({ width, height: 900 });
+      for (const route of ["product/transfer", "product/jobs", "integrations"]) {
+        await page.goto(`/#/${route}`);
+        const table = page.locator(".mk-tui-table--responsive");
+        await expect(table).toHaveCount(1);
+        await expect(table.getByRole("row").first()).toBeAttached();
+        const layout = await table.evaluate((element) => {
+          const container = element.closest(".mk-tile-ui");
+          if (!container) throw new Error("Missing marketing tile container");
+          const cells = [...element.querySelectorAll("tbody th, tbody td")];
+          return {
+            clipped: element.scrollWidth > element.clientWidth + 1 ||
+              container.scrollWidth > container.clientWidth + 1 ||
+              cells.some((cell) => cell.scrollWidth > cell.clientWidth + 1),
+            display: getComputedStyle(element).display,
+          };
+        });
+        expect(layout, `${route} at ${width}px`).toEqual({
+          clipped: false,
+          display: width < 640 ? "block" : "table",
+        });
+      }
+    }
+  });
+
   test("signed-in shell: skip link and main landmark", async ({ page }) => {
     await enterWorkspace(page);
     await page.keyboard.press("Tab");

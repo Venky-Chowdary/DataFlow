@@ -1664,6 +1664,57 @@ html .lp.mk .mk-cta h2 {
 /* Phones: label rows stack, and a ruled table becomes one block per row,
    so nothing in a tile is cut mid-word or cropped mid-pill. */
 @media (max-width: 639px) {
+  .mk .mk-tui-table--responsive,
+  .mk .mk-tui-table--responsive tbody,
+  .mk .mk-tui-table--responsive tr {
+    display: block;
+    width: 100%;
+    min-width: 0;
+  }
+
+  .mk .mk-tui-table--responsive thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
+
+  .mk .mk-tui-table--responsive tbody tr {
+    padding: 10px 0;
+    border-top: 1px solid var(--app-rule);
+  }
+
+  .mk .mk-tui-table--responsive tbody th,
+  .mk .mk-tui-table--responsive tbody td {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 4px 12px;
+    min-width: 0;
+    padding: 3px 0;
+    border: 0;
+    text-align: left;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .mk .mk-tui-table--responsive tbody th {
+    font-weight: 600;
+  }
+
+  .mk .mk-tui-table--responsive td::before {
+    content: attr(data-label);
+    color: var(--app-ink-2);
+    font-size: 12px;
+    font-weight: 600;
+  }
+
   .mk .mk-tui-kv div {
     grid-template-columns: minmax(0, 1fr);
     gap: 2px;

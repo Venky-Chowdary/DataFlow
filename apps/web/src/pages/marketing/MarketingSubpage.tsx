@@ -1604,7 +1604,7 @@ function IntegrationsPage({ onGetStarted, onNavigate }: Nav) {
               body: "A driver counts as proven only when its CI job ran green and skipped nothing.",
               ui: (
                 <div className="mk-app-surface mk-tui">
-                  <table className="mk-tui-table">
+                  <table className="mk-tui-table mk-tui-table--responsive">
                     <caption className="mk-sr-only">CI evidence by driver group (excerpt)</caption>
                     <thead>
                       <tr>
@@ -1621,8 +1621,8 @@ function IntegrationsPage({ onGetStarted, onNavigate }: Nav) {
                         .map((g) => (
                           <tr key={g.jobs.join(",")}>
                             <th scope="row">{groupLabel(g)}</th>
-                            <td className="is-num">{fmt.format(g.executed)}</td>
-                            <td>
+                            <td className="is-num" data-label="Tests">{fmt.format(g.executed)}</td>
+                            <td data-label="Result">
                               <span className="mk-app-pill mk-app-pill--completed">None skipped</span>
                             </td>
                           </tr>
