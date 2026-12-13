@@ -358,6 +358,9 @@ flag now counts as verified only when it is the boolean `true`; malformed
 values such as `"false"` do not authorize an empty-key baseline. Legacy probes
 that omit the flag are still accepted for compatibility and do not provide the
 same provenance guarantee.
+Observed primary-key parts must also be distinct and match an unambiguous
+column in the same schema observation; malformed evidence cannot be saved
+through source-schema acceptance or used by the schedule drift check.
 Local tests cover success, failure, schedule edits, grant replacement and these
 acceptance paths.
 The original connector pair and other named acceptance cases remain unverified.

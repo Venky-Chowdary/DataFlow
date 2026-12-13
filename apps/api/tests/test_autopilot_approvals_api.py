@@ -546,7 +546,9 @@ def test_accept_source_schema_records_live_probed_primary_key(
     assert store.get_schedule(sched.id).source_primary_key == current_key
 
 
-@pytest.mark.parametrize("key_metadata", ["id", [None], [""], [1]])
+@pytest.mark.parametrize("key_metadata", [
+    "id", [None], [""], [1], ["id", "ID"], ["id", "missing"], ["missing"],
+])
 def test_accept_source_schema_rejects_malformed_primary_key_evidence(client, key_metadata):
     sched = store.create_schedule({
         "name": "invalid primary key evidence",

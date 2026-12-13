@@ -1348,7 +1348,11 @@ async def accept_source_schema(
         _endpoint_from_connector,
         _resolve_connector,
     )
-    from services.source_schema_memory import fingerprint_source, source_primary_key_observable
+    from services.source_schema_memory import (
+        fingerprint_source,
+        source_primary_key_observable,
+        valid_source_primary_key_evidence,
+    )
 
     resolve_write_workspace(request, workspace_id)
     sched = _bound_schedule(request, schedule_id, write=True)
@@ -1414,10 +1418,7 @@ async def accept_source_schema(
             detail="Source returned no schema — nothing to record as a baseline.",
         )
     fingerprint = fingerprint_source(columns or list(schema.keys()), schema)
-    if observed_pk is not None and (
-        not isinstance(observed_pk, (list, tuple))
-        or any(not isinstance(p, str) or not p.strip() for p in observed_pk)
-    ):
+    if observed_pk is not None and not valid_source_primary_key_evidence(observed_pk, schema):
         raise HTTPException(status_code=502, detail="Source returned invalid primary-key evidence.")
     pk = [
         str(p).strip()

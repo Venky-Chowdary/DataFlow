@@ -301,7 +301,9 @@ def test_generic_sqlite_key_removal_holds_next_schedule(tmp_path, monkeypatch):
         engine.dispose()
 
 
-@pytest.mark.parametrize("key_metadata", ["id", [None], [""], [1]])
+@pytest.mark.parametrize("key_metadata", [
+    "id", [None], [""], [1], ["id", "ID"], ["id", "missing"], ["missing"],
+])
 def test_invalid_primary_key_metadata_refuses_without_recording_it(monkeypatch, key_metadata):
     import services.schedule_runner as runner
 
@@ -316,6 +318,17 @@ def test_invalid_primary_key_metadata_refuses_without_recording_it(monkeypatch, 
     assert excinfo.value.code == "SOURCE_PRIMARY_KEY_UNAVAILABLE"
     assert excinfo.value.scopes == ()
     assert observed == {}
+
+
+@pytest.mark.parametrize(("schema", "keys", "valid"), [
+    ({"ID": "INTEGER", "tenant": "TEXT"}, ["id", "TENANT"], True),
+    ({"ID": "INTEGER", "id": "INTEGER"}, ["id"], False),
+    ({"id": "INTEGER"}, [], True),
+])
+def test_source_key_evidence_matches_schema_unambiguously(schema, keys, valid):
+    from services.source_schema_memory import valid_source_primary_key_evidence
+
+    assert valid_source_primary_key_evidence(keys, schema) is valid
 
 
 def test_observed_empty_primary_key_still_refuses_key_removal(monkeypatch):

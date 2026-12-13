@@ -46,6 +46,20 @@ def source_primary_key_observable(info: dict[str, Any]) -> bool:
     return "primary_key_observed" not in info or info["primary_key_observed"] is True
 
 
+def valid_source_primary_key_evidence(primary_key: Any, schema: dict[str, str]) -> bool:
+    """A measured key must contain distinct columns present in the measured shape."""
+    if not isinstance(primary_key, (list, tuple)):
+        return False
+    if any(not isinstance(part, str) or not part.strip() for part in primary_key):
+        return False
+    parts = [part.strip().casefold() for part in primary_key]
+    column_counts: dict[str, int] = {}
+    for column in schema:
+        name = str(column).strip().casefold()
+        column_counts[name] = column_counts.get(name, 0) + 1
+    return len(parts) == len(set(parts)) and all(column_counts.get(part) == 1 for part in parts)
+
+
 class SourceSchemaVerdict(NamedTuple):
     """What changed at the source since the last run, and what to do about it."""
 
