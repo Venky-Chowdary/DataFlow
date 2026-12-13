@@ -99,6 +99,7 @@
   gap: var(--df-space-3);
   margin: 0;
   padding: 0;
+  isolation: isolate;
   list-style: none;
 }
 
@@ -117,8 +118,44 @@
   padding: var(--df-space-4);
   border: 1px solid var(--step-border);
   border-radius: var(--df-radius-lg);
-  background: linear-gradient(145deg, var(--step-tint) 0%, var(--df-surface) 75%);
-  box-shadow: var(--df-shadow-sm);
+  background: var(--df-surface);
+  box-shadow: var(--df-shadow-sm), inset 0 1px 0 var(--df-surface-raised);
+}
+
+@supports (background: color-mix(in srgb, white, transparent)) {
+  .df2-exit-steps {
+    background:
+      radial-gradient(ellipse at 20% 5%, color-mix(in srgb, var(--df-brand) 20%, var(--df-surface)), transparent 50%),
+      radial-gradient(ellipse at 85% 85%, color-mix(in srgb, var(--df-info) 16%, var(--df-surface)), transparent 52%);
+    border-radius: var(--df-radius-lg);
+  }
+
+  .df2-exit-steps-item {
+    background:
+      linear-gradient(145deg, color-mix(in srgb, var(--step-tint) 85%, transparent), color-mix(in srgb, var(--df-surface) 89%, transparent) 70%),
+      linear-gradient(125deg, color-mix(in srgb, var(--df-surface-raised) 35%, transparent), transparent 50%);
+    -webkit-backdrop-filter: blur(8px) saturate(120%);
+    backdrop-filter: blur(8px) saturate(120%);
+  }
+}
+
+.df2-exit-steps-item::after {
+  content: "";
+  position: absolute;
+  top: -50%;
+  right: -35%;
+  width: 110%;
+  height: 110%;
+  border-radius: 50%;
+  background: radial-gradient(ellipse, var(--df-surface-raised), transparent 70%);
+  opacity: .35;
+  z-index: 0;
+  pointer-events: none;
+}
+
+.df2-exit-steps-item > * {
+  position: relative;
+  z-index: 1;
 }
 
 .df2-exit-steps-item::before {
@@ -126,7 +163,8 @@
   position: absolute;
   inset: 0 0 auto;
   height: 3px;
-  background: var(--step-border);
+  background: linear-gradient(90deg, var(--step-border), var(--df-surface-raised), transparent);
+  pointer-events: none;
 }
 
 .df2-exit-steps-item.is-done {
@@ -209,6 +247,22 @@
   line-height: 1.4;
   color: var(--df-text-secondary);
   overflow-wrap: anywhere;
+}
+
+@media (prefers-reduced-transparency: reduce), (forced-colors: active) {
+  .df2-exit-steps {
+    background: none;
+  }
+
+  .df2-exit-steps-item {
+    background: var(--df-surface);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  .df2-exit-steps-item::after {
+    display: none;
+  }
 }
 
 @media (max-width: 599px) {

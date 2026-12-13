@@ -1708,3 +1708,42 @@ html:has(.df2-app) #root {
   text-align: left;
   cursor: pointer;
 }
+
+/* Shared product surfaces retain their own background and status colours. */
+@supports (background: color-mix(in srgb, white, transparent)) {
+  .df2-app :is(
+    .df2-card,
+    .df2-stat,
+    .df2-stat-tile,
+    .df2-parity-card,
+    .df2-overview-v3-card,
+    .df2-metric-glass,
+    .df2-glass-panel,
+    .df2-control-metric,
+    .df2-chart-panel,
+    .df2-settings-section,
+    .df2-mcp-panel,
+    .df2-mcp-endpoint-card
+  ) {
+    background-image: var(--df-glass-card-sheen) !important;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce), (forced-colors: active) {
+  .df2-app :is(
+    .df2-card,
+    .df2-stat,
+    .df2-stat-tile,
+    .df2-parity-card,
+    .df2-overview-v3-card,
+    .df2-metric-glass,
+    .df2-glass-panel,
+    .df2-control-metric,
+    .df2-chart-panel,
+    .df2-settings-section,
+    .df2-mcp-panel,
+    .df2-mcp-endpoint-card
+  ) {
+    background-image: none !important;
+  }
+}
