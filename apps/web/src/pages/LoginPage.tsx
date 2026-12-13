@@ -204,7 +204,7 @@ export function LoginPage({ target, onAuthenticated, onBack, onLegal, onSignup, 
   const alertKind = failure;
 
   return (
-    <main className="lp-login lp-login--gate lp-login--signin">
+    <main className="lp-login lp-login--gate lp-login--signin lp-login--modern">
       <AuthBrandPanel
         title="Sign in to governed transfers"
         lead="Semantic mapping, named preflight gates, and checksum proof — for humans and agents."

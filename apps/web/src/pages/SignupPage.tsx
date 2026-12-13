@@ -1,5 +1,6 @@
 import { FormEvent, ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { AuthBrandPanel } from "../components/AuthBrandPanel";
+import { LoginArtwork } from "../components/LoginArtwork";
 import { DtIcon } from "../components/DtIcon";
 import { useToast } from "../components/Toast";
 import { clearAuthAttemptToasts } from "../lib/authToasts";
@@ -38,11 +39,11 @@ interface AuthFlowProps {
 
 /** Shared two-column chrome: brand rail left, form card right.
  *  Back lives on the dark brand header — never as a pill on the card. */
-function AuthShell({ title, sub, onBack, children }: { title: string; sub: string; onBack: () => void; children: ReactNode }) {
+function AuthShell({ title, sub, onBack, children, signup = false }: { title: string; sub: string; onBack: () => void; children: ReactNode; signup?: boolean }) {
   return (
-    <main className="lp-login lp-login--gate lp-login--flow">
-      <AuthBrandPanel title={title} lead={sub} onBack={onBack} />
-      <section className="lp-login-auth">
+    <main className={`lp-login lp-login--gate lp-login--flow${signup ? " lp-login--signup lp-login--modern" : ""}`}>
+      <AuthBrandPanel title={title} lead={sub} onBack={onBack} artwork={signup ? <LoginArtwork /> : undefined} />
+      <section className="lp-login-auth" aria-label={signup ? title : undefined}>
         <div className="lp-login-auth-bg" aria-hidden>
           <span className="lp-login-auth-glow lp-login-auth-glow--a" />
           <span className="lp-login-auth-glow lp-login-auth-glow--b" />
@@ -269,7 +270,7 @@ export function SignupPage({ onAuthenticated, onSignIn, onBack, initialEmail = "
 
   if (step === "verify") {
     return (
-      <AuthShell title="Verify your email" sub="One step left — confirm the address owns this workspace." onBack={onBack}>
+      <AuthShell title="Verify your email" sub="One step left — confirm the address owns this workspace." onBack={onBack} signup>
         <CodeStep
           email={email.trim()}
           challengeId={challenge.id}
@@ -291,7 +292,7 @@ export function SignupPage({ onAuthenticated, onSignIn, onBack, initialEmail = "
   }
 
   return (
-    <AuthShell title="Create your workspace" sub="Verified email, governed transfers, and checksum proof — in minutes." onBack={onBack}>
+    <AuthShell title="Create your workspace" sub="Verified email, governed transfers, and checksum proof — in minutes." onBack={onBack} signup>
       <div ref={cardRef}>
         <div className="lp-login-auth-head">
           <p className="lp-login-auth-kicker">Self-serve signup</p>

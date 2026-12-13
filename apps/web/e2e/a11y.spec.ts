@@ -212,6 +212,88 @@ test.describe("accessibility gate", () => {
     await expect(page.locator(".lp-login-art-core")).toHaveCSS("animation-name", "none");
   });
 
+  test("sign-up matches sign-in and remains usable across viewport sizes", async ({ page }) => {
+    await page.route("**/auth/signup/config", (route) => route.fulfill({ json: { enabled: true } }));
+    await page.route("**/auth/form-token?**", (route) => route.fulfill({ json: { form_token: "test-token" } }));
+    for (const viewport of [{ width: 1440, height: 900 }, { width: 1024, height: 600 }, { width: 768, height: 900 }, { width: 390, height: 844 }, { width: 320, height: 480 }]) {
+      await page.setViewportSize(viewport);
+      await page.goto("/#/transfer");
+      await page.getByRole("button", { name: "Create an account" }).click();
+      await expect(page.getByRole("heading", { name: "Create your workspace" })).toBeVisible();
+      await expect(page.getByText("We'll email you a 6-digit code to verify your address.")).toBeVisible();
+      await expect(page.locator(".lp-login-art-core")).toHaveCSS("animation-name", "none");
+      const geometry = await page.locator(".lp-login-auth-card").evaluate((card) => {
+        const get = (selector: string) => {
+          const element = card.querySelector<HTMLElement>(selector);
+          if (!element) throw new Error(`Missing ${selector}`);
+          const box = element.getBoundingClientRect();
+          return { left: box.left, right: box.right, height: box.height };
+        };
+        return { name: get("#signup-name"), email: get("#signup-email"), password: get("#signup-password"), submit: get(".lp-login-submit") };
+      });
+      for (const field of [geometry.email, geometry.password, geometry.submit]) {
+        expect(Math.abs(geometry.name.left - field.left)).toBeLessThan(1);
+        expect(Math.abs(geometry.name.right - field.right)).toBeLessThan(1);
+        expect(field.height).toBeGreaterThanOrEqual(44);
+      }
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
+      await expect(page.locator(".lp-login-back")).toHaveCSS("border-radius", "12px");
+      await expect(page.locator(".lp-login-submit")).toHaveCSS("border-radius", "12px");
+      await page.getByRole("button", { name: "Send verification code" }).click();
+      await expect(page.getByLabel("Full name")).toHaveAttribute("aria-invalid", "true");
+      await expect(page.getByLabel("Work email")).toHaveAttribute("aria-invalid", "true");
+      await expect(page.getByLabel("Password", { exact: true })).toHaveAttribute("aria-invalid", "true");
+      await page.getByRole("button", { name: "Show password" }).click();
+      await expect(page.getByLabel("Password", { exact: true })).toHaveAttribute("type", "text");
+      await expectNoBlockingViolations(page, `sign-up ${viewport.width}x${viewport.height}`);
+      await page.getByRole("button", { name: "Sign in", exact: true }).click();
+      await expect(page.getByRole("heading", { name: "Welcome back" })).toBeVisible();
+    }
+  });
+
+  test("sign-up verification keeps the modern layout and sign-in return path", async ({ page }) => {
+    await page.route("**/auth/signup/config", (route) => route.fulfill({ json: { enabled: true } }));
+    await page.route("**/auth/form-token?**", (route) => route.fulfill({ json: { form_token: "test-token" } }));
+    await page.route("**/auth/signup", (route) => route.fulfill({ status: 202, json: { challenge_id: "test-challenge", resend_after_sec: 60 } }));
+    await page.route("**/auth/verify-email", (route) => route.fulfill({ status: 400, json: { error: { code: "invalid_code", attempts_remaining: 2 } } }));
+    await page.goto("/#/transfer");
+    await page.getByRole("button", { name: "Create an account" }).click();
+    await page.getByLabel("Full name").fill("Test User");
+    await page.getByLabel("Work email").fill("person@example.com");
+    await page.getByLabel("Password", { exact: true }).fill("example-password-123");
+    await page.getByRole("button", { name: "Send verification code" }).click();
+    await expect(page.getByRole("heading", { name: "Enter the 6-digit code" })).toBeVisible();
+    await expect(page.locator(".lp-login--modern .lp-login-art")).toBeVisible();
+    await expect(page.getByText(/If person@example.com is new to Datawrap/)).toBeVisible();
+    await expectNoBlockingViolations(page, "sign-up verification");
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.getByLabel("Verification code").fill("123456");
+    await page.getByRole("button", { name: "Verify email" }).click();
+    await expect(page.getByLabel("Verification code")).toHaveAttribute("aria-invalid", "true");
+    await expect(page.getByText("That code isn't right. 2 attempts left.")).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
+    await expectNoBlockingViolations(page, "sign-up verification error on mobile");
+    await page.getByRole("button", { name: "Use a different email" }).click();
+    await expect(page.getByLabel("Work email")).toHaveValue("person@example.com");
+    await page.getByRole("button", { name: "Sign in", exact: true }).click();
+    await expect(page.getByRole("heading", { name: "Welcome back" })).toBeVisible();
+  });
+
+  test("sign-up supports dark mode and reduced motion", async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.addInitScript(() => localStorage.setItem("df2.theme", "dark"));
+    await page.route("**/auth/signup/config", (route) => route.fulfill({ json: { enabled: true } }));
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+    await page.goto("/#/transfer");
+    await page.getByRole("button", { name: "Create an account" }).click();
+    await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+    await expect(page.locator(".lp-login-art-core")).toHaveCSS("animation-name", "lp-signin-float");
+    await expectNoBlockingViolations(page, "sign-up dark mode");
+    await page.emulateMedia({ forcedColors: "active", reducedMotion: "reduce" });
+    await expect(page.getByLabel("Full name")).toBeVisible();
+    await expect(page.locator(".lp-login-art-core")).toHaveCSS("animation-name", "none");
+  });
+
   test("marketing example tables remain readable on mobile and desktop", async ({ page }) => {
     for (const width of [320, 390, 1440]) {
       await page.setViewportSize({ width, height: 900 });
