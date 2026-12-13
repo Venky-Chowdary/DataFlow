@@ -177,6 +177,57 @@ test.describe("accessibility gate", () => {
     expect(violations, `security forced colors: ${report(violations)}`).toEqual([]);
   });
 
+  test("product architecture illustrations and examples remain usable", async ({ page }) => {
+    const routes = [
+      ["product/transfer", "From plan to verified load"],
+      ["product/jobs", "See the story of a run"],
+      ["product/pipelines", "A plan, repeated with checks"],
+      ["product/query", "Compare without another console"],
+      ["product/pilot", "Questions connected to your workspace"],
+      ["product/mcp", "Agents work within your boundaries"],
+      ["solutions/migrations", "Build confidence in a cutover"],
+      ["solutions/warehouse", "A clearer path to your warehouse"],
+      ["solutions/sync", "Keep a copy moving"],
+    ] as const;
+    for (const width of [320, 1440]) {
+      await page.setViewportSize({ width, height: 900 });
+      for (const [route, heading] of routes) {
+        await page.goto(`/#/${route}`);
+        const visual = page.locator(".mk-product-architecture");
+        await expect(visual.getByRole("heading", { name: heading })).toBeVisible();
+        await expect(visual.getByText("Conceptual view", { exact: true })).toBeVisible();
+        await expect(visual.locator("li")).toHaveCount(3);
+        await expect(visual.locator(".mk-product-glyph")).toHaveCount(1);
+        await expect(page.locator(".mk-sb-hero-frame")).toBeVisible();
+        expect(await visual.evaluate((element) =>
+          element.scrollWidth > element.clientWidth + 1 ||
+          [...element.querySelectorAll("li > strong, li > span")].some((item) => item.scrollWidth > item.clientWidth + 1),
+        ), `${route} at ${width}px`).toBe(false);
+      }
+    }
+    await page.goto("/#/product/transfer");
+    const map = page.locator(".mk-sb-hero-frame").getByRole("button", { name: "Map", exact: true });
+    await map.click();
+    await expect(page.locator(".mk-sb-hero-frame").getByText("Waiting for approval")).toBeVisible();
+    await expectNoBlockingViolations(page, "product architecture");
+  });
+
+  test("product architecture supports dark and forced-color modes", async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 900 });
+    await page.addInitScript(() => localStorage.setItem("df2.theme", "dark"));
+    await page.goto("/#/product/pilot");
+    await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+    await expectNoBlockingViolations(page, "product architecture dark mode");
+    await page.emulateMedia({ forcedColors: "active", reducedMotion: "reduce" });
+    const visual = page.locator(".mk-product-architecture");
+    await expect(visual.getByRole("heading", { name: "Questions connected to your workspace" })).toBeVisible();
+    expect(await visual.evaluate((element) => {
+      const background = getComputedStyle(element).backgroundColor;
+      return [...element.querySelectorAll("h2, figcaption, li > strong, li > span")]
+        .every((text) => getComputedStyle(text).color !== background);
+    })).toBe(true);
+  });
+
   test("signed-in shell: skip link and main landmark", async ({ page }) => {
     await enterWorkspace(page);
     await page.keyboard.press("Tab");

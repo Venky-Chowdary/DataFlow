@@ -1,6 +1,7 @@
 import type { MouseEvent, ReactNode } from "react";
 import type { LucideIcon } from "lucide-react";
 import { MarketingClosing } from "../../components/marketing/MarketingClosing";
+import { ProductArchitecture, type ProductArchitectureKind } from "../../components/marketing/ProductArchitecture";
 import { CodeCard, type CodeSnippet } from "../../components/marketing/kit/CodeCard";
 import { SplitHead } from "../../components/marketing/kit/SplitHead";
 import { hashForPublicRoute, type PublicRoute } from "../../lib/publicNavigation";
@@ -82,21 +83,22 @@ export function StoryActions({ primary, secondary }: { primary: StoryAction; sec
 }
 
 /**
- * The hero: the h1, one lead and two actions, left-aligned; then one light
- * product frame at full content width. Scenes crop to a single panel on
- * phones, so nothing in the frame is cut off.
+ * The hero combines the page introduction, an optional conceptual diagram,
+ * and an interactive product example that reflows on phones.
  */
 export function StoryHero({
   id,
   title,
   lead,
   actions,
+  architecture,
   children,
 }: {
   id: string;
   title: ReactNode;
   lead: ReactNode;
   actions: { primary: StoryAction; secondary: StoryAction };
+  architecture?: ProductArchitectureKind;
   children: ReactNode;
 }) {
   return (
@@ -109,6 +111,7 @@ export function StoryHero({
             <StoryActions {...actions} />
           </div>
         </div>
+        {architecture ? <ProductArchitecture kind={architecture} /> : null}
         <div className="mk-sb-hero-frame">{children}</div>
       </div>
     </section>

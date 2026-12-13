@@ -119,7 +119,7 @@ export function TransferStudioPage(p: PageProps) {
               Plan the load. Check it.
               <br /> Then write it.
             </>
-          } lead="Approve how every column lands, and clear the checks before a single row is written." actions={act}>
+          } lead="Approve how every column lands, and clear the checks before a single row is written." actions={act} architecture="transfer">
           <TransferScene example="transfer" />
         </StoryHero>
       }
@@ -219,7 +219,7 @@ export function JobTheaterPage(p: PageProps) {
       onNavigate={p.onNavigate}
       actions={act}
       hero={
-        <StoryHero id="mk-jobs-title" title="Every run, checked against its destination" lead="Open a finished run: what was read, what landed, what was held, and the comparison that shows it." actions={act}>
+        <StoryHero id="mk-jobs-title" title="Every run, checked against its destination" lead="Open a finished run: what was read, what landed, what was held, and the comparison that shows it." actions={act} architecture="jobs">
           <JobsWithTrust initial="6af912d7" caption="Example workspace: six runs, each with the comparison that ran. sales_orders is the home page's run." />
         </StoryHero>
       }
@@ -311,7 +311,7 @@ export function PipelinesPage(p: PageProps) {
       onNavigate={p.onNavigate}
       actions={act}
       hero={
-        <StoryHero id="mk-pipe-title" title="Recurring loads, held to the first run's standard" lead="Every tick is a full job, with the same checks and read-back as a run started by hand." actions={act}>
+        <StoryHero id="mk-pipe-title" title="Recurring loads, held to the first run's standard" lead="Every tick is a full job, with the same checks and read-back as a run started by hand." actions={act} architecture="schedules">
           <SchedulesScene />
         </StoryHero>
       }
@@ -408,7 +408,7 @@ export function QueryPlaygroundPage(p: PageProps) {
       onNavigate={p.onNavigate}
       actions={act}
       hero={
-        <StoryHero id="mk-q-title" title="Look at the source and the copy, read-only" lead="The same SQL against any saved connection. Writes are refused before they reach the database." actions={act}>
+        <StoryHero id="mk-q-title" title="Look at the source and the copy, read-only" lead="The same SQL against any saved connection. Writes are refused before they reach the database." actions={act} architecture="query">
           <QueryScene example="customers" />
         </StoryHero>
       }
@@ -474,7 +474,7 @@ export function DataPilotPage(p: PageProps) {
       onNavigate={p.onNavigate}
       actions={act}
       hero={
-        <StoryHero id="mk-pilot-title" title="Ask about your data, and see how the answer was found" lead="Pilot answers by running tools against your workspace, and stages any change for you to confirm." actions={act}>
+        <StoryHero id="mk-pilot-title" title="Ask about your data, and see how the answer was found" lead="Pilot answers by running tools against your workspace, and stages any change for you to confirm." actions={act} architecture="pilot">
           <PilotScene example="users" />
         </StoryHero>
       }
@@ -541,7 +541,7 @@ export function McpServerPage(p: PageProps) {
       onNavigate={p.onNavigate}
       actions={act}
       hero={
-        <StoryHero id="mk-mcp-title" title="Give agents the same tools, and keep the gates" lead="Agents connect with a workspace API key. They can plan and stage work; nothing that changes data runs until it is confirmed." actions={act}>
+        <StoryHero id="mk-mcp-title" title="Give agents the same tools, and keep the gates" lead="Agents connect with a workspace API key. They can plan and stage work; nothing that changes data runs until it is confirmed." actions={act} architecture="mcp">
           <McpScene />
         </StoryHero>
       }
@@ -623,7 +623,7 @@ export function MigrationsSolutionPage(p: PageProps) {
       onNavigate={p.onNavigate}
       actions={act}
       hero={
-        <StoryHero id="mk-mig-title" title="Cross-schema cutover you can prove" lead="A map you can review, checks before the write, and a comparison of the destination before anyone cuts over." actions={act}>
+        <StoryHero id="mk-mig-title" title="Cross-schema cutover you can prove" lead="A map you can review, checks before the write, and a comparison of the destination before anyone cuts over." actions={act} architecture="migration">
           <TransferScene migration initial="Map" example="migration" />
         </StoryHero>
       }
@@ -718,7 +718,7 @@ export function WarehouseSolutionPage(p: PageProps) {
       onNavigate={p.onNavigate}
       actions={act}
       hero={
-        <StoryHero id="mk-wh-title" title="Warehouse loads that add up" lead="Snowflake, BigQuery, Apache Iceberg, and S3, ADLS or GCS, each load compared against the destination engine afterwards." actions={act}>
+        <StoryHero id="mk-wh-title" title="Warehouse loads that add up" lead="Snowflake, BigQuery, Apache Iceberg, and S3, ADLS or GCS, each load compared against the destination engine afterwards." actions={act} architecture="warehouse">
           <WarehouseScene />
         </StoryHero>
       }
@@ -787,7 +787,7 @@ export function SyncSolutionPage(p: PageProps) {
       onNavigate={p.onNavigate}
       actions={act}
       hero={
-        <StoryHero id="mk-sync-title" title="Keep two systems in step" lead="Run an approved transfer on a schedule, with CDC or a typed cursor. Every run is a checked job with its own statement." actions={act}>
+        <StoryHero id="mk-sync-title" title="Keep two systems in step" lead="Run an approved transfer on a schedule, with CDC or a typed cursor. Every run is a checked job with its own statement." actions={act} architecture="sync">
           <SyncScene />
         </StoryHero>
       }
