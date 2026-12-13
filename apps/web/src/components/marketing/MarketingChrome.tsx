@@ -497,6 +497,14 @@ export function MarketingChrome({ route, onNavigate, onLogin, onGetStarted, chil
                 </div>
               );
             })}
+            <div>
+              <h2 id="mk-footer-explore">Explore</h2>
+              <ul aria-labelledby="mk-footer-explore">
+                <li><a href="/discover/data-migration.html">Database migration</a></li>
+                <li><a href="/discover/change-data-capture.html">CDC and sync</a></li>
+                <li><a href="/discover/free-starter.html">Free Starter</a></li>
+              </ul>
+            </div>
           </nav>
         </div>
         <div className="mk-footer-base">

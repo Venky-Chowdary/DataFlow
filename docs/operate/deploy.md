@@ -210,13 +210,15 @@ to the service's outbound IP addresses, and TLS on.
   browser security headers on the app shell. See
   [security.md](security.md#browser-security-headers) before you change
   `apps/web/index.html` or the nginx files.
-- The sitemap lists the root page only: marketing navigation currently uses
-  URL fragments, which do not identify separate pages to search crawlers.
-  Separate indexing and social previews require crawlable paths and
-  server-rendered or prerendered page content, plus matching redirects and
-  deployment configuration. Submit the production sitemap in the search
-  engines' webmaster tools and monitor indexing; deployment alone does not
-  guarantee rankings or traffic.
+- The sitemap lists the root and static `/discover/*.html` landing pages.
+  Serve these files and `/discover/guides.css` directly before the SPA fallback;
+  check that each URL returns its own HTML, canonical URL and a 200 response.
+  Keep their copy and pricing consistent with the product and pricing pages.
+  The rest of the marketing navigation uses URL fragments, which do not
+  identify separate pages to search crawlers. Those pages require crawlable
+  paths and server-rendered or prerendered content for separate indexing.
+  Submit the production sitemap in search engines' webmaster tools and monitor
+  indexing; deployment alone does not guarantee rankings or traffic.
 
 ## Not covered
 

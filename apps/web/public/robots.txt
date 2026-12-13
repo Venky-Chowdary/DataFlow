@@ -1,5 +1,5 @@
 User-agent: *
 Allow: /
 
-# The current marketing navigation uses URL fragments, not separate crawlable URLs.
+# Static discovery pages and the homepage are listed in the sitemap.
 Sitemap: https://www.datawrap.io/sitemap.xml

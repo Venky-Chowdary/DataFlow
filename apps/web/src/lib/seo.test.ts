@@ -7,7 +7,7 @@ import test from "node:test";
 // The mark module itself, not the package barrel (the barrel pulls in React).
 import { BRAND_COLORS } from "../../../../packages/design-system/src/brand/mark";
 import { CATALOG_TOTAL, PROVEN_DRIVERS } from "./provenEvidence";
-import { PUBLIC_PAGE_META } from "./publicNavigation";
+import { PUBLIC_PAGE_META, publicRouteFromHash } from "./publicNavigation";
 import {
   DEFAULT_DESCRIPTION,
   OG_IMAGE_PATH,
@@ -88,9 +88,45 @@ test("the static JSON-LD lists the same features as the live one", () => {
 test("the sitemap contains only unique crawlable URLs", () => {
   const xml = read("public/sitemap.xml");
   const locations = [...xml.matchAll(/<loc>(.*?)<\/loc>/g)].map((match) => match[1]);
-  assert.deepEqual(locations, ["https://www.datawrap.io/"]);
+  assert.deepEqual(locations, [
+    "https://www.datawrap.io/",
+    "https://www.datawrap.io/discover/data-migration.html",
+    "https://www.datawrap.io/discover/change-data-capture.html",
+    "https://www.datawrap.io/discover/free-starter.html",
+  ]);
+  assert.equal(new Set(locations).size, locations.length);
   assert.ok(locations.every((url) => new URL(url).hash === ""));
   assert.match(read("public/robots.txt"), /Sitemap: https:\/\/www\.datawrap\.io\/sitemap\.xml/);
+});
+
+test("discovery pages have distinct crawlable metadata and are linked from the homepage", () => {
+  const pages = ["data-migration", "change-data-capture", "free-starter"];
+  const titles = new Set<string>();
+  const descriptions = new Set<string>();
+  const chrome = read("src/components/marketing/MarketingChrome.tsx");
+  for (const page of pages) {
+    const url = `https://www.datawrap.io/discover/${page}.html`;
+    const html = read(`public/discover/${page}.html`);
+    const title = /<title>([^<]+)<\/title>/.exec(html);
+    assert.ok(title);
+    titles.add(title[1]);
+    descriptions.add(metaContent(html, "name", "description"));
+    assert.ok(html.includes(`<link rel="canonical" href="${url}">`));
+    assert.equal(metaContent(html, "property", "og:url"), url);
+    assert.match(html, /<h1>[^<]+<\/h1>/);
+    assert.ok(html.includes('href="/discover/guides.css"'));
+    assert.doesNotMatch(html, /<script\b/i, `${page} should not require JavaScript for its content`);
+    for (const [, hash] of html.matchAll(/href="\/(#\/[^"]*)"/g)) {
+      assert.ok(publicRouteFromHash(hash), `${page} links to an unknown public route: ${hash}`);
+    }
+    assert.doesNotMatch(html, /open[ -]source/i);
+    assert.ok(INDEX.includes(`/discover/${page}.html`));
+    assert.ok(chrome.includes(`/discover/${page}.html`));
+  }
+  assert.equal(titles.size, pages.length);
+  assert.equal(descriptions.size, pages.length);
+  assert.match(read("public/discover/free-starter.html"), /free while Datawrap is in early access/i);
+  assert.match(read("public/discover/change-data-capture.html"), /Schedules and CDC are listed with Team/);
 });
 
 test("the initial HTML describes the limited free offer and works without JavaScript", () => {
