@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from decimal import Decimal
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -612,7 +613,8 @@ def test_oracle_flashback_excludes_pre_window_versions_before_limiting() -> None
 
 @pytest.mark.parametrize(("op", "scn"), [
     (None, 12), ("X", 12), ("", 12), ("U", None),
-    ("U", 10), ("U", 21), ("U", "invalid"),
+    ("U", 10), ("U", 21), ("U", "invalid"), ("U", 12.5), ("U", True),
+    ("U", Decimal("12.5")), ("U", 12.0),
 ])
 def test_oracle_flashback_refuses_invalid_version_metadata(op, scn) -> None:
     from src.transfer.cdc_transfer import _drain_log_reader
@@ -722,7 +724,9 @@ def test_oracle_flashback_poll_errors_are_not_treated_as_idle(stage) -> None:
     assert cdc.scn == 10
 
 
-@pytest.mark.parametrize("head", [None, (None,), (0,), (9,)])
+@pytest.mark.parametrize("head", [
+    None, (None,), (0,), (9,), (20.5,), (True,), ("bad",), (Decimal("20.5"),), (20.0,),
+])
 def test_oracle_flashback_refuses_missing_or_regressed_head(head) -> None:
     token = encode_oracle_resume_token(10, table="orders", phase="streaming")
     cdc = OracleFlashbackCdc(
@@ -754,6 +758,24 @@ def test_oracle_flashback_unchanged_head_returns_idle_without_invalid_range() ->
     assert len(batches) == 1
     assert not batches[0].inserts and not batches[0].updates and not batches[0].deletes
     assert decode_oracle_resume_token(batches[0].resume_token)["scn"] == 10
+
+
+def test_oracle_flashback_accepts_integral_decimal_scn_values() -> None:
+    token = encode_oracle_resume_token(10, table="orders", phase="streaming")
+    cdc = OracleFlashbackCdc(
+        {"username": "APP"}, table="orders", primary_key="id", resume_token=token,
+    )
+    conn, cur = MagicMock(), MagicMock()
+    conn.__enter__.return_value = conn
+    conn.cursor.return_value.__enter__.return_value = cur
+    cur.fetchone.return_value = (Decimal("20"),)
+    cur.description = [("ID",), ("DF_OP",), ("DF_SCN",)]
+    cur.fetchall.return_value = [(1, "I", Decimal("12"))]
+    with patch.object(cdc, "_conn", return_value=conn), patch.object(cdc, "_acquire_cdc_lease"):
+        batch, = list(cdc.poll())
+    assert batch.inserts[0]["ID"] == "1"
+    assert decode_oracle_resume_token(batch.resume_token)["scn"] == 20
+    assert cdc.scn == 10
 
 
 @pytest.mark.parametrize("head", [None, (None,), (0,)])

@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import logging
 from datetime import datetime, timezone
+from decimal import Decimal
 from typing import Any, Iterator
 
 from connectors.sql_identifiers import quote_sql_identifier
@@ -131,15 +132,34 @@ class OracleFlashbackCompositeKeyUnsupported(ValueError):
     """Flashback does not yet preserve composite identities for streaming deletes."""
 
 
+def _read_scn(value: Any) -> int:
+    if isinstance(value, bool):
+        raise ValueError("SCN must be an integer")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, Decimal) and value.is_finite() and value == value.to_integral_value():
+        return int(value)
+    if isinstance(value, str) and value.isdecimal():
+        return int(value)
+    raise ValueError("SCN must be an exact integer")
+
+
 def _current_scn(cur: Any) -> int:
     cur.execute("SELECT current_scn FROM v$database")
     head = cur.fetchone()
-    if not head or head[0] is None or int(head[0]) <= 0:
+    try:
+        scn = _read_scn(head[0]) if head else 0
+    except (ValueError, OverflowError) as exc:
+        raise RuntimeError(
+            "Oracle Flashback CDC could not read a valid current SCN; "
+            "refusing to continue without a safe watermark."
+        ) from exc
+    if scn <= 0:
         raise RuntimeError(
             "Oracle Flashback CDC could not read a valid current SCN; "
             "refusing to continue without a safe watermark."
         )
-    return int(head[0])
+    return scn
 
 
 class OracleFlashbackCdc:
@@ -449,7 +469,7 @@ class OracleFlashbackCdc:
                         rec = {cols[i]: row[i] for i in range(len(cols) - 2)}
                         op, scn_val = row[-2:]
                         try:
-                            version_scn = int(scn_val)
+                            version_scn = _read_scn(scn_val)
                         except (TypeError, ValueError, OverflowError) as exc:
                             raise RuntimeError(
                                 "Oracle Flashback CDC returned invalid version metadata; "

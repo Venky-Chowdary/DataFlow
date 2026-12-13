@@ -116,6 +116,12 @@ cannot prove that either identity is unchanged; numeric legacy checkpoints
 also cannot prove the table. These checks do not bind the Oracle database
 instance or detect a drop and recreation under the same name.
 
+Flashback now rejects fractional, floating-point, boolean and otherwise invalid
+source SCNs instead of truncating them to a different integer watermark.
+Integral `Decimal` values remain supported. Local tests cover invalid current
+and version SCNs and confirm that no batch is applied on invalid versions;
+live Oracle driver behavior remains unverified.
+
 LogMiner also previously treated malformed or foreign nonempty checkpoints as
 an initial cursor, potentially restarting a snapshot. Its decoder now rejects
 invalid kinds, phases, positions and encoded flags, including on acknowledgment.
