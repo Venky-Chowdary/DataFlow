@@ -201,6 +201,8 @@ def test_oracle_resume_token_and_snapshot() -> None:
     '{"kind":"oracle-scn","scn":10,"phase":"snapshot","snapshot_pinned":true,"last_pk":10}',
     '{"kind":"oracle-scn","scn":10,"phase":"snapshot","snapshot_pinned":"true"}',
     '{"kind":"oracle-scn","scn":10,"phase":"streaming","table":["orders"]}',
+    '{"kind":"oracle-scn","scn":10,"phase":"streaming","schema":null}',
+    '{"kind":"oracle-scn","scn":10,"phase":"streaming","primary_key":["id"]}',
 ])
 def test_oracle_refuses_invalid_nonempty_resume_token(token) -> None:
     from connectors.oracle_change_stream import OracleFlashbackResumeTokenInvalid
@@ -219,7 +221,12 @@ def test_oracle_accepts_legacy_streaming_resume_tokens(token) -> None:
     assert (cdc.scn, cdc.phase) == (17, "streaming")
 
 
-def test_oracle_invalid_resume_token_never_falls_back_to_query() -> None:
+@pytest.mark.parametrize("token", [
+    "corrupt-watermark",
+    encode_oracle_resume_token(17, table="customers", schema="APP", primary_key="ID"),
+    encode_oracle_resume_token(17, table="orders", schema="APP", primary_key="OTHER_ID"),
+])
+def test_oracle_invalid_resume_token_never_falls_back_to_query(token) -> None:
     from connectors.oracle_change_stream import OracleFlashbackResumeTokenInvalid
     from src.transfer.cdc_transfer import run_cdc_database_transfer
     from src.transfer.models import EndpointConfig
@@ -236,7 +243,7 @@ def test_oracle_invalid_resume_token_never_falls_back_to_query() -> None:
     with (
         patch("src.transfer.cdc_transfer.OracleLogMinerCdc", UnavailableLogMiner),
         patch("src.transfer.cdc_transfer.CdcEngine") as query,
-        patch("src.transfer.cdc_transfer.get_watermark", return_value="corrupt-watermark"),
+        patch("src.transfer.cdc_transfer.get_watermark", return_value=token),
         patch("src.transfer.cdc_transfer.set_watermark") as watermark,
     ):
         with pytest.raises(OracleFlashbackResumeTokenInvalid):
@@ -342,6 +349,63 @@ def test_oracle_refuses_malformed_ack_without_changing_snapshot_position() -> No
         reader.ack('{"kind":"oracle-scn","scn":17,"phase":"snapshot",'
                    '"snapshot_pinned":true,"last_pk":{"id":10}}')
     assert (reader.scn, reader.phase, reader.snapshot_offset, reader.snapshot_last_pk) == before
+
+
+@pytest.mark.parametrize(
+    ("table", "schema", "primary_key"),
+    [("customers", "APP", "id"), ("orders", "OTHER", "id"), ("orders", "APP", "other_id")],
+)
+def test_oracle_checkpoint_refuses_changed_source_identity(table, schema, primary_key) -> None:
+    from connectors.oracle_change_stream import OracleFlashbackResumeTokenInvalid
+
+    token = encode_oracle_resume_token(
+        17, table="orders", schema="APP", primary_key="ID", phase="streaming"
+    )
+    with pytest.raises(OracleFlashbackResumeTokenInvalid, match="identity"):
+        OracleFlashbackCdc(
+            {"username": "APP"}, table=table, schema=schema,
+            primary_key=primary_key, resume_token=token,
+        )
+
+
+def test_oracle_foreign_ack_does_not_change_position() -> None:
+    from connectors.oracle_change_stream import OracleFlashbackResumeTokenInvalid
+
+    reader = OracleFlashbackCdc(
+        {"username": "APP"}, table="orders", primary_key="id",
+        resume_token=encode_oracle_resume_token(17, table="orders"),
+    )
+    token = encode_oracle_resume_token(
+        99, table="orders", schema="APP", primary_key="OTHER_ID"
+    )
+    with pytest.raises(OracleFlashbackResumeTokenInvalid, match="identity"):
+        reader.ack(token)
+    assert (reader.scn, reader.phase) == (17, "streaming")
+
+
+def test_oracle_legacy_named_checkpoint_refuses_a_different_table() -> None:
+    from connectors.oracle_change_stream import OracleFlashbackResumeTokenInvalid
+
+    token = encode_oracle_resume_token(17, table="customers")
+    with pytest.raises(OracleFlashbackResumeTokenInvalid, match="identity"):
+        OracleFlashbackCdc(
+            {"username": "APP"}, table="orders", primary_key="id", resume_token=token
+        )
+
+
+def test_oracle_new_checkpoints_bind_source_identity() -> None:
+    reader = OracleFlashbackCdc(
+        {"username": "APP"}, table="orders", primary_key="id",
+        resume_token=encode_oracle_resume_token(17, table="orders"),
+    )
+    conn, cur = MagicMock(), MagicMock()
+    conn.__enter__.return_value = conn
+    conn.cursor.return_value.__enter__.return_value = cur
+    cur.fetchone.return_value = (17,)
+    with patch.object(reader, "_conn", return_value=conn), patch.object(reader, "_acquire_cdc_lease"):
+        batch, = list(reader.poll())
+    state = decode_oracle_resume_token(batch.resume_token)
+    assert (state["table"], state["schema"], state["primary_key"]) == ("orders", "APP", "ID")
 
 
 @pytest.mark.parametrize("mode", ["scan", "keyset", "offset"])
@@ -724,7 +788,10 @@ def test_oracle_flashback_snapshot_reads_at_handoff_scn(mode) -> None:
     query = next(c for c in cur.execute.call_args_list if "ORDER BY" in str(c.args[0]))
     assert "AS OF SCN :SNAPSHOT_SCN" in str(query.args[0]).upper()
     assert query.args[1]["snapshot_scn"] == 100
-    assert decode_oracle_resume_token(batches[0].resume_token)["snapshot_pinned"] is True
+    state = decode_oracle_resume_token(batches[0].resume_token)
+    assert (state["snapshot_pinned"], state["schema"], state["primary_key"]) == (
+        True, "APP", "ID"
+    )
 
 
 def test_oracle_flashback_rejects_legacy_unpinned_snapshot_resume() -> None:
@@ -788,7 +855,10 @@ def test_oracle_snapshot_handoff_remains_uncommitted_until_ack() -> None:
     cur.fetchall.return_value = []
     with patch.object(cdc, "_conn", return_value=conn), patch.object(cdc, "_acquire_cdc_lease"):
         handoff, = list(cdc.snapshot())
-        assert decode_oracle_resume_token(handoff.resume_token)["phase"] == "streaming"
+        state = decode_oracle_resume_token(handoff.resume_token)
+        assert (state["phase"], state["schema"], state["primary_key"]) == (
+            "streaming", "APP", "ID"
+        )
         assert (cdc.phase, cdc.scn, cdc.snapshot_offset, cdc.snapshot_last_pk) == (
             "snapshot", 100, 1, "1"
         )

@@ -29,6 +29,8 @@ def encode_oracle_resume_token(
     offset: int = 0,
     last_pk: str = "",
     snapshot_pinned: bool = False,
+    schema: str | None = None,
+    primary_key: str | None = None,
 ) -> str:
     payload: dict[str, Any] = {
         "kind": "oracle-scn",
@@ -37,6 +39,10 @@ def encode_oracle_resume_token(
         "phase": phase,
         "offset": int(offset),
     }
+    if schema is not None:
+        payload["schema"] = schema
+    if primary_key is not None:
+        payload["primary_key"] = primary_key
     if last_pk and phase == "snapshot":
         payload["last_pk"] = str(last_pk)
     if phase == "snapshot" and snapshot_pinned:
@@ -59,7 +65,7 @@ def decode_oracle_resume_token(token: str | None) -> dict[str, Any]:
         data = value
         if data.get("kind") != "oracle-scn":
             raise OracleFlashbackResumeTokenInvalid("Invalid Oracle Flashback resume token kind.")
-        for field in ("table", "last_pk"):
+        for field in ("table", "last_pk", "schema", "primary_key"):
             if field in data and not isinstance(data[field], str):
                 raise OracleFlashbackResumeTokenInvalid(
                     f"Invalid Oracle Flashback resume token field: {field}."
@@ -90,7 +96,7 @@ def decode_oracle_resume_token(token: str | None) -> dict[str, Any]:
             or (phase == "streaming" and scn == 0)
         ):
             raise OracleFlashbackResumeTokenInvalid("Invalid Oracle Flashback resume position.")
-        return {
+        state: dict[str, Any] = {
             "scn": scn,
             "phase": phase,
             "offset": offset,
@@ -98,6 +104,10 @@ def decode_oracle_resume_token(token: str | None) -> dict[str, Any]:
             "last_pk": str(data.get("last_pk") or ""),
             "snapshot_pinned": data.get("snapshot_pinned") is True,
         }
+        for field in ("schema", "primary_key"):
+            if field in data:
+                state[field] = data[field]
+        return state
     text = value if isinstance(value, str) else raw
     text = text.rsplit(":", 1)[-1] if text.startswith("oracle-scn:") else text
     try:
@@ -160,6 +170,7 @@ class OracleFlashbackCdc:
         self.batch_size = max(1, int(batch_size or 500))
         self.columns = columns
         state = decode_oracle_resume_token(resume_token)
+        self._validate_checkpoint_identity(state)
         self.scn = int(state.get("scn") or 0)
         self.phase = str(state.get("phase") or "initial")
         self.snapshot_offset = int(state.get("offset") or 0)
@@ -183,6 +194,18 @@ class OracleFlashbackCdc:
             job_id=str(cfg.get("job_id") or ""),
             meta={"engine": "oracle_flashback", "table": self.table},
         )
+
+    def _validate_checkpoint_identity(self, state: dict[str, Any]) -> None:
+        table = state.get("table", "")
+        if table and table.upper() != self.table.upper():
+            raise OracleFlashbackResumeTokenInvalid(
+                "Oracle Flashback checkpoint source identity does not match the table."
+            )
+        for field, expected in (("schema", self.schema), ("primary_key", self.primary_key)):
+            if field in state and state[field].upper() != expected:
+                raise OracleFlashbackResumeTokenInvalid(
+                    f"Oracle Flashback checkpoint source identity does not match the {field}."
+                )
 
     def _acquire_cdc_lease(self) -> None:
         self._lease.ensure()
@@ -341,6 +364,8 @@ class OracleFlashbackCdc:
                                 offset=offset,
                                 last_pk=last_pk,
                                 snapshot_pinned=True,
+                                schema=self.schema,
+                                primary_key=self.primary_key,
                             ),
                         )
                         if len(rows) < self.batch_size:
@@ -351,7 +376,8 @@ class OracleFlashbackCdc:
 
         yield ChangeBatch(
             resume_token=encode_oracle_resume_token(
-                handoff_scn, table=self.table, phase="streaming", offset=0
+                handoff_scn, table=self.table, phase="streaming", offset=0,
+                schema=self.schema, primary_key=self.primary_key,
             ),
         )
 
@@ -379,7 +405,8 @@ class OracleFlashbackCdc:
                     if head_scn == self.scn:
                         yield ChangeBatch(
                             resume_token=encode_oracle_resume_token(
-                                self.scn, table=self.table, phase="streaming"
+                                self.scn, table=self.table, phase="streaming",
+                                schema=self.schema, primary_key=self.primary_key,
                             ),
                         )
                         return
@@ -459,7 +486,10 @@ class OracleFlashbackCdc:
             raise
 
         self.phase = "streaming"
-        token = encode_oracle_resume_token(next_scn, table=self.table, phase="streaming")
+        token = encode_oracle_resume_token(
+            next_scn, table=self.table, phase="streaming",
+            schema=self.schema, primary_key=self.primary_key,
+        )
         if inserts or updates or deletes:
             yield ChangeBatch(inserts=inserts, updates=updates, deletes=deletes, resume_token=token)
         else:
@@ -468,6 +498,7 @@ class OracleFlashbackCdc:
     def ack(self, resume_token: Any = None) -> None:
         if resume_token:
             state = decode_oracle_resume_token(str(resume_token))
+            self._validate_checkpoint_identity(state)
             self.scn = int(state.get("scn") or self.scn)
             self.phase = str(state.get("phase") or self.phase)
             self.snapshot_offset = int(state.get("offset") or 0)

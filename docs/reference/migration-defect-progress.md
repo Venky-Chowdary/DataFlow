@@ -88,6 +88,14 @@ pin markers, including on acknowledgment, rather than converting a corrupted
 snapshot seek key to a different value. They do not establish live Oracle
 recovery behavior or complete checkpoint identity validation.
 
+New Flashback snapshot and streaming checkpoints also record the source schema
+and primary key, and the reader refuses a mismatch on resume or acknowledgment.
+It checks the table on older named checkpoints as well. Legacy checkpoints
+without schema or key evidence remain resumable for compatibility, so they
+cannot prove that either identity is unchanged; numeric legacy checkpoints
+also cannot prove the table. These checks do not bind the Oracle database
+instance or detect a drop and recreation under the same name.
+
 LogMiner also previously treated malformed or foreign nonempty checkpoints as
 an initial cursor, potentially restarting a snapshot. Its decoder now rejects
 invalid kinds, phases, positions and encoded flags, including on acknowledgment.
