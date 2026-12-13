@@ -1750,6 +1750,11 @@ def _refuse_cdc_key_transforms(
 
     source_names = {str(key).strip().lower() for key in source_keys}
     target_names = {str(key).strip().lower() for key in target_keys}
+    if len(target_names) != len(target_keys):
+        raise CdcKeyTransformUnsupported(
+            "CDC primary-key parts must map to distinct destination columns. "
+            "Correct the mapping before running CDC."
+        )
     for mapping in mappings:
         source = str(mapping.get("source") or "").strip().lower()
         target = str(mapping.get("target") or mapping.get("source") or "").strip().lower()
@@ -2646,12 +2651,15 @@ def _run_cdc_shared_multi_table(
         )
         if declared:
             from services.cdc_snapshot_window import _pk_columns
+            from services.primary_key import mapped_catalog_upsert_key
 
             source_keys = _pk_columns(primary_keys[name])
-            _refuse_cdc_key_transforms(
-                use_maps, source_keys,
-                [map_source_to_target(key, use_maps) or key for key in source_keys],
-            )
+            _mapped_sources, target_keys = mapped_catalog_upsert_key(source_keys, use_maps)
+            if not target_keys:
+                raise CdcKeyTransformUnsupported(
+                    f"CDC primary-key columns for {name!r} must all map to destination columns."
+                )
+            _refuse_cdc_key_transforms(use_maps, source_keys, target_keys)
         stream_cfg[name] = {
             "legacy_field_ack": stream_ack,
             "primary_key": _cdc_pk_str(
@@ -3796,7 +3804,11 @@ def _run_cdc_single_stream(
         raise ValueError("CDC sync requires cursor_field in the stream contract")
 
     pk_target_cols = [map_source_to_target(c, mappings) for c in pk_source_cols]
-    if any(not c for c in pk_target_cols):
+    if mappings and not mappings_inherited:
+        from services.primary_key import mapped_catalog_upsert_key
+
+        _mapped_sources, pk_target_cols = mapped_catalog_upsert_key(pk_source_cols, mappings)
+    if not pk_target_cols or any(not c for c in pk_target_cols):
         raise ValueError(
             "CDC sync requires every primary-key column to map to a destination "
             f"column; unmapped sources={pk_source_cols!r}"

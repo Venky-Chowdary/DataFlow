@@ -38,6 +38,20 @@ crosswalk. Focused shared-reader tests verify refusal before applying or
 acknowledging the unsafe batch in both delivery modes, including an inherited
 mapping. They do not prove all shared-stream or live connector paths.
 
+Composite CDC keys now also require distinct destination columns, compared
+case-insensitively as the existing mapping guard does. Previously two source
+key parts could map to the same target and reach the writer with an ambiguous
+delete identity. Local tests cover single-stream and declared shared-stream
+startup, and batch refusal in both delivery modes. This prevents a dangerous
+mapping; it does not implement transformed-key parity or validate live
+connector behavior.
+
+For explicit CDC mappings, single-stream and declared shared-stream startup now
+require every source key part to have a mapping. The old source-to-target helper
+returned the source name when no mapping existed, so the apparent missing-key
+check could not detect an omitted mapping. Inherited maps are still resolved
+against the actual batch and are not assumed to be explicit per-stream maps.
+
 The transaction coalescer also formerly stripped whitespace from source keys
 and discarded deletes for real keys beginning `__row_`. This could merge
 distinct changes or leave rows behind. It now keeps exact serialized keys and

@@ -162,6 +162,139 @@ def test_non_key_transform_does_not_trigger_key_guard():
     )
 
 
+@pytest.mark.parametrize("delivery", ["at_least_once", "exactly_once"])
+def test_composite_key_cannot_collapse_to_one_destination_column(delivery):
+    maps = [
+        {"source": "tenant", "target": "identity"},
+        {"source": "id", "target": "IDENTITY"},
+    ]
+    change = ChangeBatch(inserts=[{"tenant": "west", "id": "1"}], deletes=["west\x1f1"])
+    with (
+        patch("src.transfer.cdc_transfer._write_batch") as write,
+        patch("src.transfer.cdc_transfer.delete_by_primary_keys") as delete,
+        patch("connectors.cdc_eos_sql.apply_change_batch_exactly_once") as eos,
+    ):
+        with pytest.raises(ValueError, match="CDC.*primary.key.*distinct"):
+            _apply_change_batch(
+                "sqlite", None, {}, "docs", change, maps, {}, ["tenant", "id"],
+                "identity,IDENTITY", 0, 1, delivery_guarantee=delivery,
+                pk_source_cols=["tenant", "id"],
+            )
+    write.assert_not_called()
+    delete.assert_not_called()
+    eos.assert_not_called()
+
+
+def test_cdc_run_rejects_collapsed_composite_key_before_source_read():
+    from src.transfer.cdc_transfer import run_cdc_database_transfer
+    from src.transfer.models import EndpointConfig
+
+    source = EndpointConfig(kind="database", format="generic_sql", database="test", table="src")
+    destination = EndpointConfig(kind="database", format="generic_sql", database="test", table="dst")
+    with (
+        patch("src.transfer.cdc_transfer._read_batch") as read,
+        patch("src.transfer.cdc_transfer._write_batch") as write,
+    ):
+        with pytest.raises(ValueError, match="CDC.*primary.key.*distinct"):
+            run_cdc_database_transfer(
+                source, destination,
+                mappings=[
+                    {"source": "tenant", "target": "identity"},
+                    {"source": "id", "target": "IDENTITY"},
+                ],
+                schema={"tenant": "string", "id": "string"},
+                stream_contracts=[
+                    {"sync_mode": "cdc", "primary_key": "tenant,id", "cursor_field": "id"}
+                ],
+            )
+    read.assert_not_called()
+    write.assert_not_called()
+
+
+def test_cdc_run_rejects_unmapped_primary_key_before_source_read():
+    from src.transfer.cdc_transfer import run_cdc_database_transfer
+    from src.transfer.models import EndpointConfig
+
+    source = EndpointConfig(kind="database", format="generic_sql", database="test", table="src")
+    destination = EndpointConfig(kind="database", format="generic_sql", database="test", table="dst")
+    with (
+        patch("src.transfer.cdc_transfer._read_batch") as read,
+        patch("src.transfer.cdc_transfer._write_batch") as write,
+    ):
+        with pytest.raises(ValueError, match="CDC.*primary.key.*map"):
+            run_cdc_database_transfer(
+                source, destination,
+                mappings=[{"source": "name", "target": "name"}],
+                schema={"id": "string", "name": "string"},
+                stream_contracts=[
+                    {"sync_mode": "cdc", "primary_key": "id", "cursor_field": "id"}
+                ],
+            )
+    read.assert_not_called()
+    write.assert_not_called()
+
+
+def test_shared_stream_rejects_collapsed_composite_key_before_reader(tmp_path):
+    from services.sync_cursor import SyncContract
+    from src.transfer.cdc_transfer import _run_cdc_shared_multi_table
+    from src.transfer.models import EndpointConfig
+
+    source = EndpointConfig(kind="database", format="postgresql", database="app", table="orders")
+    destination = EndpointConfig(kind="database", format="sqlite", database=str(tmp_path / "dst.db"))
+    selected = [
+        SyncContract(name="orders", primary_key="tenant,id", sync_mode="cdc"),
+        SyncContract(name="users", primary_key="id", sync_mode="cdc"),
+    ]
+    contracts = [
+        {"name": "orders", "primary_key": "tenant,id", "mappings": [
+            {"source": "tenant", "target": "identity"},
+            {"source": "id", "target": "IDENTITY"},
+        ]},
+        {"name": "users", "primary_key": "id", "mappings": [
+            {"source": "id", "target": "id"},
+        ]},
+    ]
+    with patch("src.transfer.cdc_transfer.PostgreSqlChangeStreamCdc") as reader:
+        with pytest.raises(ValueError, match="CDC.*primary.key.*distinct"):
+            _run_cdc_shared_multi_table(
+                source, destination, [], {"tenant": "string", "id": "string"}, None,
+                sync_mode="cdc", stream_contracts=contracts, selected=selected, job_id="job",
+                checkpoint=None, checkpoint_service=None, backfill_new_fields=False,
+                validation_mode="strict", limit=0,
+            )
+    reader.assert_not_called()
+
+
+def test_shared_stream_rejects_unmapped_declared_key_before_reader(tmp_path):
+    from services.sync_cursor import SyncContract
+    from src.transfer.cdc_transfer import _run_cdc_shared_multi_table
+    from src.transfer.models import EndpointConfig
+
+    source = EndpointConfig(kind="database", format="postgresql", database="app", table="orders")
+    destination = EndpointConfig(kind="database", format="sqlite", database=str(tmp_path / "dst.db"))
+    selected = [
+        SyncContract(name="orders", primary_key="id", sync_mode="cdc"),
+        SyncContract(name="users", primary_key="id", sync_mode="cdc"),
+    ]
+    contracts = [
+        {"name": "orders", "primary_key": "id", "mappings": [
+            {"source": "name", "target": "name"},
+        ]},
+        {"name": "users", "primary_key": "id", "mappings": [
+            {"source": "id", "target": "id"},
+        ]},
+    ]
+    with patch("src.transfer.cdc_transfer.PostgreSqlChangeStreamCdc") as reader:
+        with pytest.raises(ValueError, match="CDC.*primary.key.*map"):
+            _run_cdc_shared_multi_table(
+                source, destination, [], {"id": "string", "name": "string"}, None,
+                sync_mode="cdc", stream_contracts=contracts, selected=selected, job_id="job",
+                checkpoint=None, checkpoint_service=None, backfill_new_fields=False,
+                validation_mode="strict", limit=0,
+            )
+    reader.assert_not_called()
+
+
 @pytest.mark.parametrize("transform", ["uppercase", "trim_id", "uuid", "integer"])
 def test_key_transform_is_refused_for_renamed_composite_key(transform):
     from src.transfer.cdc_transfer import _refuse_cdc_key_transforms
