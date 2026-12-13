@@ -315,6 +315,17 @@ an approval-bound source-shape record is needed before adopting the difference.
 The existing Validate approval ledger records decision hashes and destination
 binding, not a durable approved source shape; a client-supplied hash alone is
 not evidence of an approval.
+Ledger checks for new schedule stamps and transfer API execution now reject
+stamps recorded only by failed or malformed Validate results. Failed results
+remain in the ledger as history; a later passing Validate of the same
+decision and destination can authorize it. Local tests cover persisted
+schedule-stamp handling, passing and failed records, and destination binding.
+This does not retroactively revoke previously saved schedule stamps or establish
+complete approval coverage for every internal execution path.
+In a broader local compatibility run, 12 Snowflake UUID legacy-stamp cases in
+`test_train1_q1_old_stamps_keep_running.py` failed; their affected direct
+decision-kernel and hash-replay checks do not use the ledger check above.
+They remain unresolved and must not be counted as verified compatibility.
 
 The schedule guard now retains the probed source shape with the run rather
 than immediately updating the baseline, including when drift is authorized

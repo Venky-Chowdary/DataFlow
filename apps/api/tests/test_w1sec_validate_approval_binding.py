@@ -160,6 +160,134 @@ def test_p2_binding_rules_unit():
     assert not _binding_matches(single, binding_of({"table": "s1"}, [{"name": "s2"}]))
 
 
+@pytest.mark.parametrize("passed", [False, None, "true", 1])
+def test_failed_validate_cannot_approve_schedule_or_execute(monkeypatch, passed):
+    from fastapi import HTTPException
+
+    import services.validate_approvals as ledger
+    from services.conversion_contract import approved_mapping_ddl_fingerprint
+
+    maps = [{"source": "id", "target": "id", "source_type": "INTEGER",
+             "target_type": "BIGINT"}]
+    stamp = "a" * 64
+    row = {
+        "decision_hashes": [stamp],
+        "ddl_identity_hash": approved_mapping_ddl_fingerprint(maps, dest_db="postgresql"),
+        "binding": ledger.binding_of({"table": "orders", "connector_id": "dest"}),
+        "passed": passed,
+    }
+    monkeypatch.setattr(ledger, "approvals", lambda **_: [row])
+    schedule = {
+        "mappings": maps, "dest_connector_id": "dest", "dest_table": "orders",
+        "approved_decision_artifact_hash": stamp,
+    }
+    assert not ledger.schedule_stamp_verified(schedule, dest_db="postgresql")
+    request = {
+        "approved_decision_artifact_hash": stamp,
+        "destination": {"table": "orders", "connector_id": "dest"},
+    }
+    with pytest.raises(HTTPException) as excinfo:
+        ledger.assert_execute_approved(request)
+    assert excinfo.value.status_code == 409
+    assert excinfo.value.detail["code"] == "validate_approval_failed"
+
+
+def test_passing_validate_approves_same_schedule_and_execute(monkeypatch):
+    import services.validate_approvals as ledger
+    from services.conversion_contract import approved_mapping_ddl_fingerprint
+
+    maps = [{"source": "id", "target": "id", "source_type": "INTEGER",
+             "target_type": "BIGINT"}]
+    stamp = "b" * 64
+    row = {
+        "decision_hashes": [stamp], "passed": True,
+        "ddl_identity_hash": approved_mapping_ddl_fingerprint(maps, dest_db="postgresql"),
+        "binding": ledger.binding_of({"table": "orders", "connector_id": "dest"}),
+    }
+    monkeypatch.setattr(ledger, "approvals", lambda **_: [row])
+    assert ledger.schedule_stamp_verified({
+        "mappings": maps, "dest_connector_id": "dest", "dest_table": "orders",
+        "approved_decision_artifact_hash": stamp,
+    }, dest_db="postgresql")
+    ledger.assert_execute_approved({
+        "approved_decision_artifact_hash": stamp,
+        "destination": {"table": "orders", "connector_id": "dest"},
+    })
+
+
+def test_passing_validate_for_another_table_cannot_rescue_failed_validate(monkeypatch):
+    from fastapi import HTTPException
+
+    import services.validate_approvals as ledger
+
+    stamp = "c" * 64
+    monkeypatch.setattr(ledger, "approvals", lambda **_: [
+        {"decision_hashes": [stamp], "passed": False,
+         "binding": ledger.binding_of({"table": "orders", "connector_id": "dest"})},
+        {"decision_hashes": [stamp], "passed": True,
+         "binding": ledger.binding_of({"table": "other", "connector_id": "dest"})},
+    ])
+    with pytest.raises(HTTPException) as excinfo:
+        ledger.assert_execute_approved({
+            "approved_decision_artifact_hash": stamp,
+            "destination": {"table": "orders", "connector_id": "dest"},
+        })
+    assert excinfo.value.detail["code"] == "validate_approval_destination"
+
+
+@pytest.mark.parametrize(("passed", "expected"), [
+    (True, True), (False, False), ("true", False), (1, False), (None, False),
+])
+def test_approval_record_preserves_only_explicit_passing_boolean(monkeypatch, passed, expected):
+    import services.validate_approvals as ledger
+
+    rows = []
+
+    class Collection:
+        def insert_one(self, row):
+            rows.append(row)
+
+    monkeypatch.setattr(ledger, "_collection", lambda: Collection())
+    ledger.record_validate(
+        {"passed": passed, "proof_bundle": {"decision_artifact_hash": "d" * 64}},
+        workspace_id="", binding={},
+    )
+    assert rows[0]["passed"] is expected
+
+
+def test_persisted_failed_stamp_is_dropped_until_validate_passes(tmp_path, monkeypatch):
+    import services.schedule_decision_stamp as schedule_stamp
+    import services.validate_approvals as ledger
+    from services.conversion_contract import approved_mapping_ddl_fingerprint
+
+    monkeypatch.setattr(ledger, "_collection", lambda: None)
+    monkeypatch.setattr(ledger, "_path", lambda: tmp_path / "approvals.json")
+    monkeypatch.setattr(schedule_stamp, "_engines", lambda _: ("postgresql", "postgresql"))
+    maps = [{"source": "id", "target": "id", "source_type": "INTEGER",
+             "target_type": "BIGINT"}]
+    stamp = "e" * 64
+    proof = {
+        "decision_artifact_hash": stamp,
+        "ddl_identity": {
+            "ddl_identity_hash": approved_mapping_ddl_fingerprint(maps, dest_db="postgresql"),
+        },
+    }
+    binding = ledger.binding_of({"table": "orders", "connector_id": "dest"})
+    payload = {
+        "mappings": maps, "dest_connector_id": "dest", "dest_table": "orders",
+        "approved_decision_artifact_hash": stamp,
+    }
+    ledger.record_validate({"passed": False, "proof_bundle": proof}, workspace_id="", binding=binding)
+    refused = dict(payload)
+    assert schedule_stamp.drop_unrecorded_stamp(refused)
+    assert "approved_decision_artifact_hash" not in refused
+
+    ledger.record_validate({"passed": True, "proof_bundle": proof}, workspace_id="", binding=binding)
+    accepted = dict(payload)
+    assert schedule_stamp.drop_unrecorded_stamp(accepted) is None
+    assert accepted["approved_decision_artifact_hash"] == stamp
+
+
 def _schedule_body(source, destination, maps, name, decision="", ddl=""):
     return {"name": name, "interval": "daily", "enabled": False,
             "source_connector_id": source["connector_id"], "source_table": source["table"],

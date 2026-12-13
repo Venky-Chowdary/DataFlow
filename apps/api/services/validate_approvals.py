@@ -12,9 +12,10 @@ so a hash a client sends is not, by itself, an approval:
 Every Validate that produces stamps (``POST /transfer/plans/{id}/preflight``
 and ``POST /preflight/run``) records here the hashes it returned, the
 destination table, connector and selected stream names it checked, the plan
-and the workspace. Execute of a validated plan must then carry one of that
-plan's approvals, for the same destination; a schedule keeps a stamp only
-when it is a recorded approval of exactly the rows being saved.
+and the workspace. Failed validations remain recorded but cannot authorize a
+run or schedule stamp. Execute of a validated plan must then carry one of that
+plan's passing approvals, for the same destination; a schedule keeps a stamp
+only when it is a passing recorded approval of exactly the rows being saved.
 
 Stored in the shared control-plane collection when there is one (every
 replica sees the same approvals), else in ``<data_dir>/validate_approvals.json``.
@@ -106,7 +107,7 @@ def record_validate(
         "decision_hashes": decision,
         "ddl_identity_hash": ddl,
         "binding": binding,
-        "passed": bool(pf.get("passed")),
+        "passed": pf.get("passed") is True,
         "run_id": str(pf.get("run_id") or ""),
         "created_at": _now().isoformat(),
         "expires_at": _now() + timedelta(days=_TTL_DAYS),
@@ -235,6 +236,13 @@ def assert_execute_approved(request: Any, *, plan_id: str = "") -> None:
         candidates = approvals(workspace_id=workspace, decision_hash=decision)
     if not candidates:
         return
+    candidates = [r for r in candidates if r.get("passed") is True]
+    if not candidates:
+        raise _refuse(
+            "validate_approval_failed",
+            "This decision was recorded by a Validate that did not pass. "
+            "Resolve its blockers and run Validate again before Run.",
+        )
     if ddl:
         candidates = [r for r in candidates if not r.get("ddl_identity_hash") or r["ddl_identity_hash"] == ddl]
         if not candidates:
@@ -278,7 +286,9 @@ def schedule_stamp_verified(merged: dict[str, Any], *, dest_db: str) -> bool:
     current = binding_of({}, contracts, table=str(merged.get("dest_table") or ""),
                          connector_id=str(merged.get("dest_connector_id") or ""))
     return any(
-        r.get("ddl_identity_hash") == identity and _binding_matches(r.get("binding") or {}, current)
+        r.get("passed") is True
+        and r.get("ddl_identity_hash") == identity
+        and _binding_matches(r.get("binding") or {}, current)
         for r in rows
     )
 
