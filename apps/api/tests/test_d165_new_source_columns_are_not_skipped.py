@@ -6,12 +6,12 @@ Two causes, one per route family:
   coherent with this process's own DDL (5 minute TTL). A column added upstream
   inside that window was read with the old column list and silently never
   moved. A run now starts from the table as it is.
-* A schedule replays the mappings stored when the table was created. They
-  predate the column, so under a propagate policy (or ``backfill_new_fields``)
-  the run was refused for an unmapped source column instead of adding it.
+* A schedule replays the mappings stored when the table was created. For an
+  existing destination, a propagate policy (or ``backfill_new_fields``) can
+  add a new column. First-run propagation into a new destination remains open.
 
-Every route below runs through the engine with preflight ON. Without approval
-the column still blocks and the destination is untouched.
+The engine routes below run with preflight ON. Unaccounted columns still
+block and the destination remains untouched when their history is unknown.
 """
 
 from __future__ import annotations
@@ -275,6 +275,46 @@ def test_scheduled_first_run_propagates_column_added_after_mapping(tmp_path, iso
     cols, rows = _sqlite_dest(dst)
     assert cols == ["id", "name", "extra"]
     assert rows == [(1, "a", None), (2, "b", None), (3, "c", "x3"), (4, "d", "x4")]
+
+
+def test_first_run_does_not_assume_unmapped_existing_column_was_added(tmp_path, isolated):
+    conn, src = _sqlite_source(tmp_path)
+    _grow_sqlite_source(conn)
+    conn.close()
+    dst = tmp_path / "dst.sqlite"
+
+    result = _run(
+        isolated,
+        _sqlite_request(
+            src, dst, mappings=_stored_maps("id", "name"), schema_policy="propagate_columns"
+        ),
+    )
+
+    assert not result.success
+    assert "neither mapped nor declared omitted" in result.error
+    with sqlite3.connect(dst) as destination:
+        assert destination.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='t'"
+        ).fetchone() is None
+
+
+def test_first_run_propagate_preserves_explicit_omission(tmp_path, isolated):
+    conn, src = _sqlite_source(tmp_path)
+    _grow_sqlite_source(conn)
+    conn.close()
+    dst = tmp_path / "dst.sqlite"
+    mappings = _stored_maps("id", "name") + [
+        {"source": "extra", "target": "extra", "intentional_omit": True}
+    ]
+
+    result = _run(
+        isolated, _sqlite_request(src, dst, mappings=mappings, schema_policy="propagate_columns")
+    )
+
+    assert result.success, result.error
+    columns, rows = _sqlite_dest(dst)
+    assert columns == ["id", "name"]
+    assert rows == [(1, "a"), (2, "b"), (3, "c"), (4, "d")]
 
 
 def test_scheduled_replay_without_approval_still_blocks_and_leaves_the_table(tmp_path, isolated):

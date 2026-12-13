@@ -293,6 +293,14 @@ scheduler or the original MySQL-to-SQL Server route.
 A safe fix must distinguish columns added after the schedule was approved from
 columns that were already unaccounted for, preserve explicit omissions, and
 keep the decision consistent across retries, validation and execution.
+Local first-run regressions now also verify that an unaccounted column already
+present when mappings are prepared is refused without creating the destination,
+and that a declared omission is not written. The current request alone does
+not distinguish the unaccounted case from the expected-failure reproduction:
+an approval-bound source-shape record is needed before adopting the difference.
+The existing Validate approval ledger records decision hashes and destination
+binding, not a durable approved source shape; a client-supplied hash alone is
+not evidence of an approval.
 
 The schedule guard now retains the probed source shape with the run rather
 than immediately updating the baseline, including when drift is authorized
