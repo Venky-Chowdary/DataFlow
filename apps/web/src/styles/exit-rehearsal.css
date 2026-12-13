@@ -1,5 +1,5 @@
 /* Exit readiness — the rehearsal page (Page B) after the owner's review of 20 Nov:
-   one status header with a compact stepper, one callout (components/ui/Callout),
+   one status header with a stepper, one callout (components/ui/Callout),
    a results summary. Loaded by pages/ExitReadinessPage.tsx (its lazy chunk), so
    it comes after reversibility.css. Tokens only; no side stripes; sentence case. */
 
@@ -12,6 +12,7 @@
   border: 1px solid var(--df-border);
   border-radius: var(--df-radius-lg);
   background: var(--df-surface);
+  box-shadow: var(--df-shadow-sm);
 }
 
 .df2-exit-rv-head-top {
@@ -80,44 +81,32 @@
 
 .df2-exit-steps {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 155px), 1fr));
+  gap: var(--df-space-2);
   margin: 0;
-  padding: var(--df-space-3) 0 0;
+  padding: var(--df-space-4) 0 0;
   border-top: 1px solid var(--df-border);
   list-style: none;
 }
 
 .df2-exit-steps-item {
-  position: relative;
   display: grid;
-  justify-items: start;
-  gap: 6px;
+  grid-template-columns: 32px minmax(0, 1fr);
+  column-gap: var(--df-space-3);
   align-content: start;
   min-width: 0;
-  padding-right: var(--df-space-3);
-}
-
-/* The connector to the next step, drawn from this step's mark. */
-.df2-exit-steps-item:not(:last-child)::after {
-  content: "";
-  position: absolute;
-  top: 11px;
-  left: 30px;
-  right: 6px;
-  height: 1px;
-  background: var(--df-border);
-}
-
-.df2-exit-steps-item.is-done:not(:last-child)::after {
-  background: var(--df-success-border);
+  padding: var(--df-space-3);
+  border: 1px solid var(--df-border);
+  border-radius: var(--df-radius-lg);
+  background: var(--df-surface-muted);
 }
 
 .df2-exit-steps-mark {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 22px;
-  height: 22px;
+  width: 32px;
+  height: 32px;
   border: 1px solid var(--df-border);
   border-radius: var(--df-radius-pill);
   background: var(--df-surface);
@@ -156,19 +145,33 @@
 
 .df2-exit-steps-text {
   display: grid;
-  gap: 1px;
+  align-content: start;
+  gap: 2px;
   min-width: 0;
 }
 
 .df2-exit-steps-label {
   font-size: var(--df-fs-md);
   font-weight: var(--df-fw-semibold);
+  line-height: 1.35;
   color: var(--df-text-primary);
+  overflow-wrap: anywhere;
 }
 
 .df2-exit-steps-state {
   font-size: var(--df-fs-sm);
+  line-height: 1.4;
   color: var(--df-text-secondary);
+}
+
+.df2-exit-steps-item.is-done .df2-exit-steps-state {
+  color: var(--df-success-text);
+  font-weight: var(--df-fw-medium);
+}
+
+.df2-exit-steps-item.is-running .df2-exit-steps-state {
+  color: var(--df-info-text);
+  font-weight: var(--df-fw-medium);
 }
 
 .df2-exit-steps-item.is-failed .df2-exit-steps-state {
@@ -176,7 +179,8 @@
   font-weight: var(--df-fw-medium);
 }
 
-.df2-exit-steps-item.is-held .df2-exit-steps-state {
+.df2-exit-steps-item.is-held .df2-exit-steps-state,
+.df2-exit-steps-item.is-waiting .df2-exit-steps-state {
   color: var(--df-warning-text);
   font-weight: var(--df-fw-medium);
 }
@@ -188,7 +192,8 @@
 
 .df2-exit-steps-detail {
   font-size: var(--df-fs-sm);
-  color: var(--df-text-tertiary);
+  line-height: 1.4;
+  color: var(--df-text-secondary);
   overflow-wrap: anywhere;
 }
 
@@ -199,36 +204,6 @@
 
   .df2-exit-rv-title {
     font-size: var(--df-fs-lg);
-  }
-
-  /* Narrow: the steps run down the page, the connector between the marks. */
-  .df2-exit-steps {
-    grid-template-columns: minmax(0, 1fr);
-    gap: var(--df-space-2);
-  }
-
-  .df2-exit-steps-item {
-    grid-template-columns: 22px minmax(0, 1fr);
-    align-items: start;
-    column-gap: var(--df-space-3);
-    padding-right: 0;
-  }
-
-  .df2-exit-steps-item:not(:last-child)::after {
-    top: 26px;
-    bottom: -6px;
-    left: 11px;
-    right: auto;
-    width: 1px;
-    height: auto;
-  }
-
-  .df2-exit-steps-text {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: baseline;
-    column-gap: var(--df-space-2);
-    padding-top: 2px;
   }
 }
 

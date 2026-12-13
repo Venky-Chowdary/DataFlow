@@ -7,6 +7,7 @@
  */
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { JSDOM } from "jsdom";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { RehearsalView, type RehearsalViewProps } from "./RehearsalView.js";
@@ -78,6 +79,24 @@ describe("rehearsal steps follow the real run", () => {
       "Seal: Done (1 part)",
       "Sign-off: Not run",
     ]);
+  });
+
+  it("renders ordered cards with readable status and details for each outcome", () => {
+    for (const rehearsal of [noExportBucketRehearsal(), realFailed, realPiiHeld, provenRehearsal(), normalizeRehearsal(runningRehearsalRaw())]) {
+      const doc = new JSDOM(view(rehearsal)).window.document;
+      const list = doc.querySelector('ol[aria-label="Rehearsal steps"]');
+      assert.ok(list);
+      const cards = [...list.querySelectorAll(":scope > li")];
+      const steps = rehearsalSteps(rehearsal);
+      assert.equal(cards.length, steps.length);
+      cards.forEach((card, index) => {
+        const step = steps[index];
+        assert.ok(card.classList.contains(`is-${step.state.replace("_", "-")}`));
+        assert.equal(card.querySelector(".df2-exit-steps-label")?.textContent, step.label);
+        assert.equal(card.querySelector(".df2-exit-steps-state")?.textContent, step.stateLabel);
+        assert.equal(card.querySelector(".df2-exit-steps-detail")?.textContent ?? "", step.detail);
+      });
+    }
   });
 
   it("held by the PII gate with nothing extracted: Held, then Not run", () => {
