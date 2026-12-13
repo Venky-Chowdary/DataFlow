@@ -1,7 +1,7 @@
 {
   "name": "Datawrap",
   "short_name": "Datawrap",
-  "description": "Datawrap moves data between databases, warehouses, files, and streams, and accounts for every row: landed and read back, held with a reason, or skipped by rule.",
+  "description": "Migrate and sync databases, warehouses, files, and streams with Datawrap. Review mappings and verify transfers. Starter is free during early access.",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#F4F7F4",

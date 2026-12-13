@@ -81,6 +81,22 @@ test("the static JSON-LD lists the same features as the live one", () => {
   const app = graph.find((n) => n["@type"] === "SoftwareApplication");
   assert.deepEqual(app?.featureList, [...SOFTWARE_FEATURES]);
   assert.equal(app?.description, HOME.description);
+  assert.equal(app?.offers, undefined, "a free Starter must not imply all plans are free");
+  assert.ok(graph.every((node) => !("potentialAction" in node)), "do not claim a search action without a crawlable search URL");
+});
+
+test("the sitemap contains only unique crawlable URLs", () => {
+  const xml = read("public/sitemap.xml");
+  const locations = [...xml.matchAll(/<loc>(.*?)<\/loc>/g)].map((match) => match[1]);
+  assert.deepEqual(locations, ["https://www.datawrap.io/"]);
+  assert.ok(locations.every((url) => new URL(url).hash === ""));
+  assert.match(read("public/robots.txt"), /Sitemap: https:\/\/www\.datawrap\.io\/sitemap\.xml/);
+});
+
+test("the initial HTML describes the limited free offer and works without JavaScript", () => {
+  assert.match(HOME.description, /Starter is free during early access/);
+  assert.match(INDEX, /<noscript>[\s\S]*Starter is free during early access/);
+  assert.doesNotMatch(INDEX, /open[ -]source/i);
 });
 
 test("the manifest is the home page's name and description, in the tile ink", () => {

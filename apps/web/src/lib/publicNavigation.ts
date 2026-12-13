@@ -111,7 +111,7 @@ export const PUBLIC_PAGE_META: Record<PublicRoute, PublicPageMeta> = {
   home: {
     title: "Data migration and sync, every row accounted for",
     description:
-      "Datawrap moves data between databases, warehouses, files, and streams, and accounts for every row: landed and read back, held with a reason, or skipped by rule.",
+      "Migrate and sync databases, warehouses, files, and streams with Datawrap. Review mappings and verify transfers. Starter is free during early access.",
     keywords:
       "Datawrap, data transfer platform, database migration, ETL, CDC, semantic mapping, preflight gates, data verification, PostgreSQL Snowflake SQL Server",
     canonicalPath: "#/",

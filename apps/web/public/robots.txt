@@ -1,5 +1,5 @@
 User-agent: *
 Allow: /
 
-# App shell routes are noindex via page meta; marketing surfaces are crawlable.
+# The current marketing navigation uses URL fragments, not separate crawlable URLs.
 Sitemap: https://www.datawrap.io/sitemap.xml

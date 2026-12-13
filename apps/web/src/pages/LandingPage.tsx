@@ -351,6 +351,7 @@ export function LandingHome({ onGetStarted, onNavigate }: LandingHomeProps) {
               statement for every run: what was read, what landed, what was held and why, and what a
               rule skipped.
             </p>
+            <p>Starter is free during early access. <RouteLink route="pricing" onNavigate={onNavigate}>View pricing</RouteLink>.</p>
             <div className="mk-actions">
               <button type="button" className="mk-btn mk-btn--primary mk-btn--lg" onClick={onGetStarted}>
                 {PRIMARY_CTA_LABEL}

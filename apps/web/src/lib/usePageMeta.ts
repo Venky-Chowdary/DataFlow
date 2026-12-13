@@ -5,6 +5,7 @@ import {
   DEFAULT_KEYWORDS,
   OG_IMAGE_PATH,
   OG_IMAGE_SIZE,
+  PAGE_META,
   SHARE_CARD,
   SOFTWARE_FEATURES,
   formatDocumentTitle,
@@ -57,13 +58,11 @@ export function applyPageMeta(meta: PageMeta) {
   const robots = meta.robots ?? "index, follow";
   const ogType = meta.ogType ?? "website";
   const ogImage = `${siteUrl}${OG_IMAGE_PATH}`;
-  const pageUrl = meta.canonicalPath
-    ? meta.canonicalPath.startsWith("#")
-      ? `${siteUrl}/${meta.canonicalPath}`
-      : meta.canonicalPath.startsWith("http")
+  const pageUrl = meta.canonicalPath && !meta.canonicalPath.startsWith("#")
+    ? meta.canonicalPath.startsWith("http")
         ? meta.canonicalPath
         : `${siteUrl}${meta.canonicalPath.startsWith("/") ? "" : "/"}${meta.canonicalPath}`
-    : siteUrl;
+    : `${siteUrl}/`;
 
   document.title = title;
   document.documentElement.lang = "en";
@@ -103,27 +102,24 @@ export function applyPageMeta(meta: PageMeta) {
   upsertLink("apple-touch-icon", `/apple-touch-icon.png?v=${iconVer}`, { sizes: "180x180" });
   upsertLink("manifest", "/site.webmanifest");
 
-  upsertJsonLd(meta, siteUrl, title, description);
+  const fragmentRoute = meta.canonicalPath?.startsWith("#");
+  upsertJsonLd(
+    meta,
+    siteUrl,
+    pageUrl,
+    fragmentRoute ? formatDocumentTitle(PAGE_META.landing.title) : title,
+    fragmentRoute ? DEFAULT_DESCRIPTION : description,
+  );
 }
 
 const JSON_LD_ID = "datawrap-jsonld";
 
-function upsertJsonLd(meta: PageMeta, siteUrl: string, title: string, description: string) {
+function upsertJsonLd(meta: PageMeta, siteUrl: string, pageUrl: string, title: string, description: string) {
   const existing = document.getElementById(JSON_LD_ID);
   if (meta.robots?.includes("noindex")) {
     existing?.remove();
     return;
   }
-
-  const pageUrl = meta.canonicalPath
-    ? `${siteUrl}${meta.canonicalPath.startsWith("/") || meta.canonicalPath.startsWith("#") ? "" : "/"}${meta.canonicalPath}`
-    : siteUrl;
-  const absolutePage =
-    pageUrl.includes("#")
-      ? pageUrl
-      : pageUrl.startsWith("http")
-        ? pageUrl
-        : `${siteUrl}${pageUrl}`;
 
   const payload = {
     "@context": "https://schema.org",
@@ -140,8 +136,8 @@ function upsertJsonLd(meta: PageMeta, siteUrl: string, title: string, descriptio
       },
       {
         "@type": "WebPage",
-        "@id": `${absolutePage}#webpage`,
-        url: absolutePage,
+        "@id": `${pageUrl}#webpage`,
+        url: pageUrl,
         name: title,
         description,
         isPartOf: { "@id": `${siteUrl}/#website` },
@@ -156,11 +152,6 @@ function upsertJsonLd(meta: PageMeta, siteUrl: string, title: string, descriptio
         description,
         url: siteUrl,
         image: `${siteUrl}/datawrap-mark.png`,
-        offers: {
-          "@type": "Offer",
-          price: "0",
-          priceCurrency: "USD",
-        },
         featureList: [...SOFTWARE_FEATURES],
       },
       {
