@@ -293,6 +293,11 @@ scheduler or the original MySQL-to-SQL Server route.
 A safe fix must distinguish columns added after the schedule was approved from
 columns that were already unaccounted for, preserve explicit omissions, and
 keep the decision consistent across retries, validation and execution.
+For an existing, introspected destination, the Execute decision gate now
+applies the same effective policy as schema planning: `backfill_new_fields`
+under `manual_review` permits a proven additive source change. It still
+refuses mapped retypes and respects `type_locked`. This corrects that policy
+mismatch but does not solve the first-run new-destination case.
 Local first-run regressions now also verify that an unaccounted column already
 present when mappings are prepared is refused without creating the destination,
 and that a declared omission is not written. The current request alone does

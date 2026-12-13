@@ -235,6 +235,12 @@ def _enforce_decision_artifact_once(
             )
         if not schema_policy:
             schema_policy = str(getattr(request, "schema_policy", "") or "")
+        from services.schema_drift import effective_schema_policy
+
+        schema_policy = effective_schema_policy(
+            schema_policy,
+            backfill_new_fields=bool(getattr(request, "backfill_new_fields", False)),
+        )
     approved = (approved_decision_artifact_hash or "").strip()
     payload = decision_artifact if isinstance(decision_artifact, dict) and decision_artifact else None
     if (

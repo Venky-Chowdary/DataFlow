@@ -283,6 +283,37 @@ def test_d344_schedule_beat_after_source_add_column_runs(validate_existed):
     assert _schedule_beat(src=_SRC_TIER, validate_existed=validate_existed) is None
 
 
+@pytest.mark.parametrize(("policy", "backfill", "src", "allowed"), [
+    ("manual_review", True, _SRC_TIER, True),
+    ("manual_review", False, _SRC_TIER, False),
+    ("type_locked", True, _SRC_TIER, False),
+    ("manual_review", True, {**_SRC_TIER, "qty": "NUMERIC(20,6)"}, False),
+])
+def test_decision_gate_uses_effective_backfill_policy(monkeypatch, policy, backfill, src, allowed):
+    from types import SimpleNamespace
+
+    import src.transfer.engine_identity as identity
+
+    stamp = build_artifact_from_mappings(
+        _MAPS, dest_db="mysql", source_db="postgresql", tenant_id="anonymous",
+        route_id="validate:mysql", source_fingerprint=_sfp(_SRC),
+        dest_fingerprint=live_dest_schema_fingerprint(
+            _LIVE, destination_table_exists=True, sync_mode="incremental_append"
+        ),
+        sync_mode="incremental_append", error_policy="quarantine",
+        artifact_id="da_1", created_at="2026-11-10T00:00:00+00:00",
+    )
+    monkeypatch.setattr(identity, "_stamp_key_record", lambda *_: frozenset())
+    request = SimpleNamespace(schema_policy=policy, backfill_new_fields=backfill)
+    err, _ = identity._enforce_decision_artifact_once(
+        None, list(_MAPS), dest_db="mysql", approved_decision_artifact_hash=stamp.content_hash,
+        sync_mode="incremental_append", error_policy="quarantine", destination_column_types=dict(_LIVE),
+        destination_table_exists=True, source_column_types=dict(src), source_kind="database",
+        source_format="postgresql", request=request, plan_created_destination=True,
+    )
+    assert (err is None) is allowed, err
+
+
 @pytest.mark.parametrize("validate_existed", [True, False])
 def test_d344_next_beat_after_tier_was_propagated_runs(validate_existed):
     live = {**_LIVE, "tier": "INT"}
