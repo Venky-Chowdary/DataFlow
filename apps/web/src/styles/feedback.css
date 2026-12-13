@@ -211,6 +211,8 @@
   flex-wrap: wrap;
   align-items: center;
   gap: var(--df-space-2);
+  min-width: 0;
+  max-width: 100%;
   margin-top: var(--df-space-1);
 }
 
@@ -218,7 +220,6 @@
   /* WCAG 2.2 target size: every toast control is at least 24px tall. */
   min-height: 24px;
   padding: 2px 6px;
-  margin-left: -6px;
   border: 0;
   border-radius: var(--df-radius-sm);
   background: transparent;

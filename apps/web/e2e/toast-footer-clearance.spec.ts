@@ -1604,6 +1604,9 @@ async function pendingFeatureHarness(page: Page, origin: string, fixture: string
                   element('div', { className: 'df2-wizard-track' }, 'Source  Destination  Transform  Map  Validate  Run')),
                 element('div', { className: 'df2-route-bar' }, 'Postgres source  →  MySQL destination  ·  5.1k rows'))),
             element('button', { onClick: emit }, 'Emit synthetic warnings'),
+            element('button', { onClick: () => toast({ tone: 'error', title: 'Connection failed',
+              message: 'Connection failed. ' + 'Inspect the account and warehouse settings. '.repeat(8) +
+                'Reference: 997f86cc-6464-4b6f-a32c-a89ab9949075' }) }, 'Emit reference error'),
             element('button', null, 'Stable focus target'));
         }
         createRoot(document.getElementById('root')).render(params.get('fixture') === 'drawer'
@@ -1621,6 +1624,50 @@ async function pendingFeatureHarness(page: Page, origin: string, fixture: string
 
 test.describe("pending feature browser QA", () => {
   for (const viewport of [{ width: 1440, height: 1000 }, { width: 390, height: 844 }]) {
+    test(`reference error stays contained and copyable ${viewport.width}x${viewport.height}`, async ({ playwright, browser: sharedBrowser, baseURL }) => {
+      const browser = await launchQaBrowser(playwright, sharedBrowser);
+      const page = await browser.newPage({ viewport });
+      const origin = new URL(baseURL ?? "http://127.0.0.1:5173").origin;
+      const reference = "997f86cc-6464-4b6f-a32c-a89ab9949075";
+      try {
+        const evidence = await pendingFeatureHarness(page, origin, "fixture=toast-single");
+        await page.evaluate(() => {
+          Object.defineProperty(navigator, "clipboard", { configurable: true, value: {
+            writeText: async (text: string) => { document.body.dataset.copiedReference = text; },
+          } });
+        });
+        await page.getByRole("button", { name: "Emit reference error" }).click();
+        const card = page.locator(TOASTS);
+        await expect(card).toHaveCount(1);
+        await settleToastMotion(page);
+        await expect(card.locator(".df2-copy-id-value")).toHaveText(reference);
+        const layout = await card.evaluate((node) => {
+          const cardBox = node.getBoundingClientRect();
+          const bodyBox = node.querySelector(".dt-toast-body")!.getBoundingClientRect();
+          const closeBox = node.querySelector(".dt-toast-close")!.getBoundingClientRect();
+          const children = [...node.querySelectorAll(".dt-toast-title, .dt-toast-message, .df2-error-reference, .df2-copy-id-label, .df2-copy-id-value, .df2-copy-id-btn, .dt-toast-action")];
+          return {
+            contained: children.every((child) => {
+              const rect = child.getBoundingClientRect();
+              return rect.left >= bodyBox.left - 1 && rect.right <= bodyBox.right + 1 &&
+                rect.top >= cardBox.top && rect.bottom <= cardBox.bottom && child.scrollWidth <= child.clientWidth + 1;
+            }),
+            closeClear: closeBox.left >= bodyBox.right - 1 && closeBox.right <= cardBox.right,
+            cardVisible: cardBox.left >= 0 && cardBox.right <= innerWidth && cardBox.bottom <= innerHeight,
+          };
+        });
+        expect(layout).toEqual({ contained: true, closeClear: true, cardVisible: true });
+        await card.getByRole("button", { name: `Copy Reference ${reference}` }).click();
+        await expect(page.locator("body")).toHaveAttribute("data-copied-reference", reference);
+        await card.getByRole("button", { name: "Details" }).click();
+        await expect(page.getByRole("dialog")).toContainText(reference);
+        expect(evidence.failures).toEqual([]);
+        expect(evidence.blocked).toEqual([]);
+      } finally {
+        await browser.close();
+      }
+    });
+
     test(`append identity and conditional MySQL caption ${viewport.width}x${viewport.height}`, async ({ playwright, browser: sharedBrowser, baseURL }, testInfo) => {
       const browser = await launchQaBrowser(playwright, sharedBrowser);
       const page = await browser.newPage({ viewport });
