@@ -947,6 +947,7 @@ def enforce_decision_artifact(
                 source_column_types=source_column_types,
                 source_fingerprint=source_fingerprint,
                 schema_policy=schema_policy,
+                source_db=source_db,
             ) if known else [])
         return additive_memo[0]
 

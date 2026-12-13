@@ -298,6 +298,15 @@ applies the same effective policy as schema planning: `backfill_new_fields`
 under `manual_review` permits a proven additive source change. It still
 refuses mapped retypes and respects `type_locked`. This corrects that policy
 mismatch but does not solve the first-run new-destination case.
+For already-existing destinations, the legacy additive fingerprint collapses
+physical type widths. A local reproduction showed it could accept a narrowed
+mapped source column behind an add. The additive check now also refuses
+detectable narrowing against declared mapping types and ambiguous case-folded
+source names; both artifact-payload and hash-only regressions cover this.
+This is a partial guard, not proof of the original physical source schema:
+mapping declarations can be missing or differ from the original catalog, and
+the legacy fingerprint itself does not preserve widths. An unknown integer
+width following a declared-width mapping is conservatively refused.
 Local first-run regressions now also verify that an unaccounted column already
 present when mappings are prepared is refused without creating the destination,
 and that a declared omission is not written. The current request alone does

@@ -204,6 +204,28 @@ def test_a_retype_hidden_behind_an_added_column_is_source_drift():
     assert art is None
 
 
+@pytest.mark.parametrize("src", [
+    {**_TIER, "qty": "integer"},
+    {**_TIER, "qty": "int4"},
+    {**_TIER, "status": "character varying(1)"},
+])
+def test_additive_proof_refuses_hidden_physical_type_changes(src):
+    err, art = _payload_gate(live=dict(_STAMP_LIVE), src_types=src)
+    assert err and "drift" in err.lower()
+    assert art is None
+
+
+def test_additive_candidates_refuse_ambiguous_source_column_case():
+    from services.decision_kernel.additive_source import additive_source_candidates
+
+    source = {**_SRC_BEFORE, "tier": "integer", "TIER": "bigint"}
+    assert additive_source_candidates(
+        mappings=_CDC, source_column_types=source,
+        source_fingerprint=_sfp(source), schema_policy="propagate_columns",
+        source_db="postgresql",
+    ) == []
+
+
 def test_the_bypass_never_opens_without_live_destination_types():
     live = {"id": "bigint", "qty": "bigint", "status": "INT"}
     err, art = _payload_gate(live=live, pass_live_types=False)
@@ -281,6 +303,15 @@ def test_d344_schedule_beat_after_source_add_column_runs(validate_existed):
     """origin/feature/Cleanup: 'dest schema drifted'; PR head: 'content_hash mismatch'."""
     assert _schedule_beat(src=_SRC, validate_existed=validate_existed) is None
     assert _schedule_beat(src=_SRC_TIER, validate_existed=validate_existed) is None
+
+
+@pytest.mark.parametrize("src", [
+    {**_SRC_TIER, "qty": "integer"},
+    {**_SRC_TIER, "status": "VARCHAR(1)"},
+])
+def test_hash_only_schedule_refuses_hidden_physical_type_changes(src):
+    err = _schedule_beat(src=src)
+    assert err and "decision artifact" in err.lower()
 
 
 @pytest.mark.parametrize(("policy", "backfill", "src", "allowed"), [

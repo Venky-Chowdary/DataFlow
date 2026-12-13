@@ -1,4 +1,4 @@
-"""Prove a source change since Validate is only columns propagate will add.
+"""Find possible additive source changes since Validate.
 
 Under ``propagate_columns`` / ``propagate_all`` a new source column is the
 change the policy applies (DW-D344): CDC added ``tier`` and every later run
@@ -6,11 +6,10 @@ was refused because the live source fingerprint no longer matched the stamp.
 
 The stamp holds the source fingerprint Validate took. A change is additive
 only when removing some unmapped live source columns reproduces exactly that
-fingerprint: every mapped column is still there with the same type (as the
-fingerprint grades types), and at least one column was really added. A
-dropped, renamed or retyped mapped column never reproduces it, so the source
-drift refusal stands (PR #448 review: a ``bigint`` → ``numeric(20,6)`` change
-hidden behind an added column passed).
+fingerprint: every mapped column is still there with the same logical type
+under the legacy fingerprint, and at least one column was added. That
+fingerprint does not retain physical widths. Map declarations can detect
+some hidden narrowing, but cannot prove the original physical source shape.
 """
 
 from __future__ import annotations
@@ -46,6 +45,7 @@ def additive_source_candidates(
     source_column_types: Mapping[str, str] | None,
     source_fingerprint: str,
     schema_policy: str | None,
+    source_db: str = "",
 ) -> list[tuple[str, frozenset[str]]]:
     """``(fingerprint before the add, added columns)`` pairs, most columns first.
 
@@ -59,6 +59,8 @@ def additive_source_candidates(
     from services.schema_fingerprint import live_source_schema_fingerprint
 
     types = {str(k): str(v) for k, v in source_column_types.items() if str(k).strip()}
+    if len({_fold(k) for k in types}) != len(types):
+        return []
     if live_source_schema_fingerprint(types, authoritative=True) != fp_now:
         return []
     mapped = {
@@ -69,6 +71,35 @@ def additive_source_candidates(
     present = {_fold(k) for k in types}
     if not mapped or not mapped <= present:
         return []
+    # The legacy fingerprint collapses physical widths. It cannot prove a
+    # mapped declaration stayed unchanged, but the approved Map may still
+    # provide enough evidence to detect a narrowing that it would hide.
+    from services.mapping_constraints import is_intentional_omit
+    from services.schema_drift import classify_from_column_maps
+    from services.type_system import integer_bit_width, normalize_logical_type
+
+    live_by_name = {_fold(k): v for k, v in types.items()}
+    for mapping in mappings or []:
+        if not isinstance(mapping, dict) or is_intentional_omit(mapping):
+            continue
+        name = _fold(mapping.get("source"))
+        declared_type = str(
+            mapping.get("source_type") or mapping.get("inferred_type") or mapping.get("type") or ""
+        ).strip()
+        if not name or not declared_type:
+            continue
+        live_type = live_by_name[name]
+        old_bits = integer_bit_width(declared_type)
+        new_bits = integer_bit_width(live_type)
+        if old_bits is not None and normalize_logical_type(live_type) in {"integer", "bigint"}:
+            if new_bits is None or new_bits < old_bits:
+                return []
+        comparison = classify_from_column_maps(
+            [name], {name: declared_type}, [name], {name: live_type},
+            dest_db=source_db,
+        )
+        if comparison.get("breaking"):
+            return []
     unmapped = [k for k in types if _fold(k) not in mapped]
     out: list[tuple[str, frozenset[str]]] = []
     for subset in _unmapped_subsets(unmapped):
