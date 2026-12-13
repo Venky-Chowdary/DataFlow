@@ -2824,6 +2824,27 @@ def _is_not_found_error(exc: BaseException) -> bool:
     )
 
 
+def _sqlite_reflected_primary_key(
+    inspector: Any, table: str, schema: str | None, columns: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Only trust a complete SQLite reflection of a key on the reflected table."""
+    try:
+        constraint = inspector.get_pk_constraint(table, schema=schema)
+    except Exception as exc:
+        logger.warning("SQLite primary-key reflection failed for %s.%s: %s", schema, table, exc)
+        return {"primary_key_columns": [], "primary_key_observed": False}
+    keys = constraint.get("constrained_columns") if isinstance(constraint, dict) else None
+    names = {str(col.get("name") or "") for col in columns}
+    if (
+        not isinstance(keys, list)
+        or any(not isinstance(key, str) or not key or key not in names for key in keys)
+        or len({key.casefold() for key in keys}) != len(keys)
+    ):
+        logger.warning("SQLite primary-key reflection returned invalid metadata for %s.%s", schema, table)
+        return {"primary_key_columns": [], "primary_key_observed": False}
+    return {"primary_key_columns": list(keys), "primary_key_observed": True}
+
+
 def introspect_table_schema(
     cfg: dict[str, Any],
     table: str,
@@ -3017,6 +3038,11 @@ def introspect_table_schema(
             "columns": result,
             "tables": [table],
             "schema": schema or "",
+            **(
+                _sqlite_reflected_primary_key(inspector, table, schema, columns)
+                if str(engine.dialect.name).lower() == "sqlite"
+                else {"primary_key_observed": False}
+            ),
         }
     except Exception as exc:
         if _is_not_found_error(exc):

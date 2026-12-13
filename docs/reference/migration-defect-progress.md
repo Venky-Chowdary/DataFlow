@@ -348,7 +348,11 @@ reports it; this also applies to inferred-schema fallbacks. Schedules with an
 established key can therefore hold on connectors that have not yet implemented
 the observation flag instead of inferring a removal or trusting an unverified
 key. Local generic-adapter regressions cover unknown and explicit observations;
-live catalog acceptance remains outstanding.
+live catalog acceptance remains outstanding. For generic SQL backed by SQLite,
+the reflected catalog now supplies ordered primary-key observations when its
+constraint metadata is complete. A local SQLite schedule regression verifies
+that removing a key is detected; malformed or failed reflection remains
+unobserved. Other generic SQL dialects still require a verified key probe.
 Local tests cover success, failure, schedule edits, grant replacement and these
 acceptance paths.
 The original connector pair and other named acceptance cases remain unverified.

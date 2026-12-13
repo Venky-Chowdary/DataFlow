@@ -212,6 +212,92 @@ def test_inferred_schema_does_not_claim_primary_key_observation(monkeypatch):
     assert keys["probe_error"] == "catalog unavailable"
 
 
+@pytest.mark.parametrize(("ddl", "expected"), [
+    ("id INTEGER PRIMARY KEY, name TEXT", ["id"]),
+    ("tenant TEXT, id INTEGER, PRIMARY KEY (id, tenant)", ["id", "tenant"]),
+    ("id INTEGER, name TEXT", []),
+])
+def test_generic_sqlite_key_observation_uses_real_catalog(tmp_path, monkeypatch, ddl, expected):
+    import sqlalchemy
+    import connectors.generic_sql as generic
+    from src.transfer.adapters_introspect import _introspect_table_schema_rich
+
+    path = tmp_path / "source.sqlite"
+    with sqlite3.connect(path) as conn:
+        conn.execute(f"CREATE TABLE orders ({ddl})")
+    engine = sqlalchemy.create_engine(f"sqlite:///{path.as_posix()}")
+    monkeypatch.setattr(generic, "_engine", lambda _cfg: engine)
+    monkeypatch.setattr(generic, "release_engine", lambda _engine: None)
+    try:
+        schema, _, keys = _introspect_table_schema_rich(
+            "generic_sql", {"type": "sqlite"}, "orders", []
+        )
+        assert schema
+        assert keys["primary_key_observed"] is True
+        assert keys["primary_key_columns"] == expected
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("constraint", [
+    None, {}, {"constrained_columns": None}, {"constrained_columns": "id"},
+    {"constrained_columns": ["id", "ID"]}, {"constrained_columns": ["missing"]},
+    {"constrained_columns": [None]},
+])
+def test_generic_sqlite_rejects_malformed_reflected_key(constraint):
+    from connectors.generic_sql import _sqlite_reflected_primary_key
+
+    inspector = SimpleNamespace(get_pk_constraint=lambda *_args, **_kwargs: constraint)
+    result = _sqlite_reflected_primary_key(inspector, "orders", None, [{"name": "id"}])
+    assert result == {"primary_key_columns": [], "primary_key_observed": False}
+
+
+def test_generic_sqlite_failed_key_reflection_is_unknown():
+    from connectors.generic_sql import _sqlite_reflected_primary_key
+
+    def fail(*_args, **_kwargs):
+        raise RuntimeError("catalog unavailable")
+
+    result = _sqlite_reflected_primary_key(
+        SimpleNamespace(get_pk_constraint=fail), "orders", None, [{"name": "id"}]
+    )
+    assert result == {"primary_key_columns": [], "primary_key_observed": False}
+
+
+def test_generic_sqlite_key_removal_holds_next_schedule(tmp_path, monkeypatch):
+    import sqlalchemy
+    import connectors.generic_sql as generic
+    import services.schedule_runner as runner
+    from src.transfer.adapters_introspect import _introspect_table_schema_rich
+
+    path = tmp_path / "source.sqlite"
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, name TEXT)")
+    engine = sqlalchemy.create_engine(f"sqlite:///{path.as_posix()}")
+    monkeypatch.setattr(generic, "_engine", lambda _cfg: engine)
+    monkeypatch.setattr(generic, "release_engine", lambda _engine: None)
+
+    def probe(_endpoint):
+        schema, _, keys = _introspect_table_schema_rich(
+            "generic_sql", {"type": "sqlite"}, "orders", []
+        )
+        return {"schema": schema, "columns": list(schema), **keys}
+
+    try:
+        before = probe(None)
+        sched = _Sched(before["schema"])
+        sched.source_primary_key = before["primary_key_columns"]
+        monkeypatch.setattr(runner, "probe_schedule_source_schema", probe)
+        with sqlite3.connect(path) as conn:
+            conn.execute("DROP TABLE orders")
+            conn.execute("CREATE TABLE orders (id INTEGER, name TEXT)")
+        with pytest.raises(ValueError) as excinfo:
+            runner._guard_source_schema_drift(sched, _Request(), observed={})
+        assert any(e["kind"] == "primary_key_change" for e in excinfo.value.evidence["breaking"])
+    finally:
+        engine.dispose()
+
+
 @pytest.mark.parametrize("key_metadata", ["id", [None], [""], [1]])
 def test_invalid_primary_key_metadata_refuses_without_recording_it(monkeypatch, key_metadata):
     import services.schedule_runner as runner
