@@ -2,6 +2,7 @@ import { useId, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, ty
 import { ConnectorIcon } from "../../app/vendor-marks";
 import { MarketingClosing } from "../../components/marketing/MarketingClosing";
 import { MarketingFaq } from "../../components/marketing/MarketingFaq";
+import { SecurityDiagram } from "../../components/marketing/SecurityDiagram";
 import { QuarantinePanel, ROLES, StatusGlyph } from "../../components/marketing/ProductPanels";
 import { Bento, BentoTile, type TileSpan } from "../../components/marketing/kit/Bento";
 import { SplitHead } from "../../components/marketing/kit/SplitHead";
@@ -1264,7 +1265,7 @@ function Architecture() {
         The path of a row, and the boundaries it crosses
       </figcaption>
       <ul className="mk-sr-only">
-        <li>Identity: a person, a schedule, Pilot, or an agent over MCP signs in through single sign-on and is checked against one of four roles.</li>
+        <li>Identity: a person, a schedule, Pilot, or an agent over MCP is checked against workspace permissions. Single sign-on and SCIM can be configured by an administrator.</li>
         <li>Workspace: every read is scoped to the caller's workspace.</li>
         <li>Data path: rows travel from your source through the Datawrap engine to your destination. Each connection is checked where it is made.</li>
         <li>Encryption: connector secrets are encrypted at rest and wrapped with your key if you bring one.</li>
@@ -1343,7 +1344,11 @@ function SecurityPage({ onNavigate }: Nav) {
         lead="The same boundaries hold in Transfer Studio, on schedules, in Pilot, and over MCP."
         actions={<Actions primary={pilot} secondary={enterprise} />}
       >
-        <Architecture />
+        <SecurityDiagram />
+        <details className="mk-security-details">
+          <summary>View the detailed architecture</summary>
+          <Architecture />
+        </details>
       </Hero>
 
       <Section

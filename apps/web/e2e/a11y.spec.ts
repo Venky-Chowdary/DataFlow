@@ -127,6 +127,56 @@ test.describe("accessibility gate", () => {
     }
   });
 
+  test("security architecture is readable and exposes its detail", async ({ page }) => {
+    for (const width of [320, 390, 1440]) {
+      await page.setViewportSize({ width, height: 900 });
+      await page.goto("/#/security");
+      const visual = page.locator(".mk-security-visual");
+      await expect(visual.getByRole("heading", { name: "Protection at every boundary." })).toBeVisible();
+      await expect(visual.getByText("Conceptual view", { exact: true })).toBeVisible();
+      await expect(visual.getByText("Datawrap engine")).toBeVisible();
+      await expect(visual.locator(".mk-security-boundaries li")).toHaveCount(4);
+      expect(await visual.evaluate((element) => {
+        return element.scrollWidth > element.clientWidth + 1 ||
+          [...element.querySelectorAll(".mk-security-boundaries li")].some((item) => item.scrollWidth > item.clientWidth + 1);
+      }), `security visual clipped at ${width}px`).toBe(false);
+      const summary = page.getByText("View the detailed architecture");
+      await settleAnimations(page);
+      await expect(summary).toBeVisible();
+      await summary.focus();
+      await expect(summary).toBeFocused();
+      await page.keyboard.press("Enter");
+      await expect(page.getByText("The path of a row, and the boundaries it crosses")).toBeVisible();
+      await expectNoBlockingViolations(page, `security at ${width}px`);
+      await summary.focus();
+      await page.keyboard.press("Enter");
+      await expect(page.locator(".mk-security-details")).not.toHaveAttribute("open");
+    }
+  });
+
+  test("security architecture supports dark and forced-color modes", async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 900 });
+    await page.addInitScript(() => localStorage.setItem("df2.theme", "dark"));
+    await page.goto("/#/security");
+    const visual = page.locator(".mk-security-visual");
+    await expect(visual.getByRole("heading", { name: "Protection at every boundary." })).toBeVisible();
+    await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+    await expectNoBlockingViolations(page, "security dark mode");
+    await page.emulateMedia({ forcedColors: "active", reducedMotion: "reduce" });
+    await expect(visual.getByText("Datawrap engine")).toBeVisible();
+    const forcedColors = await visual.evaluate((element) => {
+      const background = getComputedStyle(element).backgroundColor;
+      return [...element.querySelectorAll(".mk-security-kicker, h2, .mk-security-caption, .mk-security-boundaries strong")]
+        .every((text) => getComputedStyle(text).color !== background);
+    });
+    expect(forcedColors).toBe(true);
+    // Axe's color contrast calculation does not reflect forced system colors.
+    const violations = (await axeViolations(page)).filter((v) =>
+      v.impact && BLOCKING.has(v.impact) && v.id !== "color-contrast",
+    );
+    expect(violations, `security forced colors: ${report(violations)}`).toEqual([]);
+  });
+
   test("signed-in shell: skip link and main landmark", async ({ page }) => {
     await enterWorkspace(page);
     await page.keyboard.press("Tab");
