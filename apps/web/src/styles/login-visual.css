@@ -1,0 +1,140 @@
+/* Sign-in only: signup and recovery keep their existing shared auth layout. */
+.lp-login--signin {
+  height: 100dvh;
+  max-height: 100dvh;
+  grid-template-columns: minmax(0, 1fr) minmax(400px, .92fr);
+  background: #f4f8f6;
+}
+
+.lp-login--signin .lp-login-brand {
+  background:
+    radial-gradient(ellipse at 48% 63%, #176b60 0%, transparent 52%),
+    linear-gradient(145deg, #082523, #0b3934 62%, #105449);
+}
+
+.lp-login--signin .lp-login-brand-inner {
+  padding: clamp(24px, 3vw, 48px);
+}
+
+.lp-login--signin .lp-login-brand-body {
+  gap: 12px;
+  max-width: 600px;
+  margin: 0 auto;
+  width: 100%;
+}
+
+.lp-login--signin .lp-login-brand-title {
+  max-width: 17ch;
+  font-size: clamp(2.1rem, 3.2vw, 3.1rem);
+}
+
+.lp-login--signin .lp-login-brand-rule { margin-top: 3px; }
+.lp-login--signin .lp-login-brand-lead { max-width: 46ch; }
+.lp-login--signin .lp-login-proof,
+.lp-login--signin .lp-login-metrics { display: none; }
+
+.lp-login-art {
+  width: min(100%, 520px);
+  margin: 0 auto;
+  pointer-events: none;
+}
+
+.lp-login-art svg { display: block; width: 100%; height: auto; overflow: visible; }
+.lp-login-art-orbit { fill: none; stroke: #b6fce2; stroke-opacity: .22; stroke-width: 1; stroke-dasharray: 3 8; }
+.lp-login-art-orbit--inner { stroke-opacity: .15; stroke-dasharray: none; }
+.lp-login-art-shadow { fill: #001b17; opacity: .28; }
+.lp-login-art-edge { fill: #367f6b; stroke: #99e4c9; stroke-opacity: .35; }
+.lp-login-art-plane { stroke: #b6fce2; stroke-opacity: .5; }
+.lp-login-art-grid { fill: none; stroke: #c4ffea; stroke-opacity: .2; }
+.lp-login-art-path { fill: none; stroke: #a7f5d6; stroke-opacity: .7; stroke-width: 2; }
+.lp-login-art-node { fill: #d1ffec; stroke: #6ec5aa; stroke-width: 3; }
+.lp-login-art-core { animation: lp-signin-float 6s ease-in-out infinite; }
+.lp-login-art-core-shadow { fill: #0a5447; stroke: #5dbca0; stroke-width: 2; }
+.lp-login-art-shield { stroke: #edfff8; stroke-width: 2; }
+.lp-login-art-shield-inset { fill: #e2fff4; fill-opacity: .25; stroke: #fff; stroke-opacity: .65; }
+.lp-login-art-lock { fill: none; stroke: #175c4c; stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; }
+.lp-login-art-spark { fill: #c6ffeb; animation: lp-signin-spark 4s ease-in-out infinite alternate; }
+.lp-login-art-spark--two { animation-delay: -2s; }
+
+@keyframes lp-signin-float {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-7px); }
+}
+@keyframes lp-signin-spark {
+  from { opacity: .35; }
+  to { opacity: 1; }
+}
+
+.lp-login--signin .lp-login-auth {
+  overflow-y: auto;
+  background:
+    radial-gradient(ellipse at 80% 10%, rgba(114, 199, 171, .18), transparent 50%),
+    linear-gradient(145deg, #edf5f1, #fafcfb 72%);
+}
+
+.lp-login--signin .lp-login-auth-glow--b { background: rgba(141, 206, 181, .13); }
+.lp-login--signin .lp-login-auth-card {
+  padding: clamp(24px, 3vw, 40px);
+  border: 1px solid rgba(52, 113, 95, .18);
+  border-radius: 24px;
+  background: rgba(255, 255, 255, .94);
+  box-shadow: 0 1px 0 #fff inset, 0 24px 60px rgba(13, 61, 48, .12);
+}
+
+.lp-login--signin .lp-login-auth-head h2 { font-size: clamp(1.7rem, 2.5vw, 2.1rem); }
+.lp-login--signin .lp-login-auth-sub { display: block; margin: 8px 0 0; }
+.lp-login--signin .lp-login-form { gap: 14px; margin-top: 24px; }
+.lp-login--signin .lp-field { margin-bottom: 0; }
+.lp-login--signin .lp-input { min-height: 52px; border-radius: 12px; }
+.lp-login--signin .lp-btn.lp-login-submit { min-height: 52px; margin-top: 4px; }
+.lp-login--signin .lp-login-divider { display: flex; }
+.lp-login--signin .lp-login-sso { display: grid; }
+.lp-login--signin .lp-login-remember { display: flex; }
+
+html[data-theme="dark"] .lp-login--signin .lp-login-auth {
+  background: radial-gradient(ellipse at 80% 10%, #1b5148, transparent 56%), var(--df-auth-dark-canvas);
+}
+html[data-theme="dark"] .lp-login--signin .lp-login-auth-card {
+  background: var(--df-auth-dark-card);
+  box-shadow: 0 1px 0 rgba(255, 255, 255, .05) inset, 0 24px 60px rgba(0, 0, 0, .35);
+}
+
+@media (min-width: 961px) and (max-height: 700px) {
+  .lp-login--signin .lp-login-art { width: min(60%, 280px); }
+  .lp-login--signin .lp-login-brand-title { font-size: clamp(1.7rem, 3vw, 2.4rem); }
+}
+
+@media (max-width: 960px) {
+  .lp-login--signin {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto 1fr;
+    height: auto;
+    max-height: none;
+    min-height: 100dvh;
+    overflow: visible;
+  }
+  .lp-login--signin .lp-login-brand-inner { padding: 18px 20px 20px; gap: 16px; }
+  .lp-login--signin .lp-login-brand-body { gap: 5px; }
+  .lp-login--signin .lp-login-brand-title { max-width: none; font-size: clamp(1.4rem, 5vw, 1.8rem); }
+  .lp-login--signin .lp-login-brand-rule { display: none; }
+  .lp-login--signin .lp-login-art { width: min(260px, 75%); margin: -4px auto -12px; }
+  .lp-login--signin .lp-login-auth { overflow: visible; padding: 20px 16px 32px; }
+}
+
+@media (max-width: 400px) {
+  .lp-login--signin .lp-login-auth-card { padding: 24px 20px; }
+  .lp-login--signin .lp-login-art { width: min(220px, 70%); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lp-login--signin .lp-login-art-core,
+  .lp-login--signin .lp-login-art-spark,
+  .lp-login--signin .lp-login-auth-inner { animation: none; }
+  .lp-login--signin .lp-login-submit { transition: none; }
+}
+
+@media (forced-colors: active) {
+  .lp-login--signin .lp-login-art { forced-color-adjust: none; }
+  .lp-login--signin .lp-login-auth-card { border: 1px solid CanvasText; box-shadow: none; }
+}

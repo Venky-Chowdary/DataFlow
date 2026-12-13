@@ -11,6 +11,7 @@ interface AuthBrandPanelProps {
   metrics?: Array<{ value: string; label: string }>;
   /** Optional "Continue to X" line under the body copy. */
   dest?: ReactNode;
+  artwork?: ReactNode;
 }
 
 /**
@@ -19,7 +20,7 @@ interface AuthBrandPanelProps {
  * logo/wordmark treatment, proof strip, footer — can't drift between
  * pages. Back sits in the dark header, never inside the light card.
  */
-export function AuthBrandPanel({ title, lead, onBack, metrics, dest }: AuthBrandPanelProps) {
+export function AuthBrandPanel({ title, lead, onBack, metrics, dest, artwork }: AuthBrandPanelProps) {
   return (
     <section className="lp-login-brand" aria-label="Datawrap">
       <div className="lp-login-brand-bg" aria-hidden>
@@ -48,6 +49,8 @@ export function AuthBrandPanel({ title, lead, onBack, metrics, dest }: AuthBrand
           <h1 className="lp-login-brand-title">{title}</h1>
           <span className="lp-login-brand-rule" aria-hidden="true" />
           <p className="lp-login-brand-lead">{lead}</p>
+
+          {artwork}
 
           <div className="lp-login-proof" aria-hidden>
             <div className="lp-login-proof-flow">

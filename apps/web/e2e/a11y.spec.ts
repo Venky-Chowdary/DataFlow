@@ -100,6 +100,63 @@ test.describe("accessibility gate", () => {
     await expectNoBlockingViolations(page, "sign-in");
   });
 
+  test("sign-in remains usable at desktop and mobile sizes", async ({ page }) => {
+    await page.route("**/auth/sso/providers", (route) => route.fulfill({
+      json: { providers: [{ type: "oidc", label: "Company SSO", login_path: "/auth/sso/oidc/start" }] },
+    }));
+    await page.route("**/auth/signup/config", (route) => route.fulfill({ json: { enabled: true } }));
+    for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }, { width: 320, height: 480 }]) {
+      await page.setViewportSize(viewport);
+      await page.goto("/#/transfer");
+      const email = page.getByLabel("Work email");
+      const password = page.getByLabel("Password", { exact: true });
+      await expect(email).toBeVisible();
+      await expect(page.getByRole("button", { name: "Company SSO" })).toBeVisible();
+      await expect(page.getByRole("button", { name: "Create an account" })).toBeVisible();
+      await expect(page.getByRole("button", { name: "Forgot password?" })).toBeVisible();
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
+      await password.fill("password123");
+      await page.getByRole("button", { name: "Show password" }).click();
+      await expect(password).toHaveAttribute("type", "text");
+      await page.getByRole("button", { name: "Hide password" }).click();
+      await expect(password).toHaveAttribute("type", "password");
+      await email.fill("not-an-email");
+      await email.blur();
+      await expect(page.getByText("Enter a valid work email (name@company.com).")).toBeVisible();
+      await expect(page.locator(".lp-login-art-core")).toHaveCSS("animation-name", "none");
+      await expectNoBlockingViolations(page, `sign-in ${viewport.width}x${viewport.height}`);
+    }
+  });
+
+  test("sign-in preserves the MFA challenge and return path", async ({ page }) => {
+    await page.route("**/auth/login", (route) => route.fulfill({
+      status: 202,
+      json: { mfa_required: true, challenge: "test-challenge", challenge_expires_at: 9999999999, methods: ["totp"] },
+    }));
+    await page.goto("/#/transfer");
+    await page.getByLabel("Work email").fill("person@example.com");
+    await page.getByLabel("Password", { exact: true }).fill("password123");
+    await page.getByRole("button", { name: "Sign in to workspace" }).click();
+    await expect(page.getByRole("heading", { name: "Enter your code" })).toBeVisible();
+    await expect(page.getByText(/Open your authenticator app/)).toBeVisible();
+    await expectNoBlockingViolations(page, "sign-in MFA");
+    await page.getByRole("button", { name: "Back to sign in" }).click();
+    await expect(page.getByLabel("Password", { exact: true })).toHaveValue("");
+  });
+
+  test("sign-in supports dark mode and optional motion", async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.addInitScript(() => localStorage.setItem("df2.theme", "dark"));
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+    await page.goto("/#/transfer");
+    await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+    await expect(page.locator(".lp-login-art-core")).toHaveCSS("animation-name", "lp-signin-float");
+    await expectNoBlockingViolations(page, "sign-in dark mode");
+    await page.emulateMedia({ forcedColors: "active", reducedMotion: "reduce" });
+    await expect(page.getByLabel("Work email")).toBeVisible();
+    await expect(page.locator(".lp-login-art-core")).toHaveCSS("animation-name", "none");
+  });
+
   test("marketing example tables remain readable on mobile and desktop", async ({ page }) => {
     for (const width of [320, 390, 1440]) {
       await page.setViewportSize({ width, height: 900 });

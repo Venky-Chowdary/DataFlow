@@ -1,5 +1,6 @@
 import { FormEvent, useEffect, useMemo, useState } from "react";
 import { AuthBrandPanel } from "../components/AuthBrandPanel";
+import { LoginArtwork } from "../components/LoginArtwork";
 import { DtIcon } from "../components/DtIcon";
 import { AuthButton } from "../components/AuthButton";
 import { PasswordToggle } from "../components/AuthFlow";
@@ -203,12 +204,13 @@ export function LoginPage({ target, onAuthenticated, onBack, onLegal, onSignup, 
   const alertKind = failure;
 
   return (
-    <main className="lp-login lp-login--gate">
+    <main className="lp-login lp-login--gate lp-login--signin">
       <AuthBrandPanel
         title="Sign in to governed transfers"
         lead="Semantic mapping, named preflight gates, and checksum proof — for humans and agents."
         onBack={onBack}
         metrics={TRUST_METRICS}
+        artwork={<LoginArtwork />}
         dest={<>Continue to <strong>{targetLabel}</strong></>}
       />
 
@@ -234,7 +236,7 @@ export function LoginPage({ target, onAuthenticated, onBack, onLegal, onSignup, 
               <p className="lp-login-auth-kicker">Secure workspace access</p>
               <h2 id="login-form-title">Welcome back</h2>
               <p className="lp-login-auth-sub">
-                Sign in to open <strong>{targetLabel}</strong> — same map → validate → move → prove path.
+                Sign in to continue to <strong>{targetLabel}</strong>.
               </p>
             </div>
 
