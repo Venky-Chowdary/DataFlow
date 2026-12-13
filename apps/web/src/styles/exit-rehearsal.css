@@ -116,7 +116,7 @@
   min-height: 164px;
   overflow: hidden;
   padding: var(--df-space-4);
-  border: 1px solid var(--step-border);
+  border: 1px solid var(--df-border);
   border-radius: var(--df-radius-lg);
   background: var(--df-surface);
   box-shadow: var(--df-shadow-sm), inset 0 1px 0 var(--df-surface-raised);
@@ -125,17 +125,17 @@
 @supports (background: color-mix(in srgb, white, transparent)) {
   .df2-exit-steps {
     background:
-      radial-gradient(ellipse at 20% 5%, color-mix(in srgb, var(--df-brand) 20%, var(--df-surface)), transparent 50%),
-      radial-gradient(ellipse at 85% 85%, color-mix(in srgb, var(--df-info) 16%, var(--df-surface)), transparent 52%);
+      radial-gradient(ellipse at 20% 5%, var(--df-surface-raised), transparent 60%),
+      linear-gradient(135deg, var(--df-surface-muted), var(--df-bg-subtle));
     border-radius: var(--df-radius-lg);
   }
 
   .df2-exit-steps-item {
     background:
-      linear-gradient(145deg, color-mix(in srgb, var(--step-tint) 85%, transparent), color-mix(in srgb, var(--df-surface) 89%, transparent) 70%),
-      linear-gradient(125deg, color-mix(in srgb, var(--df-surface-raised) 35%, transparent), transparent 50%);
-    -webkit-backdrop-filter: blur(8px) saturate(120%);
-    backdrop-filter: blur(8px) saturate(120%);
+      var(--df-glass-card-sheen),
+      linear-gradient(145deg, color-mix(in srgb, var(--df-surface-raised) 94%, transparent), color-mix(in srgb, var(--df-surface) 82%, transparent));
+    -webkit-backdrop-filter: blur(8px);
+    backdrop-filter: blur(8px);
   }
 }
 
@@ -163,7 +163,7 @@
   position: absolute;
   inset: 0 0 auto;
   height: 3px;
-  background: linear-gradient(90deg, var(--step-border), var(--df-surface-raised), transparent);
+  background: linear-gradient(90deg, var(--df-surface-raised), var(--df-border), transparent);
   pointer-events: none;
 }
 

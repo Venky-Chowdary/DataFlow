@@ -110,9 +110,8 @@
   --df-border-strong: #d0d6de;
   --df-border-brand: color-mix(in srgb, var(--df-brand) 28%, var(--df-border));
   --df-glass-card-sheen:
-    radial-gradient(ellipse at 0% 0%, color-mix(in srgb, var(--df-brand) 16%, transparent), transparent 52%),
-    radial-gradient(ellipse at 100% 100%, color-mix(in srgb, var(--df-info) 9%, transparent), transparent 55%),
-    linear-gradient(135deg, color-mix(in srgb, var(--df-surface-raised) 72%, transparent), transparent 60%);
+    radial-gradient(ellipse at 12% 0%, color-mix(in srgb, var(--df-surface-raised) 95%, transparent), transparent 58%),
+    linear-gradient(145deg, color-mix(in srgb, var(--df-surface-raised) 80%, transparent) 0%, transparent 48%, color-mix(in srgb, var(--df-border) 28%, transparent) 100%);
 
   /* Code surfaces (Query editor) — follow the theme; every ink is AA on --df-code-bg. */
   --df-code-bg: var(--df-surface);

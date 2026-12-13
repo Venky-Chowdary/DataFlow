@@ -405,9 +405,9 @@
   display: grid;
   gap: var(--df-space-2);
   padding: var(--df-space-4);
-  border: 1px solid var(--df-brand-soft);
+  border: 1px solid var(--df-border);
   border-radius: var(--df-radius-lg);
-  background: var(--df-surface-tint);
+  background: var(--df-surface);
   min-width: 0;
 }
 

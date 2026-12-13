@@ -1744,21 +1744,12 @@ html:has(.df2-app) #root {
   }
 
   .df2-app .df2-parity-notice {
-    --df-notice-glass: var(--df-warning);
-    background-image:
-      radial-gradient(ellipse at 0% 0%, color-mix(in srgb, var(--df-notice-glass) 15%, transparent), transparent 65%),
-      linear-gradient(135deg, color-mix(in srgb, var(--df-surface-raised) 65%, transparent), transparent 75%);
+    background-image: var(--df-glass-card-sheen);
     box-shadow: var(--df-shadow-sm);
   }
 
-  .df2-app .df2-parity-notice.is-danger { --df-notice-glass: var(--df-danger); }
-  .df2-app .df2-parity-notice.is-ok { --df-notice-glass: var(--df-success); }
-  .df2-app .df2-parity-notice.is-muted { --df-notice-glass: var(--df-text-tertiary); }
-
   .df2-app .df-callout {
-    background-image:
-      radial-gradient(ellipse at 0% 0%, color-mix(in srgb, var(--df-callout-ink) 12%, transparent), transparent 65%),
-      linear-gradient(135deg, color-mix(in srgb, var(--df-surface-raised) 65%, transparent), transparent 75%);
+    background-image: var(--df-glass-card-sheen);
     box-shadow: var(--df-shadow-sm);
   }
 }
