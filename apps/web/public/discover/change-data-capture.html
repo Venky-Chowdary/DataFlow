@@ -21,7 +21,19 @@
   <main id="main">
     <section class="hero"><div class="wrap hero-inner">
       <div><p class="eyebrow">Change data capture and sync</p><h1>Move changes on a schedule.</h1><p class="lead">Explore recurring pipelines for incremental transfers and change data capture, with a record of each run.</p><div class="hero-actions"><a class="button" href="/#/product/pipelines">Explore schedules</a><a class="button button--secondary" href="/#/integrations">Review connectors</a></div></div>
-      <div class="hero-panel"><div class="panel-heading"><p class="panel-kicker">Recurring pipelines</p><span class="panel-caption">Sync workflow</span></div><h2 class="panel-title">Make each run visible</h2><p class="panel-intro">Choose the route, then review what happens over time.</p><ol class="steps"><li><span class="step-number">01</span><div><strong>Choose your mode</strong><span>Consider the source, destination, keys, and capture method.</span></div></li><li><span class="step-number">02</span><div><strong>Configure a schedule</strong><span>Set up recurring runs for your route.</span></div></li><li><span class="step-number">03</span><div><strong>Review each outcome</strong><span>Inspect schema changes, blocked runs, and reports.</span></div></li></ol></div>
+      <div class="hero-panel">
+        <div class="panel-heading"><p class="panel-kicker">Recurring pipelines</p><span class="panel-caption">Illustrative</span></div>
+        <h2 class="panel-title">Keep the story of each run.</h2>
+        <p class="panel-intro">Set the route, schedule the work, and review the outcome.</p>
+        <div class="flow" aria-label="Sync workflow: source changes, scheduled pipeline, run report">
+          <div class="flow-node"><span class="flow-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v7c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 12v7c0 1.7 3.6 3 8 3s8-1.3 8-3v-7"/></svg></span><strong>Source</strong><span>Changes</span></div>
+          <span class="flow-link" aria-hidden="true"></span>
+          <div class="flow-node flow-node--center"><span class="flow-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></span><strong>Schedule</strong><span>Recurring runs</span></div>
+          <span class="flow-link" aria-hidden="true"></span>
+          <div class="flow-node"><span class="flow-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h8M8 16h5"/></svg></span><strong>Report</strong><span>Review</span></div>
+        </div>
+        <div class="panel-note"><span class="note-icon" aria-hidden="true">↗</span><div><strong>Stay informed</strong><span>Inspect schema changes, blocked runs, and job reports.</span></div></div>
+      </div>
     </div></section>
     <section class="content wrap"><div class="section-heading"><p class="section-kicker">The workflow</p><h2>Keep context around every run.</h2></div><div class="content-grid">
       <article class="content-card"><h3>Choose how data moves</h3><p>Datawrap supports scheduled sync modes including incremental transfers and CDC. The right mode depends on the source, destination, keys, and how changes are captured.</p><p>Review <a href="/#/integrations">connector evidence</a> and test your route before relying on it in production.</p></article>
