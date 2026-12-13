@@ -342,7 +342,13 @@ Snowflake role visibility and catalog behavior remain unverified. Other
 SQLite PRAGMA primary-key order and catalog completeness are also tracked;
 local SQLite tests verify that removing a single or composite key blocks the
 next schedule run. Other catalog adapters can still normalize unavailable key
-metadata to an empty list and need equivalent provenance.
+metadata to an empty list and need equivalent provenance. The shared rich
+adapter now marks key observation unavailable unless the connector explicitly
+reports it; this also applies to inferred-schema fallbacks. Schedules with an
+established key can therefore hold on connectors that have not yet implemented
+the observation flag instead of inferring a removal or trusting an unverified
+key. Local generic-adapter regressions cover unknown and explicit observations;
+live catalog acceptance remains outstanding.
 Local tests cover success, failure, schedule edits, grant replacement and these
 acceptance paths.
 The original connector pair and other named acceptance cases remain unverified.

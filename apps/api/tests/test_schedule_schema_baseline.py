@@ -152,6 +152,66 @@ def test_missing_primary_key_metadata_refuses_without_inventing_a_removal(monkey
     assert observed == {}
 
 
+@pytest.mark.parametrize("metadata", [
+    {},
+    {"primary_key_columns": []},
+    {"primary_key_columns": ["id"]},
+])
+def test_generic_schema_without_key_observation_is_not_trusted(monkeypatch, metadata):
+    import services.schedule_runner as runner
+    from src.transfer.adapters_introspect import _introspect_table_schema_rich
+
+    info = {
+        "ok": True,
+        "columns": [{"name": "id", "type": "BIGINT"}],
+        **metadata,
+    }
+    monkeypatch.setattr("connectors.generic_sql.introspect_table_schema", lambda *_: info)
+    schema, _, keys = _introspect_table_schema_rich("generic_sql", {}, "orders", [])
+    assert keys["primary_key_observed"] is False
+    sched = _Sched({"id": "BIGINT"})
+    sched.source_primary_key = ["id"]
+    monkeypatch.setattr(
+        runner, "probe_schedule_source_schema", lambda _: {"schema": schema, **keys}
+    )
+    observed = {}
+    with pytest.raises(ValueError) as excinfo:
+        runner._guard_source_schema_drift(sched, _Request(), observed=observed)
+    assert excinfo.value.code == "SOURCE_PRIMARY_KEY_UNAVAILABLE"
+    assert observed == {}
+
+
+@pytest.mark.parametrize("key_columns", [[], ["id"]])
+def test_generic_schema_preserves_explicit_key_observation(monkeypatch, key_columns):
+    from src.transfer.adapters_introspect import _introspect_table_schema_rich
+
+    monkeypatch.setattr(
+        "connectors.generic_sql.introspect_table_schema",
+        lambda *_: {
+            "ok": True,
+            "columns": [{"name": "id", "type": "BIGINT"}],
+            "primary_key_columns": key_columns,
+            "primary_key_observed": True,
+        },
+    )
+    _, _, keys = _introspect_table_schema_rich("generic_sql", {}, "orders", [])
+    assert keys["primary_key_observed"] is True
+    assert keys["primary_key_columns"] == key_columns
+
+
+def test_inferred_schema_does_not_claim_primary_key_observation(monkeypatch):
+    from src.transfer.adapters_introspect import _introspect_table_schema_rich
+
+    monkeypatch.setattr(
+        "services.schema_introspect.introspect_schema",
+        lambda *_args, **_kwargs: {"ok": False, "error": "catalog unavailable"},
+    )
+    schema, _, keys = _introspect_table_schema_rich("redis", {}, "orders", ["id"])
+    assert schema == {"id": "TEXT"}
+    assert keys["primary_key_observed"] is False
+    assert keys["probe_error"] == "catalog unavailable"
+
+
 @pytest.mark.parametrize("key_metadata", ["id", [None], [""], [1]])
 def test_invalid_primary_key_metadata_refuses_without_recording_it(monkeypatch, key_metadata):
     import services.schedule_runner as runner
