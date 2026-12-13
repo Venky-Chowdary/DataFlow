@@ -1755,11 +1755,31 @@ def _refuse_cdc_key_transforms(
             "CDC primary-key parts must map to distinct destination columns. "
             "Correct the mapping before running CDC."
         )
+    target_sources: dict[str, set[str]] = {}
+    for mapping in mappings:
+        if is_intentional_omit(mapping):
+            continue
+        source = str(mapping.get("source") or "").strip().lower()
+        target = str(mapping.get("target") or mapping.get("source") or "").strip().lower()
+        if target in target_names:
+            target_sources.setdefault(target, set()).add(source)
+    if any(len(sources) > 1 for sources in target_sources.values()):
+        raise CdcKeyTransformUnsupported(
+            "CDC primary-key target cannot map from multiple source columns. "
+            "Correct the mapping before running CDC."
+        )
     for mapping in mappings:
         source = str(mapping.get("source") or "").strip().lower()
         target = str(mapping.get("target") or mapping.get("source") or "").strip().lower()
         if source not in source_names and target not in target_names:
             continue
+        if source not in source_names and is_intentional_omit(mapping):
+            continue
+        if source_names and target in target_names and source not in source_names:
+            raise CdcKeyTransformUnsupported(
+                f"CDC primary-key target {target!r} cannot also map from "
+                f"non-key source {source!r}. Correct the mapping before running CDC."
+            )
         if is_intentional_omit(mapping):
             raise CdcKeyTransformUnsupported(
                 f"CDC primary-key mapping for {source!r} cannot be omitted. "

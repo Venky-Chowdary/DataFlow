@@ -46,6 +46,11 @@ startup, and batch refusal in both delivery modes. This prevents a dangerous
 mapping; it does not implement transformed-key parity or validate live
 connector behavior.
 
+The same guard rejects a destination key target fed by an additional non-key
+source column, in either mapping order and in both delivery modes. An explicitly
+omitted non-key mapping does not conflict. The guard also checks for multiple
+sources when a batch caller did not provide source-key names.
+
 For explicit CDC mappings, single-stream and declared shared-stream startup now
 require every source key part to have a mapping. The old source-to-target helper
 returned the source name when no mapping existed, so the apparent missing-key

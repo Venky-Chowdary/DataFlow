@@ -185,6 +185,49 @@ def test_composite_key_cannot_collapse_to_one_destination_column(delivery):
     eos.assert_not_called()
 
 
+@pytest.mark.parametrize("delivery", ["at_least_once", "exactly_once"])
+@pytest.mark.parametrize("mappings", [
+    [{"source": "id", "target": "identity"}, {"source": "name", "target": "IDENTITY"}],
+    [{"source": "name", "target": "IDENTITY"}, {"source": "id", "target": "identity"}],
+])
+def test_non_key_cannot_write_into_cdc_key_target(delivery, mappings):
+    change = ChangeBatch(inserts=[{"id": "1", "name": "other"}], deletes=["1"])
+    with (
+        patch("src.transfer.cdc_transfer._write_batch") as write,
+        patch("src.transfer.cdc_transfer.delete_by_primary_keys") as delete,
+        patch("connectors.cdc_eos_sql.apply_change_batch_exactly_once") as eos,
+    ):
+        with pytest.raises(ValueError, match="CDC.*primary.key.*target"):
+            _apply_change_batch(
+                "sqlite", None, {}, "docs", change, mappings, {}, ["id", "name"],
+                "identity", 0, 1, delivery_guarantee=delivery, pk_source_cols=["id"],
+            )
+    write.assert_not_called()
+    delete.assert_not_called()
+    eos.assert_not_called()
+
+
+def test_omitted_non_key_does_not_conflict_with_key_target():
+    from src.transfer.cdc_transfer import _refuse_cdc_key_transforms
+
+    _refuse_cdc_key_transforms(
+        [{"source": "id", "target": "identity"},
+         {"source": "name", "target": "identity", "intentional_omit": True}],
+        ["id"], ["identity"],
+    )
+
+
+def test_key_target_collision_is_refused_when_source_keys_are_not_supplied():
+    from src.transfer.cdc_transfer import _refuse_cdc_key_transforms
+
+    with pytest.raises(ValueError, match="CDC.*primary.key.*target"):
+        _refuse_cdc_key_transforms(
+            [{"source": "id", "target": "identity"},
+             {"source": "name", "target": "identity"}],
+            [], ["identity"],
+        )
+
+
 def test_cdc_run_rejects_collapsed_composite_key_before_source_read():
     from src.transfer.cdc_transfer import run_cdc_database_transfer
     from src.transfer.models import EndpointConfig
