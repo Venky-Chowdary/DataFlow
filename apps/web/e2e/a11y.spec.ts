@@ -105,7 +105,7 @@ test.describe("accessibility gate", () => {
       json: { providers: [{ type: "oidc", label: "Continue with your organization's single sign-on", login_path: "/auth/sso/oidc/start" }] },
     }));
     await page.route("**/auth/signup/config", (route) => route.fulfill({ json: { enabled: true } }));
-    for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }, { width: 320, height: 480 }]) {
+    for (const viewport of [{ width: 1440, height: 900 }, { width: 1024, height: 768 }, { width: 768, height: 900 }, { width: 390, height: 844 }, { width: 320, height: 480 }]) {
       await page.setViewportSize(viewport);
       await page.goto("/#/transfer");
       const email = page.getByLabel("Work email");
@@ -132,6 +132,25 @@ test.describe("accessibility gate", () => {
       expect(Math.abs(geometry.input.right - geometry.sso.right)).toBeLessThan(1);
       expect(geometry.forgot.height).toBeGreaterThanOrEqual(44);
       expect(geometry.sso.scroll).toBeLessThanOrEqual(geometry.sso.width + 1);
+      const header = await page.locator(".lp-login-brand").evaluate((brand) => {
+        const get = (selector: string) => {
+          const element = brand.querySelector<HTMLElement>(selector);
+          if (!element) throw new Error(`Missing ${selector}`);
+          const box = element.getBoundingClientRect();
+          return { left: box.left, right: box.right, centerY: box.y + box.height / 2, height: box.height };
+        };
+        const back = brand.querySelector<HTMLElement>(".lp-login-back");
+        if (!back) throw new Error("Missing back button");
+        return { back: get(".lp-login-back"), icon: get(".lp-login-back svg"), label: get(".lp-login-back > span:last-child"), logo: get(".dw-wordmark"), title: get(".lp-login-brand-title"), radius: getComputedStyle(back).borderRadius };
+      });
+      expect(Math.abs(header.back.left - header.title.left)).toBeLessThan(1);
+      expect(Math.abs(header.back.centerY - header.logo.centerY)).toBeLessThan(1);
+      expect(Math.abs(header.back.centerY - header.icon.centerY)).toBeLessThan(1);
+      expect(Math.abs(header.back.centerY - header.label.centerY)).toBeLessThan(1);
+      expect(header.back.height).toBeGreaterThanOrEqual(44);
+      expect(header.radius).toBe("12px");
+      await expect(page.locator(".lp-login-submit")).toHaveCSS("border-radius", "12px");
+      await expect(sso).toHaveCSS("border-radius", "12px");
       await password.fill("password123");
       await page.getByRole("button", { name: "Show password" }).click();
       await expect(password).toHaveAttribute("type", "text");
@@ -162,6 +181,18 @@ test.describe("accessibility gate", () => {
     await expectNoBlockingViolations(page, "sign-in MFA");
     await page.getByRole("button", { name: "Back to sign in" }).click();
     await expect(page.getByLabel("Password", { exact: true })).toHaveValue("");
+  });
+
+  test("sign-in Back button is keyboard accessible and returns to the previous public page", async ({ page }) => {
+    await page.goto("/");
+    await page.getByRole("button", { name: "Log in", exact: true }).first().click();
+    await expect(page.getByLabel("Work email")).toBeVisible();
+    const back = page.getByRole("button", { name: "Back", exact: true });
+    await back.focus();
+    await expect(back).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(page.getByLabel("Work email")).toHaveCount(0);
+    await expect(page.getByRole("main")).toBeVisible();
   });
 
   test("sign-in supports dark mode and optional motion", async ({ page }) => {
