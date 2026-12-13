@@ -84,6 +84,7 @@ describe("rehearsal steps follow the real run", () => {
   it("renders ordered cards with readable status and details for each outcome", () => {
     for (const rehearsal of [noExportBucketRehearsal(), realFailed, realPiiHeld, provenRehearsal(), normalizeRehearsal(runningRehearsalRaw())]) {
       const doc = new JSDOM(view(rehearsal)).window.document;
+      assert.equal(doc.querySelector(".df2-exit-steps-heading")?.textContent, "Rehearsal progress");
       const list = doc.querySelector('ol[aria-label="Rehearsal steps"]');
       assert.ok(list);
       const cards = [...list.querySelectorAll(":scope > li")];

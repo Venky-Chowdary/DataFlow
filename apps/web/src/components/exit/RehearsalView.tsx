@@ -321,31 +321,34 @@ const STEP_ICON: Record<RehearsalStep["state"], IconName | null> = {
   not_run: "minus",
 };
 
-/** The run as a compact stepper: each step says its state in words, never by colour alone. */
+/** Each step says its state in words, never by colour alone. */
 function Stepper({ steps }: { steps: RehearsalStep[] }) {
   return (
-    <ol className="df2-exit-steps" aria-label="Rehearsal steps">
-      {steps.map((s) => {
-        const icon = STEP_ICON[s.state];
-        return (
-          <li key={s.stage} className={`df2-exit-steps-item is-${s.state.replace("_", "-")}`}>
-            <span className="df2-exit-steps-mark" aria-hidden>
-              {icon ? <DtIcon name={icon} size={14} chrome="product" /> : null}
-            </span>
-            <span className="df2-exit-steps-text">
-              <span className="df2-exit-steps-label">{s.label}</span>{" "}
-              <span className="df2-exit-steps-state">{s.stateLabel}</span>
-              {s.detail ? (
-                <>
-                  {" "}
-                  <span className="df2-exit-steps-detail">{s.detail}</span>
-                </>
-              ) : null}
-            </span>
-          </li>
-        );
-      })}
-    </ol>
+    <div className="df2-exit-steps-section">
+      <h3 className="df2-exit-steps-heading">Rehearsal progress</h3>
+      <ol className="df2-exit-steps" aria-label="Rehearsal steps">
+        {steps.map((s) => {
+          const icon = STEP_ICON[s.state];
+          return (
+            <li key={s.stage} className={`df2-exit-steps-item is-${s.state.replace("_", "-")}`}>
+              <span className="df2-exit-steps-mark" aria-hidden>
+                {icon ? <DtIcon name={icon} size={18} chrome="product" /> : null}
+              </span>
+              <span className="df2-exit-steps-text">
+                <span className="df2-exit-steps-label">{s.label}</span>{" "}
+                <span className="df2-exit-steps-state">{s.stateLabel}</span>
+                {s.detail ? (
+                  <>
+                    {" "}
+                    <span className="df2-exit-steps-detail">{s.detail}</span>
+                  </>
+                ) : null}
+              </span>
+            </li>
+          );
+        })}
+      </ol>
+    </div>
   );
 }
 
