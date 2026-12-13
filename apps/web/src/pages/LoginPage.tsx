@@ -319,10 +319,11 @@ export function LoginPage({ target, onAuthenticated, onBack, onLegal, onSignup, 
                     autoComplete="current-password"
                     placeholder="Enter your password"
                     aria-invalid={Boolean(passwordError || (credentialError && alertKind === "auth"))}
+                    aria-describedby={passwordError ? "login-password-error" : undefined}
                   />
                   <PasswordToggle show={showPassword} onToggle={() => setShowPassword((v) => !v)} />
                 </div>
-                {passwordError && <small className="lp-field-error">{passwordError}</small>}
+                {passwordError && <small id="login-password-error" className="lp-field-error">{passwordError}</small>}
               </div>
 
               <LoginAuxRows

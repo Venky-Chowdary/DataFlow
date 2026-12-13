@@ -88,8 +88,29 @@
 .lp-login--signin .lp-input { min-height: 52px; border-radius: 12px; }
 .lp-login--signin .lp-btn.lp-login-submit { min-height: 52px; margin-top: 4px; }
 .lp-login--signin .lp-login-divider { display: flex; }
-.lp-login--signin .lp-login-sso { display: grid; }
-.lp-login--signin .lp-login-remember { display: flex; }
+.lp-login--signin .lp-login-sso { display: grid; grid-template-columns: minmax(0, 1fr); }
+.lp-login--signin .lp-login-sso-btn {
+  width: 100%;
+  min-height: 48px;
+  padding: 10px 16px;
+  line-height: 1.4;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.lp-login--signin .lp-login-form .lp-login-forgot {
+  width: auto;
+  min-height: 44px;
+  padding-inline: 4px;
+}
+.lp-login--signin .lp-login-remember {
+  display: inline-flex;
+  align-items: flex-start;
+  line-height: 1.4;
+}
+.lp-login--signin .lp-login-remember input { flex: 0 0 16px; margin: 2px 0 0; }
+.lp-login--signin .lp-login-back { min-height: 44px; }
+.lp-login--signin .lp-login-legal { flex-wrap: wrap; row-gap: 0; }
+.lp-login--signin .lp-login-legal button { min-height: 44px; }
 
 html[data-theme="dark"] .lp-login--signin .lp-login-auth {
   background: radial-gradient(ellipse at 80% 10%, #1b5148, transparent 56%), var(--df-auth-dark-canvas);
@@ -97,6 +118,17 @@ html[data-theme="dark"] .lp-login--signin .lp-login-auth {
 html[data-theme="dark"] .lp-login--signin .lp-login-auth-card {
   background: var(--df-auth-dark-card);
   box-shadow: 0 1px 0 rgba(255, 255, 255, .05) inset, 0 24px 60px rgba(0, 0, 0, .35);
+}
+html[data-theme="dark"] .lp-login--signin .lp-login-sso-btn {
+  background: var(--df-auth-dark-field);
+  border-color: var(--df-auth-dark-line);
+  color: var(--df-auth-dark-ink);
+}
+html[data-theme="dark"] .lp-login--signin .lp-login-sso-btn:hover {
+  border-color: var(--df-teal-400);
+}
+html[data-theme="dark"] .lp-login--signin .lp-login-divider {
+  color: var(--df-auth-dark-sub);
 }
 
 @media (min-width: 961px) and (max-height: 700px) {

@@ -102,7 +102,7 @@ test.describe("accessibility gate", () => {
 
   test("sign-in remains usable at desktop and mobile sizes", async ({ page }) => {
     await page.route("**/auth/sso/providers", (route) => route.fulfill({
-      json: { providers: [{ type: "oidc", label: "Company SSO", login_path: "/auth/sso/oidc/start" }] },
+      json: { providers: [{ type: "oidc", label: "Continue with your organization's single sign-on", login_path: "/auth/sso/oidc/start" }] },
     }));
     await page.route("**/auth/signup/config", (route) => route.fulfill({ json: { enabled: true } }));
     for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }, { width: 320, height: 480 }]) {
@@ -111,10 +111,27 @@ test.describe("accessibility gate", () => {
       const email = page.getByLabel("Work email");
       const password = page.getByLabel("Password", { exact: true });
       await expect(email).toBeVisible();
-      await expect(page.getByRole("button", { name: "Company SSO" })).toBeVisible();
+      const sso = page.getByRole("button", { name: "Continue with your organization's single sign-on" });
+      await expect(sso).toBeVisible();
       await expect(page.getByRole("button", { name: "Create an account" })).toBeVisible();
       await expect(page.getByRole("button", { name: "Forgot password?" })).toBeVisible();
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
+      const geometry = await page.locator(".lp-login-auth-card").evaluate((card) => {
+        const get = (selector: string) => {
+          const element = card.querySelector<HTMLElement>(selector);
+          if (!element) throw new Error(`Missing ${selector}`);
+          const box = element.getBoundingClientRect();
+          return { left: box.left, right: box.right, height: box.height, scroll: element.scrollWidth, width: element.clientWidth };
+        };
+        return { input: get("#login-email"), submit: get(".lp-login-submit"), forgot: get(".lp-login-forgot"), sso: get(".lp-login-sso-btn") };
+      });
+      expect(Math.abs(geometry.input.left - geometry.submit.left)).toBeLessThan(1);
+      expect(Math.abs(geometry.input.right - geometry.submit.right)).toBeLessThan(1);
+      expect(Math.abs(geometry.input.right - geometry.forgot.right)).toBeLessThan(1);
+      expect(Math.abs(geometry.input.left - geometry.sso.left)).toBeLessThan(1);
+      expect(Math.abs(geometry.input.right - geometry.sso.right)).toBeLessThan(1);
+      expect(geometry.forgot.height).toBeGreaterThanOrEqual(44);
+      expect(geometry.sso.scroll).toBeLessThanOrEqual(geometry.sso.width + 1);
       await password.fill("password123");
       await page.getByRole("button", { name: "Show password" }).click();
       await expect(password).toHaveAttribute("type", "text");
@@ -123,6 +140,9 @@ test.describe("accessibility gate", () => {
       await email.fill("not-an-email");
       await email.blur();
       await expect(page.getByText("Enter a valid work email (name@company.com).")).toBeVisible();
+      await password.fill("short");
+      await password.blur();
+      await expect(password).toHaveAttribute("aria-describedby", "login-password-error");
       await expect(page.locator(".lp-login-art-core")).toHaveCSS("animation-name", "none");
       await expectNoBlockingViolations(page, `sign-in ${viewport.width}x${viewport.height}`);
     }
@@ -147,10 +167,14 @@ test.describe("accessibility gate", () => {
   test("sign-in supports dark mode and optional motion", async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await page.addInitScript(() => localStorage.setItem("df2.theme", "dark"));
+    await page.route("**/auth/sso/providers", (route) => route.fulfill({
+      json: { providers: [{ type: "oidc", label: "Company SSO", login_path: "/auth/sso/oidc/start" }] },
+    }));
     await page.emulateMedia({ reducedMotion: "no-preference" });
     await page.goto("/#/transfer");
     await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
     await expect(page.locator(".lp-login-art-core")).toHaveCSS("animation-name", "lp-signin-float");
+    await expect(page.getByRole("button", { name: "Company SSO" })).toBeVisible();
     await expectNoBlockingViolations(page, "sign-in dark mode");
     await page.emulateMedia({ forcedColors: "active", reducedMotion: "reduce" });
     await expect(page.getByLabel("Work email")).toBeVisible();
