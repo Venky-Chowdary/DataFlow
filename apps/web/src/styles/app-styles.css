@@ -1799,3 +1799,47 @@ html:has(.df2-app) #root {
     box-shadow: none !important;
   }
 }
+
+/* Workspace chrome: neutral dimensional surfaces without obscuring status colors. */
+.df2-app .df2-api-offline-banner.df2-alert,
+.df2-app .df2-api-offline-banner.df2-alert p {
+  color: var(--df-danger-text);
+}
+
+.df2-app .df2-nav-item {
+  border-radius: var(--df-radius-md);
+}
+
+.df2-app .df2-nav-item.active {
+  box-shadow: inset 3px 0 0 var(--df-brand);
+  font-weight: 700;
+}
+
+.df2-app .df2-toolbar {
+  background-image: var(--df-glass-card-sheen);
+  box-shadow: var(--df-shadow-sm);
+}
+
+.df2-app .df2-toolbar-search {
+  background: var(--df-surface-muted);
+}
+
+.df2-app .df2-overview-v3-card-head {
+  border-radius: var(--df-radius-panel, 12px) var(--df-radius-panel, 12px) 0 0;
+  background: transparent;
+}
+
+@media (prefers-reduced-transparency: reduce), (forced-colors: active) {
+  .df2-app .df2-toolbar {
+    background-image: none;
+    box-shadow: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .df2-app .df2-nav-item.active {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+    box-shadow: none;
+  }
+}

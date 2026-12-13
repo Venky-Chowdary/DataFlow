@@ -351,6 +351,50 @@ test.describe("accessibility gate", () => {
     await expect(page.locator("main")).toHaveCount(1);
   });
 
+  test("workspace navigation stays identifiable in expanded, compact and mobile layouts", async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await enterWorkspace(page);
+    const navigation = page.getByRole("complementary", { name: "Main navigation" });
+    const overview = navigation.getByRole("button", { name: "Overview", exact: true });
+    await expect(overview).toHaveAttribute("aria-current", "page");
+    await page.getByRole("button", { name: "Collapse navigation" }).click();
+    await expect(navigation.getByRole("button", { name: "Overview", exact: true })).toBeVisible();
+    await expect(overview).toHaveAttribute("aria-current", "page");
+    await navigation.getByRole("button", { name: "Connectors", exact: true }).click();
+    await expect(navigation.getByRole("button", { name: "Connectors", exact: true })).toHaveAttribute("aria-current", "page");
+    await expect(overview).not.toHaveAttribute("aria-current");
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.getByRole("button", { name: "Open navigation" }).click();
+    await expect(navigation.getByRole("button", { name: "Connectors", exact: true })).toHaveAttribute("aria-current", "page");
+    await navigation.getByRole("button", { name: "Jobs", exact: true }).click();
+    await expect(page.locator("#df2-sidebar-navigation")).toHaveAttribute("aria-hidden", "true");
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
+    await page.getByRole("button", { name: "Open navigation" }).click();
+    await expect(navigation.getByRole("button", { name: "Jobs", exact: true })).toHaveAttribute("aria-current", "page");
+  });
+
+  test("workspace toolbar and offline message remain usable in light and dark modes", async ({ page }) => {
+    await page.route("**/api/v1/**", (route) => route.abort());
+    await enterWorkspace(page);
+    await page.locator("#df2-sidebar-navigation").getByRole("button", { name: "Jobs", exact: true }).click();
+    const toolbar = page.locator(".df2-toolbar").first();
+    const search = toolbar.getByRole("searchbox");
+    await expect(search).toBeVisible();
+    await search.fill("example");
+    await expect(search).toHaveValue("example");
+    await toolbar.getByRole("button", { name: "Clear search" }).click();
+    await expect(search).toHaveValue("");
+    await expect(page.getByTestId("offline-banner")).toBeVisible();
+    await expectNoBlockingViolations(page, "workspace offline light");
+    await page.evaluate(() => document.documentElement.setAttribute("data-theme", "dark"));
+    await expectNoBlockingViolations(page, "workspace offline dark");
+    await page.setViewportSize({ width: 390, height: 844 });
+    expect(await toolbar.evaluate((element) => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
+    await page.emulateMedia({ forcedColors: "active", reducedMotion: "reduce" });
+    await expect(search).toBeVisible();
+    await expect(page.getByTestId("offline-banner").getByRole("button", { name: "Retry now" })).toBeVisible();
+  });
+
   for (const screen of SCREENS) {
     test(`${screen.label} has no critical or serious violations`, async ({ page }) => {
       await enterWorkspace(page);

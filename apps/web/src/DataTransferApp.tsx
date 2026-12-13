@@ -702,6 +702,8 @@ function AppShell({
               type="button"
               className={`df2-nav-item ${screen === item.id ? "active" : ""}`}
               onClick={() => { setScreen(item.id); setMobileNavOpen(false); }}
+              aria-current={screen === item.id ? "page" : undefined}
+              aria-label={item.label}
               title={item.desc}
             >
               <span className="dt-nav-icon" aria-hidden>
@@ -721,6 +723,8 @@ function AppShell({
               type="button"
               className={`df2-nav-item ${screen === item.id ? "active" : ""}`}
               onClick={() => { setScreen(item.id); setMobileNavOpen(false); }}
+              aria-current={screen === item.id ? "page" : undefined}
+              aria-label={item.label}
               title={item.desc}
             >
               <span className="dt-nav-icon" aria-hidden>
@@ -740,6 +744,8 @@ function AppShell({
               type="button"
               className={`df2-nav-item ${screen === item.id ? "active" : ""}`}
               onClick={() => { setScreen(item.id); setMobileNavOpen(false); }}
+              aria-current={screen === item.id ? "page" : undefined}
+              aria-label={item.label}
               title={item.desc}
             >
               <span className="dt-nav-icon" aria-hidden>
