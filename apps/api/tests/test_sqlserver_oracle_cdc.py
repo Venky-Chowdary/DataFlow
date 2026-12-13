@@ -221,8 +221,31 @@ def test_oracle_accepts_legacy_streaming_resume_tokens(token) -> None:
     assert (cdc.scn, cdc.phase) == (17, "streaming")
 
 
+def test_oracle_legacy_named_streaming_token_refuses_other_table() -> None:
+    from connectors.oracle_change_stream import OracleFlashbackResumeTokenInvalid
+
+    with pytest.raises(OracleFlashbackResumeTokenInvalid, match="identity"):
+        OracleFlashbackCdc(
+            {"username": "APP"}, table="orders", primary_key="id",
+            resume_token="oracle-scn:customers:17",
+        )
+
+
+@pytest.mark.parametrize("token", [
+    "oracle-scn:customers:17:18", "oracle-scn::17",
+])
+def test_oracle_refuses_ambiguous_legacy_streaming_tokens(token) -> None:
+    from connectors.oracle_change_stream import OracleFlashbackResumeTokenInvalid
+
+    with pytest.raises(OracleFlashbackResumeTokenInvalid):
+        OracleFlashbackCdc(
+            {"username": "APP"}, table="orders", primary_key="id", resume_token=token
+        )
+
+
 @pytest.mark.parametrize("token", [
     "corrupt-watermark",
+    "oracle-scn:customers:17",
     encode_oracle_resume_token(17, table="customers", schema="APP", primary_key="ID"),
     encode_oracle_resume_token(17, table="orders", schema="APP", primary_key="OTHER_ID"),
 ])

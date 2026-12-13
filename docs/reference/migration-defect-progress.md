@@ -90,7 +90,8 @@ recovery behavior or complete checkpoint identity validation.
 
 New Flashback snapshot and streaming checkpoints also record the source schema
 and primary key, and the reader refuses a mismatch on resume or acknowledgment.
-It checks the table on older named checkpoints as well. Legacy checkpoints
+It checks the table on older named checkpoints, including `oracle-scn:table:scn`
+tokens, and refuses ambiguous colon-delimited tokens. Legacy checkpoints
 without schema or key evidence remain resumable for compatibility, so they
 cannot prove that either identity is unchanged; numeric legacy checkpoints
 also cannot prove the table. These checks do not bind the Oracle database

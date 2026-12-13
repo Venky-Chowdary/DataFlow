@@ -109,14 +109,22 @@ def decode_oracle_resume_token(token: str | None) -> dict[str, Any]:
                 state[field] = data[field]
         return state
     text = value if isinstance(value, str) else raw
-    text = text.rsplit(":", 1)[-1] if text.startswith("oracle-scn:") else text
+    table = ""
+    if text.startswith("oracle-scn:"):
+        parts = text.split(":")
+        if len(parts) == 3 and parts[1]:
+            table, text = parts[1], parts[2]
+        elif len(parts) == 2:
+            text = parts[1]
+        else:
+            raise OracleFlashbackResumeTokenInvalid("Invalid Oracle Flashback resume token.")
     try:
         scn = int(text)
     except ValueError as exc:
         raise OracleFlashbackResumeTokenInvalid("Invalid Oracle Flashback resume token.") from exc
     if scn <= 0:
         raise OracleFlashbackResumeTokenInvalid("Invalid Oracle Flashback resume position.")
-    return {"scn": scn, "phase": "streaming", "offset": 0, "table": ""}
+    return {"scn": scn, "phase": "streaming", "offset": 0, "table": table}
 
 
 class OracleFlashbackCompositeKeyUnsupported(ValueError):
