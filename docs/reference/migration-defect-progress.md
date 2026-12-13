@@ -320,7 +320,11 @@ If a schedule has a previously observed primary key, its drift check now
 holds when the probe cannot supply key metadata instead of inventing a key
 removal. Callable-source samples also do not claim to observe an empty key.
 Failed or empty source probes likewise hold schedules with a previously
-observed key, rather than bypassing that key check.
+observed key, rather than bypassing that key check. They also hold schedules
+with a previously observed schema but no recorded key, rather than bypassing
+type-drift checks. This favors data safety over availability: restore schema
+metadata access before retrying. A first run with no baseline still cannot
+compare source drift and retains its previous behavior.
 This intentionally requires an accessible primary-key catalog (or a plan
 change) for affected schedules; an explicit empty key remains a real removal.
 PostgreSQL and Redshift catalog reads now carry primary-key observation

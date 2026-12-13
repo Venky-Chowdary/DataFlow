@@ -801,8 +801,8 @@ def _guard_source_schema_drift(
     cleanly and writes wrong values, and nothing downstream reports an error.
 
     An unavailable source probe is not evidence of a change. When a previous
-    primary key is known, however, the run cannot verify that identity and
-    must wait for a usable probe rather than bypassing the key check.
+    schema or primary key is known, however, the run must wait for a usable
+    probe rather than bypassing the corresponding drift check.
     """
     from services.schedule_approvals import KIND_SOURCE_DRIFT, ApprovalRequired
     from services.source_schema_memory import (
@@ -829,6 +829,16 @@ def _guard_source_schema_drift(
             scopes=(),
         )
 
+    def _schema_unavailable() -> ApprovalRequired:
+        return ApprovalRequired(
+            "Source schema metadata is unavailable; the previously observed shape "
+            "cannot be verified. No schema change has been inferred.",
+            kind=KIND_SOURCE_DRIFT,
+            code="SOURCE_SCHEMA_UNAVAILABLE",
+            corrective_action="Restore source schema access, then resume the schedule.",
+            scopes=(),
+        )
+
     from services.export_paths import connector_export_scope
 
     try:
@@ -843,11 +853,15 @@ def _guard_source_schema_drift(
         )
         if previous_pk:
             raise _key_unavailable() from exc
+        if previous:
+            raise _schema_unavailable() from exc
         return False
     current = _schema_types_from_probe(info)
     if not current:
         if previous_pk:
             raise _key_unavailable()
+        if previous:
+            raise _schema_unavailable()
         return False
     raw_pk = info.get("primary_key_columns")
     if not source_primary_key_observable(info):

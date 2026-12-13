@@ -91,21 +91,51 @@ def test_a_first_run_records_a_baseline_rather_than_refusing(monkeypatch):
     assert recorded and recorded[0][0] == BASE
 
 
-def test_an_unreadable_source_does_not_refuse_the_run(monkeypatch):
-    """A probe that failed is not evidence of a change.
-
-    Refusing a nightly load because introspection timed out is the false alarm
-    that gets the check switched off.
-    """
+def test_an_unreadable_source_cannot_bypass_a_type_baseline(monkeypatch):
     recorded: list = []
-    _guard(monkeypatch, _Sched(BASE), None, recorded)
+    with pytest.raises(ValueError) as excinfo:
+        _guard(monkeypatch, _Sched(BASE), None, recorded)
+    assert excinfo.value.code == "SOURCE_SCHEMA_UNAVAILABLE"
+    assert excinfo.value.scopes == ()
     assert recorded == []
 
 
 def test_an_empty_schema_is_not_read_as_every_column_dropped(monkeypatch):
     recorded: list = []
-    _guard(monkeypatch, _Sched(BASE), {"schema": {}}, recorded)
+    with pytest.raises(ValueError) as excinfo:
+        _guard(monkeypatch, _Sched(BASE), {"schema": {}}, recorded)
+    assert excinfo.value.code == "SOURCE_SCHEMA_UNAVAILABLE"
+    assert excinfo.value.scopes == ()
     assert recorded == []
+
+
+def test_unreadable_first_run_does_not_invent_a_baseline(monkeypatch):
+    recorded: list = []
+    _guard(monkeypatch, _Sched(None), None, recorded)
+    assert recorded == []
+
+
+def test_unavailable_schema_parks_with_a_non_delegable_remedy(monkeypatch):
+    import services.schedule_runner as runner
+    from services.schedule_store import PipelineSchedule
+
+    sched = PipelineSchedule(
+        id="schema-unavailable", name="orders", source_connector_id="source",
+        source_table="orders", dest_connector_id="destination", dest_table="orders",
+        interval="daily", source_schema=dict(BASE), mappings=MAPPINGS,
+    )
+    monkeypatch.setattr(runner, "probe_schedule_source_schema", lambda _: {})
+    with pytest.raises(ValueError) as excinfo:
+        runner._guard_source_schema_drift(sched, _Request(), observed={})
+
+    patch = runner._finding_patch(sched, excinfo.value, attempt=0)
+    assert patch is not None
+    finding = patch["approval_request"]
+    assert finding["code"] == "SOURCE_SCHEMA_UNAVAILABLE"
+    assert finding["approvable"] is False
+    assert finding["requested_scopes"] == []
+    assert "Restore source schema access" in finding["corrective_action"]
+    assert "resume" in finding["corrective_action"]
 
 
 @pytest.mark.parametrize("probe", [None, {}, {"schema": {}}])
