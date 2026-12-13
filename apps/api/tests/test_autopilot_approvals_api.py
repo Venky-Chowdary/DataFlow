@@ -500,6 +500,7 @@ def test_accept_source_schema_records_finding_primary_key(client, current_key):
 
 @pytest.mark.parametrize(("current_key", "observed"), [
     ([], True), (["new_id"], True), (None, None), ([], False),
+    ([], "false"), ([], None), ([], 1),
 ])
 def test_accept_source_schema_records_live_probed_primary_key(
     client, monkeypatch, current_key, observed
@@ -536,7 +537,7 @@ def test_accept_source_schema_records_live_probed_primary_key(
     )
 
     res = client.post(f"/api/v1/schedules/{sched.id}/accept-source-schema")
-    if current_key is None or observed is False:
+    if current_key is None or observed is not True:
         assert res.status_code == 502, res.text
         assert store.get_schedule(sched.id).source_primary_key == ["id"]
         assert store.get_schedule(sched.id).approval_request["status"] == "open"

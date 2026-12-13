@@ -805,7 +805,7 @@ def _guard_source_schema_drift(
     must wait for a usable probe rather than bypassing the key check.
     """
     from services.schedule_approvals import KIND_SOURCE_DRIFT, ApprovalRequired
-    from services.source_schema_memory import evaluate_source_drift
+    from services.source_schema_memory import evaluate_source_drift, source_primary_key_observable
     from services.standing_authorization import scopes_for_drift_kinds
 
     previous = dict(getattr(sched, "source_schema", None) or {})
@@ -846,7 +846,7 @@ def _guard_source_schema_drift(
             raise _key_unavailable()
         return False
     raw_pk = info.get("primary_key_columns")
-    if info.get("primary_key_observed") is False:
+    if not source_primary_key_observable(info):
         raw_pk = None
     if raw_pk is not None and (
         not isinstance(raw_pk, (list, tuple))

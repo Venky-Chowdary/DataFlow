@@ -1348,7 +1348,7 @@ async def accept_source_schema(
         _endpoint_from_connector,
         _resolve_connector,
     )
-    from services.source_schema_memory import fingerprint_source
+    from services.source_schema_memory import fingerprint_source, source_primary_key_observable
 
     resolve_write_workspace(request, workspace_id)
     sched = _bound_schedule(request, schedule_id, write=True)
@@ -1396,7 +1396,7 @@ async def accept_source_schema(
         columns = [str(c) for c in (info.get("columns") or schema.keys())]
         observed_pk = (
             info.get("primary_key_columns")
-            if info.get("primary_key_observed") is not False else None
+            if source_primary_key_observable(info) else None
         )
         if observed_pk is None and getattr(sched, "source_primary_key", None):
             raise HTTPException(

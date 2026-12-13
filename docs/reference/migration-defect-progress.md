@@ -353,6 +353,11 @@ the reflected catalog now supplies ordered primary-key observations when its
 constraint metadata is complete. A local SQLite schedule regression verifies
 that removing a key is detected; malformed or failed reflection remains
 unobserved. Other generic SQL dialects still require a verified key probe.
+On scheduled runs and live schema acceptance, an explicitly present observation
+flag now counts as verified only when it is the boolean `true`; malformed
+values such as `"false"` do not authorize an empty-key baseline. Legacy probes
+that omit the flag are still accepted for compatibility and do not provide the
+same provenance guarantee.
 Local tests cover success, failure, schedule edits, grant replacement and these
 acceptance paths.
 The original connector pair and other named acceptance cases remain unverified.

@@ -41,6 +41,11 @@ REVIEW = "review"
 CLEAR = "clear"
 
 
+def source_primary_key_observable(info: dict[str, Any]) -> bool:
+    """Honor explicit observation flags; retain compatibility with legacy probes."""
+    return "primary_key_observed" not in info or info["primary_key_observed"] is True
+
+
 class SourceSchemaVerdict(NamedTuple):
     """What changed at the source since the last run, and what to do about it."""
 

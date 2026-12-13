@@ -132,6 +132,9 @@ def test_unreadable_source_cannot_bypass_previously_observed_key(monkeypatch, pr
 @pytest.mark.parametrize("key_metadata", [
     {}, {"primary_key_columns": None},
     {"primary_key_columns": [], "primary_key_observed": False},
+    {"primary_key_columns": [], "primary_key_observed": "false"},
+    {"primary_key_columns": [], "primary_key_observed": None},
+    {"primary_key_columns": [], "primary_key_observed": 1},
 ])
 def test_missing_primary_key_metadata_refuses_without_inventing_a_removal(monkeypatch, key_metadata):
     import services.schedule_runner as runner
