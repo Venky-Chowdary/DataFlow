@@ -73,11 +73,6 @@ h1 { margin: 0; max-width: 13ch; color: #093b38; font-size: clamp(2.7rem, 5.3vw,
 .content-card p { margin: 0 0 .9rem; color: #506f69; font-size: .95rem; }
 .content-card p:last-child { margin-bottom: 0; }
 .content-card a { font-weight: 650; }
-.explore { border-top: 1px solid #dce5e0; padding-block: 2rem; }
-.explore-inner { display: flex; flex-wrap: wrap; align-items: center; gap: .8rem 1.4rem; }
-.explore-inner strong { margin-right: .4rem; }
-.explore-inner a { color: #416662; font-size: .9rem; text-decoration: none; }
-.explore-inner a[aria-current="page"] { color: #103b39; font-weight: 750; text-decoration: underline; }
 footer { border-top: 1px solid #dce5e0; padding-block: 1.5rem 2rem; color: #58746f; font-size: .85rem; }
 footer p { margin: 0; }
 @media (max-width: 760px) {

@@ -91,6 +91,14 @@ afterEach(async () => {
 });
 
 describe("marketing chrome", () => {
+  it("does not show discovery links in the footer", async () => {
+    const host = await mount();
+    const footer = host.querySelector(".mk-footer");
+    assert.ok(footer);
+    assert.equal(footer.querySelectorAll('a[href^="/discover/"]').length, 0);
+    assert.ok(![...footer.querySelectorAll("h2")].some((heading) => heading.textContent === "Explore"));
+  });
+
   it("words the sales and primary actions the same in the header, the mobile sheet and the footer", async () => {
     const { PRIMARY_CTA_LABEL, SALES_CTA_LABEL } = await import("./MarketingChrome");
     const host = await mount();

@@ -103,7 +103,6 @@ test("discovery pages have distinct crawlable metadata and are linked from the h
   const pages = ["data-migration", "change-data-capture", "free-starter"];
   const titles = new Set<string>();
   const descriptions = new Set<string>();
-  const chrome = read("src/components/marketing/MarketingChrome.tsx");
   for (const page of pages) {
     const url = `https://www.datawrap.io/discover/${page}.html`;
     const html = read(`public/discover/${page}.html`);
@@ -121,7 +120,7 @@ test("discovery pages have distinct crawlable metadata and are linked from the h
     }
     assert.doesNotMatch(html, /open[ -]source/i);
     assert.ok(INDEX.includes(`/discover/${page}.html`));
-    assert.ok(chrome.includes(`/discover/${page}.html`));
+    assert.doesNotMatch(html, /<nav[^>]+aria-label="Explore"/);
   }
   assert.equal(titles.size, pages.length);
   assert.equal(descriptions.size, pages.length);
