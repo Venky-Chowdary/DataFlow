@@ -1709,23 +1709,50 @@ html:has(.df2-app) #root {
   cursor: pointer;
 }
 
-/* Shared product surfaces retain their own background and status colours. */
+/* Shared surfaces retain their background and status colours under the glass sheen. */
 @supports (background: color-mix(in srgb, white, transparent)) {
   .df2-app :is(
     .df2-card,
     .df2-stat,
     .df2-stat-tile,
     .df2-parity-card,
+    .df2-parity-kpi,
+    .df2-parity-ai,
     .df2-overview-v3-card,
     .df2-metric-glass,
     .df2-glass-panel,
     .df2-control-metric,
     .df2-chart-panel,
+    .df2-connector-card,
+    .df2-pipeline-card,
     .df2-settings-section,
     .df2-mcp-panel,
     .df2-mcp-endpoint-card
   ) {
     background-image: var(--df-glass-card-sheen) !important;
+  }
+
+  .df2-app :is(.df2-card, .df2-stat, .df2-stat-tile, .df2-parity-card, .df2-overview-v3-card, .df2-metric-glass) {
+    box-shadow: var(--df-shadow-sm), inset 0 1px 0 color-mix(in srgb, var(--df-surface-raised) 80%, transparent) !important;
+  }
+
+  .df2-app .df2-parity-notice {
+    --df-notice-glass: var(--df-warning);
+    background-image:
+      radial-gradient(ellipse at 0% 0%, color-mix(in srgb, var(--df-notice-glass) 15%, transparent), transparent 65%),
+      linear-gradient(135deg, color-mix(in srgb, var(--df-surface-raised) 65%, transparent), transparent 75%);
+    box-shadow: var(--df-shadow-sm);
+  }
+
+  .df2-app .df2-parity-notice.is-danger { --df-notice-glass: var(--df-danger); }
+  .df2-app .df2-parity-notice.is-ok { --df-notice-glass: var(--df-success); }
+  .df2-app .df2-parity-notice.is-muted { --df-notice-glass: var(--df-text-tertiary); }
+
+  .df2-app .df-callout {
+    background-image:
+      radial-gradient(ellipse at 0% 0%, color-mix(in srgb, var(--df-callout-ink) 12%, transparent), transparent 65%),
+      linear-gradient(135deg, color-mix(in srgb, var(--df-surface-raised) 65%, transparent), transparent 75%);
+    box-shadow: var(--df-shadow-sm);
   }
 }
 
@@ -1735,15 +1762,22 @@ html:has(.df2-app) #root {
     .df2-stat,
     .df2-stat-tile,
     .df2-parity-card,
+    .df2-parity-kpi,
+    .df2-parity-ai,
     .df2-overview-v3-card,
     .df2-metric-glass,
     .df2-glass-panel,
     .df2-control-metric,
     .df2-chart-panel,
+    .df2-connector-card,
+    .df2-pipeline-card,
     .df2-settings-section,
     .df2-mcp-panel,
-    .df2-mcp-endpoint-card
+    .df2-mcp-endpoint-card,
+    .df2-parity-notice,
+    .df-callout
   ) {
     background-image: none !important;
+    box-shadow: none !important;
   }
 }
