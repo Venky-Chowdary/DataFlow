@@ -1698,6 +1698,18 @@ html:has(.df2-app) #root {
   font-size: 12.5px;
 }
 
+.df2-library-table-scroll {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.df2-library-row-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--df-space-2);
+  width: max-content;
+}
+
 /* UX-16: the related-job name is the row's keyboard target. */
 .df2-drawer-related-open {
   padding: 0;

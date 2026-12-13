@@ -612,6 +612,7 @@ export function TransformLibraryPage() {
                   description="Create one here or add a template — then bind it from the Transform step of a transfer."
                 />
               ) : (
+                <div className="df2-library-table-scroll" role="region" aria-label="Saved transforms table" tabIndex={0}>
                 <table className="df2-table df2-table-compact">
                   <thead>
                     <tr>
@@ -621,7 +622,7 @@ export function TransformLibraryPage() {
                       <th>Steps</th>
                       <th>Params</th>
                       <th>Updated</th>
-                      <th />
+                      <th scope="col">Actions</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -647,17 +648,20 @@ export function TransformLibraryPage() {
                         <td>{Object.keys(r.parameters || {}).length}</td>
                         <td>{r.updated_at ? new Date(r.updated_at).toLocaleDateString() : "—"}</td>
                         <td>
-                          <Button variant="ghost" size="sm" onClick={() => openEditor(r)}>
-                            Edit
-                          </Button>
-                          <Button variant="ghost" size="sm" onClick={() => void remove(r)}>
-                            Delete
-                          </Button>
+                          <div className="df2-library-row-actions">
+                            <Button variant="ghost" size="sm" aria-label={`Edit ${r.name}`} onClick={() => openEditor(r)}>
+                              Edit
+                            </Button>
+                            <Button variant="ghost" size="sm" aria-label={`Delete ${r.name}`} onClick={() => void remove(r)}>
+                              Delete
+                            </Button>
+                          </div>
                         </td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
+                </div>
               )}
             </PageSection>
           </>

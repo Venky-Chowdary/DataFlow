@@ -1622,6 +1622,72 @@ async function pendingFeatureHarness(page: Page, origin: string, fixture: string
   return { failures, blocked };
 }
 
+test.describe("transform library row actions", () => {
+  for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
+    test(`actions are separated and remain usable ${viewport.width}x${viewport.height}`, async ({ playwright, browser: sharedBrowser, baseURL }) => {
+      const browser = await launchQaBrowser(playwright, sharedBrowser);
+      const page = await browser.newPage({ viewport });
+      const origin = new URL(baseURL ?? "http://127.0.0.1:5173").origin;
+      try {
+        await page.route("**/__qa_library_actions", (route) => route.fulfill({
+          contentType: "text/html",
+          body: `<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1">
+            <link rel="stylesheet" href="/src/styles/app-styles.css?direct"></head>
+            <body><div id="root" class="df2-app"></div><script type="module">
+              import RefreshRuntime from '/@react-refresh';
+              RefreshRuntime.injectIntoGlobalHook(window);
+              window.$RefreshReg$ = () => {};
+              window.$RefreshSig$ = () => (type) => type;
+              window.fetch = async (input, init) => {
+                const url = String(input);
+                let result = [];
+                if (url.includes('/where-used')) result = { used_by: [] };
+                else if (url.endsWith('/ops')) result = { ops: [], ops_detail: [], engine_aliases: [], on_error_modes: [] };
+                else if (url.endsWith('/transform-library/')) result = [{
+                  id: 'recipe-1', name: 'Orders', description: 'Clean order data',
+                  version: 1, status: 'active', enabled: true, issues: [], parameters: {},
+                  input_columns: [], output_columns: [], steps: [], updated_at: '2026-12-10'
+                }];
+                if (init?.method === 'DELETE') document.body.dataset.deleted = 'true';
+                return new Response(JSON.stringify(result), { status: 200, headers: { 'Content-Type': 'application/json' } });
+              };
+              const React = (await import('/node_modules/.vite/deps/react.js')).default;
+              const { createRoot } = (await import('/node_modules/.vite/deps/react-dom_client.js')).default;
+              const { TransformLibraryPage } = await import('/src/pages/TransformLibraryPage.tsx');
+              const { ToastProvider } = await import('/src/components/Toast.tsx');
+              const { ConfirmProvider } = await import('/src/components/ui/ConfirmDialog.tsx');
+              createRoot(document.getElementById('root')).render(React.createElement(ToastProvider, null,
+                React.createElement(ConfirmProvider, null, React.createElement(TransformLibraryPage))));
+            </script></body></html>`,
+        }));
+        await page.goto(`${origin}/__qa_library_actions`);
+        const row = page.getByRole("row").filter({ hasText: "Orders" });
+        const edit = row.getByRole("button", { name: "Edit Orders" });
+        const remove = row.getByRole("button", { name: "Delete Orders" });
+        await expect(edit).toBeVisible();
+        await expect(remove).toBeAttached();
+        const gap = await row.locator(".df2-library-row-actions").evaluate((container) => {
+          const [first, second] = [...container.querySelectorAll("button")].map((button) => button.getBoundingClientRect());
+          return second.left - first.right;
+        });
+        expect(gap).toBeGreaterThanOrEqual(8);
+        await remove.click();
+        const dialog = page.getByRole("dialog");
+        await expect(dialog).toContainText("Delete “Orders”");
+        await dialog.getByRole("button", { name: "Keep recipe" }).click();
+        await expect(page.locator("body")).not.toHaveAttribute("data-deleted", "true");
+        await remove.click();
+        await dialog.getByRole("button", { name: "Delete recipe" }).click();
+        await expect(page.locator("body")).toHaveAttribute("data-deleted", "true");
+        await edit.click();
+        await expect(page.getByText("Preview on sample rows")).toBeVisible();
+      } finally {
+        await browser.close();
+      }
+    });
+  }
+});
+
 test.describe("pending feature browser QA", () => {
   for (const viewport of [{ width: 1440, height: 1000 }, { width: 390, height: 844 }]) {
     test(`reference error stays contained and copyable ${viewport.width}x${viewport.height}`, async ({ playwright, browser: sharedBrowser, baseURL }) => {
@@ -1636,6 +1702,7 @@ test.describe("pending feature browser QA", () => {
             writeText: async (text: string) => { document.body.dataset.copiedReference = text; },
           } });
         });
+
         await page.getByRole("button", { name: "Emit reference error" }).click();
         const card = page.locator(TOASTS);
         await expect(card).toHaveCount(1);
