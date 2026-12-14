@@ -1049,6 +1049,20 @@ def enforce_decision_artifact(
                     "re-run Validate before Execute.",
                     None,
                 )
+            approved_conversions = Counter(
+                (row.source, row.target, row.conversion.conversion_class)
+                for row in supplied.mappings
+            )
+            current_conversions = Counter(
+                (row.source, row.target, row.conversion.conversion_class)
+                for row in current.mappings
+            )
+            if approved_conversions != current_conversions:
+                return (
+                    "Decision Artifact mapping conversion changed since Validate — "
+                    "re-run Validate before Execute.",
+                    None,
+                )
             # Review 3 item 1: the run's key is the current Map's; a stamp
             # that does not cover key flags approves no key change.
             key_reason = stamp_key_refusal(
