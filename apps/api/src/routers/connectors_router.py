@@ -1042,6 +1042,22 @@ def retry_transfer_job(
                     ),
                 },
             )
+        from services.orphan_jobs import live_writer
+
+        if live_writer(job_id):
+            # D299: a new job id is not fenced by the old run's attempt, so
+            # both would write; the count the retry trusts is still moving.
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "error": (
+                        f"Waiting for the {status} run's writer to stop. It is still "
+                        "committing its current rows, so a retry now would write "
+                        "alongside it. Try again in a few seconds."
+                    ),
+                    "reason": "writer_still_running",
+                },
+            )
         rows_committed, rows_known = committed_rows_of(job)
         _has_key, _has_cursor = _job_contract_flags(xfer_req)
         retry_decision = decide_retry_from_start(

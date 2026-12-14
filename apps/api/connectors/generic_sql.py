@@ -6273,6 +6273,7 @@ def write_mapped_rows(
             quote=_child_quote,
             placeholder="%s",
             schema=schema_name or schema or None,
+            parent_rows_written=written,
         )
         if not child_flush.get("ok", True):
             return WriteResult(

@@ -128,6 +128,27 @@ def owner_signal(
     return None
 
 
+def live_writer(job_id: str) -> str | None:
+    """Why a worker may still be writing ``job_id``, or None once none is.
+
+    Cancel flips the status at once while the worker stops at its next check,
+    so status alone cannot tell a stopped run from one still committing. A
+    lease lookup that fails counts as held: a second writer is the worse error.
+    """
+    from services.transfer_scheduler import local_job_ids
+
+    if job_id in local_job_ids():
+        return "running_in_this_process"
+    try:
+        from services.worker_leases import get_worker_lease_store
+
+        held = bool(get_worker_lease_store().is_held(job_id))
+    except Exception as exc:  # noqa: BLE001 - unknown owner fails closed
+        _logger.warning("lease check failed for %s: %s", job_id, exc)
+        held = True
+    return "lease_held" if held else None
+
+
 def _interrupted_message(job: dict[str, Any], why: str) -> str:
     rows = _committed_rows(job)
     phase = str(job.get("phase") or job.get("status") or "running")

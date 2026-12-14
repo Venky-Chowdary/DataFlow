@@ -199,8 +199,14 @@ def _libpq_service_in(pairs: Iterable[tuple[Any, Any]]) -> bool:
     return any(_fold(key) == "service" for key, _ in pairs)
 
 
-def text_refusal(text: Any, where: str, *, libpq: bool, odbc: bool, installed_only: bool) -> str:
-    """A connection string that selects host configuration, read every way a driver reads it."""
+def text_refusal(text: Any, where: str, *, libpq: bool, odbc: bool, installed_only: bool,
+                 conninfo: bool = True) -> str:
+    """A connection string that selects host configuration, read every way a driver reads it.
+
+    ``conninfo=False`` is a discrete option value (``application_name``,
+    ``options``): psycopg2 quotes it, so libpq never parses it as a connection
+    string, but it may still be spliced into an ODBC string.
+    """
     from connectors.tls_file_options import _libpq_pairs, _odbc_pairs, _readings
 
     raw = str(text or "")
@@ -212,8 +218,8 @@ def text_refusal(text: Any, where: str, *, libpq: bool, odbc: bool, installed_on
             if _fold(key) in _DSN_FILES:
                 return _file_message(key, where)
     scheme = _scheme(raw)
-    libpq = libpq or scheme.split("+", 1)[0] in LIBPQ
-    if _libpq_service_in(_libpq_pairs(raw)) or (libpq and any(_libpq_service_in(pairs) for pairs in readings)):
+    libpq = conninfo and (libpq or scheme.split("+", 1)[0] in LIBPQ)
+    if conninfo and _libpq_service_in(_libpq_pairs(raw)) or (libpq and any(_libpq_service_in(pairs) for pairs in readings)):
         return _service_message(where)
     if libpq:  # generic_sql's ``?dsn=<conninfo>``: libpq reads that string too
         for pairs in readings:

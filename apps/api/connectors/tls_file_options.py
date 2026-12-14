@@ -52,6 +52,9 @@ _SSL_DICTS = frozenset({"ssl", "tls", "ssloptions", "tlsoptions"})
 _KEYWORDS = frozenset({"system"})
 _DESCRIPTOR = re.compile(r"\(\s*(MY_WALLET_DIRECTORY|WALLET_LOCATION|DIRECTORY)\s*=\s*([^)]*)\)", re.I)
 _CONNINFO = re.compile(r"([A-Za-z_][\w.-]*)\s*=\s*('(?:[^'\\]|\\.)*'|\S+)")
+#: A URL's user and password, as libpq and SQLAlchemy both end them: the first
+#: ``@`` with no ``/`` ``?`` ``#`` before it. Credentials, not options (U1).
+_URL_USERINFO = re.compile(r"^([A-Za-z][A-Za-z0-9+.\-]*://)[^/?#@]*@")
 
 
 class TlsFileRefused(ValueError):
@@ -161,7 +164,7 @@ def _readings(raw: str) -> Iterator[Iterable[tuple[Any, Any]]]:
     """Every consumer's reading of ``raw``: never one chosen by a substring
     (follow-up review 3, H1: a ``;`` or ``://`` inside a value hid the rest)."""
     yield _libpq_pairs(raw)
-    yield [(k, v.strip("'")) for k, v in _CONNINFO.findall(raw)]
+    yield [(k, v.strip("'")) for k, v in _CONNINFO.findall(_URL_USERINFO.sub(r"\1", raw, count=1))]
     yield _query_pairs(raw)
     yield _odbc_pairs(raw)
 

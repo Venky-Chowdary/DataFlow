@@ -3222,6 +3222,7 @@ def write_mapped_rows(
                 quote='"',
                 placeholder="%s",
                 schema=schema or "public",
+                parent_rows_written=written,
             )
             if not child_flush.get("ok", True):
                 try:

@@ -22,6 +22,29 @@ from typing import Any
 from services.error_handling import TransferCancelled
 
 
+class RowCancelPoll:
+    """Throttled cancel poll for a per-row loop whose rows are not yet committed.
+
+    The caller must discard the uncommitted rows when ``check`` raises; that is
+    what makes polling at most once per ``interval`` safe (nothing lands between
+    the cancel and the next poll). ``rows_committed`` labels the cancel.
+    """
+
+    def __init__(self, rows_committed: int | None, *, interval: float = 0.5) -> None:
+        self._rows = rows_committed
+        self._interval = interval
+        self._next = 0.0
+
+    def check(self) -> None:
+        now = time.monotonic()
+        if now < self._next:
+            return
+        self._next = now + self._interval
+        from services.cancel_check import poll_cancel
+
+        poll_cancel(self._rows)
+
+
 class SalvageCancelGuard:
     def __init__(self, conn: Any, cur: Any, *, interval: float = 0.5) -> None:
         self._conn = conn

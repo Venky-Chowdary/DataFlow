@@ -2187,6 +2187,7 @@ def write_mapped_rows(
                 cursor=cur,
                 quote="`",
                 placeholder="%s",
+                parent_rows_written=written,
             )
             if not child_flush.get("ok", True):
                 try:

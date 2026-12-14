@@ -1303,6 +1303,13 @@ _PASSWORD_FIELDS = frozenset({"password", "pwd"})
 # description that mentions "service=prod" is not a refusal (U1 round 7 nit).
 # What a driver does receive is checked again at dial (``check_guarded``).
 _FREE_TEXT_FIELDS = frozenset({"description", "notes", "note", "comment", "comments", "label", "display_name"})
+# Keys whose value a driver parses as a connection string (libpq expands a
+# dbname holding ``=``). Any other key's string is one quoted option value:
+# libpq never reads ``service=`` inside ``application_name`` (U1).
+_CONNINFO_FIELDS = frozenset({
+    "", "connection_string", "connect_string", "conninfo", "dsn", "url", "uri",
+    "host", "dbname", "database", "odbc_connect",
+})
 
 
 def server_side_dsn_refusal(*texts: Any) -> str:
@@ -1357,7 +1364,7 @@ def _refusal_like_connect(raw: Any, key: str = "") -> str:
         return ""
     if isinstance(raw, str) and raw.strip():
         return (
-            text_refusal(raw, where, **flags)
+            text_refusal(raw, where, **flags, conninfo=key_l in _CONNINFO_FIELDS)
             or file_refusal(raw, where)
             or ""
         )
