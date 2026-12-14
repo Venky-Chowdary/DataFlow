@@ -1350,6 +1350,7 @@ async def accept_source_schema(
     )
     from services.source_schema_memory import (
         fingerprint_source,
+        schema_covers_columns,
         source_primary_key_observable,
         valid_source_primary_key_evidence,
     )
@@ -1416,6 +1417,11 @@ async def accept_source_schema(
         raise HTTPException(
             status_code=502,
             detail="Source returned no schema — nothing to record as a baseline.",
+        )
+    if not schema_covers_columns(schema, columns):
+        raise HTTPException(
+            status_code=502,
+            detail="Source returned an incomplete schema — no baseline was recorded. Retry the probe.",
         )
     fingerprint = fingerprint_source(columns or list(schema.keys()), schema)
     if observed_pk is not None and not valid_source_primary_key_evidence(observed_pk, schema):

@@ -114,6 +114,12 @@ def _flat_types(schema: dict[str, Any] | None) -> dict[str, str]:
     }
 
 
+def schema_covers_columns(schema: dict[str, str], columns: list[str]) -> bool:
+    """Whether every reported column has a type in an observed schema."""
+    present = {str(name).strip().casefold() for name in schema if str(name).strip()}
+    return all(str(name).strip().casefold() in present for name in columns if str(name).strip())
+
+
 def _nested_pk(schema: dict[str, Any] | None) -> list[str]:
     schema = schema or {}
     raw = schema.get("primary_key") or schema.get("primary_keys") or []

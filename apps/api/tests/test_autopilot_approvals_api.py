@@ -520,6 +520,26 @@ def test_accept_source_schema_keeps_underscored_key_and_column(client):
     assert saved.source_primary_key == ["_id"]
 
 
+def test_accept_source_schema_refuses_incomplete_finding(client):
+    schema = {"id": "INTEGER", "amount": "VARCHAR"}
+    sched = store.create_schedule({
+        "name": "partial source shape", "source_connector_id": "src", "source_table": "orders",
+        "dest_connector_id": "dst", "dest_table": "orders", "source_schema": schema,
+    })
+    finding = build_approval_request(
+        kind="source_drift", code="SOURCE_SCHEMA_DRIFT",
+        finding="Review source shape.", corrective_action="Review the source schema.",
+        binding=binding_from_schedule(sched),
+        evidence={"current_schema": {"id": "INTEGER"}, "current_columns": list(schema)},
+    )
+    open_approval_request(sched.id, finding)
+    response = client.post(f"/api/v1/schedules/{sched.id}/accept-source-schema")
+    assert response.status_code == 502, response.text
+    saved = store.get_schedule(sched.id)
+    assert saved.source_schema == schema
+    assert saved.approval_request["status"] == "open"
+
+
 @pytest.mark.parametrize(("current_key", "observed"), [
     ([], True), (["new_id"], True), (None, None), ([], False),
     ([], "false"), ([], None), ([], 1),

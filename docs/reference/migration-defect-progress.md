@@ -22,6 +22,14 @@ A local SQLite catalog test covers an underscored primary key and a changed
 field type; an API test covers accepting an underscored key. Other live
 connectors and legacy baselines remain unverified.
 
+Schedule drift checks also refuse a partially typed probe whose reported
+columns are missing from its schema, and refuse header-only observations when
+a prior baseline exists. Previously, a partial probe could look unchanged and
+replace a complete baseline after a successful run. Accept-source-schema
+likewise refuses incomplete finding or live-probe evidence without closing the
+approval. A first header-only observation still records placeholder types;
+this is not evidence of physical source types.
+
 ## Pool watcher loop-lifetime regression
 
 The local pool-watcher lifetime test still fails: 25 closed event loops remain

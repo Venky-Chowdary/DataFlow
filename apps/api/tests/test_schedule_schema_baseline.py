@@ -140,6 +140,51 @@ def test_an_empty_schema_is_not_read_as_every_column_dropped(monkeypatch):
     assert recorded == []
 
 
+@pytest.mark.parametrize("schema", [{"id": "BIGINT"}, {}])
+def test_partial_schema_probe_does_not_replace_complete_baseline(monkeypatch, schema):
+    import services.schedule_runner as runner
+
+    sched = _Sched({"id": "BIGINT", "amount": "VARCHAR"})
+    request = SimpleNamespace(
+        source=SimpleNamespace(format="postgresql"),
+        mappings=[{"source": "id", "target": "id"}, {"source": "amount", "target": "amount"}],
+    )
+    monkeypatch.setattr(runner, "probe_schedule_source_schema", lambda _: {
+        "schema": schema, "columns": ["id", "amount"],
+    })
+    observed = {}
+    with pytest.raises(ValueError) as excinfo:
+        runner._guard_source_schema_drift(sched, request, observed=observed)
+    assert excinfo.value.code == "SOURCE_SCHEMA_UNAVAILABLE"
+    assert observed == {}
+
+
+def test_partial_schema_cannot_establish_first_baseline(monkeypatch):
+    import services.schedule_runner as runner
+
+    sched = _Sched(None)
+    monkeypatch.setattr(runner, "probe_schedule_source_schema", lambda _: {
+        "schema": {"id": "BIGINT"}, "columns": ["id", "amount"],
+    })
+    observed = {}
+    with pytest.raises(ValueError) as excinfo:
+        runner._guard_source_schema_drift(sched, _Request(), observed=observed)
+    assert excinfo.value.code == "SOURCE_SCHEMA_UNAVAILABLE"
+    assert observed == {}
+
+
+def test_first_header_only_observation_can_record_unknown_types(monkeypatch):
+    import services.schedule_runner as runner
+
+    sched = _Sched(None)
+    monkeypatch.setattr(runner, "probe_schedule_source_schema", lambda _: {
+        "schema": {}, "columns": ["id", "name"],
+    })
+    observed = {}
+    assert runner._guard_source_schema_drift(sched, _Request(), observed=observed) is False
+    assert observed["schema"] == {"id": "VARCHAR", "name": "VARCHAR"}
+
+
 def test_unreadable_first_run_does_not_invent_a_baseline(monkeypatch):
     recorded: list = []
     _guard(monkeypatch, _Sched(None), None, recorded)

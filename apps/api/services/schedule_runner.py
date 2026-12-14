@@ -807,6 +807,7 @@ def _guard_source_schema_drift(
     from services.schedule_approvals import KIND_SOURCE_DRIFT, ApprovalRequired
     from services.source_schema_memory import (
         evaluate_source_drift,
+        schema_covers_columns,
         source_primary_key_observable,
         valid_source_primary_key_evidence,
     )
@@ -831,7 +832,7 @@ def _guard_source_schema_drift(
 
     def _schema_unavailable() -> ApprovalRequired:
         return ApprovalRequired(
-            "Source schema metadata is unavailable; the previously observed shape "
+            "Source schema metadata is unavailable or incomplete; the source shape "
             "cannot be verified. No schema change has been inferred.",
             kind=KIND_SOURCE_DRIFT,
             code="SOURCE_SCHEMA_UNAVAILABLE",
@@ -857,6 +858,14 @@ def _guard_source_schema_drift(
             raise _schema_unavailable() from exc
         return False
     current = _schema_types_from_probe(info)
+    if (previous and not info.get("schema")) or (
+        info.get("schema") and not schema_covers_columns(current, list(info.get("columns") or []))
+    ):
+        if previous_pk and (
+            info.get("primary_key_columns") is None or not source_primary_key_observable(info)
+        ):
+            raise _key_unavailable()
+        raise _schema_unavailable()
     if not current:
         if previous_pk:
             raise _key_unavailable()
