@@ -1,11 +1,11 @@
 """Say when a few stray values turn a typed file column into text (D319, R3, R8).
 
-Type inference for a file column widens to lossless text when any sampled
-value is not of the column's type: one ``NOTANUMBER`` among integers makes
-``qty`` a TEXT column. Keeping every value is the right default (pandas,
-Fivetran and Airbyte file sources do the same), but it was silent: the plan
-listed the bad date in the same row as an issue and said nothing about the
-integer column it had just made text.
+Type inference keeps a file column numeric when a few stray words sit among
+numbers (``schema_inference._count_stray_numeric_votes``, below
+``INVALID_CALENDAR_MAX_SHARE``) and quarantines those rows. A column mapped to
+text anyway (the operator kept TEXT, or the source was typed text) used to be
+silent: the plan listed the bad date in the same row as an issue and said
+nothing about the integer column it had made text.
 
 :func:`mixed_type_text_warnings` names each column the plan writes as text
 whose sampled values are otherwise of one numeric or temporal type, how many

@@ -586,6 +586,34 @@ def _count_invalid_calendar_votes(
     )
 
 
+def _count_stray_numeric_votes(
+    counts: "Counter[str]", non_empty: list[str], notes: list[str], field_name: str | None
+) -> list[str]:
+    """Keep a file column numeric when a few stray words sit among numbers (D319).
+
+    29 integers and one ``NOTANUMBER`` made ``qty`` TEXT, silently. A file
+    column whose other samples are all numbers stays INTEGER/DECIMAL when the
+    strays are below ``INVALID_CALENDAR_MAX_SHARE`` of the samples (the share
+    the plan's mixed-type disclosure uses); each stray row is refused and
+    quarantined at write with its reason. Returns the numeric samples.
+    """
+    from connectors.sql_temporal import INVALID_CALENDAR_MAX_SHARE
+
+    numeric = counts.get("INTEGER", 0) + counts.get("DECIMAL", 0)
+    stray = counts.get("VARCHAR", 0)
+    if not numeric or not stray or not set(counts) <= {"INTEGER", "DECIMAL", "VARCHAR"}:
+        return non_empty
+    if stray >= INVALID_CALENDAR_MAX_SHARE * (numeric + stray):
+        return non_empty
+    del counts["VARCHAR"]
+    kept = [v for v in non_empty if _classify_value(v, field_name=field_name) != "VARCHAR"]
+    notes.append(
+        f"{stray} of {numeric + stray} sample value(s) are not numbers — the column "
+        "keeps its numeric type; each such row is held out at write with its reason"
+    )
+    return kept
+
+
 def classify_value(value: str, *, field_name: str | None = None) -> str:
     s = value.strip()
     if not s or s.lower() in NULL_SENTINELS:
@@ -1107,13 +1135,15 @@ def infer_column(
         counts: Counter[str] = Counter(
             _classify_value(sample, field_name=field_name) for sample in non_empty
         )
+    numeric_samples = non_empty
     if invalid_calendar_votes:
         _count_invalid_calendar_votes(counts, non_empty, notes)
+        numeric_samples = _count_stray_numeric_votes(counts, non_empty, notes, field_name)
     types = set(counts.keys())
 
     if types <= {"INTEGER", "DECIMAL"}:
         # Sample-aware DECIMAL(p,s) / FLOAT invent — never bare DECIMAL → (38,15).
-        obs = observe_source_numeric_samples(non_empty)
+        obs = observe_source_numeric_samples(numeric_samples)
         inferred = str(obs.get("carrier") or ("DECIMAL" if "DECIMAL" in types else "INTEGER"))
         role = "numeric"
         if obs.get("kind") == "ieee_float":
