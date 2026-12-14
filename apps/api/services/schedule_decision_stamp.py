@@ -1,13 +1,4 @@
-"""Stamp a schedule's Decision Artifact from the mappings it will replay.
-
-Studio used to store the hash of the mappings sent into Validate, then
-save a second build of those rows (stamped types, confidence caps). Sync
-Now rebuilt the saved rows, the hash did not match, and an unchanged
-schedule died with "content_hash mismatch". The hash stored here is one
-Execute already accepts for those exact rows (empty fingerprints, the
-Validate route). A hash that already matches a replay variant is kept.
-A blank hash stays blank — that schedule still has to be validated.
-"""
+"""Keep a schedule's original Validate stamp; never weaken its evidence."""
 
 from __future__ import annotations
 
@@ -172,12 +163,11 @@ def decision_hash_for_sync(merged: dict[str, Any]) -> str:
 
 
 def align_schedule_decision_hash(merged: dict[str, Any]) -> None:
-    """Point a non-matching stamp at the replay hash of the rows being saved.
+    """Keep the original stamp if replayable or recorded; otherwise drop it.
 
-    Only when the stamp is a recorded Validate of exactly these rows
-    (SEC-APPROVAL-1 P3): re-stamping whatever rows were saved turned any
-    64-character hash into an approval. A stamp that names other rows is
-    dropped; the schedule is then unvalidated, as before any Validate.
+    Even a recorded approval cannot be replaced with a fingerprint-free
+    artifact: that would discard the source and destination evidence Validate
+    actually approved. Execute decides whether the original stamp still holds.
     """
     approved = str(merged.get("approved_decision_artifact_hash") or "").strip().lower()
     if len(approved) != 64:
@@ -185,7 +175,7 @@ def align_schedule_decision_hash(merged: dict[str, Any]) -> None:
     hashes = replay_decision_hashes(merged)
     if not hashes or approved in hashes:
         return
-    dest, source = _engines(merged)
+    dest, _source = _engines(merged)
     if not dest:
         return
     from services.validate_approvals import schedule_stamp_verified
@@ -193,28 +183,6 @@ def align_schedule_decision_hash(merged: dict[str, Any]) -> None:
     if not schedule_stamp_verified(merged, dest_db=dest):
         merged["approved_decision_artifact_hash"] = ""
         merged["approved_ddl_identity_hash"] = ""
-        return
-    from services.decision_kernel import build_artifact_from_mappings
-    from services.schedule_mapping_contract import persisted_mapping_rows
-
-    mode = str(merged.get("sync_mode") or "").strip() or "full_refresh_overwrite"
-    from services.conversion_contract import bind_stream_maps
-
-    art = build_artifact_from_mappings(
-        bind_stream_maps(persisted_mapping_rows(merged.get("mappings")),
-                         list(merged.get("stream_contracts") or []), dest_db=dest),
-        dest_db=dest,
-        source_db=source,
-        source_fingerprint="",
-        dest_fingerprint="",
-        sync_mode=mode,
-        route_id=f"validate:{dest}",
-        tenant_id="anonymous",
-        artifact_id="da_inline",
-        created_at="1970-01-01T00:00:00+00:00",
-    )
-    if art.content_hash:
-        merged["approved_decision_artifact_hash"] = art.content_hash
 
 
 UNRECORDED_STAMP_WARNING = (
@@ -242,4 +210,3 @@ def drop_unrecorded_stamp(payload: dict[str, Any], existing: dict[str, Any] | No
     payload.pop("approved_decision_artifact_hash", None)
     payload.pop("approved_ddl_identity_hash", None)
     return UNRECORDED_STAMP_WARNING
-

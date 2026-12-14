@@ -321,6 +321,49 @@ def test_schedule_cannot_restamp_changed_mapping_or_legacy_record(monkeypatch, c
     assert not ledger.schedule_stamp_verified(schedule, dest_db="postgresql")
 
 
+def test_schedule_alignment_preserves_validated_source_fingerprint(monkeypatch):
+    import services.schedule_decision_stamp as schedule_stamp
+    import services.validate_approvals as ledger
+    from services.decision_kernel import build_artifact_from_mappings, enforce_decision_artifact
+
+    maps = [{"source": "id", "target": "id", "source_type": "INTEGER",
+             "target_type": "BIGINT"}]
+    art = build_artifact_from_mappings(
+        maps, dest_db="postgresql", source_db="postgresql",
+        source_fingerprint="validated-source", route_id="validate:postgresql",
+    )
+    artifact = art.to_dict()
+    row = {
+        "passed": True, "ddl_identity_hash": art.ddl.ddl_identity_hash,
+        "binding": ledger.binding_of({"table": "orders", "connector_id": "dest"}),
+        **{key: artifact[key] for key in ("mapping_value_hash", "source_columns", "sync_mode", "error_policy")},
+    }
+    monkeypatch.setattr(ledger, "approvals", lambda **_: [row])
+    monkeypatch.setattr(schedule_stamp, "_engines", lambda _: ("postgresql", "postgresql"))
+    schedule = {
+        "mappings": maps, "dest_connector_id": "dest", "dest_table": "orders",
+        "approved_decision_artifact_hash": art.content_hash,
+    }
+    schedule_stamp.align_schedule_decision_hash(schedule)
+    assert schedule["approved_decision_artifact_hash"] == art.content_hash
+    valid_error, valid_art = enforce_decision_artifact(
+        mappings=maps, dest_db="postgresql", source_db="postgresql",
+        approved_content_hash=schedule["approved_decision_artifact_hash"],
+        source_fingerprint="validated-source", dest_fingerprint="live-dest",
+        destination_table_exists=True, dest_column_names=["id"], source_column_names=["id"],
+        live_column_types={"id": "bigint"},
+    )
+    assert valid_error is None and valid_art is not None
+    error, accepted = enforce_decision_artifact(
+        mappings=maps, dest_db="postgresql", source_db="postgresql",
+        approved_content_hash=schedule["approved_decision_artifact_hash"],
+        source_fingerprint="changed-source", dest_fingerprint="live-dest",
+        destination_table_exists=True, dest_column_names=["id"], source_column_names=["id"],
+        live_column_types={"id": "bigint"},
+    )
+    assert error and accepted is None
+
+
 def _schedule_body(source, destination, maps, name, decision="", ddl=""):
     return {"name": name, "interval": "daily", "enabled": False,
             "source_connector_id": source["connector_id"], "source_table": source["table"],

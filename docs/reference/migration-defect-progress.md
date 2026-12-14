@@ -26,6 +26,13 @@ error policy rather than relying on destination DDL alone. Old approvals and
 old schedule ledger records without this evidence require a fresh Validate;
 they cannot prove which value transformations were approved.
 
+Schedule alignment also no longer replaces an approved artifact hash with a
+new hash that omits its source and destination fingerprints. A regression
+reproduced acceptance of a changed source fingerprint after that replacement
+for an existing destination; the original Validate hash is now retained and
+Execute checks it. Schedules whose saved mapping cannot replay the original
+approval may require a fresh Validate rather than an automatic re-stamp.
+
 These are narrow protections, not complete approval binding. They compare the
 types declared in the artifact and request, not an independently observed source
 schema. Other execution policies and transformations outside the listed mapping
