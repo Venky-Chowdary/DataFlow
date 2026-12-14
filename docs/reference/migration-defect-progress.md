@@ -12,6 +12,16 @@ The shared log and the per-workspace ledger now delete using the same ordered
 boundary as their reads. Deterministic local tests cover tied timestamps and
 workspace/store isolation; live MongoDB acceptance remains outstanding.
 
+## Schedule source shapes with underscore-prefixed fields
+
+Schedule schema probing previously discarded every field starting with `_`.
+This excluded real fields such as `_id` and `_value` from the saved shape,
+drift comparison and source-key validation. Schedule probing, drift
+fingerprinting and the accept-source-schema endpoint now retain these fields.
+A local SQLite catalog test covers an underscored primary key and a changed
+field type; an API test covers accepting an underscored key. Other live
+connectors and legacy baselines remain unverified.
+
 ## Supplied decision artifacts: mapped source type drift
 
 The supplied-artifact gate previously compared destination DDL and fingerprints

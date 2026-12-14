@@ -79,6 +79,37 @@ def test_a_read_column_changing_type_refuses_the_run(monkeypatch):
     assert recorded == [], "a refused run must not move the baseline"
 
 
+def test_underscored_source_columns_remain_in_baseline_and_drift_checks(tmp_path, monkeypatch):
+    import services.schedule_runner as runner
+    from src.transfer.models import EndpointConfig
+
+    path = tmp_path / "source.sqlite"
+    with sqlite3.connect(path) as connection:
+        connection.execute("CREATE TABLE orders (_id INTEGER PRIMARY KEY, _value TEXT, name TEXT)")
+    endpoint = EndpointConfig(kind="database", format="sqlite", database=str(path), table="orders")
+    probe = runner.probe_schedule_source_schema(endpoint)
+    schema = runner._schema_types_from_probe(probe)
+    assert set(schema) == {"_id", "_value", "name"}
+
+    sched = _Sched(schema)
+    sched.source_primary_key = ["_id"]
+    request = SimpleNamespace(
+        source=endpoint, mappings=[{"source": name, "target": name} for name in schema],
+    )
+    observed = {}
+    assert runner._guard_source_schema_drift(sched, request, observed=observed) is False
+    assert observed["schema"] == schema
+    assert observed["primary_key"] == ["_id"]
+    monkeypatch.setattr(runner, "probe_schedule_source_schema", lambda _: {
+        "schema": {**schema, "_value": "INTEGER"},
+        "columns": list(schema), "primary_key_columns": ["_id"], "primary_key_observed": True,
+    })
+    with pytest.raises(ValueError) as excinfo:
+        runner._guard_source_schema_drift(sched, request, observed={})
+    assert excinfo.value.code == "SOURCE_SCHEMA_DRIFT"
+    assert "_value" in str(excinfo.value)
+
+
 def test_an_unchanged_source_runs_and_keeps_its_baseline(monkeypatch):
     recorded: list = []
     _guard(monkeypatch, _Sched(BASE), {"schema": dict(BASE)}, recorded)

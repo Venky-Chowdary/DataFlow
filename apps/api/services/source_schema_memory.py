@@ -110,7 +110,7 @@ def _flat_types(schema: dict[str, Any] | None) -> dict[str, str]:
     return {
         str(k): str(v)
         for k, v in schema.items()
-        if not str(k).startswith("_") and not isinstance(v, (dict, list))
+        if not isinstance(v, (dict, list))
     }
 
 

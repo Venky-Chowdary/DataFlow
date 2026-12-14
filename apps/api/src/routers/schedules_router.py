@@ -1284,7 +1284,7 @@ def _flat_schema_map(raw: Any) -> dict[str, str]:
     return {
         str(k): str(v)
         for k, v in raw.items()
-        if not str(k).startswith("_") and not isinstance(v, (dict, list))
+        if not isinstance(v, (dict, list))
     }
 
 

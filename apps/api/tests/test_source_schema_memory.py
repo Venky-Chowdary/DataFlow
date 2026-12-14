@@ -147,6 +147,19 @@ def test_fingerprint_moves_only_when_the_shape_moves():
     assert fingerprint_source(list(BASE), {**BASE, "currency": "INTEGER"}) != same
 
 
+def test_underscored_column_type_is_part_of_fingerprint():
+    schema = {"_id": "INTEGER", "_value": "TEXT"}
+    assert fingerprint_source(list(schema), schema) != fingerprint_source(
+        list(schema), {**schema, "_value": "INTEGER"}
+    )
+    verdict = evaluate_source_drift(
+        previous_schema=schema, current_schema={**schema, "_value": "INTEGER"},
+        mappings=[{"source": key, "target": key} for key in schema],
+        source_db="sqlite",
+    )
+    assert verdict.verdict == BLOCK
+
+
 def test_joining_date_ntz_against_itself_is_not_mysql_narrow():
     """venky_schedule1 / tfid_src fixture: dest FSP must not invent source drift.
 

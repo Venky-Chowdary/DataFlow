@@ -981,7 +981,7 @@ def _schema_types_from_probe(info: dict[str, Any]) -> dict[str, str]:
     out: dict[str, str] = {}
     for key, value in dict((info or {}).get("schema") or {}).items():
         name = str(key).strip()
-        if not name or name.startswith("_"):
+        if not name:
             continue
         if isinstance(value, dict):
             inner = value.get("type") or value.get("data_type") or value.get("dataType")

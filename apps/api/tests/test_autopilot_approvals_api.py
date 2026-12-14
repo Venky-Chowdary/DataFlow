@@ -498,6 +498,28 @@ def test_accept_source_schema_records_finding_primary_key(client, current_key):
     assert store.get_schedule(sched.id).source_primary_key == current_key
 
 
+def test_accept_source_schema_keeps_underscored_key_and_column(client):
+    schema = {"_id": "INTEGER", "_value": "TEXT", "name": "TEXT"}
+    sched = store.create_schedule({
+        "name": "underscored fields", "source_connector_id": "src", "source_table": "orders",
+        "dest_connector_id": "dst", "dest_table": "orders",
+        "source_schema": schema, "source_primary_key": ["_id"],
+    })
+    finding = build_approval_request(
+        kind="source_drift", code="SOURCE_SCHEMA_DRIFT",
+        finding="Review source shape.", corrective_action="Review the source schema.",
+        binding=binding_from_schedule(sched),
+        evidence={"current_schema": schema, "current_columns": list(schema),
+                  "current_primary_key": ["_id"]},
+    )
+    open_approval_request(sched.id, finding)
+    response = client.post(f"/api/v1/schedules/{sched.id}/accept-source-schema")
+    assert response.status_code == 200, response.text
+    saved = store.get_schedule(sched.id)
+    assert saved.source_schema == schema
+    assert saved.source_primary_key == ["_id"]
+
+
 @pytest.mark.parametrize(("current_key", "observed"), [
     ([], True), (["new_id"], True), (None, None), ([], False),
     ([], "false"), ([], None), ([], 1),
