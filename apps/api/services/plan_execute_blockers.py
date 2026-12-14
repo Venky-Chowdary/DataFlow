@@ -35,6 +35,7 @@ SHAPE_ROUTE_GATE_ID = "g_shape_route"
 OMITTED_KEY_GATE_ID = "g_omitted_key"
 SYNC_CONTRACT_GATE_ID = "g9_sync_contract"
 DEST_SCHEMA_UNREAD_GATE_ID = "g_dest_schema_unread"
+KEY_RULE_GATE_ID = "g_key_rule"
 PENDING_DEST_SCHEMA = "pending_dest_schema"
 
 
@@ -305,10 +306,19 @@ def execute_plan_refusal(request: Any) -> str:
     )
     if kafka:
         return BlockerRefusal(kafka, SYNC_CONTRACT_GATE_ID)
+    from services.key_column_guard import refuse_unapproved_key_mappings
+
+    dest_extra = getattr(getattr(request, "destination", None), "extra", None) or {}
     for rows in _request_mapping_sets(request):
         unread = dest_schema_unread_refusal(rows)
         if unread:
             return BlockerRefusal(unread, DEST_SCHEMA_UNREAD_GATE_ID)
+        # Rule 4 (D369): a replayed mapper proposal onto _id or a probed key.
+        # A schedule save asks this same function, so it is refused at save.
+        try:
+            refuse_unapproved_key_mappings(rows, dest_extra)
+        except ValueError as exc:
+            return BlockerRefusal(str(exc), KEY_RULE_GATE_ID)
 
     # Each stream against its own contract (the plan's function, same inputs).
     omitted = omitted_key_refusal(

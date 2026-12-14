@@ -223,12 +223,27 @@ def test_d369_execute_keeps_a_declared_or_approved_key_mapping(row) -> None:
 
 
 def test_d369_every_execute_route_refuses_the_replayed_proposal() -> None:
-    from services.source_filter_gate import _key_mapping_refusal
+    from services.plan_execute_blockers import KEY_RULE_GATE_ID, execute_plan_refusal
 
-    assert "d -> _id" in _key_mapping_refusal(_replayed_request(dict(_STORED_PROPOSAL)))
+    refusal = execute_plan_refusal(_replayed_request(dict(_STORED_PROPOSAL)))
+    assert "d -> _id" in refusal and refusal.gate_id == KEY_RULE_GATE_ID
     contracts = SimpleNamespace(**{**vars(_replayed_request({"source": "d", "target": "d"})),
-                                   "stream_contracts": [{"mappings": [dict(_STORED_PROPOSAL)]}]})
-    assert "d -> _id" in _key_mapping_refusal(contracts)
+                                   "stream_contracts": [
+                                       {"name": "a", "mappings": [{"source": "id", "target": "id"}]},
+                                       {"name": "b", "mappings": [dict(_STORED_PROPOSAL)]},
+                                   ]})
+    assert "d -> _id" in execute_plan_refusal(contracts)
+
+
+def test_d369_schedule_save_refuses_the_replayed_proposal() -> None:
+    """R8: the schedule's save asks Execute's function, so it never stores a run-time refusal."""
+    from services.plan_execute_blockers import schedule_plan_refusal
+
+    payload = {"sync_mode": "upsert", "source_table": "t", "mappings": [
+        {"source": "id", "target": "id", "confidence": 1.0}, dict(_STORED_PROPOSAL)]}
+    assert "d -> _id" in schedule_plan_refusal(payload)
+    approved = {**_STORED_PROPOSAL, "user_override": True}
+    assert schedule_plan_refusal({**payload, "mappings": [approved]}) == ""
 
 
 _OMIT_VARIANTS = [
