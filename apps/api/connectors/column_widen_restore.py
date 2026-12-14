@@ -28,6 +28,7 @@ from connectors.schema_drift import (
     _quote_col,
     existing_column_index,
     existing_carrier_holds_source,
+    integer_widen_unproven,
     is_wider_type,
     raise_widen_refusal,
 )
@@ -221,7 +222,7 @@ def restate_column_ddl(
             extra.append("NULL")
         return f"{ddl} {' '.join(extra)}".rstrip()
     if name in {"mysql", "mariadb"}:
-        if coll:
+        if coll and not re.search(r"\bCOLLATE\b", ddl, re.I):
             ddl += f" COLLATE {coll}"
         if nullable is False:
             ddl += " NOT NULL"
@@ -401,6 +402,13 @@ def widen_existing_columns_sa(
         if existing_carrier_holds_source(
             source_type, existing_type, dest_db=dialect_name
         ):
+            continue
+        if not stamp and not source_type and integer_widen_unproven(
+            existing_type, desired_type
+        ):
+            # Query mode: SQL Server spells a logical INTEGER as BIGINT. With
+            # no declared source type nothing shows a value outgrew INT; a row
+            # that does is refused at insert instead of re-typing the column.
             continue
         if character_ddl_is_unsized(desired_type) or national_charset_would_collapse(
             existing_type, desired_type, dest_db=dialect_name

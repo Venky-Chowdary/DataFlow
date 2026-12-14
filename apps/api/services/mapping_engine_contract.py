@@ -29,21 +29,44 @@ _OPERATOR_LOCK_FLAGS = (
 )
 
 
+#: The flags that mean the operator chose this source for this target. A risk
+#: or empty-as-null contract accepts a value risk on the column; it is not
+#: consent to write the column into ``_id`` or a primary key (D369, R4).
+_KEY_APPROVAL_FLAGS = ("user_override", "approved", "operator_approved")
+
+
+def _flag_set(value: Any) -> bool:
+    if value is True:
+        return True
+    if isinstance(value, (dict, str)):
+        return bool(value.strip() if isinstance(value, str) else value)
+    return False
+
+
 def is_operator_locked(mapping: dict[str, Any] | None) -> bool:
     """True when auto-map / LLM must not replace this column's decision."""
     if not isinstance(mapping, dict):
         return False
-    if mapping.get("intentional_omit") or mapping.get("intentionalOmit"):
+    from services.mapping_constraints import is_intentional_omit
+
+    if is_intentional_omit(mapping):
         return True
-    for key in _OPERATOR_LOCK_FLAGS:
-        val = mapping.get(key)
-        if val is True:
-            return True
-        if isinstance(val, dict) and val:
-            return True
-        if isinstance(val, str) and val.strip():
-            return True
-    return False
+    return any(_flag_set(mapping.get(key)) for key in _OPERATOR_LOCK_FLAGS)
+
+
+def waives_key_rule(mapping: dict[str, Any] | None) -> bool:
+    """True when Rule 4 lets this pair land on ``_id`` or a key column.
+
+    Only an explicit operator choice of the pair does; an omitted row writes
+    nothing, so it cannot violate the rule.
+    """
+    if not isinstance(mapping, dict):
+        return False
+    from services.mapping_constraints import is_intentional_omit
+
+    if is_intentional_omit(mapping):
+        return True
+    return any(_flag_set(mapping.get(key)) for key in _KEY_APPROVAL_FLAGS)
 
 
 def merge_mappings_preserve_overrides(

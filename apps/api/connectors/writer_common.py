@@ -573,7 +573,7 @@ def effective_dest_types_under_backfill(
     """
     if not backfill or not mappings:
         return dict(dest_types or {})
-    from connectors.schema_drift import is_wider_type
+    from services.schema_drift import family_widen
 
     out = dict(dest_types or {})
     for mapping in mappings:
@@ -586,8 +586,8 @@ def effective_dest_types_under_backfill(
         current = str(out.get(tgt) or "").strip()
         if not source_type or not current:
             continue
-        if is_wider_type(current, source_type):
-            out[tgt] = source_type
+        if carrier := family_widen(current, source_type):
+            out[tgt] = carrier
     return out
 
 

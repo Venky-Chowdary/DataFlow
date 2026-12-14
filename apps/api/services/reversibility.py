@@ -191,10 +191,9 @@ def _lossy_transform(mapping: Mapping[str, Any], transform: str) -> str | None:
 
 
 def _is_omitted(mapping: Mapping[str, Any], transform: str) -> bool:
-    return bool(
-        mapping.get("omit") or mapping.get("omitted") or mapping.get("intentional_omit")
-        or mapping.get("intentionalOmit") or transform == "omit"
-    )
+    from services.mapping_constraints import is_intentional_omit
+
+    return transform == "omit" or is_intentional_omit(mapping)
 
 
 # --------------------------------------------------------------- data check

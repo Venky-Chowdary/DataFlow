@@ -1357,7 +1357,7 @@ def run_mapping_pipeline(
     )
     # The model can propose a non-_id source onto _id. Rule 4 blocks that
     # here, and the constraint pass below blocks it again (D369).
-    from services.mapping_engine_contract import is_operator_locked
+    from services.mapping_engine_contract import waives_key_rule
     from services.semantic_mapper import mapping_violates_key_rule
 
     _target_schema_by_name = {
@@ -1370,7 +1370,7 @@ def run_mapping_pipeline(
             str(m.get("source") or ""),
             str(m.get("target") or ""),
             _target_schema_by_name.get(str(m.get("target") or "")),
-            operator_locked=is_operator_locked(m),
+            operator_locked=waives_key_rule(m),
         )
     ]
 
@@ -1416,7 +1416,8 @@ def run_mapping_pipeline(
     enriched_mappings = []
     for m in pruned:
         enrichment = enrichments.get(m["source"], "")
-        reasoning = m["reasoning"]
+        # An operator's stored row need not carry the engine's explanation.
+        reasoning = str(m.get("reasoning") or "")
         if enrichment and enrichment not in reasoning.lower():
             reasoning = f"{reasoning} · enriched: {enrichment}"
         destination_note = str(

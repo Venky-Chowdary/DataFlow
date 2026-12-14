@@ -264,6 +264,17 @@ def existing_carrier_holds_source(
     return src_w is not None and dst_w is not None and dst_w >= src_w
 
 
+def integer_widen_unproven(existing_type: str | None, desired_type: str | None) -> bool:
+    """True when an integer column would be re-typed to a wider integer.
+
+    Without a declared source type that ALTER rests only on the engine's
+    default spelling of a logical INTEGER, never on a measured value.
+    """
+    old_w = _integer_bit_width(str(existing_type or ""))
+    new_w = _integer_bit_width(str(desired_type or ""))
+    return old_w is not None and new_w is not None and new_w > old_w
+
+
 def is_wider_type(old_type: str, new_type: str, *, dest_db: str = "") -> bool:
     """True when new_type can hold all values of old_type without loss."""
     old_type = old_type or "VARCHAR"
@@ -280,9 +291,15 @@ def is_wider_type(old_type: str, new_type: str, *, dest_db: str = "") -> bool:
         return int(new_vb.group(1)) > int(old_vb.group(1))
 
     # String / text family: compare a proven span. Unsized VARCHAR is not
-    # unlimited (D368). Unicode loss is refused when the ALTER is built:
-    # the source spelling VARCHAR(n) is only a width witness here.
+    # unlimited (D368). A longer code-page carrier does not hold a national
+    # one on an engine with code pages: NVARCHAR(400) -> VARCHAR(800) loses
+    # characters on SQL Server. A caller sizing the live column from a source
+    # spelling asks :func:`services.schema_drift.family_widen` instead.
     if _is_string_like(old_logical) and _is_string_like(new_logical):
+        from services.type_system import national_charset_would_collapse
+
+        if national_charset_would_collapse(old_type, new_type, dest_db=dest_db):
+            return False
         old_len, old_unlimited = _string_span_for_widen(old_type)
         new_len, new_unlimited = _string_span_for_widen(new_type)
         if old_unlimited:
@@ -619,6 +636,12 @@ def _build_widen_ddl(
                 f"Refusing ALTER that drops Unicode on {dialect or 'this engine'}: "
                 f"{existing_type} -> {new_type}. Keep NVARCHAR/NCHAR/NCLOB "
                 "(or a longer national type), or approve a new table."
+            )
+        if is_wider_type(new_type, existing_type, dest_db=dialect):
+            raise ValueError(
+                f"Refusing ALTER that narrows {col!r} on {dialect or 'this engine'}: "
+                f"{existing_type} -> {new_type} would truncate values already "
+                "stored. A widen only ever grows the column."
             )
     table_ref = quote_table_ref(table_name, schema, dialect=dialect, sanitize=False)
     col_q = _quote_col(dialect, col)

@@ -4816,6 +4816,8 @@ def sample_compare_rows(
             "alignment": "keyed" if keyed else "paired_by_caller",
         }
 
+    from services.mapping_constraints import is_intentional_omit
+
     held_out = {str(normalize_cell(k) or "") for k in (held_out_keys or [])} - {""}
     for idx, src in enumerate(source_sorted):
         key = ""
@@ -4850,14 +4852,7 @@ def sample_compare_rows(
             if not src_col or not tgt_col:
                 continue
             # An omitted column is not written and is not compared (D369).
-            if m.get("intentional_omit") or m.get("intentionalOmit") or m.get("omit") or m.get("omitted"):
-                continue
-            if str(m.get("transform") or "").strip().lower() in {
-                "omit",
-                "intentional_omit",
-                "drop",
-                "exclude",
-            }:
+            if is_intentional_omit(m):
                 continue
             # Exact name first: a destination that keeps case (PostgreSQL) holds
             # "Name" and "name" as two columns, and the folded map keeps only one.

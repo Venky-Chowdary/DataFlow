@@ -80,6 +80,11 @@ def _auto_map(
     # decision about those columns, not a map: the rest is still auto-mapped.
     declared_omits = [m for m in request.mappings or [] if is_intentional_omit(m)]
     if any(not is_intentional_omit(m) for m in request.mappings or []):
+        from services.key_column_guard import refuse_unapproved_key_mappings
+
+        refuse_unapproved_key_mappings(
+            request.mappings, getattr(request.destination, "extra", None) or {}
+        )
         mappings = request.mappings
         declared_omits = []
     elif request.destination.kind != "database":

@@ -953,6 +953,23 @@ def widened_dest_carrier(dest_type: str, source_type: str) -> str:
     return fallback
 
 
+def family_widen(live_type: str, source_type: str, *, dest_db: str = "") -> str:
+    """The carrier to ALTER ``live_type`` to for ``source_type``, or "" when none.
+
+    The source spelling only says how wide the values are; the column keeps its
+    own family and collation (:func:`widened_dest_carrier`). Only a carrier
+    strictly wider than the live column is returned, so this never narrows and
+    never trades NVARCHAR for a code-page VARCHAR (D368).
+    """
+    from connectors.schema_drift import is_wider_type
+
+    live, source = str(live_type or "").strip(), str(source_type or "").strip()
+    if not live or not source:
+        return ""
+    carrier = widened_dest_carrier(live, source)
+    return carrier if carrier and is_wider_type(live, carrier, dest_db=dest_db) else ""
+
+
 def propose_dest_widens(
     mappings: list[dict[str, Any]] | None,
     *,
@@ -1060,7 +1077,7 @@ def growing_dest_carriers(
     The keyed rule budgets the growing parts of one key together, so the
     proposal and the writer must both know which parts grow.
     """
-    from connectors.schema_drift import is_wider_type, widen_keeps_logical_family
+    from connectors.schema_drift import widen_keeps_logical_family
 
     out: dict[str, str] = {}
     for m in mappings or []:
@@ -1069,12 +1086,10 @@ def growing_dest_carriers(
         src, tgt = str(m.get("source") or ""), str(m.get("target") or "")
         src_type = str(ci_get(source_schema or {}, src) or "") if src else ""
         tgt_type = str(ci_get(target_schema or {}, tgt) or "") if tgt else ""
-        if (
-            src_type and tgt_type
-            and widen_keeps_logical_family(tgt_type, src_type)
-            and is_wider_type(tgt_type, src_type, dest_db=dest_db)
-        ):
-            out[tgt] = widened_dest_carrier(tgt_type, src_type)
+        if src_type and tgt_type and widen_keeps_logical_family(tgt_type, src_type):
+            carrier = family_widen(tgt_type, src_type, dest_db=dest_db)
+            if carrier:
+                out[tgt] = carrier
     return out
 
 
@@ -1223,7 +1238,7 @@ def dest_widen_proposal(
 
     if not widen_keeps_logical_family(tgt_type, src_type):
         return None
-    if not is_wider_type(tgt_type, src_type, dest_db=dest_db):
+    if not family_widen(tgt_type, src_type, dest_db=dest_db):
         return None
     if stamp_is_operator_ceiling(mapping):
         stamped = str(mapping.get("target_type") or mapping.get("dest_type") or "").strip()

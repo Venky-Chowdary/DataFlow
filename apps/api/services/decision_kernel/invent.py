@@ -268,15 +268,13 @@ def _backfill_widened_type(
     # Function-local: connectors.schema_drift imports the type layer, so a
     # module-level import here would close an import cycle.
     try:
-        from connectors.schema_drift import is_wider_type
+        from services.schema_drift import family_widen
     except ImportError:
         return ""
     try:
-        if is_wider_type(str(live_type), source_type, dest_db=dest_db):
-            return source_type
+        return family_widen(str(live_type), source_type, dest_db=dest_db)
     except (ValueError, TypeError, KeyError):
         return ""
-    return ""
 
 
 def _sample_inferred_widened_type(
@@ -316,14 +314,12 @@ def _sample_inferred_widened_type(
         return ""
     # Function-local: connectors.schema_drift imports the type layer, so a
     # module-level import here would close an import cycle.
-    from connectors.schema_drift import is_wider_type
+    from services.schema_drift import family_widen
 
     try:
-        if is_wider_type(str(live_type), source_type, dest_db=dest_db):
-            return source_type
+        return family_widen(str(live_type), source_type, dest_db=dest_db)
     except (ValueError, TypeError, KeyError):
         return ""
-    return ""
 
 
 def stamp_additive_mapping_types(

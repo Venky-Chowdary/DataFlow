@@ -5350,6 +5350,7 @@ def write_mapped_rows(
             )
         if physical:
             from connectors.writer_common import rematerialize_live_dest_types
+            from services.schema_drift import family_widen
 
             # Overlay live carriers for existing columns; additive Map cols keep
             # Map stamps until ALTER ADD COLUMN (schema-evolution parity).
@@ -5374,7 +5375,7 @@ def write_mapped_rows(
                         backfill_new_fields
                         and planned
                         and c not in explicit_stamps
-                        and is_wider_type(str(hit).strip(), planned, dest_db=dest_db)
+                        and family_widen(str(hit).strip(), planned, dest_db=dest_db)
                     ):
                         continue
                     covered_cols.append(c)
@@ -5640,10 +5641,9 @@ def write_mapped_rows(
     rows_skipped = 0
     created_this_call = False
     identity_session: Any = None
-    # DDL this attempt applied. A failed run with nothing committed puts the
-    # columns back (D368). A successful write keeps the widen.
+    # DDL this attempt applied. A run with nothing committed puts the columns
+    # back (D368); once a row lands it keeps the widen.
     widen_restore: list[str] = []
-    keep_widen = False
     try:
         with engine.connect() as conn:
             db_type = (cfg.get("type") or "").lower()
@@ -6344,7 +6344,6 @@ def write_mapped_rows(
             # The resume of this job cannot prove which chunks committed (R6).
             meta_out = {**dict(meta_out or {}), "write_ledger_unavailable": True}
         _cleanup_spool()
-        keep_widen = True
         return WriteResult(
             ok=True,
             rows_written=written,
@@ -6405,7 +6404,9 @@ def write_mapped_rows(
             warnings=transform_errors,
         )
     finally:
-        if widen_restore and written == 0 and not keep_widen:
+        # ``written`` counts ledger-committed chunks too; zero (quarantine-all
+        # included) means no stored row needs the wider carrier (D368).
+        if widen_restore and int(written or 0) == 0:
             _apply_widen_restore(engine, widen_restore)
         # A pooled connection left with IDENTITY_INSERT ON fails the *next*
         # table's load with an error naming the wrong table, so the release is

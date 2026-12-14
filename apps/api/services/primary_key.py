@@ -528,10 +528,12 @@ def _flagged_identity_names(mappings: Iterable[Any] | None) -> list[str]:
 
     ``primary_key`` / ``is_primary_key`` / ``identity``. Omitted rows are not a key.
     """
+    from services.mapping_constraints import is_intentional_omit
+
     names: list[str] = []
     for item in mappings or []:
         if isinstance(item, dict):
-            if item.get("intentional_omit") or item.get("omit") or item.get("omitted"):
+            if is_intentional_omit(item):
                 continue
             flagged = (
                 item.get("primary_key")

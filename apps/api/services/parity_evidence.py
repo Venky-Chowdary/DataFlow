@@ -162,10 +162,12 @@ def key_columns_of(job: dict[str, Any]) -> list[str]:
 
 
 def target_to_source(job: dict[str, Any]) -> dict[str, str]:
+    from services.mapping_constraints import is_intentional_omit
+
     return {
         str(m.get("target") or m.get("source")): str(m.get("source"))
         for m in mappings_of(job)
-        if not m.get("omit") and not m.get("omitted")
+        if not is_intentional_omit(m)
     }
 
 
@@ -194,10 +196,11 @@ def protected_targets(job: dict[str, Any]) -> set[str]:
     from src.transfer.protection_proof import protected_columns
 
     req = request_of(job)
+    from services.mapping_constraints import is_intentional_omit
+
     out = {t for _s, t, _tf in protected_columns(mappings_of(job), _dict(req.get("shape_recipe")))}
     for m in mappings_of(job):
-        transform = str(m.get("transform") or "").strip().lower()
-        if m.get("omit") or m.get("omitted") or transform == "omit":
+        if is_intentional_omit(m):
             out.add(str(m.get("target") or m.get("source")))
     return out
 

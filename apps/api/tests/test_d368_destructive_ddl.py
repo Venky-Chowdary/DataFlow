@@ -50,8 +50,12 @@ def test_no_dialect_emits_an_unsized_character_alter(dialect: str, bare: str) ->
 
 def test_nvarchar_to_varchar_is_not_a_widen() -> None:
     assert is_wider_type("NVARCHAR(400)", "VARCHAR", dest_db="sqlserver") is False
-    # A longer source varchar is a width witness. The ALTER keeps NVARCHAR.
-    assert is_wider_type("NVARCHAR(400)", "VARCHAR(800)", dest_db="sqlserver") is True
+    # A code-page VARCHAR never holds a national column, however long. A longer
+    # source is only a width witness; the carrier keeps NVARCHAR.
+    assert is_wider_type("NVARCHAR(400)", "VARCHAR(800)", dest_db="sqlserver") is False
+    from services.schema_drift import family_widen
+
+    assert family_widen("NVARCHAR(400)", "VARCHAR(800)", dest_db="sqlserver").upper() == "NVARCHAR(800)"
     assert is_wider_type("NVARCHAR(400)", "NVARCHAR(800)", dest_db="sqlserver") is True
     assert character_ddl_is_unsized("VARCHAR") is True
     assert character_ddl_is_unsized("NVARCHAR(MAX)") is False

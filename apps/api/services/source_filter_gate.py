@@ -184,6 +184,21 @@ def route_request_gates(
     return [g for g in gates if g]
 
 
+def _key_mapping_refusal(request: Any) -> str:
+    """Rule 4 on every route: a replayed mapper proposal onto ``_id`` or a key (D369)."""
+    from services.key_column_guard import refuse_unapproved_key_mappings
+
+    dest_extra = getattr(request.destination, "extra", None) or {}
+    sets = [getattr(request, "mappings", None)]
+    sets += [c.get("mappings") for c in getattr(request, "stream_contracts", None) or [] if isinstance(c, dict)]
+    try:
+        for mappings in sets:
+            refuse_unapproved_key_mappings(mappings, dest_extra)
+    except ValueError as exc:
+        return str(exc)
+    return ""
+
+
 def request_refusal(request: Any) -> str:
     """Why Execute must not start this request, or ``""`` (checked before any write).
 
@@ -247,6 +262,7 @@ def request_refusal(request: Any) -> str:
         )
         # The plan's g_shape_route / g9 Kafka cursor / g_dest_schema_unread (D417, D431, D422).
         or execute_plan_refusal(request)
+        or _key_mapping_refusal(request)
         or ""
     )
     if not refusal and not selected_streams(request):

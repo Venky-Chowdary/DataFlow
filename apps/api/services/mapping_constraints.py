@@ -16,11 +16,18 @@ def _norm(name: str) -> str:
 _OMIT_TRANSFORMS = frozenset({"omit", "intentional_omit", "drop", "exclude"})
 
 
+#: Every flag spelling a stored or posted mapping uses to say "not written".
+#: The one definition the writer, read-back, parity, reversibility and key
+#: logic share: a writer that missed ``omitted`` bound ``d`` into ``_id`` while
+#: the read-back skipped it as omitted (D369).
+_OMIT_FLAGS = ("intentional_omit", "intentionalOmit", "omit", "omitted")
+
+
 def is_intentional_omit(mapping: Mapping[str, Any] | None) -> bool:
     """True when the operator explicitly excluded this source from the write map."""
     if not mapping:
         return False
-    if mapping.get("intentional_omit") or mapping.get("intentionalOmit"):
+    if any(mapping.get(flag) for flag in _OMIT_FLAGS):
         return True
     for key in ("transform", "engine_transform", "engineTransform"):
         raw = str(mapping.get(key) or "").strip().lower()
@@ -106,7 +113,7 @@ def enforce_destination_constraints(
     schema_by_name = {
         str(s.get("name") or ""): s for s in (target_schemas or []) if s.get("name")
     }
-    from services.mapping_engine_contract import is_operator_locked
+    from services.mapping_engine_contract import is_operator_locked, waives_key_rule
     from services.semantic_mapper import mapping_violates_key_rule
 
     for m in mappings:
@@ -116,7 +123,7 @@ def enforce_destination_constraints(
             src,
             tgt,
             schema_by_name.get(tgt),
-            operator_locked=is_operator_locked(m),
+            operator_locked=waives_key_rule(m),
         ):
             dropped.append(src)
             continue
@@ -129,8 +136,10 @@ def enforce_destination_constraints(
             invented.append(src)
             dropped.append(src)
             continue
-        conf = float(m.get("confidence", 0.0))
-        if conf < confidence_floor:
+        # The floor judges engine proposals; an operator's own row (a stored
+        # plan often carries no confidence) is not the engine's to drop.
+        conf = float(m.get("confidence") or 0.0)
+        if conf < confidence_floor and not is_operator_locked(m):
             dropped.append(src)
             continue
         out = dict(m)
@@ -145,7 +154,7 @@ def enforce_destination_constraints(
             src,
             canon,
             schema_by_name.get(canon) or schema_by_name.get(tgt),
-            operator_locked=is_operator_locked(out),
+            operator_locked=waives_key_rule(out),
         ):
             dropped.append(src)
             continue
