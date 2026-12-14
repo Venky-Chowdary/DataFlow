@@ -1794,6 +1794,7 @@ jobs:
           src/services/auth_service.py
           connectors/elasticsearch_writer.py
           connectors/sqlite_writer.py
+          connectors/vector_write_prep.py
           src/ai/rag/evidence.py
           src/ai/rag/generator.py
           src/ai/copilot/intent_policy.py

@@ -223,6 +223,7 @@ and which connector/mode combinations are safe to offer.
 - For each of the 127 historical IDs, record current revision, reproduction
   result, owner, current status, linked test and release/production evidence;
   distinguish fixed locally, deployed, not reproduced, blocked and open.
+  Track this in the [reconciliation tracker](migration-defect-reconciliation.md).
 - Build a route matrix by source, destination, mode, first run, repeat, failure
   and recovery. Mark untested and unsupported cases explicitly; never infer a
   pass from a different connector pair.
