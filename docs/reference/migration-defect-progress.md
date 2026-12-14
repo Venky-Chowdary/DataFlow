@@ -22,6 +22,17 @@ A local SQLite catalog test covers an underscored primary key and a changed
 field type; an API test covers accepting an underscored key. Other live
 connectors and legacy baselines remain unverified.
 
+## Pool watcher loop-lifetime regression
+
+The local pool-watcher lifetime test still fails: 25 closed event loops remain
+referenced after collection. A separate local reproduction with only
+`asyncio.run` and `anyio.to_thread.run_sync`, without Datawrap's watcher,
+also retained its loop under the installed AnyIO 4.14.2. The observed reference
+path includes AnyIO's run-variable root task. This identifies a dependency-level
+contributor, not a verified production leak rate or a complete root-cause
+analysis across supported environments. No private AnyIO state was modified;
+dependency-compatible remediation and live longevity validation remain open.
+
 ## Supplied decision artifacts: mapped source type drift
 
 The supplied-artifact gate previously compared destination DDL and fingerprints
