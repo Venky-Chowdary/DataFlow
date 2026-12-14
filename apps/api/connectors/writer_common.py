@@ -828,7 +828,10 @@ def to_json_value(
         # value): demote Decimal to float only when binary64 is exact, so the
         # JSON wire emits a number; inexact values stay Decimal and serialize
         # as exact text via ``_decimal_to_json`` (C26/D88 — Kafka and the
-        # object-store writers share this path).
+        # object-store writers share this path). A file sink keeps a DECIMAL's
+        # digits and scale under a FLOAT stamp too (D306: no "-1e-06", "1.5").
+        if exact_decimal and isinstance(value, Decimal) and value.is_finite():
+            return value
         from services.value_serializer import _demote_exactly_representable
 
         return _demote_exactly_representable(value)
@@ -837,18 +840,8 @@ def to_json_value(
         if not text:
             # Typed sinks: leave raw empty so quarantine_unfit_* / bind hold out —
             # never invent JSON null / 0 from "".
-            if ctype in {
-                "float",
-                "integer",
-                "decimal",
-                "number",
-                "boolean",
-                "uuid",
-                "json",
-                "array",
-                "struct",
-                "map",
-            }:
+            if ctype in {"float", "integer", "decimal", "number", "boolean", "uuid",
+                         "json", "array", "struct", "map"}:
                 raise ValueError(
                     f"empty string cannot coerce to {ctype} — "
                     "refuse silent NULL invent (quarantine or remap upstream)"
@@ -859,11 +852,10 @@ def to_json_value(
                 def _reject(name: str) -> None:
                     raise ValueError(f"non-finite JSON constant: {name}")
 
-                parsed = json_loads_exact(text, parse_constant=_reject)
-            except ValueError:
+                # Nested 1.10 stays as spelled, never re-rendered via binary64 (D306).
+                parsed = json_loads_exact(text, parse_constant=_reject, keep_literals=True)
+            except ValueError:  # JSONDecodeError included
                 return value  # leave raw; transform path should have rejected
-            except json.JSONDecodeError:
-                return value
             if parsed is None and text.strip() == "null":
                 from services.value_serializer import JSON_NULL
 

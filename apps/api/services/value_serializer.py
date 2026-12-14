@@ -1500,6 +1500,11 @@ def _mark_exact_numbers(value: Any, mark: str) -> Any:
     if isinstance(value, Decimal):
         text = safe_decimal_text(value)
         return mark + text if _JSON_NUMBER_RE.match(text) else text
+    literal = getattr(value, "literal", None) if isinstance(value, JsonFraction) else None
+    if isinstance(literal, str) and _JSON_NUMBER_RE.match(literal):
+        # A parsed JSON number binary64 holds, with the spelling it arrived in
+        # (``1.10``): float repr would write ``1.1`` (D306).
+        return mark + literal
     if isinstance(value, dict):
         return {k: _mark_exact_numbers(v, mark) for k, v in value.items()}
     if isinstance(value, (list, tuple)):

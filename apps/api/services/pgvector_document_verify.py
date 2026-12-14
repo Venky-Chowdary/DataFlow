@@ -23,6 +23,19 @@ from services.instant_text import parse_iso_instant
 logger = logging.getLogger(__name__)
 
 
+def _drop_literals(value: Any) -> Any:
+    """A nested document compared by value: a kept ``1.10`` literal is the float 1.1."""
+    from services.value_serializer import JsonFraction
+
+    if isinstance(value, JsonFraction):
+        return float(value)
+    if isinstance(value, dict):
+        return {k: _drop_literals(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_drop_literals(v) for v in value]
+    return value
+
+
 def _canon(value: Any) -> str:
     """One comparable spelling for a source cell and its JSON read-back."""
     if value is None:
@@ -49,7 +62,9 @@ def _canon(value: Any) -> str:
         # (D216) is a Decimal, and a JSON number is written as its digits.
         from services.value_serializer import json_dumps_exact_numbers
 
-        return "j:" + json_dumps_exact_numbers(value, sort_keys=True, separators=(",", ":"))
+        return "j:" + json_dumps_exact_numbers(
+            _drop_literals(value), sort_keys=True, separators=(",", ":")
+        )
     if isinstance(value, (datetime, date, time)):
         return f"s:{value.isoformat()}"
     if isinstance(value, (bytes, bytearray, memoryview)):
@@ -94,6 +109,45 @@ def _canon_numeric(value: Any) -> str:
     except InvalidOperation:
         return _canon(value)
     return _canon(dec) if dec.is_finite() else _canon(value)
+
+
+def _canon_exact_scale(value: Any) -> str:
+    """An exact DECIMAL compared by digits *and* scale: ``1.500000`` is not ``1.5``.
+
+    JSONB keeps a number's scale, and the document writer binds the source's
+    own digits, so a changed scale is a rewrite of the value (R3, D352). A bare
+    float carries no scale and is compared by value.
+    """
+    literal = getattr(value, "literal", None)
+    if isinstance(literal, str):
+        value = literal
+    elif isinstance(value, float):
+        return _canon_numeric(value)
+    if value is None or isinstance(value, (bool, dict, list)):
+        return _canon(value)
+    try:
+        dec = Decimal(str(value).strip())
+    except InvalidOperation:
+        return _canon(value)
+    if not dec.is_finite():
+        return _canon(value)
+    return f"x:{dec.copy_abs() if dec.is_zero() else dec}"
+
+
+def exact_scale_keys(
+    mappings: list[dict[str, Any]], source_schema: Mapping[str, Any] | None = None
+) -> set[str]:
+    """Metadata keys whose source is an exact DECIMAL/NUMERIC with a stated scale."""
+    from services.type_system import normalize_logical_type
+
+    schema = dict(source_schema or {})
+    out: set[str] = set()
+    for m in mappings or []:
+        source = str(m.get("source") or "").strip()
+        declared = str(m.get("source_type") or schema.get(source) or "")
+        if normalize_logical_type(declared) in {"decimal", "numeric"} and "," in declared:
+            out.add(str(m.get("target") or source).strip())
+    return out
 
 
 def _parse_instant(value: Any) -> datetime | None:
@@ -267,7 +321,9 @@ def read_document_metadata(cfg: Mapping[str, Any], schema: str, table: str) -> l
     out = []
     for (meta,) in rows:
         if isinstance(meta, str):
-            meta = json_loads_exact(meta)
+            # Literals kept: JSONB holds 1.500000 as written, and a float would
+            # hide a scale the writer changed (D352).
+            meta = json_loads_exact(meta, keep_literals=True)
         out.append(meta if isinstance(meta, dict) else {})
     return out
 
@@ -303,8 +359,12 @@ def compare_documents(
     numeric: set[str] | None = None,
     boolean: set[str] | None = None,
     instant: set[str] | None = None,
+    exact_scale: set[str] | None = None,
 ) -> dict[str, Any]:
     """Every source row must be a document whose carried fields equal it.
+
+    ``exact_scale`` keys (a store that keeps a number's scale) compare digits
+    and scale; everywhere else a number compares by value.
 
     A field is compared by numeric value when it is declared numeric, or when
     either side holds a real number for it (the writer binds a declared
@@ -321,12 +381,15 @@ def compare_documents(
             numeric.add(key)
     # A declared BOOLEAN read as 0/1 is stored as a JSON bool: not a number.
     numeric -= boolean | instant
+    exact_scale = set(exact_scale or set()) - boolean - instant
 
     def canon_for(key: str) -> Callable[[Any], str]:
         if key in instant:
             return _canon_instant
         if key in boolean:
             return _canon_bool
+        if key in exact_scale:
+            return _canon_exact_scale
         return _canon_numeric if key in numeric else _canon
 
     def dest_key(meta: Mapping[str, Any]) -> tuple[str, ...] | None:
@@ -351,6 +414,8 @@ def compare_documents(
             if key in instant
             else [_canon_bool(row.get(source))]
             if key in boolean
+            else [_canon_exact_scale(row.get(source))]
+            if key in exact_scale
             else sorted(_canon_text_or_temporal(row.get(source), key in numeric))
             for source, key in fields
         ]
@@ -418,6 +483,7 @@ def verify_document_values(
         numeric_keys(mappings, source_schema),
         boolean_keys(mappings),
         stored_instant_keys(docs, fields),
+        exact_scale_keys(mappings, source_schema),
     )
 
 
