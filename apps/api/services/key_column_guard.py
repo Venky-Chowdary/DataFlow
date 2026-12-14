@@ -69,7 +69,9 @@ def with_key_flags(
 
 #: Fields only the mapper writes. A supplied row carrying one is the engine's
 #: proposal replayed (a stored plan, schedule or MCP call), not a declaration.
-_ENGINE_PROVENANCE = ("confidence", "reasoning", "ai_explanation", "assignment_strategy")
+#: ``confidence`` alone is not one of them: Studio stamps it on every operator
+#: Map row so Validate clears G4/G5, including the normal Mongo ``id`` → ``_id``.
+_ENGINE_PROVENANCE = ("reasoning", "ai_explanation", "assignment_strategy")
 
 
 def unapproved_key_mappings(
@@ -80,7 +82,8 @@ def unapproved_key_mappings(
 
     The planner drops these, but a plan stored before it did (or any caller
     replaying one) reached the writer unchecked, and ``d`` landed in ``_id``.
-    A row without engine provenance is the caller's own declaration.
+    A row without engine provenance is the caller's own declaration (Studio
+    Map rows carry ``confidence`` only).
     """
     from services.mapping_engine_contract import waives_key_rule
     from services.semantic_mapper import mapping_violates_key_rule

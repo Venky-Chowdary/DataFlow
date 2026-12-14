@@ -206,16 +206,18 @@ def test_d369_execute_refuses_a_replayed_unapproved_proposal_onto_id() -> None:
 def test_d369_execute_refuses_a_proposal_onto_a_probed_primary_key() -> None:
     from services.key_column_guard import unapproved_key_mappings
 
-    rows = [{"source": "customer_id", "target": "id", "confidence": 0.8}]
+    rows = [{"source": "customer_id", "target": "id", "confidence": 0.8,
+             "reasoning": "fuzzy match"}]
     assert unapproved_key_mappings(rows, {"primary_key_columns": ["id"]}) == [("customer_id", "id")]
     assert unapproved_key_mappings(rows, {}) == []
 
 
 @pytest.mark.parametrize("row", [
     {"source": "id", "target": "_id"},
+    {"source": "id", "target": "_id", "confidence": 0.99},
     {"source": "d", "target": "_id", "confidence": 0.9, "user_override": True},
     {"source": "d", "target": "_id", "confidence": 0.9, "omitted": True},
-], ids=["declared", "approved", "omitted"])
+], ids=["declared", "studio_confidence", "approved", "omitted"])
 def test_d369_execute_keeps_a_declared_or_approved_key_mapping(row) -> None:
     from services.key_column_guard import unapproved_key_mappings
 
