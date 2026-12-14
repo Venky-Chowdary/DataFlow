@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections import Counter
 from typing import Any, Callable, Mapping
 
 from services.decision_kernel.ddl import approved_mapping_ddl_fingerprint
@@ -1029,6 +1030,22 @@ def enforce_decision_artifact(
             if supplied.ddl.ddl_identity_hash != current.ddl.ddl_identity_hash:
                 return (
                     "Decision Artifact DDL identity diverged from current Map — "
+                    "re-run Validate before Execute.",
+                    None,
+                )
+            approved_source_types = Counter(
+                (column.name, column.canonical.logical, column.canonical.native,
+                 column.canonical.bit_width)
+                for column in supplied.source_columns
+            )
+            current_source_types = Counter(
+                (column.name, column.canonical.logical, column.canonical.native,
+                 column.canonical.bit_width)
+                for column in current.source_columns
+            )
+            if approved_source_types != current_source_types:
+                return (
+                    "Decision Artifact mapped source types changed since Validate — "
                     "re-run Validate before Execute.",
                     None,
                 )

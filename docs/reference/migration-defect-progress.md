@@ -3,6 +3,24 @@
 This is a partial, code-level verification record, not a reconciliation of the
 127-story production backlog or evidence of a production deployment.
 
+## Supplied decision artifacts: mapped source type drift
+
+The supplied-artifact gate previously compared destination DDL and fingerprints
+but did not compare the mapped source types in the artifact with the current
+mapping. A local reproduction changed a mapped source from `text` to `integer`
+without changing the target DDL; the gate accepted the old approval for both
+new and existing destinations. It now refuses changed or missing mapped
+source types and requests revalidation. Local tests also check that reordering
+otherwise identical mappings remains allowed.
+
+This is a narrow protection, not complete approval binding. It compares the
+types declared in the artifact and request, not an independently observed source
+schema. In particular, a local reproduction also showed a `none`-to-`uppercase`
+transform change accepted with the same supplied artifact; the artifact does
+not bind the exact transformation. Do not rely on this check as proof that all
+mapping changes are approved. Full transform and policy binding, a trusted
+source observation, live execution, and end-to-end route acceptance remain open.
+
 ## CDC: transformed primary keys and deletes
 
 **Status: partial mitigation; broader key parity remains open.** The CDC at-least-once path writes rows
