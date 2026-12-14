@@ -399,7 +399,8 @@ def _record_validate_approval(body: PreflightRequest, result: Any) -> None:
     record_validate(
         result,
         workspace_id=current_workspace_stamp(for_write=False) or "",
-        binding=binding_of({}, body.stream_contracts, table=str(body.dest_table or ""),
+        binding=binding_of({"schema": body.dest_schema, "database": body.dest_database},
+                           body.stream_contracts, table=str(body.dest_table or body.dest_collection or ""),
                            connector_id=str(body.connector_id or "")),
     )
 

@@ -247,6 +247,68 @@ def test_recorded_connector_cannot_be_omitted_from_schedule_or_execute(monkeypat
     assert excinfo.value.detail["code"] == "validate_approval_destination"
 
 
+@pytest.mark.parametrize("changed", [
+    {"schema": "private"}, {"schema": ""},
+    {"database": "other"}, {"database": ""},
+    {"schema": "PUBLIC"}, {"database": "WAREHOUSE"},
+    {"table": "ORDERS"},
+])
+def test_recorded_database_and_schema_bind_schedule_and_execute(monkeypatch, changed):
+    from fastapi import HTTPException
+
+    import services.validate_approvals as ledger
+    from services.decision_kernel import build_artifact_from_mappings
+
+    maps = [{"source": "id", "target": "id", "source_type": "INTEGER",
+             "target_type": "BIGINT"}]
+    art = build_artifact_from_mappings(maps, dest_db="postgresql")
+    artifact = art.to_dict()
+    destination = {"table": "orders", "connector_id": "dest",
+                   "schema": "public", "database": "warehouse"}
+    row = {
+        "decision_hashes": [art.content_hash], "passed": True,
+        "ddl_identity_hash": art.ddl.ddl_identity_hash,
+        "binding": ledger.binding_of(destination),
+        **{key: artifact[key] for key in ("mapping_value_hash", "source_columns", "sync_mode", "error_policy")},
+    }
+    monkeypatch.setattr(ledger, "approvals", lambda **_: [row])
+    assert ledger.schedule_stamp_verified({
+        "mappings": maps, "dest_table": "orders", "dest_connector_id": "dest",
+        "dest_schema": "public", "dest_database": "warehouse",
+        "approved_decision_artifact_hash": art.content_hash,
+    }, dest_db="postgresql")
+    ledger.assert_execute_approved({
+        "approved_decision_artifact_hash": art.content_hash, "destination": destination,
+    })
+    target = {**destination, **changed}
+    schedule = {"mappings": maps, "dest_table": target["table"],
+                "dest_connector_id": target["connector_id"], "dest_schema": target["schema"],
+                "dest_database": target["database"], "approved_decision_artifact_hash": art.content_hash}
+    assert not ledger.schedule_stamp_verified(schedule, dest_db="postgresql")
+    with pytest.raises(HTTPException) as excinfo:
+        ledger.assert_execute_approved({
+            "approved_decision_artifact_hash": art.content_hash, "destination": target,
+        })
+    assert excinfo.value.detail["code"] == "validate_approval_destination"
+
+
+def test_direct_preflight_records_destination_namespace(monkeypatch):
+    import services.validate_approvals as ledger
+    from src.routers.preflight_router import PreflightRequest, _record_validate_approval
+
+    recorded = []
+    monkeypatch.setattr(ledger, "record_validate", lambda *args, **kwargs: recorded.append(kwargs))
+    body = PreflightRequest(
+        columns=["id"], mappings=[], dest_table="orders", connector_id="dest",
+        dest_database="warehouse", dest_schema="private",
+    )
+    _record_validate_approval(body, {})
+    assert recorded[0]["binding"] == ledger.binding_of({
+        "table": "orders", "connector_id": "dest",
+        "database": "warehouse", "schema": "private",
+    })
+
+
 def test_passing_validate_for_another_table_cannot_rescue_failed_validate(monkeypatch):
     from fastapi import HTTPException
 

@@ -36,6 +36,10 @@ The approval ledger also refuses a run or schedule that omits the destination
 connector recorded by Validate; previously a missing connector matched any
 recorded connector. Approvals recorded without a connector cannot establish
 connector identity and retain their prior behavior.
+New approval records additionally bind explicitly supplied destination database,
+schema and exact table spelling for schedule saves and Execute; a changed or
+omitted recorded namespace is refused. Earlier records without those fields
+cannot establish that namespace and retain their previous compatibility behavior.
 
 These are narrow protections, not complete approval binding. They compare the
 types declared in the artifact and request, not an independently observed source

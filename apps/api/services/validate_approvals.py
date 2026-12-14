@@ -67,7 +67,7 @@ def _get(obj: Any, name: str) -> Any:
 
 
 def binding_of(destination: Any, stream_contracts: Any = None, *, table: str = "", connector_id: str = "") -> dict:
-    """The destination a Validate checked: connector, table and selected streams."""
+    """The destination a Validate checked, including explicitly named namespaces."""
     dest_table = table or _get(destination, "table") or _get(destination, "collection") or ""
     connector = connector_id or _get(destination, "connector_id") or ""
     streams = sorted({
@@ -75,7 +75,14 @@ def binding_of(destination: Any, stream_contracts: Any = None, *, table: str = "
         for c in (stream_contracts or [])
         if isinstance(c, dict) and c.get("name") and c.get("selected", True) is not False
     })
-    return {"connector_id": _norm(connector), "table": _norm(dest_table), "streams": streams}
+    return {
+        "connector_id": _norm(connector),
+        "table": _norm(dest_table),
+        "table_exact": str(dest_table).strip(),
+        "database": str(_get(destination, "database") or "").strip(),
+        "schema": str(_get(destination, "schema") or "").strip(),
+        "streams": streams,
+    }
 
 
 def _hashes(pf: dict[str, Any]) -> tuple[list[str], str]:
@@ -182,8 +189,13 @@ def _binding_matches(recorded: dict[str, Any], current: dict[str, Any]) -> bool:
         return False
     if rec.get("table") and not current.get("table"):
         return False
+    if rec.get("table_exact") and rec["table_exact"] != current.get("table_exact"):
+        return False
     if rec.get("connector_id") and rec["connector_id"] != current.get("connector_id"):
         return False
+    for field in ("database", "schema"):
+        if rec.get(field) and rec[field] != current.get(field):
+            return False
     recorded_streams = list(rec.get("streams") or [])
     current_streams = list(current.get("streams") or [])
     if recorded_streams:
@@ -296,7 +308,8 @@ def schedule_stamp_verified(merged: dict[str, Any], *, dest_db: str) -> bool:
         error_policy=str(merged.get("error_policy") or "quarantine"),
     )
     candidate_data = candidate.to_dict()
-    current = binding_of({}, contracts, table=str(merged.get("dest_table") or ""),
+    current = binding_of({"schema": merged.get("dest_schema"), "database": merged.get("dest_database")},
+                         contracts, table=str(merged.get("dest_table") or ""),
                          connector_id=str(merged.get("dest_connector_id") or ""))
     return any(
         r.get("passed") is True
