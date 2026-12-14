@@ -75,6 +75,8 @@ def plan_schedule_route(payload: dict[str, Any]) -> dict[str, Any]:
         dedupe_key_equality=str(payload.get("dedupe_key_equality") or ""),
         cursor_column=str(payload.get("cursor_column") or ""),
         cursor_semantics=str(payload.get("cursor_semantics") or ""),
+        # D442 / R8: Validate judges the filtered route every run will read.
+        source_filter=payload.get("source_filter") or None,
         # Plan where this schedule's runs write (QA review Q5).
         dest_schema=str(payload.get("dest_schema") or ""),
         dest_database=str(payload.get("dest_database") or ""),

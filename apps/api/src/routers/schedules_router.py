@@ -8,7 +8,7 @@ import functools
 from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, Header, HTTPException, Request, Response
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from services.acknowledgment_contract import MIN_ACTOR_LEN
 from services.transfer_policy_values import PolicyFieldsModel
@@ -125,8 +125,33 @@ def _schedule_sync_mode(value: Any, *, blank: Any) -> Any:
 
 IntervalPreset = Literal["hourly", "daily", "weekly"]
 
+#: Row-rule spellings a schedule body does not read. Unknown keys are ignored,
+#: so accepting one would save the schedule without its rule and every run
+#: would write the rows it excludes (D442).
+_UNREAD_ROW_RULE_KEYS = {
+    "row_filter": "send the row filter as source_filter",
+    "data_rules": (
+        "send its settings as top-level fields (source_filter, cursor_column, "
+        "primary_key, dedupe_key)"
+    ),
+}
 
-class ScheduleCreate(PolicyFieldsModel):
+
+class _RefuseUnreadRowRules(BaseModel):
+    @model_validator(mode="before")
+    @classmethod
+    def _refuse_unread_row_rules(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            for key, fix in _UNREAD_ROW_RULE_KEYS.items():
+                if data.get(key):
+                    raise ValueError(
+                        f"{key} is not a schedule field and would be dropped; {fix} "
+                        "so every run applies it."
+                    )
+        return data
+
+
+class ScheduleCreate(_RefuseUnreadRowRules, PolicyFieldsModel):
     name: str = Field(..., min_length=1, max_length=120)
     source_connector_id: str
     source_table: str
@@ -231,7 +256,7 @@ class ScheduleCreate(PolicyFieldsModel):
         )
 
 
-class ScheduleUpdate(PolicyFieldsModel):
+class ScheduleUpdate(_RefuseUnreadRowRules, PolicyFieldsModel):
     name: Optional[str] = None
     source_connector_id: Optional[str] = None
     source_table: Optional[str] = None
@@ -438,6 +463,10 @@ class ScheduleResponse(BaseModel):
     #: AC-4): the schedule shows "connection deleted" instead of looking
     #: healthy until its next run is refused.
     connection_deleted: list[str] = Field(default_factory=list)
+    #: D442: ``required`` while a row stored before filters were kept awaits
+    #: its owner's check; the notice says what to check and how to clear it.
+    source_filter_review: str = ""
+    source_filter_notice: str = ""
     #: What this write must tell the caller without refusing it (draft saved
     #: disabled, source table unverifiable). Empty on reads.
     warnings: list[str] = Field(default_factory=list)
@@ -484,6 +513,10 @@ class ScheduleResponse(BaseModel):
             if data["state"] not in ("paused", "running"):
                 data["state"] = "stalled"
         data["warnings"] = list(warnings or [])
+        from services.source_filter_gate import schedule_filter_review_notice
+
+        data["source_filter_notice"] = schedule_filter_review_notice(
+            str(data.get("source_filter_review") or ""))
         # run_history / running_instance stay on the history endpoint.
         allowed = set(cls.model_fields)
         return cls(**{k: v for k, v in data.items() if k in allowed})
@@ -515,6 +548,7 @@ class ScheduleSummaryResponse(BaseModel):
     row_limit: int = 0
     #: D442: the stored row filter rides the list row so the UI can badge it.
     source_filter: dict[str, Any] = Field(default_factory=dict)
+    source_filter_review: str = ""
     date_locale: str = ""
     number_locale: str = ""
     delivery_guarantee: str = "at_least_once"

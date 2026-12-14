@@ -415,19 +415,19 @@ def _scheduled_source_filter(sched: Any) -> dict[str, Any]:
 
     Fail-closed: a stored spec this evaluator no longer understands raises
     (the run is parked and says why) instead of reading as "no filter" and
-    writing the rows the operator filtered out under a green badge. A legacy
-    CDC schedule carrying a filter is refused the same way — the change-log
-    reader would silently ignore it.
+    writing the rows the operator filtered out under a green badge. A stored
+    row whose route cannot apply its filter (CDC, mirror, scd2) is refused by
+    the same rule the save and Execute use.
     """
     from services.row_filter import canonical_filter_spec
+    from services.source_filter_gate import filter_route_refusal
 
     spec = canonical_filter_spec(getattr(sched, "source_filter", None) or {})
-    if spec and str(getattr(sched, "sync_mode", "") or "").strip().lower() == "cdc":
-        raise ValueError(
-            "This CDC schedule carries a source_filter the change-log reader "
-            "cannot apply. Remove source_filter, use cdc_row_filter, or switch "
-            "to a batch sync mode."
-        )
+    refusal = filter_route_refusal(
+        spec, getattr(sched, "sync_mode", ""), getattr(sched, "stream_contracts", None)
+    )
+    if refusal:
+        raise ValueError(refusal)
     return spec
 
 

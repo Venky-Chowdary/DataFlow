@@ -27,6 +27,7 @@ from services.cron_schedule import count_matches as _cron_count_matches
 from services.cron_schedule import next_run as _cron_next_run
 from services.ops_events import emit_event
 from services.platform_config import data_dir
+from services.source_filter_gate import assert_schedule_source_filter
 # One canonical schema-policy set (QA r12 bug 7), block_all included; this
 # module used to keep its own shorter copy. Re-exported as SCHEMA_POLICIES.
 from services.schema_drift import SCHEMA_POLICIES  # noqa: F401
@@ -231,6 +232,9 @@ class PipelineSchedule:
     #: REST create used to drop this silently, so every run wrote the rows the
     #: operator filtered out under a green badge.
     source_filter: dict[str, Any] = field(default_factory=dict)
+    #: ``required`` when the stored row predates ``source_filter`` (any filter
+    #: it was planned with was dropped); an edit stating source_filter clears it.
+    source_filter_review: str = ""
     # CDC dest-owned watermark EOS is opt-in; default stays at_least_once.
     delivery_guarantee: str = "at_least_once"
     # Debezium snapshot mode (CDC only). Empty on full/incremental.
@@ -454,6 +458,11 @@ class PipelineSchedule:
                 dict(data["source_filter"])
                 if isinstance(data.get("source_filter"), dict)
                 else {}
+            ),
+            source_filter_review=(
+                str(data.get("source_filter_review") or "")
+                if "source_filter" in data
+                else "required"
             ),
             delivery_guarantee=(
                 str(data.get("delivery_guarantee") or "at_least_once")
@@ -1932,31 +1941,6 @@ def _stamp_request_workspace(data: dict[str, Any]) -> dict[str, Any]:
     return {**data, "workspace_id": stamp} if stamp else data
 
 
-def _assert_schedule_source_filter(payload: dict[str, Any], sync_mode: str) -> None:
-    """D442: a schedule's row filter is stored canonical, or the save is refused.
-
-    POST /schedules used to drop ``source_filter`` silently (the body model did
-    not carry it), so every scheduled run wrote the rows the operator filtered
-    out and reported verified. The one validator of a filter decides here, at
-    the store every route shares (REST, MCP, GitOps). CDC replays the change
-    log, which this evaluator cannot filter — a CDC schedule carrying a filter
-    is refused 422, never saved with the filter quietly ignored (AC-3).
-    """
-    from services.row_filter import canonical_filter_spec
-
-    payload["source_filter"] = canonical_filter_spec(payload.get("source_filter"))
-    if payload["source_filter"] and str(sync_mode or "").strip().lower() == "cdc":
-        from services.api_errors import ApiError
-
-        raise ApiError(
-            422,
-            "SOURCE_FILTER_UNSUPPORTED_SYNC_MODE",
-            "source_filter cannot ride a CDC schedule: the change-log reader "
-            "replays every committed row, so the filter would be ignored. "
-            "Remove source_filter, use cdc_row_filter, or pick a batch sync mode.",
-        )
-
-
 def create_schedule(
     data: dict[str, Any],
     *,
@@ -2015,7 +1999,7 @@ def create_schedule(
     if contract_id or require_signed:
         assert_signed_contract(contract_id, require_signed=require_signed)
     _assert_callable_schedule_sync(payload, sync_mode)
-    _assert_schedule_source_filter(payload, sync_mode)
+    assert_schedule_source_filter(payload, sync_mode)
     _assert_cursor_semantics(payload)
     from services.transform_binding import apply_schedule_binding
 
@@ -2565,9 +2549,15 @@ def _update_schedule_locked(
         # No edit goes on without that record.
         record_schedule(s, trusted_rows=True, strict=True)
         merged = {**s.to_dict(), **data, "id": schedule_id}
-        # D442: an edit that brings a filter, or moves a filtered schedule to
-        # CDC, is judged on the merged row it would store.
-        _assert_schedule_source_filter(merged, str(merged.get("sync_mode") or ""))
+        # D442: an edit that brings a filter, or moves a filtered schedule onto
+        # a route that cannot apply it, is judged on the merged row it would store.
+        assert_schedule_source_filter(
+            merged,
+            str(merged.get("sync_mode") or ""),
+            check_route=bool({"source_filter", "sync_mode", "stream_contracts"} & set(data)),
+        )
+        if "source_filter" in data:
+            merged["source_filter_review"] = ""
         from services.schedule_policy_upgrade import reset_on_edit
 
         reset_on_edit(s, merged, data)  # R6: a mode or key edit ends a grandfathered upsert

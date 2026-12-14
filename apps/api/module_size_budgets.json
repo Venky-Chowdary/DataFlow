@@ -17,7 +17,7 @@
     {"path": "src/transfer/copy_route.py", "max_lines": 10885, "facade": null},
     {"path": "src/transfer/reconcile_step.py", "max_lines": 10567, "facade": null},
     {"path": "src/transfer/cdc_transfer.py", "max_lines": 5313, "facade": null},
-    {"path": "services/schedule_store.py", "max_lines": 4466, "facade": null},
+    {"path": "services/schedule_store.py", "max_lines": 4456, "facade": null},
     {"path": "services/schedule_runner.py", "max_lines": 3007, "facade": null},
     {"path": "services/row_conservation.py", "max_lines": 3595, "facade": null},
     {"path": "services/dest_precount.py", "max_lines": 6095, "facade": null}

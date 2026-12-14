@@ -12,8 +12,9 @@ Refused rather than guessed:
 * An unresolvable cadence (see :mod:`schedule_cadence`).
 * A row limit — a schedule has no limit field, so honouring "first 100 rows"
   would silently move the whole table on every run.
-* A row filter — :class:`PipelineSchedule` persists no filter, so an accepted
-  "where status = active" would move every row on every unattended run.
+* A row filter the plan did not adopt. An adopted one is stored on the
+  schedule and every run applies it (D442); a route that cannot apply it
+  (CDC, mirror, scd2) is refused by the plan and again at Confirm.
 * A rule chat cannot apply, which ``plan_transfer`` already refuses.
 * Anything preflight does not clear, with the blocker named.
 """
@@ -116,17 +117,6 @@ def create_schedule(
                 "every run would move the whole table instead. Ask me to run the "
                 "limited transfer once, or schedule an incremental sync on a "
                 "watermark column so each run only moves new rows."
-            ),
-        )
-    if source_filter:
-        return _tool_result(
-            tool,
-            success=False,
-            error=(
-                "A schedule cannot carry a row filter yet — the runner would move "
-                "every row on every run, and reconcile green while doing it. Either "
-                "drop the filter from the schedule, or ask me to run this filtered "
-                "transfer once."
             ),
         )
     from services.sync_cursor import normalize_sync_mode
@@ -272,6 +262,16 @@ def create_schedule(
     except ValueError as exc:
         return _tool_result(tool, success=False, error=str(exc))
 
+    planned_filter = plan.get("source_filter") or {}
+    if source_filter and not planned_filter:
+        return _tool_result(
+            tool,
+            success=False,
+            error=(
+                "The row filter did not reach the plan, so I will not schedule this: "
+                "every unattended run would move the rows you asked to leave out."
+            ),
+        )
     source = plan["source"]
     destination = plan["destination"]
     resolved_mode = str(plan.get("sync_mode") or "full_refresh_append")
@@ -322,6 +322,8 @@ def create_schedule(
         # writes the columns preflight judged — not a later re-derivation.
         "mappings": engine_mappings,
         "stream_contracts": plan.get("stream_contracts") or [],
+        # The filter preflight judged, so every run reads the same rows (D442).
+        "source_filter": planned_filter,
         # Multi-step column transforms: the recipe and the hash Validate
         # approved, so every unattended run shapes rows the same way.
         **(
@@ -420,6 +422,8 @@ def create_schedule(
         preview["timezone_note"] = (
             "No timezone was given, so this is UTC. Say e.g. “in Asia/Kolkata” to change it."
         )
+    if planned_filter:
+        preview["source_filter"] = planned_filter
     if payload["cursor_column"]:
         preview["cursor_column"] = payload["cursor_column"]
     if upsert:

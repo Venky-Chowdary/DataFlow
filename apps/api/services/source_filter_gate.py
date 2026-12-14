@@ -13,7 +13,9 @@ Two ways a filter cannot be honoured:
   whole source and merge it against the history stored at the destination: a
   filtered stage would read every row the filter leaves out as deleted at the
   source. They refuse a filter the way they refuse a pre-load transform recipe
-  (:mod:`services.history_route_recipe`), rather than ignore it.
+  (:mod:`services.history_route_recipe`), rather than ignore it. ``cdc``
+  replays the change log, which this evaluator never sees; its row filter is
+  the source's ``cdc_row_filter``.
 """
 
 from __future__ import annotations
@@ -24,6 +26,8 @@ GATE_ID = "g_source_filter"
 #: Sync modes whose streaming route stages the whole source and never applies
 #: ``source_filter``.
 UNFILTERED_SYNCS = frozenset({"full_refresh_mirror", "mirror", "scd2"})
+#: Sync modes that replay the change log and never apply ``source_filter``.
+CHANGE_LOG_SYNCS = frozenset({"cdc"})
 
 
 def filter_shape_refusal(source_filter: Any) -> str:
@@ -63,7 +67,15 @@ def filter_route_refusal(
     """Why this route cannot apply a (valid) filter, or ``""``."""
     if not source_filter:
         return ""
-    hit = sorted(_sync_modes(sync_mode, stream_contracts) & UNFILTERED_SYNCS)
+    modes = _sync_modes(sync_mode, stream_contracts)
+    if modes & CHANGE_LOG_SYNCS:
+        return (
+            "source_filter is not applied on the cdc route: the change-log reader "
+            "replays every committed change, so the filter would be ignored. "
+            "Nothing was read or written. Remove source_filter, set cdc_row_filter "
+            "on the source, or pick a batch sync mode."
+        )
+    hit = sorted(modes & UNFILTERED_SYNCS)
     if not hit:
         return ""
     return (
@@ -73,6 +85,45 @@ def filter_route_refusal(
         "at the source. Nothing was read or written. Remove the filter for this "
         "sync mode (filter in a source view instead), or use full refresh / "
         "incremental append / upsert, which filter on the read."
+    )
+
+
+def assert_schedule_source_filter(
+    payload: dict[str, Any], sync_mode: str, *, check_route: bool = True
+) -> None:
+    """D442: a schedule's row filter is stored canonical, or the save is refused.
+
+    POST /schedules used to drop ``source_filter`` silently (the body model did
+    not carry it), so every scheduled run wrote the rows the operator filtered
+    out and reported verified. The schedule store calls this for every route
+    (REST, MCP, GitOps). A route that cannot apply the filter (CDC, mirror,
+    scd2 — Execute's own rule, per stream) is refused 422, never saved with the
+    filter quietly ignored (AC-3).
+
+    ``check_route`` is off for an edit that changes neither the filter, the
+    sync mode nor the stream contracts, so pausing a stored row never trips.
+    """
+    from services.row_filter import canonical_filter_spec
+
+    payload["source_filter"] = canonical_filter_spec(payload.get("source_filter"))
+    refusal = check_route and filter_route_refusal(
+        payload["source_filter"], sync_mode, payload.get("stream_contracts")
+    )
+    if refusal:
+        from services.api_errors import ApiError
+
+        raise ApiError(422, "SOURCE_FILTER_UNSUPPORTED_SYNC_MODE", refusal)
+
+
+def schedule_filter_review_notice(review: str) -> str:
+    """What an owner must check on a schedule stored before filters were kept, or ``""``."""
+    if review != "required":
+        return ""
+    return (
+        "This pipeline was saved before schedules kept their row filter. If it was "
+        "planned with one, its runs did not apply it: check the destination for rows "
+        "the filter should have left out, then save source_filter (an empty filter "
+        "if none applies) to clear this notice."
     )
 
 

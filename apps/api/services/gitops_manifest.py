@@ -51,6 +51,28 @@ _SCHEDULE_RUNTIME_KEYS = frozenset(
         "last_missed_windows",
         "approval_request",
         "standing_authorization",
+        "version",
+        "enabled_note",
+        "next_run_reason",
+        "claimed_missed_windows",
+        "catch_up_windows_left",
+        "claimed_catch_up",
+        "policy_history",
+        "duplicate_policy_origin",
+        "source_filter_review",
+    }
+)
+
+# Human sign-offs belong to the environment that gave them, so export leaves
+# them out and a manifest applied elsewhere is acknowledged there again. One a
+# manifest author writes in so many words is applied, never stripped.
+_SCHEDULE_DECISION_KEYS = frozenset(
+    {
+        "schema_drift_acknowledged",
+        "compliance_acknowledged",
+        "acknowledgment_actor",
+        "acknowledgment_reason",
+        "acknowledgment_at",
     }
 )
 
@@ -98,6 +120,24 @@ _SCHEDULE_DECLARATIVE_KEYS = frozenset(
         "snapshot_mode",
         "allow_append_only",
         "cdc_row_filter",
+        # D442: the rows the operator filtered out stay out after a re-apply.
+        "source_filter",
+        "cursor_semantics",
+        "file_wait_seconds",
+        # D402: the dedupe a run applies is policy, not observation.
+        "duplicate_policy",
+        "in_file_dedupe",
+        "dedupe_key",
+        "dedupe_key_equality",
+        "transform_recipe_id",
+        "transform_recipe_version",
+        "transform_recipe_version_mode",
+        "transform_recipe_params",
+        "approved_set_hash",
+        "wait_for_verification",
+        "verification_snapshot",
+        "verification_snapshot_max_minutes",
+        "verification_queue_wait_minutes",
         "multi_subnet_failover",
         "mappings",
         "stream_contracts",
