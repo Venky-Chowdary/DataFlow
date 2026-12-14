@@ -231,12 +231,7 @@ def _trim_workspaces(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _trim_workspace_mongo(coll: Any, workspace_id: str) -> None:
-    query = {"store": _LOG.name, "workspace": workspace_id}
-    if coll.count_documents(query) <= MAX_PER_WORKSPACE:
-        return
-    edge = list(coll.find(query).sort([("seq", -1), ("_id", -1)]).skip(MAX_PER_WORKSPACE).limit(1))
-    if edge:
-        coll.delete_many({**query, "seq": {"$lte": edge[0]["seq"]}})
+    _LOG.trim(coll, MAX_PER_WORKSPACE, workspace=workspace_id)
 
 
 def _write_file(path: Path, rows: list[dict[str, Any]]) -> None:

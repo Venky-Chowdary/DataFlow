@@ -3,6 +3,15 @@
 This is a partial, code-level verification record, not a reconciliation of the
 127-story production backlog or evidence of a production deployment.
 
+## Validate-versus-Execute ledger retention
+
+Mongo-backed retention used only the sequence timestamp when deleting old
+records, although sorting uses timestamp and record ID. When timestamps tied,
+it could delete records inside the retained window and undercount outcomes.
+The shared log and the per-workspace ledger now delete using the same ordered
+boundary as their reads. Deterministic local tests cover tied timestamps and
+workspace/store isolation; live MongoDB acceptance remains outstanding.
+
 ## Supplied decision artifacts: mapped source type drift
 
 The supplied-artifact gate previously compared destination DDL and fingerprints

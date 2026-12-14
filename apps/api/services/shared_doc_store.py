@@ -575,13 +575,22 @@ class SharedLog:
             changed += 1 if getattr(result, "matched_count", 0) else 0
         return changed
 
-    def trim(self, coll: Any, keep: int) -> None:
-        """Drop all but the newest ``keep`` records."""
-        if coll.count_documents({"store": self.name}) <= keep:
+    def trim(self, coll: Any, keep: int, *, workspace: str | None = None) -> None:
+        """Drop records beyond the ``(seq, _id)`` retention boundary."""
+        query: dict[str, Any] = {"store": self.name}
+        if workspace is not None:
+            query["workspace"] = workspace
+        if coll.count_documents(query) <= keep:
             return
-        edge = list(coll.find({"store": self.name}).sort([("seq", -1), ("_id", -1)]).skip(keep).limit(1))
+        edge = list(coll.find(query).sort([("seq", -1), ("_id", -1)]).skip(keep).limit(1))
         if edge:
-            coll.delete_many({"store": self.name, "seq": {"$lte": edge[0]["seq"]}})
+            coll.delete_many({
+                **query,
+                "$or": [
+                    {"seq": {"$lt": edge[0]["seq"]}},
+                    {"seq": edge[0]["seq"], "_id": {"$lte": edge[0]["_id"]}},
+                ],
+            })
 
     # -- one-time import ----------------------------------------------
     def _import_local_file(self, coll: Any) -> dict[str, Any] | None:

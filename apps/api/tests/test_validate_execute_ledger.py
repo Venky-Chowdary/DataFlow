@@ -176,7 +176,13 @@ class _FakeColl:
 
     def _match(self, doc: dict, flt: dict) -> bool:
         for k, v in flt.items():
-            if isinstance(v, dict) and "$lte" in v:
+            if k == "$or":
+                if not any(self._match(doc, item) for item in v):
+                    return False
+            elif isinstance(v, dict) and "$lt" in v:
+                if not doc.get(k) < v["$lt"]:
+                    return False
+            elif isinstance(v, dict) and "$lte" in v:
                 if not doc.get(k) <= v["$lte"]:
                     return False
             elif doc.get(k) != v:
@@ -286,3 +292,32 @@ def test_retention_is_per_workspace(backend, monkeypatch) -> None:
         ledger.record_run_outcome(f"busy-{i}", "completed", _job(ws="ws-busy"))
     assert ledger.aggregate(WorkspaceFilter.only("ws-quiet"))["runs"] == 1
     assert ledger.aggregate(WorkspaceFilter.only("ws-busy"))["runs"] == 5
+
+
+def test_mongo_retention_preserves_newest_records_when_sequence_timestamps_tie(monkeypatch):
+    import services.shared_doc_store as shared
+
+    coll = _FakeColl()
+    monkeypatch.setattr(ledger._LOG, "backend", lambda: coll)
+    monkeypatch.setattr(ledger, "MAX_PER_WORKSPACE", 3)
+    monkeypatch.setattr(shared.time, "time_ns", lambda: 123)
+    ledger.record_run_outcome("quiet", "completed", _job(ws="ws-quiet"))
+    for i in range(6):
+        ledger.record_run_outcome(f"busy-{i}", "completed", _job(ws="ws-busy"))
+    assert {row["job_id"] for row in ledger.list_records(WorkspaceFilter.only("ws-busy"))} == {
+        "busy-3", "busy-4", "busy-5",
+    }
+    assert [row["job_id"] for row in ledger.list_records(WorkspaceFilter.only("ws-quiet"))] == ["quiet"]
+
+
+def test_shared_log_trim_preserves_records_on_sequence_tie(tmp_path):
+    import services.shared_doc_store as shared
+
+    coll = _FakeColl()
+    log = shared.SharedLog("retention-test", file_path=lambda: tmp_path / "log.jsonl")
+    for i in range(6):
+        coll.insert_one(log._doc({"id": str(i)}, doc_id=f"id-{i}", seq=100 if i == 0 else 123))
+    coll.insert_one({"_id": "other", "store": "another-log", "seq": 100, "body": "{}"})
+    log.trim(coll, 3)
+    assert [row["id"] for row in log.records(coll)] == ["3", "4", "5"]
+    assert coll.find_one({"_id": "other"}) is not None
