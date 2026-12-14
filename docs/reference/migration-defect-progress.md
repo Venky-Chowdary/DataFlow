@@ -30,6 +30,14 @@ likewise refuses incomplete finding or live-probe evidence without closing the
 approval. A first header-only observation still records placeholder types;
 this is not evidence of physical source types.
 
+Malformed type declarations in a supplied schema, including missing, empty and
+non-string types, are also refused instead of being converted to placeholder
+or string values. This applies when establishing or updating a schedule
+baseline and when accepting finding or live-probe evidence. An explicitly
+malformed finding is not silently replaced with a fresh probe. Local regression
+tests cover flat and nested type declarations; live connector acceptance is
+still outstanding.
+
 ## Pool watcher loop-lifetime regression
 
 The local pool-watcher lifetime test still fails: 25 closed event loops remain

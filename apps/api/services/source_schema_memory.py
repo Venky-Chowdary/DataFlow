@@ -120,6 +120,18 @@ def schema_covers_columns(schema: dict[str, str], columns: list[str]) -> bool:
     return all(str(name).strip().casefold() in present for name in columns if str(name).strip())
 
 
+def parse_source_schema_types(schema: dict[str, Any]) -> dict[str, str]:
+    """Extract valid declared types without inventing types for malformed entries."""
+    result: dict[str, str] = {}
+    for key, value in schema.items():
+        name = str(key).strip()
+        if isinstance(value, dict):
+            value = value.get("type") or value.get("data_type") or value.get("dataType")
+        if name and isinstance(value, str) and value.strip():
+            result[name] = value.strip()
+    return result
+
+
 def _nested_pk(schema: dict[str, Any] | None) -> list[str]:
     schema = schema or {}
     raw = schema.get("primary_key") or schema.get("primary_keys") or []

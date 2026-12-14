@@ -857,9 +857,15 @@ def _guard_source_schema_drift(
         if previous:
             raise _schema_unavailable() from exc
         return False
+    raw_schema = info.get("schema")
     current = _schema_types_from_probe(info)
-    if (previous and not info.get("schema")) or (
-        info.get("schema") and not schema_covers_columns(current, list(info.get("columns") or []))
+    if (previous and not raw_schema) or (
+        raw_schema is not None and not isinstance(raw_schema, dict)
+    ) or (
+        isinstance(raw_schema, dict) and raw_schema and (
+            not schema_covers_columns(current, list(raw_schema))
+            or not schema_covers_columns(current, list(info.get("columns") or []))
+        )
     ):
         if previous_pk and (
             info.get("primary_key_columns") is None or not source_primary_key_observable(info)
@@ -987,20 +993,13 @@ def _schema_types_from_probe(info: dict[str, Any]) -> dict[str, str]:
     against its baseline. A header list with no types is still a shape:
     VARCHAR is the placeholder the file reader already uses.
     """
-    out: dict[str, str] = {}
-    for key, value in dict((info or {}).get("schema") or {}).items():
-        name = str(key).strip()
-        if not name:
-            continue
-        if isinstance(value, dict):
-            inner = value.get("type") or value.get("data_type") or value.get("dataType")
-            if inner is None or isinstance(inner, (dict, list)):
-                inner = "VARCHAR"
-            out[name] = str(inner)
-        elif not isinstance(value, list):
-            out[name] = str(value)
-    if out:
-        return out
+    from services.source_schema_memory import parse_source_schema_types
+
+    schema = info.get("schema")
+    if schema is not None and not isinstance(schema, dict):
+        return {}
+    if schema:
+        return parse_source_schema_types(schema)
     return {
         str(column).strip(): "VARCHAR"
         for column in ((info or {}).get("columns") or [])

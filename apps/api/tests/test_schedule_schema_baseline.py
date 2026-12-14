@@ -173,6 +173,55 @@ def test_partial_schema_cannot_establish_first_baseline(monkeypatch):
     assert observed == {}
 
 
+@pytest.mark.parametrize("invalid", [None, "", " ", {}, {"type": None}, []])
+@pytest.mark.parametrize("include_columns", [True, False])
+@pytest.mark.parametrize("first_run", [True, False])
+def test_missing_column_type_does_not_replace_baseline(monkeypatch, invalid, include_columns, first_run):
+    import services.schedule_runner as runner
+
+    sched = _Sched(None if first_run else {"id": "BIGINT", "amount": "VARCHAR"})
+    request = SimpleNamespace(
+        source=SimpleNamespace(format="postgresql"),
+        mappings=[{"source": "id", "target": "id"}, {"source": "amount", "target": "amount"}],
+    )
+    probe = {"schema": {"id": "BIGINT", "amount": invalid}}
+    if include_columns:
+        probe["columns"] = ["id", "amount"]
+    monkeypatch.setattr(runner, "probe_schedule_source_schema", lambda _: probe)
+    observed = {}
+    with pytest.raises(ValueError) as excinfo:
+        runner._guard_source_schema_drift(sched, request, observed=observed)
+    assert excinfo.value.code == "SOURCE_SCHEMA_UNAVAILABLE"
+    assert observed == {}
+
+
+@pytest.mark.parametrize("invalid", [[], ["id"], "", "invalid", 1])
+def test_malformed_schema_container_refused_even_on_first_run(monkeypatch, invalid):
+    import services.schedule_runner as runner
+
+    monkeypatch.setattr(runner, "probe_schedule_source_schema", lambda _: {
+        "schema": invalid, "columns": ["id"],
+    })
+    observed = {}
+    with pytest.raises(ValueError) as excinfo:
+        runner._guard_source_schema_drift(_Sched(None), _Request(), observed=observed)
+    assert excinfo.value.code == "SOURCE_SCHEMA_UNAVAILABLE"
+    assert observed == {}
+
+
+def test_nested_source_type_evidence_is_preserved(monkeypatch):
+    import services.schedule_runner as runner
+
+    sched = _Sched({"id": "BIGINT", "amount": "VARCHAR"})
+    monkeypatch.setattr(runner, "probe_schedule_source_schema", lambda _: {
+        "schema": {"id": {"type": "BIGINT"}, "amount": {"data_type": "VARCHAR"}},
+        "columns": ["id", "amount"],
+    })
+    observed = {}
+    assert runner._guard_source_schema_drift(sched, _Request(), observed=observed) is False
+    assert observed["schema"] == {"id": "BIGINT", "amount": "VARCHAR"}
+
+
 def test_first_header_only_observation_can_record_unknown_types(monkeypatch):
     import services.schedule_runner as runner
 

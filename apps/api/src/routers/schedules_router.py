@@ -1276,16 +1276,22 @@ async def get_pipeline_history(
 
 
 def _flat_schema_map(raw: Any) -> dict[str, str]:
-    if not isinstance(raw, dict):
+    if raw is None:
         return {}
+    if not isinstance(raw, dict):
+        raise HTTPException(status_code=502, detail="Source returned an invalid schema — no baseline was recorded.")
     nested = raw.get("columns")
     if isinstance(nested, dict):
         raw = nested
-    return {
-        str(k): str(v)
-        for k, v in raw.items()
-        if not isinstance(v, (dict, list))
-    }
+    from services.source_schema_memory import parse_source_schema_types, schema_covers_columns
+
+    result = parse_source_schema_types(raw)
+    if not schema_covers_columns(result, list(raw)):
+        raise HTTPException(
+            status_code=502,
+            detail="Source returned an incomplete schema — no baseline was recorded. Retry the probe.",
+        )
+    return result
 
 
 def _probe_source_schema_timed(endpoint, seconds: float = 12.0) -> dict[str, Any]:
@@ -1364,7 +1370,10 @@ async def accept_source_schema(
         else {}
     )
 
-    schema = _flat_schema_map(evidence.get("current_schema"))
+    raw_schema = evidence.get("current_schema")
+    schema = _flat_schema_map(raw_schema)
+    if "current_schema" in evidence and not schema:
+        raise HTTPException(status_code=502, detail="Source returned no schema — nothing to record as a baseline.")
     columns = [str(c) for c in (evidence.get("current_columns") or schema.keys()) if str(c).strip()]
     observed_pk = evidence.get("current_primary_key")
     source = "finding"
@@ -1397,7 +1406,8 @@ async def accept_source_schema(
             raise classified_http_exception(
                 exc, side="source", phase="introspect", status_code=502, event="schedules.accept_source_schema.failed"
             ) from exc
-        schema = _flat_schema_map(info.get("schema"))
+        raw_schema = info.get("schema")
+        schema = _flat_schema_map(raw_schema)
         columns = [str(c) for c in (info.get("columns") or schema.keys())]
         observed_pk = (
             info.get("primary_key_columns")

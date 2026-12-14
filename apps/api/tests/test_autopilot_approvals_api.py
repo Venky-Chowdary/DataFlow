@@ -540,6 +540,105 @@ def test_accept_source_schema_refuses_incomplete_finding(client):
     assert saved.approval_request["status"] == "open"
 
 
+@pytest.mark.parametrize("invalid", [None, "", " ", {}, {"type": None}, []])
+def test_accept_source_schema_rejects_missing_type(client, invalid):
+    schema = {"id": "INTEGER", "amount": "VARCHAR"}
+    sched = store.create_schedule({
+        "name": "invalid source type", "source_connector_id": "src", "source_table": "orders",
+        "dest_connector_id": "dst", "dest_table": "orders", "source_schema": schema,
+    })
+    finding = build_approval_request(
+        kind="source_drift", code="SOURCE_SCHEMA_DRIFT",
+        finding="Review source shape.", corrective_action="Review the source schema.",
+        binding=binding_from_schedule(sched),
+        evidence={"current_schema": {"id": "INTEGER", "amount": invalid}},
+    )
+    open_approval_request(sched.id, finding)
+    response = client.post(f"/api/v1/schedules/{sched.id}/accept-source-schema")
+    assert response.status_code == 502, response.text
+    saved = store.get_schedule(sched.id)
+    assert saved.source_schema == schema
+    assert saved.approval_request["status"] == "open"
+
+
+@pytest.mark.parametrize("invalid", [None, {}, [], "", "invalid"])
+def test_accept_does_not_replace_invalid_finding_with_live_probe(client, monkeypatch, invalid):
+    schema = {"id": "INTEGER"}
+    sched = store.create_schedule({
+        "name": "invalid finding schema", "source_connector_id": "src", "source_table": "orders",
+        "dest_connector_id": "dst", "dest_table": "orders", "source_schema": schema,
+    })
+    finding = build_approval_request(
+        kind="source_drift", code="SOURCE_SCHEMA_DRIFT",
+        finding="Review source shape.", corrective_action="Review the source schema.",
+        binding=binding_from_schedule(sched), evidence={"current_schema": invalid},
+    )
+    open_approval_request(sched.id, finding)
+    def unexpected_probe(*_args):
+        pytest.fail("malformed finding must not be replaced by a live probe")
+    monkeypatch.setattr("src.routers.schedules_router._probe_source_schema_timed", unexpected_probe)
+    response = client.post(f"/api/v1/schedules/{sched.id}/accept-source-schema")
+    assert response.status_code == 502, response.text
+    saved = store.get_schedule(sched.id)
+    assert saved.source_schema == schema
+    assert saved.approval_request["status"] == "open"
+
+
+@pytest.mark.parametrize("invalid", [None, "", " ", {}, {"type": None}, []])
+def test_accept_refuses_malformed_live_type_evidence(client, monkeypatch, invalid):
+    schema = {"id": "INTEGER", "amount": "VARCHAR"}
+    sched = store.create_schedule({
+        "name": "invalid live schema", "source_connector_id": "src", "source_table": "orders",
+        "dest_connector_id": "dst", "dest_table": "orders", "source_schema": schema,
+    })
+    finding = build_approval_request(
+        kind="source_drift", code="SOURCE_SCHEMA_DRIFT",
+        finding="Review source shape.", corrective_action="Review the source schema.",
+        binding=binding_from_schedule(sched), evidence={},
+    )
+    open_approval_request(sched.id, finding)
+    monkeypatch.setattr("services.schedule_runner._resolve_connector", lambda *_: object())
+    monkeypatch.setattr("services.schedule_runner._endpoint_from_connector", lambda *_: object())
+    monkeypatch.setattr("services.schedule_runner._apply_callable_schedule_source", lambda *_: None)
+    monkeypatch.setattr("src.routers.schedules_router._probe_source_schema_timed", lambda *_: {
+        "schema": {"id": "INTEGER", "amount": invalid},
+    })
+    response = client.post(f"/api/v1/schedules/{sched.id}/accept-source-schema")
+    assert response.status_code == 502, response.text
+    saved = store.get_schedule(sched.id)
+    assert saved.source_schema == schema
+    assert saved.approval_request["status"] == "open"
+
+
+@pytest.mark.parametrize("from_finding", [True, False])
+def test_accept_with_nested_type_declarations(client, monkeypatch, from_finding):
+    schema = {"id": "INTEGER", "amount": "VARCHAR"}
+    sched = store.create_schedule({
+        "name": "nested finding schema", "source_connector_id": "src", "source_table": "orders",
+        "dest_connector_id": "dst", "dest_table": "orders", "source_schema": schema,
+    })
+    nested = {"id": {"type": "INTEGER"}, "amount": {"data_type": "VARCHAR"}}
+    finding = build_approval_request(
+        kind="source_drift", code="SOURCE_SCHEMA_DRIFT",
+        finding="Review source shape.", corrective_action="Review the source schema.",
+        binding=binding_from_schedule(sched),
+        evidence={"current_schema": nested} if from_finding else {},
+    )
+    open_approval_request(sched.id, finding)
+    if not from_finding:
+        monkeypatch.setattr("services.schedule_runner._resolve_connector", lambda *_: object())
+        monkeypatch.setattr("services.schedule_runner._endpoint_from_connector", lambda *_: object())
+        monkeypatch.setattr("services.schedule_runner._apply_callable_schedule_source", lambda *_: None)
+        monkeypatch.setattr(
+            "src.routers.schedules_router._probe_source_schema_timed", lambda *_: {"schema": nested},
+        )
+    response = client.post(f"/api/v1/schedules/{sched.id}/accept-source-schema")
+    assert response.status_code == 200, response.text
+    saved = store.get_schedule(sched.id)
+    assert saved.source_schema == schema
+    assert saved.approval_request["status"] == "approved"
+
+
 @pytest.mark.parametrize(("current_key", "observed"), [
     ([], True), (["new_id"], True), (None, None), ([], False),
     ([], "false"), ([], None), ([], 1),
