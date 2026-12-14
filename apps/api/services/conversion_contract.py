@@ -573,15 +573,18 @@ class StreamBoundMaps(list):
     """
 
     stream_maps: list[tuple[str, list[dict[str, Any]]]] = []
+    stream_value_maps: list[tuple[str, list[dict[str, Any]]]] = []
 
 
 def carry_stream_maps(rows: list[Any], source: Any) -> list[Any]:
     """``rows`` keeping ``source``'s per-stream rows (a plain list when it has none)."""
     streams = getattr(source, "stream_maps", None)
-    if not streams:
+    value_streams = getattr(source, "stream_value_maps", None)
+    if not streams and not value_streams:
         return rows
     out = StreamBoundMaps(rows)
-    out.stream_maps = list(streams)
+    out.stream_maps = list(streams or [])
+    out.stream_value_maps = list(value_streams or [])
     return out
 
 
@@ -603,6 +606,7 @@ def bind_stream_maps(
     out = StreamBoundMaps(list(mappings or []))
     top = ddl_identity_columns(operator_rows(out), dest_db=dest_db)
     streams: list[tuple[str, list[dict[str, Any]]]] = []
+    value_streams: list[tuple[str, list[dict[str, Any]]]] = []
     for contract in stream_contracts or []:
         c = contract if isinstance(contract, dict) else getattr(contract, "__dict__", {})
         name = str(c.get("name") or "")
@@ -610,9 +614,11 @@ def bind_stream_maps(
         if not name or c.get("selected", True) is False or not isinstance(own, list) or not own:
             continue
         rows = operator_rows(own)
+        value_streams.append((name, rows))
         if ddl_identity_columns(rows, dest_db=dest_db) != top:
             streams.append((name, rows))
     out.stream_maps = streams
+    out.stream_value_maps = value_streams
     return out
 
 

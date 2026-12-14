@@ -100,12 +100,18 @@ def record_validate(
     decision, ddl = _hashes(pf)
     if not decision:
         return
+    proof = pf.get("proof_bundle") if isinstance(pf.get("proof_bundle"), dict) else {}
+    artifact = proof.get("decision_artifact") if isinstance(proof.get("decision_artifact"), dict) else {}
     row = {
         "_id": uuid.uuid4().hex,
         "workspace_id": str(workspace_id or ""),
         "plan_id": str(plan_id or ""),
         "decision_hashes": decision,
         "ddl_identity_hash": ddl,
+        "mapping_value_hash": _norm(artifact.get("mapping_value_hash")),
+        "source_columns": artifact.get("source_columns"),
+        "sync_mode": artifact.get("sync_mode"),
+        "error_policy": artifact.get("error_policy"),
         "binding": binding,
         "passed": pf.get("passed") is True,
         "run_id": str(pf.get("run_id") or ""),
@@ -276,18 +282,30 @@ def schedule_stamp_verified(merged: dict[str, Any], *, dest_db: str) -> bool:
     if not rows:
         return False
     from services.conversion_contract import approved_mapping_ddl_fingerprint, bind_stream_maps
+    from services.decision_kernel import build_artifact_from_mappings
     from services.schedule_mapping_contract import persisted_mapping_rows
 
     contracts = list(merged.get("stream_contracts") or [])
-    identity = approved_mapping_ddl_fingerprint(
-        bind_stream_maps(persisted_mapping_rows(merged.get("mappings")), contracts, dest_db=dest_db),
-        dest_db=dest_db,
+    maps = bind_stream_maps(
+        persisted_mapping_rows(merged.get("mappings")), contracts, dest_db=dest_db,
     )
+    identity = approved_mapping_ddl_fingerprint(maps, dest_db=dest_db)
+    candidate = build_artifact_from_mappings(
+        maps, dest_db=dest_db,
+        sync_mode=str(merged.get("sync_mode") or "full_refresh_overwrite"),
+        error_policy=str(merged.get("error_policy") or "quarantine"),
+    )
+    candidate_data = candidate.to_dict()
     current = binding_of({}, contracts, table=str(merged.get("dest_table") or ""),
                          connector_id=str(merged.get("dest_connector_id") or ""))
     return any(
         r.get("passed") is True
         and r.get("ddl_identity_hash") == identity
+        and bool(r.get("mapping_value_hash"))
+        and r.get("mapping_value_hash") == candidate.mapping_value_hash
+        and r.get("source_columns") == candidate_data["source_columns"]
+        and r.get("sync_mode") == candidate.sync_mode
+        and r.get("error_policy") == candidate.error_policy
         and _binding_matches(r.get("binding") or {}, current)
         for r in rows
     )

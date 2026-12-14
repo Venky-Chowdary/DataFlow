@@ -22,6 +22,7 @@ from services.decision_kernel.additive_source import (
     propagated_dest_columns,
 )
 from services.decision_kernel.legacy_rules import legacy_plan_rules
+from services.decision_kernel.mapping_value_contract import mapping_value_hash
 from services.decision_kernel.models import (
     AssignmentStrategy,
     CanonicalType,
@@ -186,6 +187,7 @@ def build_artifact_from_mappings(
         # Phase F7 — Decision Artifact consumes capability profile hashes (SSOT).
         capability_source_hash=capability_profile_hash(src_engine) if src_engine else "",
         capability_dest_hash=capability_profile_hash(dst_engine) if dst_engine else "",
+        mapping_value_hash=mapping_value_hash(mappings),
         artifact_id=artifact_id,
         created_at=created_at,
     )
@@ -1030,6 +1032,12 @@ def enforce_decision_artifact(
             if supplied.ddl.ddl_identity_hash != current.ddl.ddl_identity_hash:
                 return (
                     "Decision Artifact DDL identity diverged from current Map — "
+                    "re-run Validate before Execute.",
+                    None,
+                )
+            if not supplied.mapping_value_hash or supplied.mapping_value_hash != current.mapping_value_hash:
+                return (
+                    "Decision Artifact mapping value contract missing or changed since Validate — "
                     "re-run Validate before Execute.",
                     None,
                 )

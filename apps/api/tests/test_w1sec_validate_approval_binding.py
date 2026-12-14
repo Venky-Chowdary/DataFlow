@@ -195,14 +195,17 @@ def test_failed_validate_cannot_approve_schedule_or_execute(monkeypatch, passed)
 def test_passing_validate_approves_same_schedule_and_execute(monkeypatch):
     import services.validate_approvals as ledger
     from services.conversion_contract import approved_mapping_ddl_fingerprint
+    from services.decision_kernel import build_artifact_from_mappings
 
     maps = [{"source": "id", "target": "id", "source_type": "INTEGER",
              "target_type": "BIGINT"}]
     stamp = "b" * 64
+    artifact = build_artifact_from_mappings(maps, dest_db="postgresql").to_dict()
     row = {
         "decision_hashes": [stamp], "passed": True,
         "ddl_identity_hash": approved_mapping_ddl_fingerprint(maps, dest_db="postgresql"),
         "binding": ledger.binding_of({"table": "orders", "connector_id": "dest"}),
+        **{key: artifact[key] for key in ("mapping_value_hash", "source_columns", "sync_mode", "error_policy")},
     }
     monkeypatch.setattr(ledger, "approvals", lambda **_: [row])
     assert ledger.schedule_stamp_verified({
@@ -259,6 +262,7 @@ def test_persisted_failed_stamp_is_dropped_until_validate_passes(tmp_path, monke
     import services.schedule_decision_stamp as schedule_stamp
     import services.validate_approvals as ledger
     from services.conversion_contract import approved_mapping_ddl_fingerprint
+    from services.decision_kernel import build_artifact_from_mappings
 
     monkeypatch.setattr(ledger, "_collection", lambda: None)
     monkeypatch.setattr(ledger, "_path", lambda: tmp_path / "approvals.json")
@@ -268,6 +272,7 @@ def test_persisted_failed_stamp_is_dropped_until_validate_passes(tmp_path, monke
     stamp = "e" * 64
     proof = {
         "decision_artifact_hash": stamp,
+        "decision_artifact": build_artifact_from_mappings(maps, dest_db="postgresql").to_dict(),
         "ddl_identity": {
             "ddl_identity_hash": approved_mapping_ddl_fingerprint(maps, dest_db="postgresql"),
         },
@@ -286,6 +291,34 @@ def test_persisted_failed_stamp_is_dropped_until_validate_passes(tmp_path, monke
     accepted = dict(payload)
     assert schedule_stamp.drop_unrecorded_stamp(accepted) is None
     assert accepted["approved_decision_artifact_hash"] == stamp
+
+
+@pytest.mark.parametrize("change", [
+    {"transform": "lower"}, {"code_crosswalk": {"a": "b"}}, {"source_type": "TEXT"},
+])
+def test_schedule_cannot_restamp_changed_mapping_or_legacy_record(monkeypatch, change):
+    import services.validate_approvals as ledger
+    from services.conversion_contract import approved_mapping_ddl_fingerprint
+    from services.decision_kernel import build_artifact_from_mappings
+
+    maps = [{"source": "id", "target": "id", "source_type": "INTEGER",
+             "target_type": "BIGINT", "transform": "upper"}]
+    artifact = build_artifact_from_mappings(maps, dest_db="postgresql").to_dict()
+    row = {
+        "passed": True,
+        "ddl_identity_hash": approved_mapping_ddl_fingerprint(maps, dest_db="postgresql"),
+        "binding": ledger.binding_of({"table": "orders", "connector_id": "dest"}),
+        **{key: artifact[key] for key in ("mapping_value_hash", "source_columns", "sync_mode", "error_policy")},
+    }
+    monkeypatch.setattr(ledger, "approvals", lambda **_: [row])
+    schedule = {"mappings": maps, "dest_connector_id": "dest", "dest_table": "orders",
+                "approved_decision_artifact_hash": artifact["content_hash"]}
+    assert ledger.schedule_stamp_verified(schedule, dest_db="postgresql")
+    assert not ledger.schedule_stamp_verified(
+        {**schedule, "mappings": [{**maps[0], **change}]}, dest_db="postgresql",
+    )
+    row.pop("mapping_value_hash")
+    assert not ledger.schedule_stamp_verified(schedule, dest_db="postgresql")
 
 
 def _schedule_body(source, destination, maps, name, decision="", ddl=""):

@@ -1,15 +1,4 @@
-"""Q1 (train review): a stored decision stamp keeps a schedule running.
-
-Q1: a schedule stamped on feature/Cleanup (70cb4669c) must keep running after
-this release unless its plan really changed. This release reclassified
-PostgreSQL uuid -> Snowflake STRING/TEXT/VARCHAR (lossy -> lossless) and
-replanned bit(1) -> MySQL (BOOLEAN -> BIT(1)) and unbounded varbit -> MySQL
-(BIT(64) -> LONGTEXT). The fixture freezes the stamps the merge-base code
-minted for those Maps (tests/fixtures/decision_stamps_feature_cleanup_70cb4669c.json,
-made by running build_artifact_from_mappings / approved_mapping_ddl_fingerprint
-at 70cb4669c); every one is enforced on the new code here.
-
-"""
+"""Historical decision stamps cannot prove the approved value transforms."""
 
 from __future__ import annotations
 
@@ -57,7 +46,7 @@ def _enforce(case: dict, maps: list[dict], *, live: dict | None, exists: bool):
 
 
 @pytest.mark.parametrize("name", _CASES)
-def test_a_feature_cleanup_stamp_of_an_unchanged_map_still_runs(name):
+def test_a_feature_cleanup_stamp_requires_revalidation(name):
     case = _FIX["cases"][name]
     exists = name.endswith("|existing")
     live = None
@@ -65,20 +54,20 @@ def test_a_feature_cleanup_stamp_of_an_unchanged_map_still_runs(name):
         live = {"id": "bigint" if case["dest_db"] == "mysql" else "NUMBER(38,0)",
                 "c": _LIVE_OLD.get(case["column_ddl"]["c"], case["column_ddl"]["c"])}
     err, art = _enforce(case, case["mappings"], live=live, exists=exists)
-    assert err is None, (name, err)
-    assert art is not None
-    # The Map -> DDL identity stamp the schedule carries is still accepted.
+    assert err and "validate" in err.lower(), (name, err)
+    assert art is None
+    # DDL identity alone is still compatible, but cannot approve the decision.
     assert assert_ddl_identity(case["ddl_identity_hash"], case["mappings"], dest_db=case["dest_db"],
                                allow_previous_release=True)
 
 
 @pytest.mark.parametrize("name", [n for n in _CASES if n.startswith(("bit1", "varbit_"))
                                   and n.endswith("|existing")])
-def test_an_existing_table_may_hold_either_releases_type_but_not_a_third(name):
+def test_old_stamp_cannot_authorize_existing_table_regardless_of_carrier(name):
     case = _FIX["cases"][name]
     new_type = "bit(1)" if name.startswith("bit1") else "longtext"
     err, _ = _enforce(case, case["mappings"], live={"id": "bigint", "c": new_type}, exists=True)
-    assert err is None, err
+    assert err and "validate" in err.lower()
     err, art = _enforce(case, case["mappings"], live={"id": "bigint", "c": "varchar(5)"}, exists=True)
     assert err and art is None
 
@@ -94,7 +83,7 @@ def test_a_real_plan_change_is_still_refused(name):
 
 
 @pytest.mark.parametrize("name", [n for n in _CASES if n.endswith("|create_new")])
-def test_the_schedule_side_checks_keep_the_old_stamp(name, monkeypatch, tmp_path):
+def test_the_schedule_side_checks_refuse_the_old_stamp(name, monkeypatch, tmp_path):
     from services import stamp_key_records
     from services.schedule_approvals import create_new_stamp_matches_schedule
 
@@ -111,7 +100,7 @@ def test_the_schedule_side_checks_keep_the_old_stamp(name, monkeypatch, tmp_path
         sync_mode="incremental_append", stream_contracts=[], source_connector_id="",
         workspace_id="", source_schema_fingerprint=_FIX["source_fingerprint"],
     )
-    assert create_new_stamp_matches_schedule(sched, dest_db=case["dest_db"])
+    assert not create_new_stamp_matches_schedule(sched, dest_db=case["dest_db"])
 
 
 def _art(maps: list[dict]):
@@ -138,8 +127,7 @@ def test_classification_is_not_plan_content_but_a_risk_contract_is():
 
 
 @pytest.mark.parametrize("name", [n for n in _CASES if n.endswith("|create_new")])
-def test_saving_the_schedule_keeps_its_old_stamp(name, monkeypatch):
-    """The save path (align_schedule_decision_hash) keeps a stamp it can replay."""
+def test_schedule_replay_does_not_accept_old_stamp(name, monkeypatch):
     from services.schedule_decision_stamp import replay_decision_hashes
 
     case = _FIX["cases"][name]
@@ -153,4 +141,4 @@ def test_saving_the_schedule_keeps_its_old_stamp(name, monkeypatch):
         "mappings": case["mappings"], "dest_connector_id": "dst", "source_connector_id": "src",
         "sync_mode": "incremental_append", "source_schema_fingerprint": _FIX["source_fingerprint"],
     })
-    assert case["content_hash"] in hashes, name
+    assert case["content_hash"] not in hashes, name

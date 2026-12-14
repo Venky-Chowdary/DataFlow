@@ -166,10 +166,12 @@ def _operator_contract_maps(request, mappings: list) -> list:
     from services.conversion_contract import bind_stream_maps
 
     # Every stream's own Map rows are part of the approval (security re-check F1c).
-    out.stream_maps = bind_stream_maps(
+    bound = bind_stream_maps(
         out, list(getattr(request, "stream_contracts", None) or []),
         dest_db=str(getattr(getattr(request, "destination", None), "format", "") or ""),
-    ).stream_maps
+    )
+    out.stream_maps = bound.stream_maps
+    out.stream_value_maps = bound.stream_value_maps
     return out
 
 

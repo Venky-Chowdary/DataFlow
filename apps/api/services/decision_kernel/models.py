@@ -191,6 +191,7 @@ class DecisionArtifact:
     #: decision was made for. Emitted only when set, so every artifact made
     #: without a model keeps its exact bytes and content_hash.
     document_model_hash: str = ""
+    mapping_value_hash: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -215,6 +216,8 @@ class DecisionArtifact:
         }
         if self.document_model_hash:
             out["document_model_hash"] = self.document_model_hash
+        if self.mapping_value_hash:
+            out["mapping_value_hash"] = self.mapping_value_hash
         return out
 
     def to_json(self, *, indent: int | None = 2) -> str:
@@ -559,6 +562,7 @@ def build_decision_artifact(
     artifact_id: str | None = None,
     created_at: str | None = None,
     document_model_hash: str = "",
+    mapping_value_hash: str = "",
 ) -> DecisionArtifact:
     """Construct an immutable DecisionArtifact with content_hash stamped."""
     draft = DecisionArtifact(
@@ -582,6 +586,7 @@ def build_decision_artifact(
         policy_signature="",
         content_hash="",
         document_model_hash=document_model_hash,
+        mapping_value_hash=mapping_value_hash,
     )
     content_hash = compute_content_hash(draft.to_dict())
     return DecisionArtifact(
@@ -604,6 +609,7 @@ def build_decision_artifact(
         policy_signature=draft.policy_signature,
         content_hash=content_hash,
         document_model_hash=draft.document_model_hash,
+        mapping_value_hash=draft.mapping_value_hash,
     )
 
 
@@ -700,6 +706,7 @@ def decision_artifact_from_dict(data: Mapping[str, Any]) -> DecisionArtifact:
         policy_signature=str(data.get("policy_signature") or ""),
         content_hash=str(data.get("content_hash") or ""),
         document_model_hash=str(data.get("document_model_hash") or ""),
+        mapping_value_hash=str(data.get("mapping_value_hash") or ""),
     )
     if art.content_hash and art.content_hash.lower() not in accepted_stamps(art):
         raise ValueError(

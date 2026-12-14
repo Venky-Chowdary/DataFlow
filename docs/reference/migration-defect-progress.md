@@ -18,14 +18,19 @@ class, including locally reproduced `none`-to-`upper` and `upper`-to-`none`
 changes. This can require revalidation after a software upgrade reclassifies a
 conversion even if the mapping itself is unchanged.
 
+Decision artifacts now include a versioned digest of declared mapping transforms,
+crosswalks and relevant flags, including each selected stream's own mapping.
+Both supplied artifacts and hash-only replay refuse a changed digest. Schedule
+re-stamping also checks the recorded digest, mapped source types, sync mode and
+error policy rather than relying on destination DDL alone. Old approvals and
+old schedule ledger records without this evidence require a fresh Validate;
+they cannot prove which value transformations were approved.
+
 These are narrow protections, not complete approval binding. They compare the
 types declared in the artifact and request, not an independently observed source
-schema. A local reproduction still accepts `upper`-to-`lower` and crosswalk
-changes when the conversion class stays the same; strict expected-failure tests
-record both gaps. The artifact does not bind the exact transformation or
-crosswalk. Do not rely on this check as proof that all mapping changes are
-approved. Full transform and policy binding, a trusted source observation,
-live execution, and end-to-end route acceptance remain open.
+schema. Other execution policies and transformations outside the listed mapping
+fields are not proven bound. A trusted source observation, live execution, and
+end-to-end route acceptance remain open.
 
 ## CDC: transformed primary keys and deletes
 
