@@ -32,6 +32,10 @@ reproduced acceptance of a changed source fingerprint after that replacement
 for an existing destination; the original Validate hash is now retained and
 Execute checks it. Schedules whose saved mapping cannot replay the original
 approval may require a fresh Validate rather than an automatic re-stamp.
+The approval ledger also refuses a run or schedule that omits the destination
+connector recorded by Validate; previously a missing connector matched any
+recorded connector. Approvals recorded without a connector cannot establish
+connector identity and retain their prior behavior.
 
 These are narrow protections, not complete approval binding. They compare the
 types declared in the artifact and request, not an independently observed source

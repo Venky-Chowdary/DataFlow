@@ -218,6 +218,35 @@ def test_passing_validate_approves_same_schedule_and_execute(monkeypatch):
     })
 
 
+def test_recorded_connector_cannot_be_omitted_from_schedule_or_execute(monkeypatch):
+    from fastapi import HTTPException
+
+    import services.validate_approvals as ledger
+    from services.decision_kernel import build_artifact_from_mappings
+
+    maps = [{"source": "id", "target": "id", "source_type": "INTEGER",
+             "target_type": "BIGINT"}]
+    art = build_artifact_from_mappings(maps, dest_db="postgresql")
+    artifact = art.to_dict()
+    row = {
+        "decision_hashes": [art.content_hash], "passed": True,
+        "ddl_identity_hash": art.ddl.ddl_identity_hash,
+        "binding": ledger.binding_of({"table": "orders", "connector_id": "dest"}),
+        **{key: artifact[key] for key in ("mapping_value_hash", "source_columns", "sync_mode", "error_policy")},
+    }
+    monkeypatch.setattr(ledger, "approvals", lambda **_: [row])
+    assert not ledger.schedule_stamp_verified({
+        "mappings": maps, "dest_table": "orders",
+        "approved_decision_artifact_hash": art.content_hash,
+    }, dest_db="postgresql")
+    with pytest.raises(HTTPException) as excinfo:
+        ledger.assert_execute_approved({
+            "approved_decision_artifact_hash": art.content_hash,
+            "destination": {"table": "orders"},
+        })
+    assert excinfo.value.detail["code"] == "validate_approval_destination"
+
+
 def test_passing_validate_for_another_table_cannot_rescue_failed_validate(monkeypatch):
     from fastapi import HTTPException
 

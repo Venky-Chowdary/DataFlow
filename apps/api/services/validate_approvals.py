@@ -182,7 +182,7 @@ def _binding_matches(recorded: dict[str, Any], current: dict[str, Any]) -> bool:
         return False
     if rec.get("table") and not current.get("table"):
         return False
-    if rec.get("connector_id") and current.get("connector_id") and rec["connector_id"] != current["connector_id"]:
+    if rec.get("connector_id") and rec["connector_id"] != current.get("connector_id"):
         return False
     recorded_streams = list(rec.get("streams") or [])
     current_streams = list(current.get("streams") or [])
