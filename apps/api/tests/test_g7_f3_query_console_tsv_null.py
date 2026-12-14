@@ -73,9 +73,12 @@ def test_query_console_tsv_text_null_with_formula_guard(console, full_population
     assert [r[1] for r in rows] == ["", None, "\\N", "'=x"]
 
 
-def test_query_console_tsv_default_unchanged(console):
-    data = _export(console, format="tsv", full_population=True, formula_protection="off").json()
-    assert Path(data["path"]).read_bytes() == b"id\tnote\r\n1\t\r\n2\t\r\n3\t\\N\r\n4\t=x\r\n"
+def test_query_console_tsv_default_is_the_product_dialect_on_both_paths(console):
+    """D371: '' is "", NULL an empty cell, text \\N quoted; the stream matches the preview."""
+    want = b'id\tnote\r\n1\t""\r\n2\t\r\n3\t"\\N"\r\n4\t=x\r\n'
+    for full_population in (False, True):
+        data = _export(console, format="tsv", full_population=full_population, formula_protection="off").json()
+        assert Path(data["path"]).read_bytes() == want, full_population
 
 
 @pytest.mark.parametrize("body", [{"format": "csv", "tsv_null": "\\N"}, {"format": "tsv", "tsv_null": "NULL"}])

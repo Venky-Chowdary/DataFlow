@@ -93,11 +93,23 @@ def test_fast_s3_export_quotes_like_csv_and_ends_lf(tmp_path) -> None:
     assert path.read_bytes() == b'id\tnote\n1\t"q""uote"\n2\t\n3\t""\n'
 
 
-def test_append_onto_a_pre_d371_tsv_keeps_its_lf_and_mid_field_quote() -> None:
+def test_append_onto_a_pre_d371_tsv_with_a_raw_quote_is_refused() -> None:
+    import pytest
+
+    from connectors.object_store_incremental import ObjectMergeRefused, _delimited_concat
+
+    # An object an earlier build wrote: a raw mid-field quote. PostgreSQL COPY
+    # opens a quoted section there and swallows the rows appended after it.
+    existing = b'id\tnote\n1\t5" pipe\n2\t"a\nb"\n'
+    incoming = b'id\tnote\n3\t"q""uote"\n4\t""\n'
+    with pytest.raises(ObjectMergeRefused, match="older delimited dialect"):
+        _delimited_concat(existing, incoming, fmt="tsv")
+
+
+def test_append_onto_a_product_dialect_tsv_keeps_its_lf_and_quoted_lf() -> None:
     from connectors.object_store_incremental import _delimited_concat
 
-    # An object an earlier build wrote: LF, a raw mid-field quote, a quoted LF.
-    existing = b'id\tnote\n1\t5" pipe\n2\t"a\nb"\n'
+    existing = b'id\tnote\n1\t"5"" pipe"\n2\t"a\nb"\n'
     incoming = b'id\tnote\n3\t"q""uote"\n4\t""\n'
     assert _delimited_concat(existing, incoming, fmt="tsv") == existing + b'3\t"q""uote"\n4\t""\n'
     # A CRLF incoming batch is re-spelled LF outside quotes only.

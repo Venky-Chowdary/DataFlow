@@ -122,6 +122,11 @@ def _outside_segments(body: bytes, spans: list[tuple[int, int]]):
         yield body[pos:], True
 
 
+def has_bare_quote(body: bytes, delimiter: str | bytes = ",") -> bool:
+    """True when ``body`` is not in the product dialect (a pre-D371 writer's quote)."""
+    return _scan(body, delimiter).bare
+
+
 def record_breaks(body: bytes, delimiter: str | bytes = ",") -> tuple[int, int, int]:
     """``(crlf, bare_lf, bare_cr)`` record breaks outside quoted fields."""
     crlf = lf = cr = 0

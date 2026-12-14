@@ -259,6 +259,18 @@ def _delimited_concat(existing: bytes, new: bytes, *, fmt: str = "") -> bytes | 
     if not old_header or old_header != new_header:
         return None
     delimiter = "\t" if fmt == "tsv" else ","
+    from services.delimited_scan import has_bare_quote
+
+    if has_bare_quote(existing, delimiter):
+        # A raw mid-field or never-closed quote (pre-D371 writer). Readers then
+        # disagree on where its rows end, and an open quote swallows every row
+        # appended after it.
+        raise ObjectMergeRefused(
+            "The existing file was written in an older delimited dialect (a quote "
+            "inside an unquoted field, or a quote that never closes), so appended "
+            "rows would not read back as written. Overwrite the object instead. "
+            "The existing object was not replaced."
+        )
     existing_term = _uniform_record_terminator(existing, delimiter)
     if existing_term is None:
         raise ObjectMergeRefused(

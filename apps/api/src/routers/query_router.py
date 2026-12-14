@@ -1019,7 +1019,6 @@ def _export_full_population_file(connector, body: QueryExportRequest, *, workspa
     download URL, not the rows. Excel and Parquet stay on the preview path
     and say so — they would buffer the population.
     """
-    import csv
     import json
     import uuid
 
@@ -1078,33 +1077,18 @@ def _export_full_population_file(connector, body: QueryExportRequest, *, workspa
     def _on_row(columns: list[str], record: dict[str, Any]) -> None:
         if fmt == "jsonl":
             handle.write(json.dumps(record, default=str) + "\n")
-        elif null_marker:
-            # G7-F3: the TSV \\N convention — NULL \\N, '' an empty cell (export dialect quoting).
+        else:
+            # The preview export's codec (D371): NULL an empty unquoted cell (or
+            # the TSV \\N convention, G7-F3), '' quoted "", CRLF rows. Python's
+            # csv writer spelled NULL and '' alike, so a re-read lost the NULLs.
+            delimiter = "\t" if fmt == "tsv" else ","
             guard = neutralize_export_cell if guard_formulas else (lambda v: v)
             if not writer_box.get("header"):
-                handle.write(format_written_row([guard(c) for c in columns], "\t") + "\r\n")
+                # Alias names are data too: guarded like cells (G7 review M1).
+                handle.write(format_written_row([guard(c) for c in columns], delimiter) + "\r\n")
                 writer_box["header"] = True
             cells = [None if record.get(k) is None else guard(record.get(k)) for k in columns]
-            handle.write(format_written_row(cells, "\t", null_marker=null_marker) + "\r\n")
-        else:
-            writer = writer_box.get("w")
-            if writer is None:
-                writer = csv.DictWriter(
-                    handle,
-                    fieldnames=columns,
-                    extrasaction="ignore",
-                    delimiter="\t" if fmt == "tsv" else ",",
-                )
-                # Alias names are data too: guarded like cells (G7 review M1).
-                writer.writerow(
-                    {c: neutralize_export_cell(c) if guard_formulas else c for c in columns}
-                )
-                writer_box["w"] = writer
-            row = {k: "" if record.get(k) is None else record.get(k) for k in columns}
-            if guard_formulas:
-                # G7: text that would open as a formula is quoted; numbers are not.
-                row = {k: neutralize_export_cell(v) for k, v in row.items()}
-            writer.writerow(row)
+            handle.write(format_written_row(cells, delimiter, null_marker=null_marker) + "\r\n")
         written["n"] += 1
 
     try:
