@@ -104,6 +104,8 @@ export function SchedulesPage({
   const [showForm, setShowForm] = useState(false);
   const [editing, setEditing] = useState<PipelineSchedule | null>(null);
   const [saving, setSaving] = useState(false);
+  const [togglingId, setTogglingId] = useState<string | null>(null);
+  const togglingRef = useRef<string | null>(null);
   const [runningId, setRunningId] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -439,13 +441,25 @@ export function SchedulesPage({
 
   const toggleEnabled = async (sched: PipelineSchedule) => {
     if (!allowOrExplain(scheduleManage)) return;
+    if (togglingRef.current) return;
     const activating = !sched.enabled;
     if (activating) {
-      const ok = await confirm(scheduleActivateConfirm(sched.name || ""));
+      const ok = await confirm(scheduleActivateConfirm(sched));
       if (!ok) return;
+      if (togglingRef.current) return;
     }
+    togglingRef.current = sched.id;
+    setTogglingId(sched.id);
     try {
       await updateSchedule(sched.id, { enabled: activating });
+      const result = scheduleToggleResult(activating, sched.name || "");
+      toast({ title: result.title, message: result.message, tone: "success" });
+      try {
+        await load();
+        void onSchedulesChange?.();
+      } catch (e) {
+        console.error(e);
+      }
     } catch (e) {
       toast({
         title: "Update failed",
@@ -453,15 +467,9 @@ export function SchedulesPage({
         tone: "error",
       });
       console.error(e);
-      return;
-    }
-    const result = scheduleToggleResult(activating, sched.name || "");
-    toast({ title: result.title, message: result.message, tone: "success" });
-    try {
-      await load();
-      void onSchedulesChange?.();
-    } catch (e) {
-      console.error(e);
+    } finally {
+      togglingRef.current = null;
+      setTogglingId(null);
     }
   };
 
@@ -1054,6 +1062,7 @@ export function SchedulesPage({
         }}
         onDelete={() => selectedSchedule && void handleDelete(selectedSchedule.id)}
         onToggle={() => selectedSchedule && void toggleEnabled(selectedSchedule)}
+        toggleBusy={Boolean(selectedSchedule && togglingId === selectedSchedule.id)}
         runRefusal={jobRun.allowed ? "" : jobRun.reason}
         manageRefusal={scheduleManage.allowed ? "" : scheduleManage.reason}
         onResetBreaker={handleResetBreaker}

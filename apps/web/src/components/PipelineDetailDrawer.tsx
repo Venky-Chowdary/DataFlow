@@ -73,6 +73,8 @@ interface PipelineDetailDrawerProps {
   onEdit: () => void;
   onDelete: () => void;
   onToggle: () => void;
+  /** True while Activate/Pause is saving and the list is reloading. */
+  toggleBusy?: boolean;
   /** Why running is refused, when it is — the control says so before it is pressed. */
   runRefusal?: string;
   /** Why changing this schedule is refused, when it is. */
@@ -119,6 +121,7 @@ export function PipelineDetailDrawer({
   onEdit,
   onDelete,
   onToggle,
+  toggleBusy = false,
   runRefusal = "",
   manageRefusal = "",
   onOpenJob,
@@ -336,7 +339,9 @@ export function PipelineDetailDrawer({
       <Button
         size="sm"
         variant="ghost"
-        disabled={Boolean(manageRefusal)}
+        disabled={Boolean(manageRefusal) || toggleBusy}
+        loading={toggleBusy}
+        loadingLabel={sched.enabled ? "Pausing…" : "Activating…"}
         title={manageRefusal || undefined}
         onClick={onToggle}
         leadingIcon={<DtIcon name={sched.enabled ? "pause" : "check"} size={14} />}

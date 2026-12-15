@@ -3,16 +3,36 @@ import { describe, it } from "node:test";
 import { scheduleActivateConfirm, scheduleToggleResult } from "./scheduleToggle.ts";
 
 describe("schedule activate confirm", () => {
-  it("names the schedule and keeps cancel on paused", () => {
-    const options = scheduleActivateConfirm("Nightly orders");
+  const sched = {
+    name: "Nightly orders",
+    interval: "daily",
+    cron: "",
+    timezone: "UTC",
+    next_run_at: null,
+  };
+
+  it("names the schedule, its cadence, and that the next run is computed", () => {
+    const options = scheduleActivateConfirm(sched);
     assert.equal(options.title, "Activate “Nightly orders”?");
     assert.equal(options.confirmLabel, "Activate");
     assert.equal(options.cancelLabel, "Keep paused");
-    assert.equal(options.facts?.[0]?.value, "Nightly orders");
+    assert.equal(options.facts?.find((fact) => fact.label === "Schedule")?.value, "Nightly orders");
+    assert.equal(options.facts?.find((fact) => fact.label === "Cadence")?.value, "Daily");
+    assert.equal(options.facts?.find((fact) => fact.label === "Next run")?.value, "computed on activation");
+  });
+
+  it("prints a known next run in the schedule timezone", () => {
+    const value = scheduleActivateConfirm({
+      ...sched,
+      next_run_at: "2026-01-02T15:04:00Z",
+      timezone: "UTC",
+    }).facts?.find((fact) => fact.label === "Next run")?.value;
+    assert.match(value || "", /2026/);
+    assert.match(value || "", /UTC|GMT/);
   });
 
   it("still names a schedule that has no name", () => {
-    assert.match(scheduleActivateConfirm("  ").title, /This schedule/);
+    assert.match(scheduleActivateConfirm({ ...sched, name: "  " }).title, /This schedule/);
   });
 });
 
