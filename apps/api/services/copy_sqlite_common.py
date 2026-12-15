@@ -110,6 +110,14 @@ def sqlite_bind_from_text(ddl: str, declared: str = "") -> Callable[[str | None]
 def _bind_int(value: str | None) -> int | None:
     if value is None:
         return None
+    from services.schema_inference import leading_zero_identifier
+
+    # int('007') is 7. A leading-zero identifier is not a number the bulk
+    # load may store (D467); the row path quarantines it.
+    if leading_zero_identifier(value):
+        raise FastPathUnavailable(
+            f"INTEGER cell {value!r} keeps a leading zero and is not COPY-safe"
+        )
     try:
         return int(value)
     except (TypeError, ValueError) as exc:
@@ -121,6 +129,12 @@ def _bind_int(value: str | None) -> int | None:
 def _bind_float(value: str | None) -> float | None:
     if value is None:
         return None
+    from services.schema_inference import leading_zero_identifier
+
+    if leading_zero_identifier(value):
+        raise FastPathUnavailable(
+            f"REAL cell {value!r} keeps a leading zero and is not COPY-safe"
+        )
     try:
         return float(value)
     except (TypeError, ValueError) as exc:
@@ -133,7 +147,14 @@ def _bind_decimal_text(value: str | None) -> str | None:
     """Keep the exact digits of a canonical decimal; anything else declines."""
     if value is None:
         return None
-    if CANONICAL_DECIMAL_TEXT.match(value.strip()):
+    from services.schema_inference import leading_zero_identifier
+
+    token = value.strip()
+    if leading_zero_identifier(token):
+        raise FastPathUnavailable(
+            f"DECIMAL cell {value!r} keeps a leading zero and is not COPY-safe"
+        )
+    if CANONICAL_DECIMAL_TEXT.match(token):
         return value
     raise FastPathUnavailable(f"DECIMAL cell {value!r} is not COPY-safe")
 

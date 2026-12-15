@@ -343,3 +343,42 @@ def test_d402_proof_engine_stamps_dedupe_ask_on_overwrite(tmp_path, store):
     job = store.get_job(job_id) or {}
     blob = repr(job)
     assert "dedupe_key_unique" in blob, sorted(job.keys())
+
+
+def test_d467_leading_zero_past_the_infer_window_is_quarantined(store, tmp_path):
+    """007 on row 200 is not in the 100-row type sample. The numeric column must not store 7."""
+    lines = ["id,qty"]
+    for i in range(1, 200):
+        lines.append(f"{i},{i}")
+    lines.append("200,007")
+    lines.append("201,+007")
+    lines.append("202,-007")
+    dest = tmp_path / "d467.db"
+    request = TransferRequest(
+        source=EndpointConfig(kind="file", format="csv"),
+        source_content=("\n".join(lines) + "\n").encode(),
+        source_filename="late.csv",
+        destination=EndpointConfig(kind="database", format="sqlite", database=str(dest), table="t"),
+        sync_mode="full_refresh_overwrite", validation_mode="balanced",
+    )
+    job_id = "d467" + uuid.uuid4().hex[:12]
+    store.update_job_status(job_id, "pending", transfer_request={})
+    result = UniversalTransferEngine().execute_tracked(request, job_id)
+    assert result.success, result.error
+    job = store.get_job(job_id) or {}
+    with sqlite3.connect(dest) as db:
+        types = {r[1]: str(r[2]).upper() for r in db.execute("PRAGMA table_info(t)")}
+        stored = {int(i): v for i, v in db.execute("SELECT id, qty FROM t")}
+    assert "INT" in types.get("qty", ""), types
+    rejected_now = (job.get("destination_summary") or {}).get("rejected_details") or []
+    assert stored.get(200) != 7 and stored.get(200) != "7", (stored.get(200), rejected_now[:2], types)
+    assert stored.get(201) not in {7, "7", 7.0}, stored.get(201)
+    assert 200 not in stored and 201 not in stored and 202 not in stored, {
+        k: stored[k] for k in (200, 201, 202) if k in stored
+    }
+    assert stored[1] == 1 or str(stored[1]) == "1"
+    rejected = (job.get("destination_summary") or {}).get("rejected_details") or []
+    reasons = " ".join(str(r.get("reason") or "") for r in rejected)
+    assert "leading zero" in reasons.lower(), rejected
+    held = {int(r.get("row") or 0) for r in rejected}
+    assert {200, 201, 202} <= held, rejected

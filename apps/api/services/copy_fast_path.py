@@ -733,6 +733,14 @@ def text_cell_copy_safe(
     from services.decision_kernel import normalize_logical_type
 
     kind = normalize_logical_type(logical) if logical else ""
+    if kind in {"integer", "decimal", "float"}:
+        from services.schema_inference import leading_zero_identifier
+
+        # '007' is a legal integer spelling for every bulk loader, and each
+        # one stores 7. That is silent data loss, so the row path quarantines
+        # it (D467). '0' and '0.5' stay numbers.
+        if leading_zero_identifier(value):
+            return False
     if kind == "integer":
         if not _CANONICAL_INTEGER_TEXT.match(value):
             return False

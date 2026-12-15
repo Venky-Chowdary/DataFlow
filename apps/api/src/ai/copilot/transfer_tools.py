@@ -301,6 +301,30 @@ def _raw_might_keep_a_leading_zero(value: Any) -> bool:
     return text[0] == "0" and text[1] != "."
 
 
+def _plan_sample_size_warnings(
+    source_kind: str, source_format: str, sample_rows: list[dict[str, Any]]
+) -> list[dict[str, str]]:
+    """Say how many rows decided the plan's column types (D467).
+
+    The planner reads a bounded sample. A leading zero past that window is
+    not visible here; the write quarantines it instead of storing the number
+    with the zero removed.
+    """
+    from services.preflight_source_kind import source_is_record_batch
+
+    if not source_is_record_batch(source_kind, source_format) or not sample_rows:
+        return []
+    count = len(sample_rows)
+    return [{
+        "id": "plan_sample_size",
+        "message": (
+            f"Column types were decided from the first {count} sampled rows. "
+            "A leading zero past that sample is quarantined at write, not stored "
+            "as a number with the zero removed."
+        ),
+    }]
+
+
 def _column_samples(rows: list[dict[str, Any]], columns: list[str]) -> dict[str, list[str]]:
     """Per-column sample values, nulls excluded, in the pipeline's shape.
 
@@ -2023,7 +2047,12 @@ def plan_transfer(
             "validation_mode": validation_mode,
             "source_filter": row_rules["source_filter"],
             "warnings": null_dropping_warnings(row_rules["source_filter"])
-            + ([append_key_note] if append_key_note else []),
+            + ([append_key_note] if append_key_note else [])
+            + _plan_sample_size_warnings(
+                str(src_conn.get("kind") or "database"),
+                _engine_format(src_info),
+                sample_rows,
+            ),
             "stream_contracts": row_rules["stream_contracts"],
             "data_rules": _data_rules_preview(row_rules, applied_rules, cadence),
             "mapped_count": len(mappings),

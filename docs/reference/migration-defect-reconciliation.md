@@ -15,8 +15,9 @@ pass) or `Closed with evidence`.
 `story-specific` in Rules means the inventory states the rule in prose
 rather than citing R1–R12.
 
-Totals: 132 stories — P0 13, P1 47, P2 50, P3 22.
+Totals: 133 stories — P0 13, P1 48, P2 50, P3 22.
 DW-D462, DW-D465 and DW-D466 were added from the QA retest on `94eec6264`.
+DW-D467 is a silent-loss defect that also exists on the base branch.
 DW-D463 is included from QA round 91.
 Statuses QA marked in that retest are `Verified (QA)`. D299 and DW-U1 are deployed on `94eec6264`; the QA retest was blocked by the environment.
 
@@ -167,3 +168,4 @@ the strength of the PR.
 | DW-D462 | A propagate_columns schedule into MongoDB must carry a new source column | P1 | Schedules | M | — (new, QA round 91) | R6, R8, story-specific | Open | | Still open on `94eec6264`. PG to Mongo propagate_columns refused `neither mapped nor declared omitted: tier`. Also on `cb16e0f681f5` jobs `6b2061f2993cb99ce2afbf86`, `6b20625b993cb99ce2afbfe3`, `6b2062b9993cb99ce2afc00b`. |
 | DW-D465 | A failed incremental_append must report the partial rows it left, and the next run must not blame outside this pipeline | P2 | Verification/proof | S | — (new, QA round 92) | R9, R11 | Open | | Reproduced on `1a83a0054ce6`: QAR92-D463C run 3 `6b1b72da66ba7cf1eedeaebf` (1,024 rows left, rows_written unmeasured), run 4 refused rows modified outside this pipeline. Not re-run on `94eec6264`. |
 | DW-D466 | A SQL Server widen that keeps NVARCHAR must not also widen an unrelated INT column to BIGINT | P3 | Sync mode | S | — (new, QA retest of DW-D368) | R3, story-specific | Open | | `94eec6264` job `6b2098e32a78d1be17b27be0`. The NVARCHAR widen is kept (DW-D368 partial). The same DDL widens an unrelated `qty` INT to BIGINT. |
+| DW-D467 | A leading-zero identifier past the plan sample must be quarantined at write, never stored as the number with the zero removed | P1 | Transforms | M | — (new, silent data loss on the base branch) | R3, R8, story-specific | Open | | Reproduced on the base branch: the S3 plan samples 50 rows, a CSV of plain ints with `007` on row 200 is planned as an integer, and the run stored 7 with no warning. The write now quarantines `007`, `+007` and `-007`, and the plan names the sample size. File run, execute and schedule share that write. Proof: `apps/api/tests/test_d319_d402_file_inference_and_dedupe.py`, `apps/api/tests/test_d319_plan_then_run_leading_zero_e2e.py`. QA has not verified. |
