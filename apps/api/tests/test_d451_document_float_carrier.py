@@ -7,11 +7,11 @@ Oracle ``NUMBER(38,10)``. A binary64 expansion needs more scale than that
 floor, so the writer quarantined the row (``decimal does not fit``) even
 though ``DOUBLE`` / ``FLOAT`` / ``BINARY_DOUBLE`` would have held it.
 
-Rules: docs/migration-rules.md §1 (the carrier must hold every source value)
-and §11 (an exact decimal that binary64 cannot spell stays decimal; it is
-not rounded through float). An existing destination ``DECIMAL`` column is
-not retyped: float→decimal stays lossy and the scale-loss quarantine still
-names the column.
+BR-05: no silent precision loss. A written scale, a fraction a double cannot
+spell, or an integer past ±2^53 stays DECIMAL and is never joined up to FLOAT.
+BR-06: scale is preserved or disclosed. ``1000.00`` does not become ``1000.0``.
+Every source row is written, quarantined with a reason, or explicitly filtered.
+An existing destination ``DECIMAL`` column is not retyped.
 """
 
 from __future__ import annotations
@@ -66,12 +66,13 @@ def test_float_expansion_does_not_fit_the_fixed_decimal_floor():
 def test_dynamodb_fractional_n_that_a_float_spells_is_float():
     assert infer_logical_from_native(Decimal("1.5")) == "FLOAT"
     assert infer_logical_from_native(Decimal(str(_RATIOS[3]))) == "FLOAT"
-    assert infer_logical_from_native(Decimal("2000.50")) == "FLOAT"
+    assert infer_logical_from_native(3.0) == "FLOAT"
     assert infer_logical_from_native(Decimal("3")) == "INTEGER"
     assert infer_logical_from_native(5) == "INTEGER"
-    # Integral value with a written scale is still a decimal (money scale).
+    # A written scale stays decimal (BR-06). A double would drop the zeros.
     assert infer_logical_from_native(Decimal("1000.00")) == "DECIMAL"
-    # A fraction binary64 cannot spell stays an exact decimal.
+    assert infer_logical_from_native(Decimal("2000.50")) == "DECIMAL"
+    # A fraction binary64 cannot spell stays an exact decimal (BR-05).
     assert infer_logical_from_native(_EXACT) == "DECIMAL"
     assert infer_logical_from_native(_WIDE) == "DECIMAL"
 
@@ -158,14 +159,14 @@ def test_qdrant_ratio_scroll_types_float_and_auto_creates_ieee(monkeypatch):
     native = (batch.meta or {}).get("native_types") or {}
     assert native.get("ratio") == "FLOAT"
     assert native.get("qty") == "INTEGER"
-    assert native.get("wide") == "DECIMAL"
+    assert str(native.get("wide") or "").upper().startswith("DECIMAL")
     assert len(batch.rows) == 30
 
     info = _introspect_qdrant(host="qdrant.test", table="docs")
     by_name = {c["name"]: c["inferred_type"] for c in info["columns"]}
     assert by_name["ratio"] == "FLOAT"
     assert by_name["qty"] == "INTEGER"
-    assert by_name["wide"] == "DECIMAL"
+    assert str(by_name["wide"]).upper().startswith("DECIMAL")
     for dest, expected in _CREATE_NEW.items():
         assert _float_stamp(by_name["ratio"], dest, "qdrant") == expected
 
@@ -204,7 +205,7 @@ def test_redis_json_ratio_types_float(monkeypatch):
     native = (batch.meta or {}).get("native_types") or {}
     assert native.get("ratio") == "FLOAT"
     assert native.get("qty") == "INTEGER"
-    assert native.get("wide") == "DECIMAL"
+    assert str(native.get("wide") or "").upper().startswith("DECIMAL")
     assert len(batch.rows) == 30
     for dest, expected in _CREATE_NEW.items():
         assert _float_stamp(native["ratio"], dest, "redis") == expected
@@ -268,6 +269,88 @@ def test_existing_decimal_column_is_not_retyped_and_stays_lossy():
         source_db="qdrant",
         dest_table_exists=True,
     )
+
+
+def test_exact_only_votes_do_not_resolve_to_float():
+    """BR-05. Any exact-only value keeps DECIMAL. A double must not round it."""
+    from services.type_lattice import document_field_carriers, decimal_envelope
+    from services.type_system import parse_numeric_precision_scale
+
+    cases = [
+        [Decimal("1000.00"), Decimal("2000.50")],
+        [Decimal("1.10"), Decimal("1.55")],
+        [Decimal("99999999999.999999"), 1.5],
+        [2**70, 1.5],
+    ]
+    for values in cases:
+        carrier = document_field_carriers([{"v": v} for v in values])["v"]
+        assert not carrier.upper().startswith("FLOAT"), (values, carrier)
+        assert carrier.upper().startswith("DECIMAL"), (values, carrier)
+        envelope = decimal_envelope(values)
+        precision, scale = parse_numeric_precision_scale(envelope)
+        assert precision is not None and scale is not None, envelope
+        for value in values:
+            assert fits_decimal(value, precision, scale), (value, envelope)
+
+
+def test_whole_python_floats_stay_float_across_a_later_fraction():
+    """Run 1 samples 3.0/4.0/6.0. Run 2 adds 2.5. The type does not flip to BIGINT."""
+    from services.type_lattice import document_field_carriers
+
+    run1 = [{"ratio": 3.0}, {"ratio": 4.0}, {"ratio": 6.0}]
+    assert document_field_carriers(run1)["ratio"] == "FLOAT"
+    run2 = run1 + [{"ratio": 2.5}]
+    assert document_field_carriers(run2)["ratio"] == "FLOAT"
+    from connectors.sql_bind import coerce_float_wire
+
+    # The FLOAT column accepts the later fraction. It is not refused as an integer.
+    assert coerce_float_wire(3.0, ddl_type="DOUBLE", engine="mysql") == 3.0
+    assert coerce_float_wire(2.5, ddl_type="DOUBLE", engine="mysql") == 2.5
+    # A declared payload schema is the type, not the sample.
+    from services.type_lattice import apply_document_number_carriers
+
+    stamped = apply_document_number_carriers(
+        {"ratio": "FLOAT"}, {"ratio": "INTEGER"}
+    )
+    assert stamped["ratio"] == "INTEGER"
+
+
+def test_json_number_text_uses_the_same_lattice():
+    """Kafka JSON and JSON/JSONL text go through infer_column, not a second rule."""
+    from services.schema_inference import infer_column
+
+    assert infer_column(["0.14285714285714285"])["logical_type"] == "FLOAT"
+    assert infer_column(["1.5"], json_numbers=True)["logical_type"] == "FLOAT"
+    mixed = infer_column(
+        ["99999999999.999999", "1.5"], json_numbers=True
+    )["logical_type"]
+    assert mixed.startswith("DECIMAL"), mixed
+    assert fits_decimal("99999999999.999999", 17, 6)
+    assert fits_decimal("1.5", 17, 6)
+
+
+def test_nonfinite_floats_quarantine_where_the_engine_cannot_store_them():
+    """MySQL, MariaDB and SQL Server cannot store NaN or Infinity. Oracle can."""
+    import math
+
+    from connectors.sql_bind import coerce_float_wire
+
+    for engine, ddl in (
+        ("mysql", "DOUBLE"),
+        ("mariadb", "DOUBLE"),
+        ("sqlserver", "FLOAT"),
+    ):
+        for value in (float("nan"), float("inf"), float("-inf"), "NaN", "Infinity"):
+            with pytest.raises(ValueError, match="NaN|Infinity"):
+                coerce_float_wire(value, ddl_type=ddl, engine=engine)
+    for value in (float("nan"), float("inf"), "NaN", "Infinity"):
+        bound = coerce_float_wire(value, ddl_type="BINARY_DOUBLE", engine="oracle")
+        if isinstance(value, str) and value.lower() == "nan" or (
+            isinstance(value, float) and value != value
+        ):
+            assert math.isnan(bound)
+        else:
+            assert math.isinf(bound)
 
 
 @pytest.mark.parametrize("source_db", ["qdrant", "dynamodb", "redis"])

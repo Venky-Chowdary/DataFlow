@@ -863,7 +863,15 @@ def infer_topic_schema(
 
         records = [dict(zip(batch.headers, row)) for row in batch.rows]
         inferred = FileParser.infer_schema(records) if records else {}
-        schema = {h: inferred.get(h, "TEXT") for h in batch.headers}
+        from services.schema_inference import infer_column
+
+        schema = {}
+        for header in batch.headers:
+            cells = [row.get(header) for row in records if row.get(header) not in (None, "")]
+            typed = infer_column(
+                [str(cell) for cell in cells], field_name=header, json_numbers=True
+            )["logical_type"] if cells else ""
+            schema[header] = typed or inferred.get(header, "TEXT")
         return schema, schema, registry_warning
     except Exception:
         return {h: "TEXT" for h in batch.headers}, {}, registry_warning

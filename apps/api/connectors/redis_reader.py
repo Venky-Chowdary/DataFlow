@@ -186,7 +186,9 @@ def load_redis_json_doc(raw: Any) -> Any:
             raw = raw.decode("utf-8")
         if not isinstance(raw, str):
             return None
-        return json_loads_exact(raw)
+        # keep_literals so ``1000.00`` is not demoted to float 1000.0 before
+        # the scale is classified (BR-06).
+        return json_loads_exact(raw, keep_literals=True)
     except (TypeError, ValueError, UnicodeDecodeError, json.JSONDecodeError):
         return None
 
