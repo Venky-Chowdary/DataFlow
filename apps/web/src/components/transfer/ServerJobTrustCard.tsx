@@ -2,9 +2,11 @@ import { useEffect, useRef, useState, type ComponentProps } from "react";
 import { fetchJob } from "../../lib/api";
 import type { JobTrustScore } from "../../lib/jobTrustScore";
 import type { JobProgress } from "../../lib/types";
+import { isJobTerminal } from "../../lib/uiUtils";
 import { JobTrustScoreCard } from "./JobTrustScoreCard";
 
-type LoadJob = (jobId: string) => Promise<Pick<JobProgress, "trust">>;
+type LoadedJob = Pick<JobProgress, "trust" | "status">;
+type LoadJob = (jobId: string) => Promise<LoadedJob>;
 
 function usableTrust(trust: JobProgress["trust"] | JobTrustScore | null | undefined): JobTrustScore | null {
   if (!trust || typeof trust.score !== "number" || !trust.grade || trust.grade === "pending" || !trust.next_action) {
@@ -15,8 +17,10 @@ function usableTrust(trust: JobProgress["trust"] | JobTrustScore | null | undefi
 
 /**
  * The result dashboard's trust card. The score is the job detail, or the
- * stream frame while that read is in flight. A failed read is retried once.
- * With no stream trust after that, the card says Trust unavailable.
+ * stream frame while that read is in flight. A thrown read, and a terminal
+ * job whose detail has no usable trust, are retried once. With no stream
+ * trust after that, or with no job id, the card says Trust unavailable.
+ * A live job with no score yet stays Pending.
  */
 export function ServerJobTrustCard({
   jobId,
@@ -30,13 +34,13 @@ export function ServerJobTrustCard({
 } & Omit<ComponentProps<typeof JobTrustScoreCard>, "job" | "unavailable">) {
   const loadRef = useRef(loadJob);
   loadRef.current = loadJob;
+  const id = String(jobId || "").trim();
   const [detail, setDetail] = useState<JobTrustScore | null>(null);
-  const [unavailable, setUnavailable] = useState(false);
+  const [unavailable, setUnavailable] = useState(!id);
 
   useEffect(() => {
-    const id = String(jobId || "").trim();
     setDetail(null);
-    setUnavailable(false);
+    setUnavailable(!id);
     if (!id) return;
     let cancelled = false;
     const run = async () => {
@@ -46,9 +50,16 @@ export function ServerJobTrustCard({
           const job = await loadRef.current(id);
           if (cancelled) return;
           const trust = usableTrust(job.trust);
-          setDetail(trust);
-          setUnavailable(false);
-          return;
+          if (trust) {
+            setDetail(trust);
+            setUnavailable(false);
+            return;
+          }
+          if (!isJobTerminal(job.status)) {
+            setDetail(null);
+            setUnavailable(false);
+            return;
+          }
         } catch {
           if (cancelled) return;
         }
@@ -59,8 +70,9 @@ export function ServerJobTrustCard({
     return () => {
       cancelled = true;
     };
-  }, [jobId]);
+  }, [id]);
 
+  if (!id) return <JobTrustScoreCard job={{}} unavailable {...card} />;
   const stream = usableTrust(streamTrust);
   if (detail) return <JobTrustScoreCard job={{ trust: detail }} {...card} />;
   if (stream) return <JobTrustScoreCard job={{ trust: stream }} {...card} />;
