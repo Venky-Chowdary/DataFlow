@@ -1470,23 +1470,18 @@ def plan_destination_evolution(
         })
 
     if adopt_unmapped:
-        covered = {str(m.get("source") or "").lower() for m in planned}
-        for col in source_columns:
-            if not col or str(col).lower() in covered:
-                continue
-            entry = propagated_mapping_entry(
-                str(col), reason="unmapped_propagate", source_schema=source_schema
-            )
-            entry["create_new"] = True
-            planned.append(entry)
-            covered.add(str(col).lower())
-            types.setdefault(str(col), str(ci_get(source_schema, str(col)) or "VARCHAR"))
+        planned, adopted = adopt_unmapped_columns(
+            planned, source_columns=source_columns, source_schema=source_schema
+        )
+        for entry in adopted:
+            name = str(entry.get("source") or "")
+            types.setdefault(name, str(ci_get(source_schema, name) or "VARCHAR"))
             applied.append({
-                "source": str(col),
-                "target": str(col),
+                "source": name,
+                "target": name,
                 "propagated": True,
                 "propagate_reason": "unmapped_propagate",
-                "new_type": types[str(col)],
+                "new_type": types[name],
             })
     return planned, types, applied
 
@@ -1551,6 +1546,36 @@ def propagated_mapping_entry(
     if renamed_from:
         entry["renamed_from"] = renamed_from
     return entry
+
+
+def adopt_unmapped_columns(
+    mappings: list[dict[str, Any]] | None,
+    *,
+    source_columns: list[str],
+    source_schema: dict[str, str] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Map each source column nobody mapped and nobody declared omitted.
+
+    A propagate policy carries that column. On a table it is an ADD COLUMN.
+    On a document or key-value sink there is no DDL, and the field is still
+    written: leaving it unmapped is what refused ``tier`` into MongoDB (D462).
+    An intentional omit stays omitted, because its source is already covered.
+    """
+    planned = [dict(m) for m in (mappings or []) if isinstance(m, dict)]
+    covered = {str(m.get("source") or "").lower() for m in planned if m.get("source")}
+    applied: list[dict[str, Any]] = []
+    for col in source_columns:
+        name = str(col or "").strip()
+        if not name or name.lower() in covered:
+            continue
+        entry = propagated_mapping_entry(
+            name, reason="unmapped_propagate", source_schema=source_schema
+        )
+        entry["create_new"] = True
+        planned.append(entry)
+        covered.add(name.lower())
+        applied.append(entry)
+    return planned, applied
 
 
 def apply_propagate_mappings(
