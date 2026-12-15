@@ -25,6 +25,13 @@ import { PermissionNotice } from "../components/PermissionNotice";
 import { useConfirm } from "../components/ui/ConfirmDialog";
 import { recoveryConfirmOptions } from "../lib/scheduleRecovery";
 import {
+  ACTIVATE_PREVIEW_TIMEOUT_MS,
+  activatePreviewInstant,
+  scheduleActivateConfirm,
+  schedulePreviewRequest,
+  scheduleToggleResult,
+} from "../lib/scheduleToggle";
+import {
   applyGitopsManifest,
   createSchedule,
   planScheduleMappings,
@@ -34,6 +41,7 @@ import {
   fetchContractBreaker,
   fetchOpenScheduleApprovals,
   fetchOpsFreshness,
+  previewScheduleNextRuns,
   fetchScheduleIntervals,
   fetchSchedules,
   planGitopsManifest,
@@ -94,7 +102,7 @@ export function SchedulesPage({
   const { toast } = useToast();
   const scheduleManage = useWriteGate(PERMISSIONS.scheduleManage);
   const jobRun = useWriteGate(PERMISSIONS.jobRun);
-  const { confirm } = useConfirm();
+  const { confirm, revise } = useConfirm();
   const [schedules, setSchedules] = useState<PipelineSchedule[]>([]);
   const [intervals, setIntervals] = useState<ScheduleIntervals | null>(null);
   const [loading, setLoading] = useState(true);
@@ -103,6 +111,13 @@ export function SchedulesPage({
   const [showForm, setShowForm] = useState(false);
   const [editing, setEditing] = useState<PipelineSchedule | null>(null);
   const [saving, setSaving] = useState(false);
+  const [togglingId, setTogglingId] = useState<string | null>(null);
+  const [toggleActivating, setToggleActivating] = useState(false);
+  const togglingRef = useRef<string | null>(null);
+  const activateGen = useRef(0);
+  const previewAbortRef = useRef<AbortController | null>(null);
+  const selectedIdRef = useRef<string | null>(null);
+  const drawerOpenRef = useRef(false);
   const [runningId, setRunningId] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -436,13 +451,65 @@ export function SchedulesPage({
     setSaving(false);
   };
 
+  selectedIdRef.current = selectedId;
+  drawerOpenRef.current = drawerOpen;
+  useEffect(() => {
+    if (!togglingRef.current) return;
+    if (selectedId === togglingRef.current && drawerOpen) return;
+    activateGen.current += 1;
+    if (previewAbortRef.current && !previewAbortRef.current.signal.aborted) {
+      previewAbortRef.current.abort("closed");
+    }
+  }, [selectedId, drawerOpen]);
+
   const toggleEnabled = async (sched: PipelineSchedule) => {
     if (!allowOrExplain(scheduleManage)) return;
+    if (togglingRef.current) return;
+    const activating = !sched.enabled;
+    const clicked = sched;
+    togglingRef.current = clicked.id;
+    setToggleActivating(activating);
+    setTogglingId(clicked.id);
+    const generation = ++activateGen.current;
+    const preview = new AbortController();
+    previewAbortRef.current = preview;
     try {
-      await updateSchedule(sched.id, { enabled: !sched.enabled });
-      await load();
-      void onSchedulesChange?.();
-      toast({ title: sched.enabled ? "Schedule paused" : "Schedule activated", tone: "success" });
+      if (activating) {
+        const stillThisDialog = () => activateGen.current === generation
+          && selectedIdRef.current === clicked.id
+          && drawerOpenRef.current;
+        const timer = window.setTimeout(() => {
+          if (!preview.signal.aborted) preview.abort("timeout");
+        }, ACTIVATE_PREVIEW_TIMEOUT_MS);
+        void previewScheduleNextRuns(schedulePreviewRequest(clicked), { signal: preview.signal })
+          .then((answer) => {
+            if (!stillThisDialog()) return;
+            revise(scheduleActivateConfirm(clicked, activatePreviewInstant(answer)).facts ?? []);
+          })
+          .catch((error: unknown) => {
+            if (!stillThisDialog()) return;
+            if (preview.signal.reason === "cancel" || preview.signal.reason === "closed") return;
+            if (error instanceof Error && error.name !== "AbortError" && preview.signal.reason !== "timeout") {
+              console.error(error);
+            }
+            revise(scheduleActivateConfirm(clicked, null).facts ?? []);
+          })
+          .finally(() => window.clearTimeout(timer));
+        const ok = await confirm(scheduleActivateConfirm(clicked, "calculating"));
+        activateGen.current += 1;
+        if (!preview.signal.aborted) preview.abort(ok ? "confirmed" : "cancel");
+        if (!ok) return;
+        if (togglingRef.current !== clicked.id) return;
+      }
+      await updateSchedule(clicked.id, { enabled: activating });
+      const result = scheduleToggleResult(activating, clicked.name || "");
+      toast({ title: result.title, message: result.message, tone: "success" });
+      try {
+        await load();
+        void onSchedulesChange?.();
+      } catch (e) {
+        console.error(e);
+      }
     } catch (e) {
       toast({
         title: "Update failed",
@@ -450,6 +517,11 @@ export function SchedulesPage({
         tone: "error",
       });
       console.error(e);
+    } finally {
+      if (togglingRef.current === clicked.id) {
+        togglingRef.current = null;
+        setTogglingId(null);
+      }
     }
   };
 
@@ -1042,6 +1114,8 @@ export function SchedulesPage({
         }}
         onDelete={() => selectedSchedule && void handleDelete(selectedSchedule.id)}
         onToggle={() => selectedSchedule && void toggleEnabled(selectedSchedule)}
+        toggleBusy={Boolean(selectedSchedule && togglingId === selectedSchedule.id)}
+        toggleBusyLabel={toggleActivating ? "Activating…" : "Pausing…"}
         runRefusal={jobRun.allowed ? "" : jobRun.reason}
         manageRefusal={scheduleManage.allowed ? "" : scheduleManage.reason}
         onResetBreaker={handleResetBreaker}
