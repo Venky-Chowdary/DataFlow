@@ -19,6 +19,24 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 
+def _samples_keeping_leading_zero(
+    column: str, head: list[dict[str, Any]], rows: list[dict[str, Any]] | None
+) -> list[str]:
+    """First rows, plus one leading-zero identifier if it sits further down."""
+    from services.schema_inference import leading_zero_identifier
+    from services.value_serializer import wire_cell_text
+
+    values = [wire_cell_text(row.get(column, "")) for row in head]
+    for row in rows or []:
+        text = wire_cell_text(row.get(column, ""))
+        if text in values:
+            continue
+        if leading_zero_identifier(text):
+            values.append(text)
+            break
+    return values
+
+
 def build_overwrite_create_new_mappings(
     *,
     columns: list[str],
@@ -65,26 +83,26 @@ def build_overwrite_create_new_mappings(
         from services.data_profiler import source_types_are_authoritative
         from services.mapping_pipeline import run_mapping_pipeline
         from services.preflight_service import confidence_threshold_for_mode
-        from services.value_serializer import wire_cell_text
 
         head = (sample_rows or [])[:8]
         # Preserve SQL NULL. A plain ``cell_to_string(None)`` is ``""``, and a JSON
         # null then looks like a present empty string. That widened a real
         # JSON column to VARCHAR and stored ``{"k":"v"}`` as text.
+        # A leading zero past the first eight rows (``007`` on row 30) is part
+        # of the value. Leaving it out of this sample typed the column integer
+        # and the write stored 7.
+        source_samples = {
+            c: _samples_keeping_leading_zero(c, head, sample_rows)
+            for c in columns
+        }
         source_schemas = [
             {
                 "name": c,
                 "inferred_type": schema.get(c, "string"),
-                "samples": [
-                    wire_cell_text(r.get(c, "")) for r in head
-                ],
+                "samples": source_samples[c],
             }
             for c in columns
         ]
-        source_samples = {
-            c: [wire_cell_text(r.get(c, "")) for r in head]
-            for c in columns
-        }
         overwrite_result = run_mapping_pipeline(
             source_columns=columns,
             target_columns=[],

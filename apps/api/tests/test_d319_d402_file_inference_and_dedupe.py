@@ -93,6 +93,64 @@ def _d319_run(store, tmp_path, column_types=None):
     return result, store.get_job(job_id) or {}, types, ids
 
 
+def test_d319_leading_zero_identifier_is_written_unchanged(store, tmp_path):
+    """Plain integers plus 007 stay text. The run writes 007, not 7."""
+    lines = ["id,qty"]
+    for i in range(1, 30):
+        lines.append(f"{i},{i}")
+    lines.append("30,007")
+    dest = tmp_path / "d319z.db"
+    request = TransferRequest(
+        source=EndpointConfig(kind="file", format="csv"),
+        source_content=("\n".join(lines) + "\n").encode(),
+        source_filename="codes.csv",
+        destination=EndpointConfig(kind="database", format="sqlite", database=str(dest), table="t"),
+        sync_mode="full_refresh_overwrite", validation_mode="balanced",
+    )
+    job_id = "d319z" + uuid.uuid4().hex[:12]
+    store.update_job_status(job_id, "pending", transfer_request={})
+    result = UniversalTransferEngine().execute_tracked(request, job_id)
+    assert result.success, result.error
+    with sqlite3.connect(dest) as db:
+        types = {r[1]: str(r[2]).upper() for r in db.execute("PRAGMA table_info(t)")}
+        stored = {str(i): str(v) for i, v in db.execute("SELECT id, qty FROM t")}
+    assert "INT" not in types.get("qty", ""), types
+    assert stored["30"] == "007", stored
+    assert stored["7"] == "7"
+
+
+def test_d319_dash_is_quarantined_and_nan_is_written_as_nan(store, tmp_path):
+    """A decimal column quarantines '-' and writes 'nan' as NaN (DATA-8)."""
+    lines = ["id,amount"]
+    for i in range(1, 21):
+        lines.append(f"{i},{i}.25")
+    lines.append("21,-")
+    lines.append("22,nan")
+    dest = tmp_path / "d319n.db"
+    request = TransferRequest(
+        source=EndpointConfig(kind="file", format="csv"),
+        source_content=("\n".join(lines) + "\n").encode(),
+        source_filename="amounts.csv",
+        destination=EndpointConfig(kind="database", format="sqlite", database=str(dest), table="t"),
+        mappings=[{"source": c, "target": c} for c in ("id", "amount")],
+        column_types={"id": "BIGINT", "amount": "DECIMAL"},
+        sync_mode="full_refresh_overwrite", validation_mode="balanced",
+        skip_preflight=True,
+    )
+    job_id = "d319n" + uuid.uuid4().hex[:12]
+    store.update_job_status(job_id, "pending", transfer_request={})
+    result = UniversalTransferEngine().execute_tracked(request, job_id)
+    assert result.success, result.error
+    job = store.get_job(job_id) or {}
+    with sqlite3.connect(dest) as db:
+        stored = {int(i): v for i, v in db.execute("SELECT id, amount FROM t")}
+    assert 21 not in stored, stored
+    assert str(stored[22]).lower() == "nan", stored
+    rejected = (job.get("destination_summary") or {}).get("rejected_details") or []
+    held = {int(r.get("row") or 0) for r in rejected}
+    assert held == {21}, rejected
+
+
 def test_d319_execute_default_keeps_qty_integer_and_quarantines_row_15(store, tmp_path):
     """AC-1 end to end with no operator remap: qty INTEGER, row 15 held out."""
     result, job, types, ids = _d319_run(store, tmp_path)

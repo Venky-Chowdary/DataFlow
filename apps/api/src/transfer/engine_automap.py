@@ -13,7 +13,6 @@ from src.transfer.engine import (
     resolve_effective_sync_mode,
     schema_registry,
 )
-from services.value_serializer import wire_cell_text
 from services.timezone_policy import (
     apply_declared_source_timezone,
     declare_zone_on_schema,
@@ -40,14 +39,14 @@ def _auto_map(
     create_schema = declared_decimal_for_dest(
         schema, request.source, request.destination.format
     )
+    from services.overwrite_typed_mapping import _samples_keeping_leading_zero
+
+    head_rows = (sample_rows or [])[:8]
     source_schemas = [
         {
             "name": column,
             "inferred_type": create_schema.get(column, "string"),
-            "samples": [
-                wire_cell_text(row.get(column, ""))
-                for row in (sample_rows or [])[:8]
-            ],
+            "samples": _samples_keeping_leading_zero(column, head_rows, sample_rows),
         }
         for column in columns
     ]
@@ -67,10 +66,7 @@ def _auto_map(
             if row.get("name")
         })
     source_samples = {
-        column: [
-            wire_cell_text(row.get(column, ""))
-            for row in (sample_rows or [])[:8]
-        ]
+        column: _samples_keeping_leading_zero(column, head_rows, sample_rows)
         for column in columns
     }
 

@@ -293,12 +293,16 @@ primary keys as safe for production.
 
 ## D319: mixed file types and operator visibility
 
-**Status: plan type fixed in review; QA has not verified.** A file or object
-plan now keeps a numeric column when the stray values are a small share of
-the sample. `qty` with 29 integers and `NOTANUMBER` maps to an integer, and
-the stray row is quarantined at write. A declared database sample is not
-re-voted. An operator who forces TEXT still gets the mixed-type warning.
-The original SFTP/S3-to-PostgreSQL acceptance run was not repeated here.
+**Status: fixed in review; QA has not verified.** A file or object plan
+keeps a numeric column when at least 20 sampled values are numbers and the
+strays are under one fifth. The plan names each stray and says those rows
+will be quarantined. `007` and `0042` stay text; the plan says an integer
+column would drop the zero, and the run writes `007`. `-` among decimals
+is quarantined. `nan` is written as NaN and the plan says so. A declared database sample is not
+re-voted. A 13-digit whole number is still classified as a timestamp, so
+that column stays text. An empty risk acceptance that matches no column is
+still refused. The original SFTP/S3-to-PostgreSQL acceptance run was not
+repeated on this host.
 
 ## D402: saved-plan deduplication
 
