@@ -8,15 +8,16 @@ estimate, historical status and rules are copied from the inventory unchanged.
 
 **Every current status starts as `Unverified`.** Change it only with a
 recorded reproduction on a named revision. Use one of: `Unverified`,
-`Open` (reproduced), `Fixed locally`, `Deployed`, `Not reproduced`,
-`Blocked` (environment unavailable; not a pass) or `Closed with evidence`.
+`Open` (reproduced), `Open (partial)`, `Fixed locally`, `Deployed`,
+`Verified (QA)`, `Not reproduced`, `Blocked` (environment unavailable; not a
+pass) or `Closed with evidence`.
 `Evidence` must name the revision, the test or scenario, and the result.
 `story-specific` in Rules means the inventory states the rule in prose
 rather than citing R1–R12.
 
 Totals: 131 stories — P0 12, P1 47, P2 50, P3 22.
 DW-D462, DW-D465 and DW-D466 were added from the QA retest on `94eec6264`.
-Statuses QA marked in that retest are `Verified (QA)`. D299 and DW-U1 were not retested.
+Statuses QA marked in that retest are `Verified (QA)`. D299 and DW-U1 are deployed on `94eec6264`; the QA retest was blocked by the environment.
 
 ## Note on stories marked PR #433
 
@@ -33,7 +34,7 @@ the strength of the PR.
 
 | ID | Story | Pri | Area | Est | Historical status | Rules | Current status | Owner | Evidence |
 |----|-------|-----|------|-----|-------------------|-------|----------------|-------|----------|
-| DW-D299 | Cancel must stop the row-by-row fallback writer immediately and report the true committed count | P0 | Sync mode | M | Open | R1, R9 | Fixed (pending merge) | | Main per-row writers (generic SQL, MySQL, PostgreSQL) already stopped within one row. Remaining gaps closed: the normalized child-table writer (`connectors/child_table_flush.py`, used by all three) now polls cancel before each row and counts only rows that landed (a failed batch is undone to a savepoint first); retry returns 409 `writer_still_running` while the old run is live in this process or holds its worker lease (`orphan_jobs.live_writer`). Proof: `apps/api/tests/test_d299_u1_cancel_retry_and_host_config.py`. Live MySQL/PostgreSQL job e2e (`test_d299_cancel_per_row_fallback_job_e2e.py`) not run here. |
+| DW-D299 | Cancel must stop the row-by-row fallback writer immediately and report the true committed count | P0 | Sync mode | M | Open | R1, R9 | Deployed (94eec6264); QA retest blocked by env | | Main per-row writers (generic SQL, MySQL, PostgreSQL) already stopped within one row. Remaining gaps closed: the normalized child-table writer (`connectors/child_table_flush.py`, used by all three) now polls cancel before each row and counts only rows that landed (a failed batch is undone to a savepoint first); retry returns 409 `writer_still_running` while the old run is live in this process or holds its worker lease (`orphan_jobs.live_writer`). Proof: `apps/api/tests/test_d299_u1_cancel_retry_and_host_config.py`. Live MySQL/PostgreSQL job e2e (`test_d299_cancel_per_row_fallback_job_e2e.py`) not run here. |
 | DW-D368 | A widen approval must never narrow or damage a SQL Server destination column | P0 | Sync mode | L | PR #433 (verified on servers) | R3, R7, R9 | Open (partial) | | QA production retest on `94eec6264`: the widen keeps NVARCHAR. The same DDL also widens an unrelated `qty` INT to BIGINT (DW-D466, job `6b2098e32a78d1be17b27be0`). |
 | DW-D369 | _id and primary keys must never be fuzzy-mapped from an unrelated source column | P0 | Sync mode | M | PR #433 (code review only) | R4, R9 | Verified (QA) | | QA production retest on `94eec6264`: fixed, including the schedule-save refusal of an unapproved key. |
 | DW-D442 | A schedule must keep and apply the row filter the user planned | P0 | Transforms | M | Open | story-specific | Verified (QA) | | QA production retest on `94eec6264`: fixed, including the schedule paths exercised in that round. |
@@ -43,7 +44,7 @@ the strength of the PR.
 | DW-D306 | Exact decimals must never be routed through float in JSONL output | P0 | Connectors | S | PR #433 (code review only) | R3, R9 | Verified (QA) | | QA production retest on `94eec6264`: fixed. The scale-only file-sink fingerprint decision stays open and is not part of this verification. |
 | DW-D318 | CRLF inside a quoted CSV field must be preserved byte for byte | P0 | Connectors | S | Open | R12, R9 | Verified (QA) | | QA production retest on `94eec6264`: fixed. |
 | DW-D371 | TSV export must distinguish '' from NULL and quote cells containing quotes | P0 | Connectors | S | PR #433 (code review only) | R2, R12 | Verified (QA) | | QA production retest on `94eec6264`: fixed. |
-| DW-U1 | Connector save and test must refuse libpq service=, ODBC Driver=/DSN=/FILEDSN and similar server-side file reads | P0 | Security | S | PR #433 (verified on servers) | R11 | Fixed (pending merge) | | All 18 refused forms are refused at save, test and dial. Two false refusals fixed: a URL password containing `service=` (a URL's user info is no longer keyword-scanned, `tls_file_options._URL_USERINFO`), and `service=` inside `extra.application_name` / `extra.options` (only keys a driver parses as a connection string get the libpq reading; ODBC reading kept, dial guard unchanged). Proof: `apps/api/tests/test_d299_u1_cancel_retry_and_host_config.py` (43 pass). |
+| DW-U1 | Connector save and test must refuse libpq service=, ODBC Driver=/DSN=/FILEDSN and similar server-side file reads | P0 | Security | S | PR #433 (verified on servers) | R11 | Deployed (94eec6264); QA retest blocked by env | | All 18 refused forms are refused at save, test and dial. Two false refusals fixed: a URL password containing `service=` (a URL's user info is no longer keyword-scanned, `tls_file_options._URL_USERINFO`), and `service=` inside `extra.application_name` / `extra.options` (only keys a driver parses as a connection string get the libpq reading; ODBC reading kept, dial guard unchanged). Proof: `apps/api/tests/test_d299_u1_cancel_retry_and_host_config.py` (43 pass). |
 | DW-D210 | Oracle upsert of '' must not leave a torn row | P1 | Sync mode | M | Open (ambiguous) | R1, R2, R9 | Unverified | | |
 | DW-D286 | One non-JSON Kafka message must be quarantined, not fail the run | P1 | Transforms | S | Open (ambiguous) | R1, R9 | Unverified | | |
 | DW-D294 | Quarantine replay must write the edited cell values, for both payload shapes | P1 | Transforms | S | Open | R1, R9 | Unverified | | |
@@ -108,9 +109,9 @@ the strength of the PR.
 | DW-D218 | Platform admins must be able to reach legacy (unassigned) data from the workspace switcher | P2 | UX | S | Open (ambiguous) | R11 | Unverified | | |
 | DW-D452 | hash_pii on a pgvector/PostgreSQL jsonb column must pass its own proof | P2 | Transforms | S | Open | story-specific | Unverified | | |
 | DW-D389 | SCD2 into TimescaleDB must work like PostgreSQL or be refused at create | P2 | Schedules | S | Open | R6, R8 | Unverified | | |
-| DW-D453 | A SQL Server → Oracle recurring sync must survive run 2 | P2 | Schedules | S | Open | story-specific | Unverified | | |
+| DW-D453 | A SQL Server → Oracle recurring sync must survive run 2 | P2 | Schedules | S | Open | story-specific | Open | | Still open on `94eec6264`. Run 2 blocked NVARCHAR(MAX) to TEXT (job `6b2091922a78d1be17b27a2b`). |
 | DW-D456 | A propagate_columns schedule must carry a source column added before its first run | P2 | Schedules | S | Open | story-specific | Unverified | | |
-| DW-D455 | A masked JSON column must land in MariaDB | P2 | Masking/PII | S | Open | story-specific | Unverified | | |
+| DW-D455 | A masked JSON column must land in MariaDB | P2 | Masking/PII | S | Open | story-specific | Open | | Still open on `94eec6264`. A MariaDB JSON CHECK refused 28 of 29 rows (job `6b2098022a78d1be17b27bc1`). |
 | DW-D399 | mask_pii protection proof fails the whole job on an empty JSON value ({}) | P2 | Masking/PII | S | Open (partly fixed) | story-specific | Open (partial) | | QA production retest on `94eec6264`: PostgreSQL to MySQL with an empty object passes. Oracle to Elasticsearch still fails the protection proof (job `6b2093182a78d1be17b27b02`). |
 | DW-D414 | Mirror verification must profile transformed columns as transformed, so hash_pii cannot fail a correct load | P2 | Verification/proof | S | Open | R5 | Unverified | | |
 | DW-D439 | A filtered upsert that is re-run over an exact destination must stay green | P2 | Verification/proof | S | Open | story-specific | Unverified | | |
@@ -120,7 +121,7 @@ the strength of the PR.
 | DW-D326 | A long transfer must not starve other jobs on the same connector without a visible queue state | P2 | Connectors | M | Open (deferred) | R10 | Unverified | | |
 | DW-D383 | Connector type mariadb must be usable or refused at save/test | P2 | Connectors | S | Open | R8 | Unverified | | |
 | DW-D450 | Neo4j sources must support upsert | P2 | Connectors | M | Open | story-specific | Unverified | | |
-| DW-D451 | Qdrant float payload values must map to FLOAT/DOUBLE | P2 | Connectors | S | Open | story-specific | Unverified | | |
+| DW-D451 | Qdrant float payload values must map to FLOAT/DOUBLE | P2 | Connectors | S | Open | story-specific | Open | | Still open on `94eec6264`. Qdrant `ratio` is mapped as DECIMAL (jobs `6b2094e02a78d1be17b27b28` and `6b20930f2a78d1be17b27afd`). |
 | DW-D457 | A run must never sit silently in preflight ("Validating mapping and schema…") for 15 minutes while the connector pool is idle | P2 | Connectors | M | Open | story-specific | Unverified | | |
 | DW-D340 | The breached-password check must apply to signup, invite-accept and reset | P2 | Security | S | Open | R11 | Unverified | | |
 | DW-D323 | Signup with an existing account's email must show truthful copy and a sign-in path | P2 | UX | S | Open | R11 | Unverified | | |
@@ -152,15 +153,15 @@ the strength of the PR.
 | DW-D353 | Black-holed PostgreSQL / SQL Server endpoints must report 'did not answer the handshake' | P3 | Connectors | S | Open | R10 | Unverified | | |
 | DW-D354 | Oracle connector test must give up on a black-holed endpoint within ≈15 s | P3 | Connectors | S | Open | R10 | Unverified | | |
 | DW-D358 | Mongo replica-set member through a tunnel must name the real cause and suggest directConnection=true | P3 | Connectors | S | PR #433 (code review only) | R10 | Unverified | | |
-| DW-D454 | Qdrant collections written by Datawrap must be readable as a source | P3 | Connectors | S | Open | story-specific | Unverified | | |
-| DW-D458 | Elasticsearch → PostgreSQL into a new table: the planner maps ES timestamps to TIMESTAMPTZ, labels the mapping lossless, then its own schema contract blocks the plan | P3 | Connectors | S | Open | story-specific | Unverified | | |
+| DW-D454 | Qdrant collections written by Datawrap must be readable as a source | P3 | Connectors | S | Open | story-specific | Open | | Still open on `94eec6264`. Source column missing: SOURCE_ID (job `6b20931c2a78d1be17b27b07`). |
+| DW-D458 | Elasticsearch → PostgreSQL into a new table: the planner maps ES timestamps to TIMESTAMPTZ, labels the mapping lossless, then its own schema contract blocks the plan | P3 | Connectors | S | Open | story-specific | Open | | Still open on `94eec6264`. Naive timestamps are mapped to TIMESTAMPTZ (job `6b2093412a78d1be17b27b10`). |
 | DW-U2 | Every REST error must carry error.reference in one taxonomy | P3 | UX | S | PR #433 (verified on servers) | R11 | Unverified | | |
 | DW-D309 | Stall messages and /health must name the endpoint actually dialled for connection-string Mongo connectors | P3 | UX | S | PR #433 (verified on servers) | R11 | Unverified | | |
 | DW-D324 | Signup UI must map each resend error code to its own message | P3 | UX | S | Open | R11 | Unverified | | |
 | DW-D386 | Resume refusal after cancel must match the job's own committed-row accounting | P3 | UX | S | Open | R9 | Unverified | | |
 | DW-D415 | The Overview throughput chart must plot the same conserved rows its badge totals | P3 | UX | S | Open | R11 | Unverified | | |
 | DW-D435 | The Schedules "Waiting on a decision" panel must name routes by connection name and give advice that fits the finding (not raw UUIDs and a generic "Open Validate") | P3 | UX | S | Open | story-specific | Unverified | | |
-| DW-D464 | A CDC schedule whose key is mapped with no transform must run, not be refused for a key transform "integer" that was never configured (regression) | P0 | CDC | S | — (new, QA round 92) | R6, R8, story-specific | Fixed (in PR #452) | | The write-path numeric wire guard rewrites a stored transform `none` on a numeric key to `integer`. The CDC guard exempts only that integer/decimal swap when the declaration is identity and both carriers are numeric. `upper`, `hash_pii`, `mask_pii`, `trim`, `datetime`, `uuid`, and a text→integer cast still refuse at save and at run. `declared_transform` is not returned by Map and is stripped before a schedule is stored. Proof: `apps/api/tests/test_d464_cdc_unconfigured_key_transform.py`. Not verified by QA. Retest S6h SQL Server→MySQL, S6i SQL Server→PostgreSQL, S6j MySQL→PostgreSQL CDC schedules (BR-31, BR-43, BR-47). |
+| DW-D464 | A CDC schedule whose key is mapped with no transform must run, not be refused for a key transform "integer" that was never configured (regression) | P0 | CDC | S | — (new, QA round 92) | R6, R8, story-specific | Fixed (merged in #452, 8197398e0); QA has not verified | | The write-path numeric wire guard rewrites a stored transform `none` on a numeric key to `integer`. The CDC guard exempts only that integer/decimal swap when the declaration is identity and both carriers are numeric. `upper`, `hash_pii`, `mask_pii`, `trim`, `datetime`, `uuid`, and a text→integer cast still refuse at save and at run. `declared_transform` is not returned by Map and is stripped before a schedule is stored. Proof: `apps/api/tests/test_d464_cdc_unconfigured_key_transform.py`. Not verified by QA. Retest S6h SQL Server→MySQL, S6i SQL Server→PostgreSQL, S6j MySQL→PostgreSQL CDC schedules (BR-31, BR-43, BR-47). |
 | DW-D462 | A propagate_columns schedule into MongoDB must carry a new source column | P1 | Schedules | M | — (new, QA round 91) | R6, R8, story-specific | Open | | Still open on `94eec6264`. PG to Mongo propagate_columns refused `neither mapped nor declared omitted: tier`. Also on `cb16e0f681f5` jobs `6b2061f2993cb99ce2afbf86`, `6b20625b993cb99ce2afbfe3`, `6b2062b9993cb99ce2afc00b`. |
 | DW-D465 | A failed incremental_append must report the partial rows it left, and the next run must not blame outside this pipeline | P2 | Verification/proof | S | — (new, QA round 92) | R9, R11 | Open | | Reproduced on `1a83a0054ce6`: QAR92-D463C run 3 `6b1b72da66ba7cf1eedeaebf` (1,024 rows left, rows_written unmeasured), run 4 refused rows modified outside this pipeline. Not re-run on `94eec6264`. |
 | DW-D466 | A SQL Server widen that keeps NVARCHAR must not also widen an unrelated INT column to BIGINT | P3 | Sync mode | S | — (new, QA retest of DW-D368) | R3, story-specific | Open | | `94eec6264` job `6b2098e32a78d1be17b27be0`. The NVARCHAR widen is kept (DW-D368 partial). The same DDL widens an unrelated `qty` INT to BIGINT. |
