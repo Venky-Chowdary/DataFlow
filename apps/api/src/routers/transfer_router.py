@@ -1644,18 +1644,31 @@ async def execute_transfer_json(
         plan_payload = None
 
     from services.execute_dedupe import apply_execute_dedupe, resolve_plan_dedupe
+    from services.planned_dedupe import PlannedDedupeUnresolved, inherit_omitted_dedupe
 
     plan_policies = (plan_payload or {}).get("policies") or {}
     try:
+        run_key, run_equality, _inherited_mode = inherit_omitted_dedupe(
+            source_connector_id=str(body.source.connector_id or ""),
+            source_table=str(body.source.table or body.source.collection or ""),
+            dest_connector_id=str(body.destination.connector_id or ""),
+            dest_table=str(body.destination.table or body.destination.collection or ""),
+            source_kind=str(body.source.kind or ""),
+            source_format=str(body.source.format or ""),
+            sync_mode=str(body.sync_mode or ""),
+            dedupe_key=body.dedupe_key,
+            dedupe_key_equality=body.dedupe_key_equality,
+            plan_policies=plan_policies if isinstance(plan_policies, dict) else {},
+        )
         dedupe_options = resolve_plan_dedupe(
             plan_policies if isinstance(plan_policies, dict) else {},
-            dedupe_key=body.dedupe_key, dedupe_key_equality=body.dedupe_key_equality,
+            dedupe_key=run_key, dedupe_key_equality=run_equality,
             in_file_dedupe=body.in_file_dedupe,
         )
         dedupe_disclosure = await asyncio.to_thread(
             apply_execute_dedupe, request_obj, **dedupe_options, workspace_id=workspace_id,
         )
-    except ValueError as exc:
+    except (ValueError, PlannedDedupeUnresolved) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     from services.dedupe_postwrite import billed_scan_opt_in_refusal
 
@@ -2422,16 +2435,29 @@ async def run_universal_transfer(
             status_code=400,
         ) from exc
     from services.execute_dedupe import apply_execute_dedupe, resolve_plan_dedupe
+    from services.planned_dedupe import PlannedDedupeUnresolved, inherit_omitted_dedupe
 
-    try:  # D402: the form's dedupe_key is honoured as /execute honours it
+    try:  # D402: the form's key, or the plan's remembered key when no plan_id policy
+        run_key, run_equality, _inherited_mode = inherit_omitted_dedupe(
+            source_connector_id=str(source_connector_id or ""),
+            source_table=str(source_table or source_collection or ""),
+            dest_connector_id=str(dest_connector_id or ""),
+            dest_table=str(dest_table or dest_collection or ""),
+            source_kind=str(source_kind or ""),
+            source_format=str(source_format or ""),
+            sync_mode=str(request_obj.sync_mode or sync_mode or ""),
+            dedupe_key=dedupe_key,
+            dedupe_key_equality=dedupe_key_equality,
+            plan_policies=plan_policies if isinstance(plan_policies, dict) else {},
+        )
         dedupe_options = resolve_plan_dedupe(
-            plan_policies, dedupe_key=dedupe_key,
-            dedupe_key_equality=dedupe_key_equality, in_file_dedupe=in_file_dedupe,
+            plan_policies, dedupe_key=run_key,
+            dedupe_key_equality=run_equality, in_file_dedupe=in_file_dedupe,
         )
         dedupe_disclosure = await asyncio.to_thread(
             apply_execute_dedupe, request_obj, **dedupe_options, workspace_id=workspace_id,
         )
-    except ValueError as exc:
+    except (ValueError, PlannedDedupeUnresolved) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     engine = get_transfer_engine()

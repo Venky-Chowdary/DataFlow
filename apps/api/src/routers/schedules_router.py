@@ -1005,6 +1005,26 @@ async def create_pipeline_schedule(
     ws = resolve_write_workspace(request, workspace_id)
     payload = body.model_dump(exclude_none=True)
     plan_mappings = bool(payload.pop("plan_mappings", False))
+    from services.planned_dedupe import PlannedDedupeUnresolved, inherit_omitted_dedupe
+
+    try:
+        sched_key, sched_equality, sched_mode = inherit_omitted_dedupe(
+            source_connector_id=str(payload.get("source_connector_id") or ""),
+            source_table=str(payload.get("source_table") or ""),
+            dest_connector_id=str(payload.get("dest_connector_id") or ""),
+            dest_table=str(payload.get("dest_table") or ""),
+            sync_mode=str(payload.get("sync_mode") or ""),
+            dedupe_key=str(payload.get("dedupe_key") or ""),
+            dedupe_key_equality=str(payload.get("dedupe_key_equality") or ""),
+        )
+    except PlannedDedupeUnresolved as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if sched_key and not str(payload.get("dedupe_key") or "").strip():
+        payload["dedupe_key"] = sched_key
+        if sched_equality and not str(payload.get("dedupe_key_equality") or "").strip():
+            payload["dedupe_key_equality"] = sched_equality
+        if sched_mode and not str(payload.get("sync_mode") or "").strip():
+            payload["sync_mode"] = sched_mode
     if plan_mappings and "in_file_dedupe" not in body.model_fields_set:
         payload["in_file_dedupe"] = ""  # follow the plan's dedupe answer (D402)
     if ws and not payload.get("workspace_id"):

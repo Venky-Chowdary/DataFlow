@@ -308,7 +308,16 @@ original SFTP/S3-to-PostgreSQL acceptance tests also remain to be run.
 
 ## D402: saved-plan deduplication
 
-**Status: partial; original production route unverified.** Local REST tests
+**Status: fixed in review; QA has not verified.** A ``plan_transfer`` that
+keeps the last row of a key is remembered for that route. ``start_transfer``,
+``POST /transfer/run``, ``POST /transfer/execute``, and schedule create apply
+that key when the caller does not repeat it and does not send a ``plan_id``.
+A saved plan policy is applied only when ``plan_id`` is sent. An explicit
+key still wins. The remembered key lasts 24 hours on this volume only.
+A file source whose store cannot be read is refused. A database overwrite
+with no known file source proceeds without inheriting.
+
+**Earlier status: partial; original production route unverified.** Local REST tests
 reproduced a separate saved-plan gap: a plan policy containing `dedupe_key`
 was not carried into either `/transfer/execute` or `/transfer/run`, allowing a
 job to start without that decision. Both routes now apply the saved policy
