@@ -24,6 +24,7 @@ import { PERMISSIONS, useWriteGate } from "../lib/PermissionsContext";
 import { PermissionNotice } from "../components/PermissionNotice";
 import { useConfirm } from "../components/ui/ConfirmDialog";
 import { recoveryConfirmOptions } from "../lib/scheduleRecovery";
+import { scheduleActivateConfirm, scheduleToggleResult } from "../lib/scheduleToggle";
 import {
   applyGitopsManifest,
   createSchedule,
@@ -438,17 +439,28 @@ export function SchedulesPage({
 
   const toggleEnabled = async (sched: PipelineSchedule) => {
     if (!allowOrExplain(scheduleManage)) return;
+    const activating = !sched.enabled;
+    if (activating) {
+      const ok = await confirm(scheduleActivateConfirm(sched.name || ""));
+      if (!ok) return;
+    }
     try {
-      await updateSchedule(sched.id, { enabled: !sched.enabled });
-      await load();
-      void onSchedulesChange?.();
-      toast({ title: sched.enabled ? "Schedule paused" : "Schedule activated", tone: "success" });
+      await updateSchedule(sched.id, { enabled: activating });
     } catch (e) {
       toast({
         title: "Update failed",
         message: e instanceof Error ? e.message : undefined,
         tone: "error",
       });
+      console.error(e);
+      return;
+    }
+    const result = scheduleToggleResult(activating, sched.name || "");
+    toast({ title: result.title, message: result.message, tone: "success" });
+    try {
+      await load();
+      void onSchedulesChange?.();
+    } catch (e) {
       console.error(e);
     }
   };
