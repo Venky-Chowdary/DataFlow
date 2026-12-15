@@ -857,6 +857,8 @@ def _guard_source_schema_drift(
         return False
     raw_schema = info.get("schema")
     current = _schema_types_from_probe(info)
+    probe_cause = info.get("primary_key_error") or info.get("error")
+    probe_cause = probe_cause or info.get("probe_error")
     if (previous and not raw_schema) or (
         raw_schema is not None and not isinstance(raw_schema, dict)
     ) or (
@@ -868,11 +870,11 @@ def _guard_source_schema_drift(
         if previous_pk and (
             info.get("primary_key_columns") is None or not source_primary_key_observable(info)
         ):
-            raise _key_unavailable(info.get("primary_key_error"))
+            raise _key_unavailable(probe_cause)
         raise _schema_unavailable()
     if not current:
         if previous_pk:
-            raise _key_unavailable(info.get("primary_key_error"))
+            raise _key_unavailable(probe_cause)
         if previous:
             raise _schema_unavailable()
         return False

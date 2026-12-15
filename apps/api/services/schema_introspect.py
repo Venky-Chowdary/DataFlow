@@ -1663,25 +1663,52 @@ def _introspect_mysql(**kwargs) -> dict[str, Any]:
             check_meta: dict[str, Any] | None = None
             indexes_meta: dict[str, Any] | None = None
             if columns and target:
-                unique_meta = _mysql_fetch_unique_keys(cur, db_name, target)
-                keep_key_collations(columns, unique_meta)
-                foreign_keys, foreign_keys_meta = _fetch_foreign_keys(
-                    "mysql", cur, db_name, target
-                )
-                from services.catalog_statement_cap import mysql_catalog_cap
+                # A 2006/2013 leaves this cursor dead. The retry opens another.
+                fresh_conns: list[Any] = []
 
-                # Optional evidence: each catalog statement is capped (round 11).
-                with mysql_catalog_cap(cur):
-                    physical_storage = probe_physical_storage(
-                        "mysql", cur, db_name, target
-                    ).to_dict()
-                    check_meta = probe_check_constraints(
-                        "mysql", cur, db_name, target
-                    ).to_dict()
-                    indexes_meta = probe_secondary_indexes(
-                        "mysql", cur, db_name, target
-                    ).to_dict()
-                apply_identity_probe("mysql", cur, db_name, target, columns)
+                def _reconnect_mysql():
+                    fresh = get_connection(
+                        host=kwargs.get("host", ""),
+                        port=int(kwargs.get("port", 3306) or 3306),
+                        database=kwargs.get("database", ""),
+                        username=kwargs.get("username", ""),
+                        password=kwargs.get("password", ""),
+                        connection_string=kwargs.get("connection_string", ""),
+                        ssl=kwargs.get("ssl", True),
+                        purpose="introspect",
+                    )
+                    fresh_conns.append(fresh)
+                    return fresh.cursor()
+
+                try:
+                    unique_meta = _mysql_fetch_unique_keys(
+                        cur, db_name, target, reconnect=_reconnect_mysql
+                    )
+                    live = fresh_conns[-1].cursor() if fresh_conns else cur
+                    keep_key_collations(columns, unique_meta)
+                    foreign_keys, foreign_keys_meta = _fetch_foreign_keys(
+                        "mysql", live, db_name, target
+                    )
+                    from services.catalog_statement_cap import mysql_catalog_cap
+
+                    # Optional evidence: each catalog statement is capped (round 11).
+                    with mysql_catalog_cap(live):
+                        physical_storage = probe_physical_storage(
+                            "mysql", live, db_name, target
+                        ).to_dict()
+                        check_meta = probe_check_constraints(
+                            "mysql", live, db_name, target
+                        ).to_dict()
+                        indexes_meta = probe_secondary_indexes(
+                            "mysql", live, db_name, target
+                        ).to_dict()
+                    apply_identity_probe("mysql", live, db_name, target, columns)
+                finally:
+                    for extra in fresh_conns:
+                        try:
+                            extra.close()
+                        except Exception:  # noqa: BLE001 - close must not hide the catalog result
+                            logger.debug("mysql catalog reconnect close failed", exc_info=True)
         conn.close()
         return {
             "ok": True,
