@@ -281,7 +281,7 @@ def test_dash_and_nan_among_decimals_are_named_for_quarantine():
     assert "'nan'" in text and "written as NaN" in text, text
 
 
-def test_leading_zero_scan_stops_at_500_rows_and_skips_plain_values():
+def test_column_samples_keep_a_leading_zero_through_row_500_and_do_not_parse_plain_cells():
     """Row 500's 007 is kept. Row 501's is not. Plain cells are not parsed."""
     from services.value_serializer import evidence_text
     from src.ai.copilot.transfer_tools import (
