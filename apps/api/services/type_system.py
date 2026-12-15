@@ -4875,13 +4875,6 @@ def national_charset_would_collapse(
     """
     if not is_national_string_carrier(source_type):
         return False
-    # NVARCHAR(MAX) → Oracle CLOB/NCLOB is the LOB Datawrap creates (D453).
-    src_compact = strip_identity_qualifier(source_type).upper().replace(" ", "")
-    tgt_compact = strip_identity_qualifier(target_type).upper().replace(" ", "")
-    if src_compact == "NVARCHAR(MAX)" and tgt_compact in {"CLOB", "NCLOB"} and (
-        not dest_db or "oracle" in dest_db
-    ):
-        return False
     if dest_db and _target_holds_full_unicode(dest_db, target_type):
         # A stamp that declares its own full-Unicode character set keeps every
         # scalar the national source held, whatever the type is *named*:
@@ -4945,8 +4938,12 @@ def national_charset_would_invent(
     src_l = normalize_logical_type(source_type)
     if src_l not in {LOGICAL_STRING, LOGICAL_TEXT}:
         return False
-    # SQL Server / Azure create-new LOB text wire.
+    # SQL Server / Azure create-new LOB text wire. An existing Oracle NCLOB
+    # already holds every scalar a code-page VARCHAR can, so the load widens
+    # rather than inventing a national column (D453).
     tgt_u = strip_identity_qualifier(target_type).upper().replace(" ", "")
+    if tgt_u == "NCLOB":
+        return False
     if tgt_u in {"NVARCHAR(MAX)", "NTEXT"} and (
         is_unlimited_string_carrier(source_type)
         or strip_identity_qualifier(source_type).upper() in {"STRING", "TEXT", "CLOB", "NCLOB"}
