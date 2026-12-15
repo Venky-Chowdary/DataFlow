@@ -16,6 +16,8 @@ export type ConfirmTone = "danger" | "warning" | "default";
 export interface ConfirmFact {
   label: string;
   value: string;
+  /** Announce value changes. The element stays in place, so the layout does not move. */
+  live?: boolean;
 }
 
 export interface ConfirmOptions {
@@ -50,6 +52,8 @@ export interface AskOptions {
 interface ConfirmContextValue {
   confirm: (options: ConfirmOptions) => Promise<boolean>;
   ask: (options: AskOptions) => Promise<Record<string, string> | null>;
+  /** Replace the open confirm's facts. No-op once it has closed. */
+  revise: (facts: ConfirmFact[]) => void;
 }
 
 const ConfirmContext = createContext<ConfirmContextValue | null>(null);
@@ -105,13 +109,21 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
     });
   }, [open]);
 
+  const revise = useCallback((facts: ConfirmFact[]) => {
+    const current = pendingRef.current;
+    if (!current || current.kind !== "confirm") return;
+    const next = { ...current, facts };
+    pendingRef.current = next;
+    setPending(next);
+  }, []);
+
   const ask = useCallback((options: AskOptions) => {
     return new Promise<Record<string, string> | null>((resolve) => {
       open({ ...options, kind: "ask", resolve }, options.fields);
     });
   }, [open]);
 
-  const value = useMemo(() => ({ confirm, ask }), [confirm, ask]);
+  const value = useMemo(() => ({ confirm, ask, revise }), [confirm, ask, revise]);
   const tone = pending?.tone ?? "default";
   const confirmVariant = tone === "danger" ? "danger" : "primary";
   const asking = pending?.kind === "ask";
@@ -173,7 +185,7 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
             {pending.facts.map((fact) => (
               <div key={fact.label}>
                 <dt>{fact.label}</dt>
-                <dd>{fact.value}</dd>
+                <dd aria-live={fact.live ? "polite" : undefined}>{fact.value}</dd>
               </div>
             ))}
           </dl>
@@ -224,6 +236,7 @@ export function useConfirm(): ConfirmContextValue {
     return {
       confirm: async () => false,
       ask: async () => null,
+      revise: () => undefined,
     };
   }
   return ctx;
