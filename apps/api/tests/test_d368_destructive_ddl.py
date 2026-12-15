@@ -153,6 +153,60 @@ def test_sa_widen_leaves_nvarchar_and_int_alone(monkeypatch) -> None:
     assert restore == []
 
 
+def test_nvarchar_widen_does_not_also_alter_an_unrelated_int(monkeypatch) -> None:
+    """D466: the NVARCHAR ALTER must not also change qty INT to BIGINT.
+
+    Job 6b2098e32a78d1be17b27be0. The source integer is spelled BIGINT, which
+    is how SQL Server materializes a logical INTEGER. Beside a real NVARCHAR
+    widen that spelling is not a reason to alter the live INT.
+    """
+    from connectors import generic_sql as gs
+
+    executed: list[str] = []
+
+    class _Type:
+        def __init__(self, spelling: str) -> None:
+            self.spelling = spelling
+
+        def compile(self, dialect=None):  # noqa: ARG002
+            return self.spelling
+
+    class _Conn:
+        def execute(self, stmt):
+            executed.append(str(stmt))
+            return MagicMock()
+
+        def commit(self):
+            return None
+
+    class _Inspector:
+        def get_columns(self, table_name, schema=None):  # noqa: ARG002
+            return [
+                {"name": "name", "type": _Type("NVARCHAR(400)")},
+                {"name": "qty", "type": _Type("INT")},
+            ]
+
+    monkeypatch.setattr(
+        "connectors.column_widen_restore.sa.inspect", lambda _conn: _Inspector()
+    )
+    engine = SimpleNamespace(dialect=SimpleNamespace(name="mssql"))
+    log = gs._widen_existing_columns_sa(
+        _Conn(),
+        engine,
+        "sqlserver",
+        "dbo",
+        "q3_ms_up",
+        ["name", "qty"],
+        {"name": "NVARCHAR(MAX)", "qty": "BIGINT"},
+        source_types={"name": "NVARCHAR(MAX)", "qty": "BIGINT"},
+        restore_out=[],
+    )
+    text = "\n".join(log)
+    assert "NVARCHAR(MAX)" in text, log
+    assert not any("qty" in stmt.lower() and "BIGINT" in stmt.upper() for stmt in log), log
+    assert executed == [] or all("qty" not in stmt.lower() for stmt in executed), executed
+
+
 def test_a_real_bigint_widen_records_a_restore(monkeypatch) -> None:
     from connectors import generic_sql as gs
 

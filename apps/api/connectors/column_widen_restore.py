@@ -35,6 +35,34 @@ from connectors.schema_drift import (
 
 logger = logging.getLogger(__name__)
 
+
+def _batch_widens_a_string(
+    existing_cols: list[dict],
+    target_column_types: dict[str, str],
+    *,
+    dialect: Any,
+    dialect_name: str,
+    skip: str,
+) -> bool:
+    """True when another column in this widen is a real string widen."""
+    from services.type_system import normalize_logical_type
+
+    for other in existing_cols:
+        name = str(other.get("name") or "")
+        if not name or name == skip:
+            continue
+        compiler = getattr(other.get("type"), "compile", None)
+        if compiler is None:
+            continue
+        existing = str(compiler(dialect=dialect))
+        desired = str(target_column_types.get(name) or existing)
+        logical = normalize_logical_type(existing)
+        if logical not in {"string", "text"}:
+            continue
+        if is_wider_type(existing, desired, dest_db=dialect_name):
+            return True
+    return False
+
 _RESTORE_BUCKET: ContextVar[list[str] | None] = ContextVar(
     "df_column_restore_sql", default=None
 )
@@ -409,6 +437,17 @@ def widen_existing_columns_sa(
             # Query mode: SQL Server spells a logical INTEGER as BIGINT. With
             # no declared source type nothing shows a value outgrew INT; a row
             # that does is refused at insert instead of re-typing the column.
+            continue
+        if integer_widen_unproven(existing_type, desired_type) and _batch_widens_a_string(
+            existing_cols,
+            target_column_types,
+            dialect=engine.dialect,
+            dialect_name=dialect_name,
+            skip=col,
+        ):
+            # The string widen is the drift. An INT → BIGINT beside it is the
+            # SQL Server spelling of INTEGER, not evidence qty outgrew INT
+            # (D466). A widen of that integer by itself still runs.
             continue
         if character_ddl_is_unsized(desired_type) or national_charset_would_collapse(
             existing_type, desired_type, dest_db=dialect_name
