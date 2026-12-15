@@ -1,7 +1,25 @@
 # Migration defect verification progress
 
 This is a partial, code-level verification record, not a reconciliation of the
-127-story production backlog or evidence of a production deployment.
+production backlog or evidence of a production deployment. Current status is
+the reconciliation tracker. Engineering does not mark a defect Verified.
+
+## DW-D464: CDC key guard versus the write-path integer cast
+
+A CDC schedule whose `id` mapping stores transform `none` (or no transform),
+with `column_profile.numeric_kind` `integer` and suggested carrier INTEGER,
+was refused before any batch: "CDC primary-key transform 'integer' on 'id'".
+`attach_transforms_to_mappings` records the operator value on
+`declared_transform`, then `numeric_wire_guard` may still set `transform` to
+`integer` so a bad cell quarantines. `_refuse_cdc_key_transforms` reads the
+declaration. An explicit `integer`, `upper` / `uppercase`, or a code
+crosswalk is still refused, including from `schedule_plan_refusal` (the same
+function Execute uses). A column profile, suggested carrier, or
+`suggested_transform` is not a declaration. Proof:
+`apps/api/tests/test_d464_cdc_unconfigured_key_transform.py` for SQL Server→MySQL,
+SQL Server→PostgreSQL and MySQL→PostgreSQL using the GET /schedules mapping
+shape. Live binlog / native CDC with inserts, updates and deletes is not run
+here. QA has not verified this.
 
 ## Validate-versus-Execute ledger retention
 

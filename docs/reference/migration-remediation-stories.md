@@ -1,13 +1,21 @@
 # Datawrap remediation stories and acceptance criteria
 
 **Planning baseline:** 13 December 2026. **Status:** planning and verification
-backlog, not a production-readiness certification.
+backlog, not a production-readiness certification. On 15 December 2026 the
+product-owner handoff added DW-D462, DW-D463, DW-D464 and DW-D465 and
+corrected tracker statuses against QA rounds 91–92. Production under test
+is `94eec6264`. Current order: D464, then D463, then the other reproduced
+items in the reconciliation tracker. Product decisions in that handoff
+(scale-only fingerprint, Studio Map provenance, unmerged-branch disposition)
+stay pending confirmation.
 
 ## Complete story inventory
 
 - [The 127 historical defect stories and their individual acceptance criteria](migration-defect-stories-2026-12-10.md)
-  are part of this backlog. They are the complete open-story inventory from the
+  are part of this backlog. They are the open-story inventory from the
   10 December production snapshot, not an assertion that all 127 remain open.
+  DW-D462, DW-D463, DW-D464 and DW-D465 were appended to that inventory on
+  15 December 2026.
   Their original priority, status, scope, acceptance criteria, edge cases and
   test notes are preserved. Reproduce each against the target release before
   deciding whether to fix it or close it with evidence.
@@ -232,6 +240,45 @@ and which connector/mode combinations are safe to offer.
   infrastructure-blocked tests separately.
 - Publish a release decision based on recorded results, remaining risks and
   rollback/support ownership; do not claim readiness based on aggregate tests.
+
+### DW-D464 — CDC schedules refused for a key transform that is not configured (regression)
+
+**Priority:** P0 · **Status:** Fixed (in PR) · **Related:** DW-R04, DW-R05, BR-31, BR-43, BR-47
+
+As a CDC operator, I need a CDC schedule whose primary key is mapped with no transform to run, as it did on `1a83a0054ce6`, and to be refused only when a real value-changing key transform is configured.
+
+- **Problem.** Every CDC schedule tested on `cb16e0f681f5` (SQL Server→MySQL, SQL Server→PostgreSQL, MySQL→PostgreSQL) was refused before applying any batch with "CDC primary-key transform 'integer' on 'id' cannot be safely applied to delete identities". The stored mapping for `id` has transform `none`, and there are no transforms and no recipe. `column_profile.numeric_kind` is `integer` and the suggested carrier is INTEGER.
+- **Cause.** The write-path numeric wire guard rewrites that declaration to `integer` before `_refuse_cdc_key_transforms`. The guard now reads `declared_transform`. An explicit `integer`, `upper`, or a code crosswalk still refuses, at schedule save and at run (R8).
+- **Acceptance (BR-31, BR-43, BR-47).** AC-1: integer key mapped with transform `none`/empty/identity and no recipe, three schedule runs with inserts, updates and deletes, destination equals source by box read. AC-2: a real value-changing transform (`upper`, a code crosswalk) is refused at schedule save and the message names it. AC-3: a column profile, suggested carrier or inferred cast is never a user transform. AC-4: regression tests for all three pairs use the GET /schedules mapping shape.
+- **Retest.** S6h SQL Server→MySQL, S6i SQL Server→PostgreSQL, S6j MySQL→PostgreSQL CDC schedules. Not verified by QA.
+
+### DW-D463 — A failed run claims a rollback that did not happen; the next append duplicates every row
+
+**Priority:** P0 · **Status:** Open · **Related:** DW-R06, DW-D465, BR-03, BR-20, BR-21, BR-40
+
+As an operator, I need a failed run's cleanup message to be true, and the next incremental_append to refuse or reconcile, so that a destination outage never leaves duplicate rows under a byte-identical claim.
+
+- **Problem.** Run 1 wrote 30 rows. Gate-8 could not read the destination, and the message then said the table was dropped and the watermark rolled back to unset. Cleanup never reached the destination. The 30 rows stayed, and run 2 appended the full source again (61 rows / 32 ids).
+- **Evidence.** `1a83a0054ce6`, QAR91-SD2 PostgreSQL→MySQL runs `6b1ac55466ba7cf1eedea096` and `6b1ac91b66ba7cf1eedea152`. Round 92 did not reproduce it because the destination stayed reachable during cleanup.
+- **Acceptance (BR-40, BR-03, BR-20, BR-21; R1, R7, R9).** AC-1: when the destination is unreachable after the write and before cleanup, the message says the drop could not be confirmed and how many rows may remain. It never says dropped or byte-identical unless a post-drop read confirmed it. AC-2: the watermark rolls back only when the rows are confirmed removed. AC-3: the next incremental_append does not append the full source on top. AC-4: history shows rows_written = 30 for run 1. AC-5: a deterministic fault-injection test on PostgreSQL→MySQL and one non-transactional sink.
+
+### DW-D462 — A propagate_columns schedule into MongoDB must carry a new source column
+
+**Priority:** P1 · **Status:** Open · **Related:** DW-R01, DW-D456, BR-37
+
+As an operator, I need a propagate_columns schedule into MongoDB to carry a source column added after the schedule was approved, including a column added before the first run (DW-D456). One propagation design.
+
+- **Evidence.** `cb16e0f681f5`: QAR92-SO9 PostgreSQL→MongoDB runs `6b2061f2993cb99ce2afbf86`, `6b20625b993cb99ce2afbfe3`, `6b2062b9993cb99ce2afc00b` ("neither mapped nor declared omitted: tier").
+- **Acceptance (BR-37).** AC-1: Mongo documents gain `tier` on the run after ADD COLUMN, and runs 3–5 complete. AC-2: a column added before run 1 is carried on run 1 (DW-D456). AC-3: a signed risk contract that pins the column set refuses propagate_columns at save. AC-4: previously unmapped fields are not adopted (DW-R01).
+
+### DW-D465 — Partial rows of a failed append are hidden and misattributed
+
+**Priority:** P2 · **Status:** Open · **Related:** DW-D463, BR-02, BR-03
+
+As an operator, I need a failed incremental_append to report the partial rows it left, and the next run to treat them as this pipeline's partial batch.
+
+- **Evidence.** `1a83a0054ce6`: QAR92-D463C run 3 `6b1b72da66ba7cf1eedeaebf` (1,024 rows left, rows_written unmeasured), run 4 refused "Rows were modified, deleted or added outside this pipeline". Not re-run on `cb16e0f681f5`.
+- **Acceptance (BR-03, R9, R11).** The failed job reports rows_written 1,024 left in place, and the next run identifies them as its own partial batch and offers reconcile or resume.
 
 ## Product and interface stories
 

@@ -36,6 +36,7 @@ OMITTED_KEY_GATE_ID = "g_omitted_key"
 SYNC_CONTRACT_GATE_ID = "g9_sync_contract"
 DEST_SCHEMA_UNREAD_GATE_ID = "g_dest_schema_unread"
 KEY_RULE_GATE_ID = "g_key_rule"
+CDC_KEY_TRANSFORM_GATE_ID = "g_cdc_key_transform"
 PENDING_DEST_SCHEMA = "pending_dest_schema"
 
 
@@ -329,6 +330,12 @@ def execute_plan_refusal(request: Any) -> str:
     )
     if omitted:
         return BlockerRefusal(omitted, OMITTED_KEY_GATE_ID)
+    # DW-D464 / R8: a configured value-changing CDC key transform is refused
+    # at save and at Execute, on the operator's declaration. A write-path
+    # identity cast (``integer`` stamped over a stored ``none``) is not one.
+    key_transform = cdc_configured_key_transform_refusal(request)
+    if key_transform:
+        return BlockerRefusal(key_transform, CDC_KEY_TRANSFORM_GATE_ID)
     missing = _destination_namespace_refusal(getattr(request, "destination", None))
     if missing:
         from services.dest_namespace import MISSING_NAMESPACE_GATE_ID
@@ -385,6 +392,69 @@ def _schedule_source_format(payload: Mapping[str, Any]) -> str:
     return str(data.get("type") or data.get("format") or "").strip().lower()
 
 
+def _cdc_source_keys(request: Any) -> list[str]:
+    """Primary-key columns this CDC request declared, in first-seen order."""
+    from services.sync_cursor import resolve_selected_sync_contracts
+
+    keys: list[str] = []
+    seen: set[str] = set()
+
+    def add(raw: Any) -> None:
+        if isinstance(raw, (list, tuple)):
+            parts = [str(part).strip() for part in raw]
+        else:
+            parts = [part.strip() for part in str(raw or "").replace(";", ",").split(",")]
+        for part in parts:
+            folded = part.lower()
+            if part and folded not in seen:
+                seen.add(folded)
+                keys.append(part)
+
+    contracts = getattr(request, "stream_contracts", None)
+    for contract in resolve_selected_sync_contracts(contracts if isinstance(contracts, list) else None):
+        add(contract.primary_key)
+    add(getattr(request, "primary_key", None))
+    return keys
+
+
+def _request_is_cdc(request: Any) -> bool:
+    from services.sync_cursor import (
+        normalize_sync_mode,
+        resolve_effective_sync_mode,
+        resolve_sync_contract,
+    )
+
+    contracts = getattr(request, "stream_contracts", None)
+    contract = resolve_sync_contract(contracts if isinstance(contracts, list) else None)
+    mode = resolve_effective_sync_mode(
+        getattr(request, "sync_mode", None),
+        contract.sync_mode if contract else None,
+    )
+    return normalize_sync_mode(mode) == "cdc"
+
+
+def cdc_configured_key_transform_refusal(request: Any) -> str:
+    """Refuse a CDC key the operator transformed. ``""`` when the route is not CDC
+    or the stored key transform is identity.
+
+    Asked by ``execute_plan_refusal``, so schedule save and Execute share it
+    (R8, BR-47). The run's own guard stays in ``cdc_transfer`` and reads the
+    same declaration, including after the write-path wire cast.
+    """
+    if not _request_is_cdc(request):
+        return ""
+    keys = _cdc_source_keys(request)
+    if not keys:
+        return ""
+    from src.transfer.cdc_transfer import cdc_key_transform_refusal
+
+    for rows in _request_mapping_sets(request):
+        refusal = cdc_key_transform_refusal(rows, keys)
+        if refusal:
+            return refusal
+    return ""
+
+
 def schedule_plan_refusal(payload: Mapping[str, Any]) -> str:
     """The plan blocker a schedule would carry into every run, or ``""`` (D422).
 
@@ -409,5 +479,6 @@ def schedule_plan_refusal(payload: Mapping[str, Any]) -> str:
         shape_recipe=payload.get("shape_recipe"),
         mappings=list(payload.get("mappings") or []),
         destination=None,
+        primary_key=str(payload.get("primary_key") or ""),
     )
     return execute_plan_refusal(request)

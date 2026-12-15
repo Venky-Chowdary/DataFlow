@@ -338,6 +338,15 @@ def attach_transforms_to_mappings(
     out: list[dict] = []
     for m in mappings:
         enriched = dict(m)
+        # The operator's transform, before the wire cast below replaces it.
+        # ``numeric_wire_guard`` turns a stored ``none`` on an INTEGER key
+        # into ``integer`` so one bad cell quarantines. That stamp is not a
+        # configured transform: CDC delete identity (DW-D464) and any other
+        # reader of ``declared_transform`` must keep the value the schedule
+        # stored. A second pass must not freeze the stamp as the declaration.
+        if "declared_transform" not in enriched:
+            raw = enriched.get("transform")
+            enriched["declared_transform"] = "" if raw in (None, "") else raw
         enriched["transform"] = resolve_transform(
             enriched,
             column_types=column_types,

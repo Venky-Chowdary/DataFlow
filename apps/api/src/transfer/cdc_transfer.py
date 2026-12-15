@@ -1740,6 +1740,32 @@ class CdcKeyTransformUnsupported(ValueError):
     """CDC cannot safely apply a key mapping to delete identities."""
 
 
+# Operator spellings that do not change a delete identity. A write-path
+# cast (``integer``, ``decimal``) is not in this set: it is a configured
+# transform when the operator stored it, and it is not one when
+# ``declared_transform`` says they stored none (DW-D464).
+_CDC_IDENTITY_KEY_TRANSFORMS = frozenset(
+    {"", "none", "null", "direct", "identity", "passthrough"}
+)
+
+
+def _configured_key_transform(mapping: dict[str, Any]) -> str:
+    """The transform the operator configured for this column.
+
+    A column profile, a suggested carrier and the write-path wire cast are
+    not operator transforms. ``attach_transforms_to_mappings`` records the
+    stored value on ``declared_transform`` before it rewrites ``transform``
+    to ``integer`` / ``decimal`` so a bad cell quarantines. When that field
+    is absent, ``transform`` is the declaration (an explicit ``integer``
+    still refuses).
+    """
+    if "declared_transform" in mapping:
+        raw = mapping.get("declared_transform")
+    else:
+        raw = mapping.get("transform")
+    return str(raw or "").strip().lower()
+
+
 def _refuse_cdc_key_transforms(
     mappings: list[dict[str, Any]],
     source_keys: list[str],
@@ -1791,13 +1817,39 @@ def _refuse_cdc_key_transforms(
                 "applied to delete identities. Use an untransformed key; "
                 "the run was refused before applying this batch."
             )
-        transform = str(mapping.get("transform") or "").strip().lower()
-        if transform not in {"", "none", "null", "direct", "identity", "passthrough"}:
+        transform = _configured_key_transform(mapping)
+        if transform not in _CDC_IDENTITY_KEY_TRANSFORMS:
             raise CdcKeyTransformUnsupported(
                 f"CDC primary-key transform {transform!r} on {source!r} cannot "
                 "be safely applied to delete identities. Use an untransformed key; "
                 "the run was refused before applying this batch."
             )
+
+
+def cdc_key_transform_refusal(
+    mappings: list[dict[str, Any]] | None,
+    source_keys: list[str],
+) -> str:
+    """The CDC key-transform refusal for these rows, or ``""``.
+
+    The same function the run asks, so a schedule save (R8) refuses a
+    configured value-changing key transform and allows a key whose stored
+    transform is none. An inferred cast is not a configured transform.
+    """
+    keys = [str(key).strip() for key in source_keys if str(key).strip()]
+    if not keys:
+        return ""
+    rows = [dict(m) for m in (mappings or []) if isinstance(m, dict)]
+    from services.primary_key import mapped_catalog_upsert_key
+
+    _sources, targets = mapped_catalog_upsert_key(keys, rows)
+    if not targets:
+        targets = list(keys)
+    try:
+        _refuse_cdc_key_transforms(rows, keys, list(targets))
+    except CdcKeyTransformUnsupported as exc:
+        return str(exc)
+    return ""
 
 
 def _apply_cdc_deletes(
