@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { scheduleActivateConfirm, scheduleToggleResult } from "./scheduleToggle.ts";
+import {
+  activatePreviewInstant,
+  scheduleActivateConfirm,
+  scheduleNextRunLabel,
+  scheduleToggleResult,
+} from "./scheduleToggle.ts";
 
 describe("schedule activate confirm", () => {
   const sched = {
@@ -29,6 +34,35 @@ describe("schedule activate confirm", () => {
     }).facts?.find((fact) => fact.label === "Next run")?.value;
     assert.match(value || "", /2026/);
     assert.match(value || "", /UTC|GMT/);
+  });
+
+  it("prints a UTC instant in the schedule's own timezone", () => {
+    const value = scheduleNextRunLabel("2026-01-03T04:00:00Z", "America/New_York");
+    assert.match(value, /Jan/);
+    assert.match(value, /\b2\b/);
+    assert.match(value, /2026/);
+    assert.match(value, /11:00/);
+    assert.match(value, /PM/);
+    assert.match(value, /EST/);
+  });
+
+  it("treats a timestamp with no offset as UTC", () => {
+    const zoned = scheduleNextRunLabel("2026-01-03T04:00:00Z", "America/New_York");
+    const naive = scheduleNextRunLabel("2026-01-03T04:00:00", "America/New_York");
+    assert.equal(naive, zoned);
+    assert.match(naive, /EST/);
+    assert.equal(scheduleNextRunLabel("2026-01-03T04:00:00+00:00", "America/New_York"), zoned);
+  });
+
+  it("shows the projected next run, and the fallback only when the preview has none", () => {
+    const projected = scheduleActivateConfirm(sched, "2026-01-03T04:00:00Z");
+    assert.match(projected.facts?.find((fact) => fact.label === "Next run")?.value || "", /2026/);
+    assert.equal(activatePreviewInstant({ kind: "rolling", runs: ["2026-01-03T04:00:00Z"] }), "2026-01-03T04:00:00Z");
+    assert.equal(activatePreviewInstant({ kind: "paused", runs: [] }), null);
+    assert.equal(activatePreviewInstant({ kind: "invalid", runs: [] }), null);
+    assert.equal(activatePreviewInstant(null), null);
+    const fallback = scheduleActivateConfirm(sched, activatePreviewInstant(null));
+    assert.equal(fallback.facts?.find((fact) => fact.label === "Next run")?.value, "computed on activation");
   });
 
   it("still names a schedule that has no name", () => {

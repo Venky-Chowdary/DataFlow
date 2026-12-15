@@ -63,6 +63,8 @@ const paused = {
 
 type PatchGate = {
   calls: string[];
+  previews: number;
+  preview: "ok" | "fail";
   mode: "ok" | "fail" | "hold";
   release: () => void;
   pending: Promise<void> | null;
@@ -70,6 +72,8 @@ type PatchGate = {
 
 const gate: PatchGate = {
   calls: [],
+  previews: 0,
+  preview: "ok",
   mode: "ok",
   release: () => undefined,
   pending: null,
@@ -86,6 +90,11 @@ function installFetch() {
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     const method = (init?.method || "GET").toUpperCase();
+    if (method === "POST" && url.includes("/schedules/preview")) {
+      gate.previews += 1;
+      if (gate.preview === "fail") return json({ detail: "preview unavailable" }, 500);
+      return json({ kind: "rolling", runs: ["2026-01-03T04:00:00Z"], every_minutes: 1440 });
+    }
     if (method === "PATCH" && url.includes("/schedules/sched-1")) {
       gate.calls.push(String(init?.body || ""));
       if (gate.mode === "fail") return json({ detail: "schedule store refused the write" }, 500);
@@ -127,6 +136,8 @@ describe("SchedulesPage activate", () => {
   afterEach(async () => {
     gate.release();
     gate.calls = [];
+    gate.previews = 0;
+    gate.preview = "ok";
     gate.mode = "ok";
     gate.pending = null;
     try {
@@ -171,13 +182,16 @@ describe("SchedulesPage activate", () => {
     await act(async () => {
       buttonByName("Activate").click();
     });
+    await settle(act);
     const dialog = document.querySelector(".df2-confirm-dialog");
     assert.ok(dialog, "confirm dialog opened");
     const text = dialog.textContent || "";
     assert.match(text, /Cadence/);
     assert.match(text, /Daily/);
     assert.match(text, /Next run/);
-    assert.match(text, /computed on activation/);
+    assert.match(text, /11:00/);
+    assert.match(text, /EST/);
+    assert.equal(gate.previews, 1);
     assert.equal(gate.calls.length, 0);
   });
 
@@ -189,6 +203,7 @@ describe("SchedulesPage activate", () => {
     await act(async () => {
       buttonByName("Activate").click();
     });
+    await settle(act);
     await act(async () => {
       buttonByName("Keep paused").click();
     });
@@ -206,6 +221,7 @@ describe("SchedulesPage activate", () => {
     await act(async () => {
       buttonByName("Activate").click();
     });
+    await settle(act);
     const dialog = document.querySelector(".df2-confirm-dialog") as HTMLElement;
     assert.ok(dialog, "confirm dialog opened");
     await act(async () => {
@@ -232,6 +248,7 @@ describe("SchedulesPage activate", () => {
     await act(async () => {
       buttonByName("Activate").click();
     });
+    await settle(act);
     const dialog = document.querySelector(".df2-confirm-dialog") as HTMLElement;
     assert.ok(dialog, "confirm dialog opened");
     await act(async () => {
@@ -242,5 +259,24 @@ describe("SchedulesPage activate", () => {
     assert.match(errorToast?.textContent || "", /Update failed/);
     assert.match(errorToast?.textContent || "", /schedule store refused the write/);
     assert.equal(document.querySelector(".dt-toast--success"), null);
+    const again = buttonByName("Activate");
+    assert.equal(again.disabled, false);
+    assert.notEqual(again.getAttribute("aria-busy"), "true");
+  });
+
+  it("says the next run is computed when the preview fails, and does not save", async () => {
+    gate.preview = "fail";
+    const { act } = await renderPage();
+    await act(async () => {
+      buttonByName("Open Nightly orders details").click();
+    });
+    await act(async () => {
+      buttonByName("Activate").click();
+    });
+    await settle(act);
+    const dialog = document.querySelector(".df2-confirm-dialog");
+    assert.ok(dialog, "confirm dialog opened");
+    assert.match(dialog.textContent || "", /computed on activation/);
+    assert.equal(gate.calls.length, 0);
   });
 });

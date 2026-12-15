@@ -24,7 +24,7 @@ import { PERMISSIONS, useWriteGate } from "../lib/PermissionsContext";
 import { PermissionNotice } from "../components/PermissionNotice";
 import { useConfirm } from "../components/ui/ConfirmDialog";
 import { recoveryConfirmOptions } from "../lib/scheduleRecovery";
-import { scheduleActivateConfirm, scheduleToggleResult } from "../lib/scheduleToggle";
+import { activatePreviewInstant, scheduleActivateConfirm, scheduleToggleResult } from "../lib/scheduleToggle";
 import {
   applyGitopsManifest,
   createSchedule,
@@ -35,6 +35,7 @@ import {
   fetchContractBreaker,
   fetchOpenScheduleApprovals,
   fetchOpsFreshness,
+  previewScheduleNextRuns,
   fetchScheduleIntervals,
   fetchSchedules,
   planGitopsManifest,
@@ -105,6 +106,7 @@ export function SchedulesPage({
   const [editing, setEditing] = useState<PipelineSchedule | null>(null);
   const [saving, setSaving] = useState(false);
   const [togglingId, setTogglingId] = useState<string | null>(null);
+  const [toggleActivating, setToggleActivating] = useState(false);
   const togglingRef = useRef<string | null>(null);
   const [runningId, setRunningId] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -444,11 +446,28 @@ export function SchedulesPage({
     if (togglingRef.current) return;
     const activating = !sched.enabled;
     if (activating) {
-      const ok = await confirm(scheduleActivateConfirm(sched));
+      // A paused schedule stores no next run. Ask the same preview enable
+      // uses, and keep the fallback words only when that preview fails.
+      let projected: string | null = null;
+      try {
+        projected = activatePreviewInstant(await previewScheduleNextRuns({
+          interval: sched.interval || "daily",
+          cron: sched.cron || "",
+          timezone: sched.timezone || "UTC",
+          stored_next_run_at: null,
+          cadence_changed: true,
+          enabled: true,
+          count: 1,
+        }));
+      } catch (e) {
+        console.error(e);
+      }
+      const ok = await confirm(scheduleActivateConfirm(sched, projected));
       if (!ok) return;
       if (togglingRef.current) return;
     }
     togglingRef.current = sched.id;
+    setToggleActivating(activating);
     setTogglingId(sched.id);
     try {
       await updateSchedule(sched.id, { enabled: activating });
@@ -1063,6 +1082,7 @@ export function SchedulesPage({
         onDelete={() => selectedSchedule && void handleDelete(selectedSchedule.id)}
         onToggle={() => selectedSchedule && void toggleEnabled(selectedSchedule)}
         toggleBusy={Boolean(selectedSchedule && togglingId === selectedSchedule.id)}
+        toggleBusyLabel={toggleActivating ? "Activating…" : "Pausing…"}
         runRefusal={jobRun.allowed ? "" : jobRun.reason}
         manageRefusal={scheduleManage.allowed ? "" : scheduleManage.reason}
         onResetBreaker={handleResetBreaker}
