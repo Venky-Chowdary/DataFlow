@@ -184,6 +184,9 @@ def _run_nvarchar_and_qty_widen(monkeypatch, **kwargs):
     monkeypatch.setattr(
         "connectors.column_widen_restore.sa.inspect", lambda _conn: _Inspector()
     )
+    source_types = kwargs.pop(
+        "source_types", {"name": "NVARCHAR(MAX)", "qty": "BIGINT"}
+    )
     return gs._widen_existing_columns_sa(
         _Conn(),
         SimpleNamespace(dialect=SimpleNamespace(name="mssql")),
@@ -192,7 +195,7 @@ def _run_nvarchar_and_qty_widen(monkeypatch, **kwargs):
         "q3_ms_up",
         ["name", "qty"],
         {"name": "NVARCHAR(MAX)", "qty": "BIGINT"},
-        source_types={"name": "NVARCHAR(MAX)", "qty": "BIGINT"},
+        source_types=source_types,
         restore_out=[],
         **kwargs,
     )
@@ -516,6 +519,117 @@ def test_failed_restore_is_audited_and_raises(monkeypatch) -> None:
     assert events
     assert events[0]["outcome"] == "failed"
     assert events[0]["reason_code"] == "widen_restore_failed"
+
+
+def test_int32_edge_and_integral_decimal_text() -> None:
+    from connectors.column_widen_restore import _outside_int32, _samples_exceed_int32
+
+    assert _outside_int32(-2147483648) is False
+    assert _outside_int32(2147483647) is False
+    assert _outside_int32(-2147483649) is True
+    assert _outside_int32("3000000000.0") is True
+    assert _outside_int32("1.5") is False
+    assert _samples_exceed_int32({"qty": ["1", "3000000000.0"]}, "qty") is True
+    assert _samples_exceed_int32({"qty": ["-2147483648"]}, "qty") is False
+
+
+def _declared_and_carrier(qty: str) -> tuple[dict[str, str], dict[str, str]]:
+    """Schema before ddl_carrier_type, and the column_types the writer receives."""
+    from services.type_system import ddl_carrier_type
+
+    declared = {"id": "BIGINT", "name": "NVARCHAR(MAX)", "qty": qty}
+    return declared, {c: ddl_carrier_type(t) for c, t in declared.items()}
+
+
+def _capture_writer_widen(tmp_path, monkeypatch, *, qty_declared: str, qty_values: list):
+    """Run generic_sql.write_mapped_rows and return the widen kwargs it built."""
+    import sqlite3
+
+    from connectors.column_widen_restore import remember_declared_source_types
+    from connectors.generic_sql import write_mapped_rows
+
+    declared, carriers = _declared_and_carrier(qty_declared)
+    mappings = [
+        {"source": "id", "target": "id", "confidence": 0.95},
+        {"source": "name", "target": "name", "confidence": 0.95},
+        {"source": "qty", "target": "qty", "confidence": 0.95},
+    ]
+    remember_declared_source_types(mappings, declared)
+    import connectors.column_widen_restore as cwr
+
+    captured: dict = {}
+    real = cwr.widen_existing_columns_sa
+
+    def _capture(*_args, **kwargs):
+        captured.update(kwargs)
+        return []
+
+    monkeypatch.setattr(cwr, "widen_existing_columns_sa", _capture)
+    db = tmp_path / "q.sqlite"
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE t (id INTEGER, name TEXT, qty INT)")
+    result = write_mapped_rows(
+        host="", port=0, database=str(db), username="", password="", schema="",
+        connection_string=f"sqlite:///{db}", ssl=False, table_name="t",
+        headers=["id", "name", "qty"],
+        data_rows=[["1", "n", v] for v in qty_values],
+        mappings=mappings,
+        column_types=carriers,
+        write_mode="insert",
+        backfill_new_fields=True,
+        type="generic_sql",
+    )
+    monkeypatch.setattr(cwr, "widen_existing_columns_sa", real)
+    assert captured, result.error
+    return captured
+
+
+def _widen_with_writer_evidence(monkeypatch, captured) -> list[str]:
+    """SQL Server NVARCHAR+INT shape, using the types the writer just computed."""
+    return _run_nvarchar_and_qty_widen(
+        monkeypatch,
+        source_types=captured["source_types"],
+        source_type_authority=captured["source_type_authority"],
+        source_data_rows=captured.get("source_data_rows"),
+        source_row_index=captured.get("source_row_index"),
+    )
+
+
+def test_write_mapped_rows_query_integer_keeps_qty_int(tmp_path, monkeypatch) -> None:
+    """A query INTEGER arrives as BIGINT via ddl_carrier_type and must not ALTER qty."""
+    from services.type_system import ddl_carrier_type
+
+    assert ddl_carrier_type("INTEGER") == "BIGINT"
+    captured = _capture_writer_widen(
+        tmp_path, monkeypatch, qty_declared="INTEGER", qty_values=["1", "2", "5"]
+    )
+    assert captured["source_type_authority"]["qty"] == "inferred", captured["source_type_authority"]
+    assert captured["source_types"]["qty"] == "BIGINT"
+    log = _widen_with_writer_evidence(monkeypatch, captured)
+    text = "\n".join(log)
+    assert "NVARCHAR(MAX)" in text, log
+    assert not any("qty" in stmt.lower() for stmt in log), log
+
+
+def test_write_mapped_rows_catalog_bigint_still_widens_qty(tmp_path, monkeypatch) -> None:
+    captured = _capture_writer_widen(
+        tmp_path, monkeypatch, qty_declared="BIGINT", qty_values=["1", "2", "5"]
+    )
+    assert captured["source_type_authority"]["qty"] == "catalog", captured["source_type_authority"]
+    log = _widen_with_writer_evidence(monkeypatch, captured)
+    text = "\n".join(log).upper()
+    assert "NVARCHAR(MAX)" in text, log
+    assert "QTY" in text and "BIGINT" in text, log
+
+
+def test_write_mapped_rows_integral_past_int32_still_widens_qty(tmp_path, monkeypatch) -> None:
+    captured = _capture_writer_widen(
+        tmp_path, monkeypatch, qty_declared="INTEGER", qty_values=["1", "3000000000.0"]
+    )
+    assert captured["source_type_authority"]["qty"] == "inferred"
+    log = _widen_with_writer_evidence(monkeypatch, captured)
+    text = "\n".join(log).upper()
+    assert "QTY" in text and "BIGINT" in text, log
 
 
 def test_duckdb_widen_is_one_alter_action() -> None:

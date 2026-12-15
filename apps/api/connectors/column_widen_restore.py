@@ -19,6 +19,7 @@ from __future__ import annotations
 import logging
 import re
 from contextvars import ContextVar
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 import sqlalchemy as sa
@@ -36,8 +37,39 @@ from connectors.schema_drift import (
 logger = logging.getLogger(__name__)
 
 
+_INT32_MIN = -(2**31)
 _INT32_MAX = 2**31 - 1
 _UNMEASURED_INTEGER_AUTHORITY = frozenset({"sampled", "inferred", "query", "query_mode"})
+# Rows looked at when an INT→BIGINT beside a string widen might be the
+# ddl_carrier spelling of INTEGER. A later out-of-range value is not
+# truncated: the insert fails loudly on that row.
+_INT32_PEEK_ROWS = 2000
+
+
+def _outside_int32(raw: Any) -> bool:
+    """True when ``raw`` is an integral value outside signed int32.
+
+    ``-2147483648`` fits. ``abs()`` of that value does not, so the check is
+    the closed range. ``3000000000.0`` is integral and does not fit; a
+    fractional sample is not an integer overflow.
+    """
+    if isinstance(raw, bool) or raw is None:
+        return False
+    if isinstance(raw, int):
+        return raw < _INT32_MIN or raw > _INT32_MAX
+    if isinstance(raw, Decimal):
+        dec = raw
+    else:
+        text = str(raw).strip()
+        if not text:
+            return False
+        try:
+            dec = Decimal(text)
+        except (InvalidOperation, ValueError):
+            return False
+    if dec != dec.to_integral_value():
+        return False
+    return dec < _INT32_MIN or dec > _INT32_MAX
 
 
 def _samples_exceed_int32(samples: dict[str, list] | None, col: str) -> bool:
@@ -48,16 +80,114 @@ def _samples_exceed_int32(samples: dict[str, list] | None, col: str) -> bool:
     if values is None:
         folded = {str(k).casefold(): v for k, v in samples.items()}
         values = folded.get(col.casefold()) or []
-    for raw in values:
-        text = str(raw).strip()
-        if not text:
+    return any(_outside_int32(raw) for raw in values)
+
+
+def _peek_column_past_int32(rows: list, index: int) -> list:
+    """Values of one source column, stopping at the first past int32.
+
+    Only a column whose INT→BIGINT might be suppressed is peeked. A value
+    later than ``_INT32_PEEK_ROWS`` is not scanned: the insert of that row
+    fails loudly instead of truncating it into the INT column.
+    """
+    peeked: list = []
+    for row in rows[:_INT32_PEEK_ROWS]:
+        if index >= len(row):
             continue
-        try:
-            if abs(int(text)) > _INT32_MAX:
-                return True
-        except (TypeError, ValueError):
+        peeked.append(row[index])
+        if _outside_int32(row[index]):
+            break
+    return peeked
+
+
+def remember_declared_source_types(mappings: list, schema: dict | None) -> None:
+    """Keep the type from before ``ddl_carrier_type`` on the mapping.
+
+    ``column_types`` is that carrier: ``INTEGER`` becomes ``BIGINT``. The
+    mapping's ``source_type`` stays the declared type so a widen can tell a
+    catalog BIGINT from the invent spelling.
+    """
+    if not schema or not mappings:
+        return
+    folded = {str(k).casefold(): v for k, v in schema.items()}
+    for mapping in mappings:
+        if not isinstance(mapping, dict):
             continue
-    return False
+        if str(mapping.get("source_type") or "").strip():
+            continue
+        src = str(mapping.get("source") or "")
+        declared = schema.get(src)
+        if declared is None:
+            declared = folded.get(src.casefold())
+        if declared:
+            mapping["source_type"] = str(declared)
+
+
+def _integer_origin_is_catalog(origin: str) -> bool:
+    """True when the declared type has a known integer width.
+
+    Ambiguous ``INTEGER`` / ``INT`` have no width. ``ddl_carrier_type`` spells
+    them ``BIGINT``. That is not a catalog BIGINT. ``BIGINT`` / ``INT8`` /
+    ``INT4`` are.
+    """
+    from services.type_system import LOGICAL_INTEGER, integer_bit_width, normalize_logical_type
+
+    if normalize_logical_type(origin) != LOGICAL_INTEGER:
+        return False
+    return integer_bit_width(origin) is not None
+
+
+def widen_type_evidence(
+    target_cols: list[str],
+    by_target: dict[str, dict],
+    column_types: dict[str, str] | None,
+    headers: list[str] | None,
+) -> tuple[dict[str, str], dict[str, str], dict[str, int]]:
+    """Source type, authority, and row index for one widen call.
+
+    A key in ``column_types`` is the ``ddl_carrier_type`` spelling, not proof
+    the source catalog said BIGINT. The mapping's ``source_type`` is the type
+    from before that rewrite. An ambiguous integer origin is ``inferred`` so
+    a paired string widen does not ALTER an INT unless a peeked value is past
+    int32. A known-width origin (``BIGINT``, ``INT4``) is ``catalog``.
+    """
+    from services.type_system import LOGICAL_INTEGER, normalize_logical_type
+
+    types: dict[str, str] = {}
+    authority: dict[str, str] = {}
+    index: dict[str, int] = {}
+    header_at = {str(h): i for i, h in enumerate(headers or [])}
+    header_fold = {str(h).casefold(): i for i, h in enumerate(headers or [])}
+    carriers = column_types or {}
+    for col in target_cols:
+        mapping = by_target.get(col) or by_target.get(str(col).lower()) or {}
+        src = str(mapping.get("source") or "")
+        carrier = ""
+        if src:
+            carrier = str(carriers.get(src) or carriers.get(src.lower()) or "")
+        origin = str(mapping.get("source_type") or "").strip()
+        chosen = origin or carrier
+        if chosen and normalize_logical_type(chosen) == LOGICAL_INTEGER:
+            if origin and _integer_origin_is_catalog(origin):
+                types[col] = origin
+                authority[col] = "catalog"
+            else:
+                # INTEGER → BIGINT is the invent spelling. Keep it so the
+                # widen is proposed, and mark it unmeasured.
+                types[col] = carrier or origin
+                authority[col] = "inferred"
+        elif carrier or origin:
+            # Strings keep the carrier spelling the writer already used.
+            types[col] = carrier or origin
+        if not src:
+            continue
+        idx = header_at.get(src)
+        if idx is None:
+            idx = header_fold.get(src.casefold())
+        if idx is not None:
+            index[col] = idx
+            index[str(col).casefold()] = idx
+    return types, authority, index
 
 
 def _integer_widen_is_measured(
@@ -70,9 +200,9 @@ def _integer_widen_is_measured(
 ) -> bool:
     """True when INT→BIGINT is a real source, not an unmeasured spelling.
 
-    A catalog ``BIGINT`` is measured. So is any sample past int32. An
-    inferred or query-mode ``BIGINT`` whose samples fit in int32 is the
-    SQL Server spelling of a logical INTEGER.
+    A catalog ``BIGINT`` (known bit width) is measured. So is any integral
+    sample outside int32. An inferred or query-mode ``BIGINT`` — including
+    ``ddl_carrier_type('INTEGER')`` — whose samples fit in int32 is not.
     """
     from connectors.schema_drift import _integer_bit_width
 
@@ -408,6 +538,8 @@ def widen_existing_columns_sa(
     restore_out: list[str] | None = None,
     source_type_authority: dict[str, str] | None = None,
     source_samples: dict[str, list] | None = None,
+    source_data_rows: list | None = None,
+    source_row_index: dict[str, int] | None = None,
 ) -> list[str]:
     """Issue ALTER / MODIFY to widen columns that drifted wider.
 
@@ -496,27 +628,36 @@ def widen_existing_columns_sa(
             # no declared source type nothing shows a value outgrew INT; a row
             # that does is refused at insert instead of re-typing the column.
             continue
-        if (
-            integer_widen_unproven(existing_type, desired_type)
-            and _batch_widens_a_string(
-                existing_cols,
-                target_column_types,
-                dialect=engine.dialect,
-                dialect_name=dialect_name,
-                skip=col,
-            )
-            and not _integer_widen_is_measured(
+        if integer_widen_unproven(existing_type, desired_type) and _batch_widens_a_string(
+            existing_cols,
+            target_column_types,
+            dialect=engine.dialect,
+            dialect_name=dialect_name,
+            skip=col,
+        ):
+            # Peek only this column. A paired NVARCHAR widen is the case where
+            # an invented BIGINT would alter the INT. A value past the peek
+            # fails at insert; it is not truncated into the INT.
+            samples = source_samples
+            if samples is None and source_data_rows is not None:
+                idx = None
+                if source_row_index:
+                    idx = source_row_index.get(col)
+                    if idx is None:
+                        idx = source_row_index.get(col.casefold())
+                if idx is not None:
+                    samples = {col: _peek_column_past_int32(source_data_rows, idx)}
+            if not _integer_widen_is_measured(
                 col,
                 source_type,
                 existing_type,
                 authority=source_type_authority,
-                samples=source_samples,
-            )
-        ):
-            # Beside a real string widen, an inferred or query-mode BIGINT is
-            # the spelling of INTEGER. A catalog BIGINT, or a sample past
-            # int32, still widens (D466).
-            continue
+                samples=samples,
+            ):
+                # Beside a real string widen, an inferred or query-mode BIGINT
+                # is the spelling of INTEGER. A catalog BIGINT, or a sample
+                # past int32, still widens (D466).
+                continue
         if character_ddl_is_unsized(desired_type) or national_charset_would_collapse(
             existing_type, desired_type, dest_db=dialect_name
         ):
