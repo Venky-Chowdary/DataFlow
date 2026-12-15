@@ -4455,11 +4455,13 @@ def _introspect_weaviate(**kwargs: Any) -> dict[str, Any]:
 def catalog_read_back(dest_db: str, physical: str) -> str:
     """The ``inferred_type`` this module's introspection reports for ``physical``.
 
-    Introspection hands back a logical lattice type, not the DDL spelling: an
-    Oracle ``CLOB`` reads back as ``TEXT``. Anything that must recognise a type
-    DataFlow itself created (run 2 into its own table) compares against this,
-    not against the CREATE spelling (D198). Engines without a catalog mapper
-    here read back the physical spelling unchanged.
+    Introspection hands back a logical lattice type, not every DDL spelling.
+    Oracle ``CLOB`` and ``NCLOB`` keep those names: folding them to ``TEXT``
+    made a later run grade ``NVARCHAR(MAX)`` into the LOB Datawrap created as
+    a fidelity collapse (D453). Anything that must recognise a type DataFlow
+    itself created (run 2 into its own table) compares against this, not
+    against a different CREATE spelling (D198). Engines without a catalog
+    mapper here read back the physical spelling unchanged.
     """
     from services.dest_dialect_facts import _normalize_dest_db
 
@@ -4500,6 +4502,10 @@ def catalog_read_backs(dest_db: str, physical: str) -> tuple[str, ...]:
     first = catalog_read_back(dest_db, physical)
     if _normalize_dest_db(dest_db) == "mysql" and first.upper() == "JSON":
         return (first, "LONGTEXT COLLATE utf8mb4_bin")
+    # Oracle LOBs keep their names (D453) and remain the logical text wire the
+    # JSON carrier already matched when introspection folded them to TEXT (D198).
+    if _normalize_dest_db(dest_db) == "oracle" and first.upper() in {"CLOB", "NCLOB"}:
+        return (first, "TEXT")
     return (first,)
 
 

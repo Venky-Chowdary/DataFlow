@@ -4938,8 +4938,12 @@ def national_charset_would_invent(
     src_l = normalize_logical_type(source_type)
     if src_l not in {LOGICAL_STRING, LOGICAL_TEXT}:
         return False
-    # SQL Server / Azure create-new LOB text wire.
+    # SQL Server / Azure create-new LOB text wire. An existing Oracle NCLOB
+    # already holds every scalar a code-page VARCHAR can, so the load widens
+    # rather than inventing a national column (D453).
     tgt_u = strip_identity_qualifier(target_type).upper().replace(" ", "")
+    if tgt_u == "NCLOB":
+        return False
     if tgt_u in {"NVARCHAR(MAX)", "NTEXT"} and (
         is_unlimited_string_carrier(source_type)
         or strip_identity_qualifier(source_type).upper() in {"STRING", "TEXT", "CLOB", "NCLOB"}
