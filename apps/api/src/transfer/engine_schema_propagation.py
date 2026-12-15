@@ -376,6 +376,7 @@ def _plan_schema_auto_propagate(
     from services.db_type_utils import dest_declares_column_ddl
     from services.schema_drift import (
         PROPAGATE_POLICIES,
+        adopt_unmapped_columns,
         destination_evolution_approved,
         plan_destination_evolution,
     )
@@ -383,12 +384,21 @@ def _plan_schema_auto_propagate(
     # The decision Validate made, from the same function and the same plan:
     # propagate (or a backfill request) evolves the destination automatically,
     # manual_review only after the acknowledgement; type_locked / pause_on_change
-    # / block_all never ALTER. A schemaless sink has no DDL to evolve.
+    # / block_all never ALTER. A document sink has no DDL, and a propagate
+    # policy still carries a source column the stored map does not name (D462).
+    dest_format = str(getattr(request.destination, "format", "") or "")
+    declares_ddl = dest_declares_column_ddl(dest_format)
     if (
         dest_schema_types
-        and dest_declares_column_ddl(
-            str(getattr(request.destination, "format", "") or "")
+        and not declares_ddl
+        and schema_policy in PROPAGATE_POLICIES
+    ):
+        mappings, _adopted = adopt_unmapped_columns(
+            mappings, source_columns=columns, source_schema=schema
         )
+    elif (
+        dest_schema_types
+        and declares_ddl
         and destination_evolution_approved(schema_policy, acknowledged=acknowledged)
     ):
         mappings, _evolved_types, _ = plan_destination_evolution(

@@ -1,0 +1,149 @@
+"""DW-D462: a propagate schedule into a document sink must carry a new field.
+
+A schedule replays the mappings stored before ``tier`` existed. On PostgreSQL
+that column is an ADD COLUMN. On MongoDB the collection has no DDL, so the
+same policy used to leave ``tier`` unmapped and refuse the run: "neither
+mapped nor declared omitted: tier". The field is carried. A column the
+operator omitted stays omitted, and a destination that does not exist yet
+is still not treated as an ADD of every unmapped column (D456).
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from src.transfer.engine_schema_propagation import (
+    _plan_schema_auto_propagate,
+    _record_schema_propagation,
+)
+from src.transfer.models import EndpointConfig, TransferRequest
+from src.transfer.source_column_coverage import SourceColumnsUnaccounted
+
+
+class _Store:
+    def update_job_status(self, *_args, **_kwargs):
+        return True
+
+
+def _request(fmt: str, *, policy: str = "propagate_columns", skip: bool = True) -> TransferRequest:
+    return TransferRequest(
+        source=EndpointConfig(kind="database", format="postgresql", table="accounts"),
+        destination=EndpointConfig(kind="database", format=fmt, table="accounts"),
+        mappings=[
+            {"source": "id", "target": "id", "confidence": 0.99},
+            {"source": "name", "target": "name", "confidence": 0.99},
+        ],
+        schema_policy=policy,
+        skip_preflight=skip,
+        sync_mode="incremental_upsert",
+    )
+
+
+def _plan(fmt: str, **kwargs):
+    request = _request(fmt, **kwargs)
+    return _plan_schema_auto_propagate(
+        request=request,
+        columns=["id", "name", "tier"],
+        schema={"id": "INTEGER", "name": "TEXT", "tier": "TEXT"},
+        mappings=list(request.mappings),
+        dest_schema_types={"id": "string", "name": "string"},
+    )
+
+
+# Node ids must not contain "mongodb": the suite skips those when no server
+# is listening, and these tests never open one. They plan the write.
+@pytest.mark.parametrize("fmt", ["mongodb", "dynamodb"], ids=["document", "keyvalue"])
+def test_propagate_carries_a_new_field_into_an_existing_document_sink(fmt):
+    planned = _plan(fmt)
+    sources = {m.get("source") for m in planned}
+    assert "tier" in sources, planned
+    tier = next(m for m in planned if m.get("source") == "tier")
+    assert tier["target"] == "tier"
+    assert tier.get("propagated") is True
+
+    request = _request(fmt)
+    _record_schema_propagation(
+        _Store(), "job", ["id", "name", "tier"], planned,
+        {"id": "string", "name": "string"}, request,
+    )
+
+
+@pytest.mark.parametrize("fmt", ["mongodb", "dynamodb"], ids=["document", "keyvalue"])
+def test_manual_review_still_refuses_the_unmapped_field(fmt):
+    planned = _plan(fmt, policy="manual_review")
+    assert "tier" not in {m.get("source") for m in planned}
+
+    request = _request(fmt, policy="manual_review")
+    with pytest.raises(SourceColumnsUnaccounted, match="neither mapped nor declared omitted: tier"):
+        _record_schema_propagation(
+            _Store(), "job", ["id", "name", "tier"], planned,
+            {"id": "string", "name": "string"}, request,
+        )
+
+
+def test_an_omitted_field_is_not_carried_into_a_document_sink():
+    request = _request("mongodb")
+    stored = [
+        *request.mappings,
+        {"source": "tier", "target": "", "intentional_omit": True},
+    ]
+    planned = _plan_schema_auto_propagate(
+        request=request,
+        columns=["id", "name", "tier"],
+        schema={"id": "INTEGER", "name": "TEXT", "tier": "TEXT"},
+        mappings=stored,
+        dest_schema_types={"id": "string", "name": "string"},
+    )
+    writes = [m for m in planned if m.get("source") == "tier" and m.get("target")]
+    assert writes == []
+    _record_schema_propagation(
+        _Store(), "job", ["id", "name", "tier"], planned,
+        {"id": "string", "name": "string"}, request,
+    )
+
+
+def test_a_new_document_sink_does_not_invent_columns_from_a_stored_subset():
+    """No existing collection: the stored map is the create, not an ADD."""
+    request = _request("mongodb")
+    planned = _plan_schema_auto_propagate(
+        request=request,
+        columns=["id", "name", "tier"],
+        schema={"id": "INTEGER", "name": "TEXT", "tier": "TEXT"},
+        mappings=list(request.mappings),
+        dest_schema_types={},
+    )
+    assert "tier" not in {m.get("source") for m in planned}
+    with pytest.raises(SourceColumnsUnaccounted, match="tier"):
+        _record_schema_propagation(
+            _Store(), "job", ["id", "name", "tier"], planned, {}, request,
+        )
+
+
+def test_validate_adopts_the_field_before_the_coverage_gate():
+    from services.preflight_service import run_file_preflight
+
+    result = run_file_preflight(
+        columns=["id", "name", "tier"],
+        column_types={"id": "INTEGER", "name": "TEXT", "tier": "TEXT"},
+        row_count=2,
+        mappings=[
+            {"source": "id", "target": "id", "confidence": 0.99, "target_type": "INTEGER"},
+            {"source": "name", "target": "name", "confidence": 0.99, "target_type": "TEXT"},
+        ],
+        sample_rows=[
+            {"id": 1, "name": "a", "tier": "gold"},
+            {"id": 2, "name": "b", "tier": "silver"},
+        ],
+        destination_connected=True,
+        destination_db_type="mongodb",
+        destination_table_exists=True,
+        destination_column_types={"id": "string", "name": "string"},
+        destination_can_write=True,
+        schema_policy="propagate_columns",
+        skip_population_fit=True,
+        sync_mode="incremental_upsert",
+    )
+    sources = [m["source"] for m in result["plan"]["mappings"]]
+    assert "tier" in sources, result["plan"]
+    blockers = " ".join(str(b.get("message") or b) for b in result.get("blockers") or [])
+    assert "neither mapped nor declared omitted" not in blockers, blockers
