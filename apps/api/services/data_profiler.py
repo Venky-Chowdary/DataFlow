@@ -213,7 +213,13 @@ def _snake_name(name: str) -> str:
     return re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", str(name)).lower()
 
 
-def profile_column(name: str, values: list[Any], *, sample_limit: int = 200) -> dict[str, Any]:
+def profile_column(
+    name: str,
+    values: list[Any],
+    *,
+    sample_limit: int = 200,
+    invalid_calendar_votes: bool = False,
+) -> dict[str, Any]:
     """Profile one column: type inference, statistics, patterns, quality signals."""
     strings = [_as_str(v) for v in values[:sample_limit]]
     # Absence (None) vs presence-without-evidence (""): only the former is a
@@ -227,7 +233,9 @@ def profile_column(name: str, values: list[Any], *, sample_limit: int = 200) -> 
     scores = _type_scores(non_empty)
     from services.schema_inference import infer_column
 
-    intel = infer_column(non_empty, field_name=name)
+    intel = infer_column(
+        non_empty, field_name=name, invalid_calendar_votes=invalid_calendar_votes
+    )
     best_type = str(intel["logical_type"])
     if best_type in scores:
         best_score = max(0.5, scores[best_type])
@@ -311,6 +319,7 @@ def profile_dataset(
     rows: list[dict[str, Any]],
     *,
     sample_limit: int = 500,
+    invalid_calendar_votes: bool = False,
 ) -> dict[str, Any]:
     """Profile all columns; returns schema map + per-column stats."""
     sample = rows[:sample_limit]
@@ -322,7 +331,9 @@ def profile_dataset(
     try:
         for col in columns:
             col_values = [row.get(col) for row in sample]
-            prof = profile_column(col, col_values)
+            prof = profile_column(
+                col, col_values, invalid_calendar_votes=invalid_calendar_votes
+            )
             profiles[col] = prof
             schema[col] = prof["inferred_type"]
             if prof.get("likely_primary_key"):

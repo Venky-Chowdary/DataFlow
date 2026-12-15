@@ -293,18 +293,17 @@ primary keys as safe for production.
 
 ## D319: mixed file types and operator visibility
 
-**Status: partial.** File and object-source validation warns when a sampled
-text-mapped column has a dominant numeric or temporal type with a small
-minority of incompatible values. The warning appears in both Studio validation
-layouts and does not apply to declared database text columns. It is
-sample-based and does not establish the whole file's contents.
-
-The existing default still preserves mixed values as text. It does **not**
-meet the original story's requested default of inferring the dominant type and
-quarantining outliers. Implementing that behavior must explicitly account for
-operator-selected text, leading-zero identifiers, the rejection policy,
-threshold boundaries, plan/execute parity and all execution routes. The
-original SFTP/S3-to-PostgreSQL acceptance tests also remain to be run.
+**Status: fixed in review; QA has not verified.** A file or object plan
+keeps a numeric column when at least 20 sampled values are numbers and the
+strays are under one fifth. The plan names each stray and says those rows
+will be quarantined. A leading zero (`007`, `+007`, `-007`) wins over a
+declared file integer schema, including when it is past the first 20
+samples. The plan maps text. `plan_transfer` then `POST /transfer/run`
+(moto S3 → sqlite) wrote `007`, `0042` and `+007` with and without a risk
+acceptance. This host has no Postgres. `-` among decimals is quarantined.
+`nan` is written as NaN and the plan says so. A declared database sample is
+not re-voted. A 13-digit whole number is still classified as a timestamp.
+An acceptance that matches no column does not refuse the run.
 
 ## D402: saved-plan deduplication
 

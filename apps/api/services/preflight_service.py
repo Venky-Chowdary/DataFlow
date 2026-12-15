@@ -596,7 +596,13 @@ def run_file_preflight(
             from services.data_profiler import merge_profiler_schema, profile_dataset
             from services.type_system import destination_carriers_are_inferred
 
-            profiled = profile_dataset(columns, sample_rows).get("schema") or {}
+            from services.preflight_source_kind import source_is_record_batch
+
+            profiled = profile_dataset(
+                columns,
+                sample_rows,
+                invalid_calendar_votes=source_is_record_batch(source_kind, source_format),
+            ).get("schema") or {}
             if profiled:
                 declared_types = dict(column_types or {})
                 column_types = merge_profiler_schema(
@@ -2786,11 +2792,16 @@ def run_file_preflight(
 
     for _null_warning in null_dropping_warnings(source_filter):
         out.setdefault("warnings", []).append(_null_warning)
-    from services.mixed_type_disclosure import mixed_type_text_warnings  # D319
+    from services.mixed_type_disclosure import (  # D319
+        mixed_type_text_warnings,
+        numeric_stray_quarantine_warnings,
+    )
 
     out.setdefault("warnings", [])
     if source_is_record_batch(source_kind, source_format):
-        out["warnings"].extend(mixed_type_text_warnings(list(mappings or []), sample_rows))
+        plan_maps = list(mappings or [])
+        out["warnings"].extend(mixed_type_text_warnings(plan_maps, sample_rows))
+        out["warnings"].extend(numeric_stray_quarantine_warnings(plan_maps, sample_rows))
     from services.risk_contract_store import reapproval_warnings  # pre-upgrade approvals to re-approve
 
     out["warnings"].extend(reapproval_warnings(mappings))

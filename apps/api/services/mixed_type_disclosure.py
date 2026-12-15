@@ -97,16 +97,90 @@ def mixed_type_text_warnings(
         target = str(m.get("target") or source)
         shown = ", ".join(repr(v) for v in finding["examples"])
         article = "an" if kind == "integer" else "a"
-        out.append({
-            "id": "mixed_type_text",
-            "message": (
+        from services.schema_inference import leading_zero_identifier
+
+        if any(leading_zero_identifier(v) for v in values):
+            message = (
+                f"{target}: kept as text; {finding['stray_values']} of "
+                f"{finding['sampled_values']} sampled value(s) ({shown}) keep a "
+                "leading zero. An integer column would drop those zeros. "
+                "Leave this column as text."
+            )
+        else:
+            message = (
                 f"{target}: mapped to text; {finding['stray_values']} of "
                 f"{finding['sampled_values']} sampled value(s) are not {article} {kind} "
                 f"({shown}); the other {finding['typed_values']} are. "
                 f"To use {article} {kind} destination column, remap {target} to "
                 f"{finding['dominant_type']} in Map and accept cast & continue: "
                 "rows that fail the cast can be quarantined according to the run's rejection policy."
-            ),
+            )
+        out.append({
+            "id": "mixed_type_text",
+            "message": message,
             "details": {**finding, "target": target, "target_type": m.get("target_type")},
+        })
+    return out
+
+
+def numeric_stray_quarantine_warnings(
+    mappings: list[dict] | None, sample_rows: list[dict] | None
+) -> list[dict[str, Any]]:
+    """Name the stray values a numeric file column will quarantine (D319, BR-15).
+
+    The plan keeps the column numeric. ``NOTANUMBER``, ``N/A``, ``NULL``,
+    ``nan`` and ``-`` are not numbers; the run holds those rows out. The plan
+    says so before the run. A leading-zero identifier is not in this list:
+    that column stays text and :func:`mixed_type_text_warnings` says why.
+    """
+    from connectors.sql_temporal import INVALID_CALENDAR_MAX_SHARE
+    from services.schema_inference import (
+        MIN_STRAY_NUMERIC_SAMPLES,
+        classify_value,
+        describe_numeric_strays,
+        leading_zero_identifier,
+    )
+    from services.type_system import normalize_logical_type
+    from services.value_serializer import evidence_text
+
+    rows = [r for r in (sample_rows or []) if isinstance(r, dict)]
+    if not rows:
+        return []
+    out: list[dict[str, Any]] = []
+    for m in mappings or []:
+        if not isinstance(m, dict):
+            continue
+        logical = normalize_logical_type(str(m.get("target_type") or ""))
+        if logical not in {"integer", "decimal", "float"}:
+            continue
+        source = str(m.get("source") or "")
+        values = [
+            evidence_text(r.get(source))
+            for r in rows
+            if r.get(source) is not None and str(r.get(source)).strip()
+        ]
+        values = [v for v in values if v.strip()]
+        if any(leading_zero_identifier(v) for v in values):
+            continue
+        classes = [classify_value(v, field_name=source) for v in values]
+        numeric = sum(1 for c in classes if c in {"INTEGER", "DECIMAL"})
+        strays = [v for v, c in zip(values, classes) if c not in {"INTEGER", "DECIMAL"}]
+        if not strays or numeric < MIN_STRAY_NUMERIC_SAMPLES:
+            continue
+        if len(strays) >= INVALID_CALENDAR_MAX_SHARE * len(values):
+            continue
+        target = str(m.get("target") or source)
+        kind = "integers" if logical == "integer" else "numbers"
+        sentence = describe_numeric_strays(strays, len(values), kind=kind)
+        out.append({
+            "id": "numeric_stray_quarantine",
+            "message": f"{target}: {sentence}",
+            "details": {
+                "column": source,
+                "target": target,
+                "stray_values": len(strays),
+                "sampled_values": len(values),
+                "examples": list(dict.fromkeys(strays))[:3],
+            },
         })
     return out

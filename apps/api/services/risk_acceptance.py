@@ -10,8 +10,9 @@ and ``/rerun`` (JSON body) all accept the same object::
 and sign it the same way: ``_sign_required_risk_contracts`` mints a
 continue-policy Migration Risk Contract on each mapping a gate already
 requires, so the rows that fail to cast are quarantined and the valid rows
-load. An acceptance that is malformed, or that signs nothing, is refused
-(``ValueError``) rather than silently ignored.
+load. An acceptance that is malformed is refused (``ValueError``). An
+acceptance that matches no column is not a refusal: the run continues, and
+the caller is told nothing was signed.
 """
 
 from __future__ import annotations
@@ -108,9 +109,8 @@ def sign_request_risk_acceptance(
         if any(new.get(k) and not old.get(k) for k in ("risk_contract", CONTRACT_KEY, CHECK_KEY))
     ]
     if not gained:
-        raise ValueError(
-            "risk_acceptance signed nothing: no mapped column needs a Risk "
-            "Contract (name the columns that fail in risk_acceptance.columns)."
-        )
+        # Clients that always send risk_acceptance hit this once a file column
+        # stays text and nothing needs a contract (D319). The run is unchanged.
+        return []
     xfer_req.mappings = signed
     return gained

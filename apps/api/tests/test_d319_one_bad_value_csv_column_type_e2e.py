@@ -4,14 +4,11 @@ QA (SFTP CSV -> new PostgreSQL, CAST_AND_CONTINUE): row 15 held qty
 'NOTANUMBER' and d '2024-13-45'. The job created qty as TEXT for every row
 and listed only d as an issue.
 
-Decision (R3, R8): type inference keeps every value, so a column whose
-sampled values are not all of one type is written as text - the established
-behaviour of pandas, Fivetran and Airbyte file sources, and lossless. What
-was wrong is that it was silent. The plan now says so for each such column:
-how many values are not of the column's otherwise uniform type, which ones,
-and the remedy (remap to that type and accept cast & continue, so the rows
-are quarantined instead). An impossible calendar day keeps its date column
-(QA browser 3) and still needs the operator's decision, as before.
+A file column with enough integers and one stray word stays an integer.
+The plan names that word and says the row will be quarantined. A leading
+zero (``007``) is an identifier: the column stays text, the plan says so,
+and the run writes ``007``. An impossible calendar day still needs the
+operator's decision, as before.
 
 Route: MCP start_transfer on a real (test) SFTP server -> PostgreSQL. The
 operator's other choice is pinned on the engine: qty BIGINT and d DATE under
@@ -27,7 +24,9 @@ import pytest
 
 import services.config  # noqa: F401 - settings load before the harness blanks SEED_DEMO
 from tests._r4_temporal_harness import (  # noqa: F401 - fixtures
+    confirm,
     connector,
+    engine_mappings,
     pg_exec,
     stage,
     tag,
@@ -54,7 +53,8 @@ def _warnings(staged) -> list[dict]:
 
 
 @pytest.mark.parametrize("mode", ["balanced", "strict"])
-def test_plan_discloses_the_column_one_value_turned_into_text(transfer_client, tmp_path, mode):
+def test_plan_names_the_integer_stray_that_will_be_quarantined(transfer_client, tmp_path, mode):
+    """29 integers and NOTANUMBER: the plan keeps qty numeric and names the stray."""
     pytest.importorskip("paramiko")
     from tests.helpers.live_env import pg_up
     from tests.sftp_test_server import start_sftp_server
@@ -75,15 +75,65 @@ def test_plan_discloses_the_column_one_value_turned_into_text(transfer_client, t
         staged = stage(source_connector_id=src, source_table="bad.csv",
                        dest_connector_id=dst, dest_table=table,
                        sync_mode="full_refresh_overwrite", validation_mode=mode)
-        mixed = [w for w in _warnings(staged) if w.get("id") == "mixed_type_text"]
-        assert len(mixed) == 1, (mixed, staged.error)
-        details = mixed[0]["details"]
-        assert details["column"] == "qty" and details["dominant_type"] == "INTEGER", details
-        assert details["stray_values"] == 1 and details["examples"] == ["NOTANUMBER"], details
-        text = mixed[0]["message"]
-        assert "qty" in text and "NOTANUMBER" in text and "cast & continue" in text, text
+        named = [w for w in _warnings(staged) if w.get("id") == "numeric_stray_quarantine"]
+        assert len(named) == 1, (named, _warnings(staged), staged.error)
+        text = named[0]["message"]
+        assert "qty:" in text and "NOTANUMBER" in text and "quarantined" in text, text
+        assert named[0]["details"]["examples"] == ["NOTANUMBER"], named[0]
         # The bad date is still the operator's decision, as before.
         assert "d VARCHAR → DATE" in str(staged.error) or "(d)" in str(staged.error), staged.error
+    finally:
+        runner.stop()
+        pg_exec(f"DROP TABLE IF EXISTS {table}")
+
+
+def _codes_csv() -> str:
+    lines = ["id,qty"]
+    for i in range(1, 30):
+        lines.append(f"{i},{i}")
+    lines.append("30,007")
+    return "\n".join(lines) + "\n"
+
+
+def test_leading_zero_identifier_is_not_coerced(transfer_client, tmp_path):
+    """SFTP CSV to Postgres, no risk acceptance: 007 stays text and is written as 007."""
+    pytest.importorskip("paramiko")
+    from services.type_system import normalize_logical_type
+    from tests.helpers.live_env import pg_up
+    from tests.sftp_test_server import start_sftp_server
+
+    if not pg_up():
+        pytest.skip("live PostgreSQL not configured")
+    root = tmp_path / "sftp"
+    root.mkdir()
+    (root / "codes.csv").write_text(_codes_csv(), encoding="utf-8")
+    server, runner = start_sftp_server(str(root))
+    scfg = server.endpoint_config("/codes.csv")
+    src = connector("sftp", "source", type="sftp", host=scfg["host"], port=scfg["port"],
+                    username=scfg["username"], password=scfg["password"],
+                    database=scfg["database"], host_key=scfg["host_key"])
+    dst = connector("postgresql", "destination")
+    table = tag("d319z")
+    try:
+        staged = stage(source_connector_id=src, source_table="codes.csv",
+                       dest_connector_id=dst, dest_table=table,
+                       sync_mode="full_refresh_overwrite", validation_mode="balanced")
+        kept = [w for w in _warnings(staged) if w.get("id") == "mixed_type_text"]
+        assert kept and "007" in kept[0]["message"] and "leading zero" in kept[0]["message"], (
+            kept, staged.error,
+        )
+        assert staged.success, staged.error
+        qty = next(m for m in engine_mappings(staged) if m.get("target") == "qty" or m.get("source") == "qty")
+        assert normalize_logical_type(str(qty.get("target_type") or "")) in {"string", "text"}, qty
+        confirm(transfer_client, staged)
+        stored = pg_exec(f"SELECT qty::text FROM {table} WHERE id = 30")
+        assert stored and stored[0][0] == "007", stored
+        kind = pg_exec(
+            "SELECT data_type FROM information_schema.columns "
+            "WHERE table_name = %s AND column_name = 'qty'",
+            (table,),
+        )
+        assert kind and kind[0][0] in {"text", "character varying"}, kind
     finally:
         runner.stop()
         pg_exec(f"DROP TABLE IF EXISTS {table}")

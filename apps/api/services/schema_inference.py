@@ -586,31 +586,98 @@ def _count_invalid_calendar_votes(
     )
 
 
+# One stray in a handful of rows is not evidence the column is numeric.
+# 20 numbers and a share under ``INVALID_CALENDAR_MAX_SHARE`` (one in five).
+MIN_STRAY_NUMERIC_SAMPLES = 20
+
+# A decimal column keeps these as values (DATA-8). They are not quarantined.
+_NONFINITE_STRAYS = frozenset({"nan", "infinity", "+infinity", "-infinity"})
+
+
+def describe_numeric_strays(strays: list[str], total: int, *, kind: str) -> str:
+    """What the plan tells the operator about values that are not ``kind``.
+
+    ``NOTANUMBER``, ``N/A``, ``NULL`` and ``-`` are held out at write. ``nan``
+    is written as NaN, which is what a decimal cast already does.
+    """
+    nonfinite = [v for v in strays if str(v).strip().lower() in _NONFINITE_STRAYS]
+    held = [v for v in strays if str(v).strip().lower() not in _NONFINITE_STRAYS]
+    parts: list[str] = []
+    if held:
+        shown = ", ".join(repr(v) for v in list(dict.fromkeys(held))[:3])
+        parts.append(
+            f"{len(held)} of {total} sampled values ({shown}) are not {kind}; "
+            "those rows will be quarantined"
+        )
+    if nonfinite:
+        shown = ", ".join(repr(v) for v in list(dict.fromkeys(nonfinite))[:3])
+        parts.append(
+            f"{len(nonfinite)} of {total} sampled values ({shown}) are not finite; "
+            "those cells are written as NaN"
+        )
+    return "; ".join(parts)
+
+
+def leading_zero_identifier(text: str) -> bool:
+    """``007``, ``+007`` and ``-007`` are identifiers. ``0``, ``-0`` and ``0.5`` are numbers.
+
+    A numeric carrier stores 7 for every one of those identifiers. An optional
+    sign, then a zero, then more digits, and the second character is not
+    ``.``. ``+007`` is refused as a plain number by the numeric parser and
+    would otherwise be called a stray that gets quarantined, while the integer
+    cast still writes 7.
+    """
+    token = str(text or "").strip()
+    if not token:
+        return False
+    body = token[1:] if token[:1] in "+-" else token
+    if len(body) <= 1 or body[:1] != "0" or body[1:2] == ".":
+        return False
+    if body.isdigit():
+        return True
+    if _refuses_numeric_inference(token) or _parse_decimal(token) is None:
+        return False
+    from services.transform_engine import numeric_text_without_markers
+
+    marked = numeric_text_without_markers(body) or body
+    digits_only = marked[1:] if marked[:1] in "+-" else marked
+    return len(digits_only) > 1 and digits_only[:1] == "0" and digits_only[1:2] != "."
+
+
 def _count_stray_numeric_votes(
     counts: "Counter[str]", non_empty: list[str], notes: list[str], field_name: str | None
 ) -> list[str]:
     """Keep a file column numeric when a few stray words sit among numbers (D319).
 
-    29 integers and one ``NOTANUMBER`` made ``qty`` TEXT, silently. A file
-    column whose other samples are all numbers stays INTEGER/DECIMAL when the
-    strays are below ``INVALID_CALENDAR_MAX_SHARE`` of the samples (the share
-    the plan's mixed-type disclosure uses); each stray row is refused and
-    quarantined at write with its reason. Returns the numeric samples.
+    29 integers and one ``NOTANUMBER`` stay a number, and that row is
+    quarantined at write. The numbers must be at least
+    ``MIN_STRAY_NUMERIC_SAMPLES`` and the strays must stay under
+    ``INVALID_CALENDAR_MAX_SHARE``. A leading-zero identifier (``007``) is not
+    a stray word: any one of them keeps the whole column text, because an
+    integer column would drop the zero. Returns the numeric samples.
     """
     from connectors.sql_temporal import INVALID_CALENDAR_MAX_SHARE
 
+    if any(leading_zero_identifier(v) for v in non_empty):
+        notes.append(
+            "a leading zero is part of the value — the column stays text"
+        )
+        return non_empty
     numeric = counts.get("INTEGER", 0) + counts.get("DECIMAL", 0)
     stray = counts.get("VARCHAR", 0)
     if not numeric or not stray or not set(counts) <= {"INTEGER", "DECIMAL", "VARCHAR"}:
+        return non_empty
+    if numeric < MIN_STRAY_NUMERIC_SAMPLES:
         return non_empty
     if stray >= INVALID_CALENDAR_MAX_SHARE * (numeric + stray):
         return non_empty
     del counts["VARCHAR"]
     kept = [v for v in non_empty if _classify_value(v, field_name=field_name) != "VARCHAR"]
-    notes.append(
-        f"{stray} of {numeric + stray} sample value(s) are not numbers — the column "
-        "keeps its numeric type; each such row is held out at write with its reason"
-    )
+    examples = [v for v in non_empty if _classify_value(v, field_name=field_name) == "VARCHAR"]
+    kind = "integers" if "DECIMAL" not in counts else "numbers"
+    note = describe_numeric_strays(examples, numeric + stray, kind=kind)
+    if note:
+        notes.append(note)
     return kept
 
 

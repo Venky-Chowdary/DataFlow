@@ -1167,7 +1167,20 @@ def run_mapping_pipeline(
                 if renders_typed_wire_values(source_db_type) and not _active_number_locale():
                     wire_token = set_active_number_locale(NUMBER_LOCALE_WIRE)
             try:
-                profiled = profile_dataset(source_columns, profile_rows)
+                from services.preflight_source_kind import source_is_record_batch
+
+                # A file column of 29 integers and one stray word stays a number.
+                # The stray row is quarantined at write (D319). A declared
+                # database text column is not re-voted.
+                file_votes = source_is_record_batch(
+                    "file" if str(file_format or "").strip() else "",
+                    source_db_type or file_format or "",
+                )
+                profiled = profile_dataset(
+                    source_columns,
+                    profile_rows,
+                    invalid_calendar_votes=file_votes,
+                )
             finally:
                 if wire_token is not None:
                     reset_active_number_locale(wire_token)
@@ -1254,6 +1267,20 @@ def run_mapping_pipeline(
                 if normalize_logical_type(merged_schema.get(name)) in {"json", "array"}:
                     merged_schema[name] = "VARCHAR"
                     declared_source_types[name] = "VARCHAR"
+            if file_votes:
+                # A file schema that already says INTEGER (the first rows, or a
+                # typed declaration that must not become text) still drops a
+                # leading zero. On a file or object that identifier wins (D319).
+                from services.schema_inference import leading_zero_identifier
+
+                for name, vals in (source_samples or {}).items():
+                    if any(
+                        leading_zero_identifier(str(v))
+                        for v in vals
+                        if v is not None and str(v).strip()
+                    ):
+                        merged_schema[name] = "VARCHAR"
+                        declared_source_types[name] = "VARCHAR"
             source_schemas = [
                 {
                     **s,

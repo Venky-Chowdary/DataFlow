@@ -3411,7 +3411,9 @@ def profile_file_upload(
     try:
         from services.data_profiler import merge_profiler_schema, profile_dataset
 
-        profile = profile_dataset(result.columns, result.data)
+        profile = profile_dataset(
+            result.columns, result.data, invalid_calendar_votes=True
+        )
         schema = merge_profiler_schema(schema, profile["schema"])
     except Exception:
         profile = None

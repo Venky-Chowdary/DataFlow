@@ -2381,9 +2381,16 @@ async def run_universal_transfer(
 
     _residency_check(request, destination, workspace_id)
 
-    if form_risk_acceptance:
+    if form_risk_acceptance and not request_obj.mappings:
+        # The engine builds the file mapping after this point. Refusing here
+        # made a leading-zero column that needs no contract fail the run
+        # before that mapping existed (D319).
+        logging.getLogger(__name__).warning(
+            "risk_acceptance was not applied: this run has no mappings yet"
+        )
+    elif form_risk_acceptance:
         try:
-            sign_request_risk_acceptance(
+            signed_columns = sign_request_risk_acceptance(
                 request_obj,
                 form_risk_acceptance,
                 no_mappings_hint=(
@@ -2394,6 +2401,10 @@ async def run_universal_transfer(
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not signed_columns:
+            logging.getLogger(__name__).warning(
+                "risk_acceptance signed nothing: no mapped column needs a Risk Contract"
+            )
 
     from services.body_id_ownership import assert_body_ids
     from src.transfer.contract_engine import stamp_request_contract

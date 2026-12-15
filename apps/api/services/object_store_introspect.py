@@ -27,7 +27,7 @@ def profile_object_batch(headers: list[str], rows: list[list[str]]) -> dict[str,
     if not headers:
         return {"ok": False, "error": "No columns detected", "columns": [], "schema": {}}
     records = rows_from_matrix(headers, rows)
-    profile = profile_dataset(headers, records)
+    profile = profile_dataset(headers, records, invalid_calendar_votes=True)
     return {
         "ok": True,
         "columns": headers,
