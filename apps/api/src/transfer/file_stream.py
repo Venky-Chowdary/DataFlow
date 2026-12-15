@@ -1640,6 +1640,9 @@ def stream_file_to_database(
     }
 
     column_types = {c: ddl_carrier_type(schema.get(c, "string")) for c in columns}
+    from connectors.column_widen_restore import remember_declared_source_types
+
+    remember_declared_source_types(mappings, schema)
     batch_iter = (
         _apply_empty_cell_rule(b, column_types, empty_cell_nulls)
         for b in batch_iter

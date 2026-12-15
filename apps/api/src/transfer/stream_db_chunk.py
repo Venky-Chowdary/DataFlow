@@ -89,6 +89,8 @@ def _absorb_schemaless_discovered_attrs(run, batch) -> None:
                     "source": h,
                     "target": h,
                     "confidence": 0.9,
+                    # The native type, before ddl_carrier_type rewrites INTEGER.
+                    "source_type": lt,
                     # Force ADD COLUMN on SQL dests when attrs appear after CREATE.
                     "create_new": True,
                     "assignment_strategy": "create_compatible_new",

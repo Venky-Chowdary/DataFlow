@@ -1748,6 +1748,9 @@ def _write_destination_database(
     column_types = {c: ddl_carrier_type(schema.get(c, "string")) for c in columns}
     if not mappings:
         mappings = [{"source": c, "target": c, "confidence": 0.95} for c in columns]
+    from connectors.column_widen_restore import remember_declared_source_types
+
+    remember_declared_source_types(mappings, schema)
 
     table_name = resolve_dest_table(db_type, endpoint, "dt_import")
 
