@@ -603,7 +603,7 @@ export function PipelineDetailDrawer({
                 className={lastTrust.tone === "danger" ? "df2-text-warn" : undefined}
                 title={lastTrust.next_action.detail}
               >
-                {isPendingJobTrust(lastTrust) ? "pending" : `${lastTrust.score} · ${lastTrust.grade}`}
+                {isPendingJobTrust(lastTrust) ? "Pending" : `${lastTrust.score} · ${lastTrust.grade}`}
               </strong>
             </div>
           )}

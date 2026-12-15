@@ -5,16 +5,16 @@ import { ConnectorIcon } from "../../app/brand-icons";
 import { CopyIdChip } from "../ui/CopyIdChip";
 import { readJobEventLog } from "../../lib/jobEventLog";
 import { useActiveData } from "../../lib/DataContext";
-import type { Gate8ReconciliationPayload, JobProgress, LoadHistoryReport, TransferResult } from "../../lib/types";
+import type { Gate8ReconciliationPayload, LoadHistoryReport, TransferResult } from "../../lib/types";
 import { LiveEventLog } from "../ui/LiveEventLog";
 import { LoadHistoryPanel } from "./LoadHistoryPanel";
 import { NotificationDeliveryStrip } from "./NotificationDeliveryStrip";
 import { QuarantinePanel } from "./QuarantinePanel";
-import { downloadJobExport, fetchJob, type RepairMapping } from "../../lib/api";
+import { downloadJobExport, type RepairMapping } from "../../lib/api";
 import { exportDownloadTarget, exportRetentionNote } from "../../lib/jobExportDownload";
 import { Gate8ProofCard } from "./Gate8ProofCard";
 import { classifyGate8Status, gate8AppendIdentity, isGate8AppendDelta, isGate8KeyedBatch, isGate8LastStream, presentMultiStreamGate8, type Gate8Reconciliation } from "./gate8Status";
-import { JobTrustScoreCard } from "./JobTrustScoreCard";
+import { ServerJobTrustCard } from "./ServerJobTrustCard";
 import { RunCheckSummary, runCheckRows } from "./RunCheckSummary";
 import { readGate8Population } from "../../lib/gate8Population";
 import { ConservationLedgerCard } from "./ConservationLedgerCard";
@@ -116,31 +116,6 @@ export function TransferResultDashboard({
 }: TransferResultDashboardProps) {
   const { setActiveData } = useActiveData();
   const [proofOpen, setProofOpen] = useState(false);
-  const [detailTrust, setDetailTrust] = useState<NonNullable<JobProgress["trust"]> | null>(null);
-  useEffect(() => {
-    const id = String(result.job_id || "").trim();
-    setDetailTrust(null);
-    if (!id) return;
-    let cancelled = false;
-    void fetchJob(id)
-      .then((job) => {
-        if (cancelled) return;
-        const trust = job.trust;
-        if (trust && typeof trust.score === "number" && trust.grade && trust.next_action) {
-          setDetailTrust(trust);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) setDetailTrust(null);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [result.job_id]);
-  const servedTrust = detailTrust
-    ?? (result.trust && typeof result.trust.score === "number" && result.trust.grade && result.trust.next_action
-      ? result.trust
-      : null);
   const [exportBusy, setExportBusy] = useState(false);
   const [exportError, setExportError] = useState("");
   const exportTarget = exportDownloadTarget(result);
@@ -572,8 +547,9 @@ export function TransferResultDashboard({
         </section>
       )}
 
-      <JobTrustScoreCard
-        job={servedTrust ? { trust: servedTrust } : {}}
+      <ServerJobTrustCard
+        jobId={result.job_id}
+        streamTrust={result.trust}
         onOpenValidate={onOpenValidate}
         onResume={onResume}
         onOpenGate8={() => {

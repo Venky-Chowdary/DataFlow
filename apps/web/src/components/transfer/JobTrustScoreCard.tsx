@@ -14,6 +14,8 @@ interface JobTrustScoreCardProps {
   onOpenMap?: () => void;
   onResume?: () => void;
   onOpenPipeline?: () => void;
+  /** The detail read failed and there is no stream trust. Not a grade. */
+  unavailable?: boolean;
   /**
    * The Trust Report verdict, when the caller has it: true for proven /
    * explained, false for any other verdict (or not known yet). The verdict is
@@ -49,26 +51,41 @@ export function JobTrustScoreCard({
   onOpenMap,
   onResume,
   onOpenPipeline,
+  unavailable = false,
   verified,
 }: JobTrustScoreCardProps) {
   const trust: JobTrustScore = presentedJobTrust(job as Parameters<typeof presentedJobTrust>[0]);
   if (!trust || Number.isNaN(trust.score)) return null;
-  const pending = isPendingJobTrust(trust);
+  const pending = !unavailable && isPendingJobTrust(trust);
+  const waiting = pending || unavailable;
+  const waitLabel = unavailable ? "Trust unavailable" : "Pending";
 
-  const tone = pending
+  const tone = waiting
     ? "muted"
     : verified === undefined
       ? trust.tone
       : verified && trust.tone === "ok"
         ? "ok"
         : "muted";
-  const factors = !pending && verified
-    ? trust.factors.map((f) =>
-        f.id === "reconcile" && f.present ? { ...f, note: "Verified: the Trust Report covers this run." } : f,
-      )
-    : trust.factors;
-  const action =
-    !pending && verified && GATE8_ACTIONS.has(trust.next_action.code)
+  const factors = unavailable
+    ? trust.factors.map((f) => ({
+        ...f,
+        score: null,
+        present: false,
+        note: "The job's trust score could not be read.",
+      }))
+    : !pending && verified
+      ? trust.factors.map((f) =>
+          f.id === "reconcile" && f.present ? { ...f, note: "Verified: the Trust Report covers this run." } : f,
+        )
+      : trust.factors;
+  const action = unavailable
+    ? {
+        code: "unavailable",
+        label: "Trust unavailable",
+        detail: "The job detail could not be read after one retry. The score is the server's when the read succeeds.",
+      }
+    : !pending && verified && GATE8_ACTIONS.has(trust.next_action.code)
       ? { code: "ok", label: "No action needed", detail: "The Trust Report verdict covers this run." }
       : trust.next_action;
   const cta =
@@ -95,15 +112,16 @@ export function JobTrustScoreCard({
   return (
     <section
       className={`df2-trust-score ${toneClass(tone)} ${compact ? "is-compact" : ""} ${className}`.trim()}
-      aria-label={pending ? "Job trust score pending" : `Job trust score ${trust.score}`}
+      aria-label={waiting ? `Job trust score ${waitLabel}` : `Job trust score ${trust.score}`}
     >
       <div className="df2-trust-score-head">
         <div className="df2-trust-score-ring" aria-hidden>
-          <strong>{pending ? "—" : trust.score}</strong>
-          <span className={pending ? "is-pending" : undefined}>{pending ? "pending" : trust.grade}</span>
+          <strong>{waiting ? "—" : trust.score}</strong>
+          {!waiting && <span>{trust.grade}</span>}
         </div>
         <div>
           <h3>Trust score</h3>
+          {waiting && <p className="df2-trust-score-wait">{waitLabel}</p>}
           <p>
             Composite of completeness, quarantine, Gate-8 reconcile, and CDC freshness
             ({trust.confidence} confidence). Not exactly-once proof.
