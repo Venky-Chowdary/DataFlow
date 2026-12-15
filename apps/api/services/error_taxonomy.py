@@ -702,6 +702,94 @@ def driver_sentence(exc: Any, *, limit: int = _SENTENCE_MAX) -> str:
     return _shorten(text, limit)
 
 
+_FOR_USER = re.compile(r"\s+for user\s+['\"][^'\"]*['\"]", re.I)
+_USER_QUOTED = re.compile(
+    r"\b(?:user|login|uid|username)\s+['\"][^'\"]+['\"]", re.I
+)
+_USER_ASSIGN = re.compile(
+    r"\b(?:user|login|uid|username)\s*=\s*['\"]?[^\s,;'\"\\]+", re.I
+)
+_DOMAIN_ACCOUNT = re.compile(r"\b[A-Za-z][\w.-]*\\[A-Za-z][\w.-]*\b")
+_SERVER_QUOTED = re.compile(
+    r"\b(?:server|host)\b\s*(?:on|at|=|:)?\s*['\"][^'\"]+['\"]", re.I
+)
+_BARE_HOST = re.compile(
+    r"\b(?:[a-z0-9-]+\.)+(?:internal|local|corp|example|invalid|com|net|io|lan|org|edu|cloud)\b",
+    re.I,
+)
+# At least two colons, and not a 5-character SQLSTATE in brackets ([08001]).
+_IPV6_ADDR = re.compile(
+    r"(?i)\[(?![0-9a-f]{5}\])[0-9a-f:]*(?::[0-9a-f:]*){2,}\](?::\d{1,5})?"
+    r"|(?<!\[)\b[0-9a-f]{0,4}(?::[0-9a-f]{0,4}){2,7}\b"
+)
+_IPV4_ADDR = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}(?::\d{1,5})?\b")
+_SQLSTATE_BRACKET = re.compile(r"\[[0-9A-Za-z]{5}\]")
+
+
+def _redact_exact(text: str, value: str) -> str:
+    token = str(value or "").strip()
+    if len(token) < 2:
+        return text
+    return re.sub(rf"(?i)(?<!\w){re.escape(token)}(?!\w)", "", text)
+
+
+def scrub_catalog_cause(
+    text: str,
+    *,
+    host: str = "",
+    port: Any = "",
+    user: str = "",
+    database: str = "",
+    instance: str = "",
+) -> str:
+    """Driver class, code and SQLSTATE stay. Host, address, login and DSN do not.
+
+    ``driver_sentence`` strips SQL, values and connection strings. SQLSTATE
+    brackets are held aside first, because that sanitiser reads ``[08001]`` as
+    an address. The connector's own host, port, user, database and instance
+    are removed as exact values, then the generic login and host patterns.
+    """
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    held: dict[str, str] = {}
+
+    def _hold(match: re.Match[str]) -> str:
+        key = f"SQLSTATEKEEP{len(held)}"
+        held[key] = match.group(0)
+        return key
+
+    shielded = _SQLSTATE_BRACKET.sub(_hold, raw)
+    # Instance and domain accounts before an exact host redact, so
+    # ``SQLPROD01\INST1`` is not split into a leftover ``\INST1``.
+    shielded = _DOMAIN_ACCOUNT.sub("the host", shielded)
+    host_text = str(host or "").strip()
+    inst = str(instance or "").strip()
+    if "\\" in host_text and not inst:
+        host_text, inst = host_text.split("\\", 1)
+    for value in (f"{host_text}\\{inst}" if host_text and inst else "", host_text, inst, user, database):
+        shielded = _redact_exact(shielded, value)
+    port_text = str(port or "").strip()
+    if port_text.isdigit():
+        shielded = re.sub(
+            rf"(?i)(?:(?<=:)|(?<=\bport\s)){re.escape(port_text)}\b", "", shielded
+        )
+    shielded = _DSN.sub("the connection string", shielded)
+    shielded = _FOR_USER.sub("", shielded)
+    shielded = _USER_QUOTED.sub("the login", shielded)
+    shielded = _USER_ASSIGN.sub("the login", shielded)
+    shielded = re.sub(r"\b(?:user|login|uid|username)\s+['\"]['\"]", "", shielded, flags=re.I)
+    shielded = _SERVER_QUOTED.sub("server", shielded)
+    shielded = _IPV6_ADDR.sub("the host", shielded)
+    shielded = _IPV4_ADDR.sub("the host", shielded)
+    shielded = _BARE_HOST.sub("the host", shielded)
+    sentence = driver_sentence(shielded, limit=400)
+    for key, original in held.items():
+        sentence = sentence.replace(key, original)
+    sentence = _WS.sub(" ", sentence).strip(" :;,")
+    return _shorten(sentence, 400)
+
+
 # -- object extraction --------------------------------------------------------
 
 def _last_part(name: str) -> str:

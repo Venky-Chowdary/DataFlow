@@ -910,61 +910,102 @@ def _introspect_sqlserver(**kwargs) -> dict[str, Any]:
                                 col["inferred_type"] = f"{typ} GENERATED ALWAYS"
                 except Exception:
                     pass
-            unique_meta = (
-                _sqlserver_fetch_unique_keys(conn, schema, table)
-                if columns
-                else {"primary_key_columns": [], "unique_keys": []}
-            )
-            keep_key_collations(columns, unique_meta)
-            foreign_keys, foreign_keys_meta = (
-                _si._fetch_foreign_keys("sqlserver", conn, schema, table)
-                if columns
-                else ([], None)
-            )
-            return {
-                "ok": True,
-                "columns": columns,
-                "tables": tables,
-                "schema": schema,
-                "primary_key_columns": unique_meta.get("primary_key_columns") or [],
-                "primary_key_observed": (
-                    unique_meta.get("primary_key_observed") is True
-                    and all(
-                        str(pk).casefold() in {
-                            str(column.get("name") or "").casefold() for column in columns
-                        }
-                        for pk in unique_meta.get("primary_key_columns") or []
+            # A deadlock or a reset leaves this connection unusable.
+            fresh_conns: list = []
+
+            def _reconnect_sqlserver():
+                fresh = engine.connect()
+                fresh_conns.append(fresh)
+                return fresh
+
+            try:
+                unique_meta = (
+                    _sqlserver_fetch_unique_keys(
+                        conn, schema, table, reconnect=_reconnect_sqlserver
                     )
-                ),
-                "unique_keys": unique_meta.get("unique_keys") or [],
-                "foreign_keys": foreign_keys,
-                "foreign_keys_meta": foreign_keys_meta,
-                "physical_storage": (
-                    probe_physical_storage("sqlserver", conn, schema, table).to_dict()
                     if columns
-                    else None
-                ),
-                "check_constraints_meta": (
-                    probe_check_constraints("sqlserver", conn, schema, table).to_dict()
+                    else {"primary_key_columns": [], "unique_keys": []}
+                )
+                live = fresh_conns[-1] if fresh_conns else conn
+                keep_key_collations(columns, unique_meta)
+                foreign_keys, foreign_keys_meta = (
+                    _si._fetch_foreign_keys("sqlserver", live, schema, table)
                     if columns
-                    else None
-                ),
-                "indexes_meta": (
-                    probe_secondary_indexes("sqlserver", conn, schema, table).to_dict()
-                    if columns
-                    else None
-                ),
-            }
+                    else ([], None)
+                )
+                result = {
+                    "ok": True,
+                    "columns": columns,
+                    "tables": tables,
+                    "schema": schema,
+                    "primary_key_columns": unique_meta.get("primary_key_columns") or [],
+                    "primary_key_observed": (
+                        unique_meta.get("primary_key_observed") is True
+                        and all(
+                            str(pk).casefold() in {
+                                str(column.get("name") or "").casefold() for column in columns
+                            }
+                            for pk in unique_meta.get("primary_key_columns") or []
+                        )
+                    ),
+                    "primary_key_error": str(unique_meta.get("primary_key_error") or ""),
+                    "unique_keys": unique_meta.get("unique_keys") or [],
+                    "foreign_keys": foreign_keys,
+                    "foreign_keys_meta": foreign_keys_meta,
+                    "physical_storage": (
+                        probe_physical_storage("sqlserver", live, schema, table).to_dict()
+                        if columns
+                        else None
+                    ),
+                    "check_constraints_meta": (
+                        probe_check_constraints("sqlserver", live, schema, table).to_dict()
+                        if columns
+                        else None
+                    ),
+                    "indexes_meta": (
+                        probe_secondary_indexes("sqlserver", live, schema, table).to_dict()
+                        if columns
+                        else None
+                    ),
+                }
+            finally:
+                for extra in fresh_conns:
+                    try:
+                        extra.close()
+                    except Exception:  # noqa: BLE001 - close must not hide the catalog result
+                        logger.debug(
+                            "sqlserver catalog reconnect close failed", exc_info=True
+                        )
+            return result
     except Exception as exc:
-        logger.warning("sqlserver introspect failed", exc_info=True)
+        from services.error_taxonomy import scrub_catalog_cause
+
+        logger.warning(
+            "sqlserver introspect failed: %s",
+            scrub_catalog_cause(f"{type(exc).__name__}: {exc}"),
+        )
         try:
             from connectors.generic_sql import introspect_table_schema
 
+            cause = scrub_catalog_cause(
+                f"{type(exc).__name__}: {exc}",
+                host=str(cfg.get("host") or ""),
+                port=cfg.get("port") or "",
+                user=str(cfg.get("username") or ""),
+                database=str(cfg.get("database") or ""),
+                instance=str(cfg.get("instance") or ""),
+            )[:500]
             fallback = introspect_table_schema(cfg, table)
             fallback["primary_key_observed"] = False
+            fallback["primary_key_error"] = cause
             return fallback
         except Exception:
-            return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "columns": [], "tables": []}
+            return {
+                "ok": False,
+                "error": scrub_catalog_cause(f"{type(exc).__name__}: {exc}")[:500],
+                "columns": [],
+                "tables": [],
+            }
     finally:
         try:
             release_engine(engine)
