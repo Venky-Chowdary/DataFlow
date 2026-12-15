@@ -1826,7 +1826,20 @@ def plan_transfer(
     if contract:
         preflight = attach_contract_to_preflight(preflight, contract)
 
+    from services.planned_dedupe import remember_planned_dedupe
     from services.row_filter import null_dropping_warnings
+
+    remember_planned_dedupe(
+        source_connector_id=str(src_conn.get("id") or source_connector_id or ""),
+        source_connector_name=str(src_conn.get("name") or source_connector_name or ""),
+        source_table=str(src_table or ""),
+        dest_connector_id=str(dst_conn.get("id") or dest_connector_id or ""),
+        dest_connector_name=str(dst_conn.get("name") or dest_connector_name or ""),
+        dest_table=str(dst_table or ""),
+        sync_mode=str(mode or ""),
+        dedupe_key=dedupe_named if keep_last_file else "",
+        dedupe_key_equality=str(dedupe_key_equality or "") if keep_last_file else "",
+    )
 
     return _tool_result(
         tool,
@@ -3270,6 +3283,28 @@ def start_transfer(
 ):
     """Stage a transfer for explicit Confirm. This never moves data by itself."""
     tool = "start_transfer"
+    from services.planned_dedupe import dedupe_for_start
+
+    # The plan already named the key. A start that does not repeat it still
+    # collapses on that key (DW-D402). An explicit key, or a different mode,
+    # is the caller's own decision.
+    planned_key, planned_equality, planned_mode = dedupe_for_start(
+        source_connector_id=source_connector_id,
+        source_connector_name=source_connector_name,
+        source_table=source_table,
+        dest_connector_id=dest_connector_id,
+        dest_connector_name=dest_connector_name,
+        dest_table=dest_table,
+        sync_mode=sync_mode,
+        dedupe_key=dedupe_key,
+        dedupe_key_equality=dedupe_key_equality,
+    )
+    if not str(dedupe_key or "").strip() and planned_key:
+        dedupe_key = planned_key
+        if not str(dedupe_key_equality or "").strip():
+            dedupe_key_equality = planned_equality
+        if not str(sync_mode or "").strip() and planned_mode:
+            sync_mode = planned_mode
     planned = plan_transfer(
         source_connector_id=source_connector_id,
         source_connector_name=source_connector_name,
