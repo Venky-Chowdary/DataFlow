@@ -1,11 +1,10 @@
-"""DW-D462: a propagate schedule into a document sink must carry a new field.
+"""DW-D456 / DW-D462: propagate_columns carries a new source column.
 
-A schedule replays the mappings stored before ``tier`` existed. On PostgreSQL
-that column is an ADD COLUMN. On MongoDB the collection has no DDL, so the
-same policy used to leave ``tier`` unmapped and refuse the run: "neither
-mapped nor declared omitted: tier". The field is carried. A column the
-operator omitted stays omitted, and a destination that does not exist yet
-is still not treated as an ADD of every unmapped column (D456).
+A schedule replays the mappings stored before ``tier`` existed. The policy
+carries that column onto a destination that already exists and onto one this
+run creates, on a table and on a document sink. The created column uses the
+destination engine's type for the source catalog type. A column the operator
+declared omitted stays omitted. ``manual_review`` still refuses.
 """
 
 from __future__ import annotations
@@ -141,8 +140,8 @@ def test_an_existing_object_store_with_an_empty_profile_carries_the_field():
     assert "tier" in {m.get("source") for m in planned}
 
 
-def test_a_new_document_sink_does_not_invent_columns_from_a_stored_subset():
-    """No existing collection: the stored map is the create, not an ADD."""
+def test_a_new_document_sink_carries_the_column_before_it_exists():
+    """Cold run: the collection is not there yet, and ``tier`` is still written."""
     request = _request("mongodb")
     planned = _plan_schema_auto_propagate(
         request=request,
@@ -151,11 +150,26 @@ def test_a_new_document_sink_does_not_invent_columns_from_a_stored_subset():
         mappings=list(request.mappings),
         dest_schema_types={},
     )
-    assert "tier" not in {m.get("source") for m in planned}
-    with pytest.raises(SourceColumnsUnaccounted, match="tier"):
-        _record_schema_propagation(
-            _Store(), "job", ["id", "name", "tier"], planned, {}, request,
-        )
+    assert "tier" in {m.get("source") for m in planned}
+    _record_schema_propagation(
+        _Store(), "job", ["id", "name", "tier"], planned, {}, request,
+    )
+
+
+def test_a_new_relational_table_keeps_the_source_decimal_precision():
+    """MySQL DECIMAL(12,2) → a PostgreSQL table this run creates is not text."""
+    request = _request("postgresql")
+    planned = _plan_schema_auto_propagate(
+        request=request,
+        columns=["id", "name", "amount"],
+        schema={"id": "INT", "name": "VARCHAR(40)", "amount": "DECIMAL(12,2)"},
+        mappings=list(request.mappings),
+        dest_schema_types={},
+    )
+    amount = next(m for m in planned if m.get("source") == "amount")
+    stamped = str(amount.get("target_type") or "").upper().replace(" ", "")
+    assert "12" in stamped and "2" in stamped, stamped
+    assert "TEXT" not in stamped and "CHAR" not in stamped, stamped
 
 
 def test_validate_adopts_the_field_before_the_coverage_gate():
@@ -184,5 +198,36 @@ def test_validate_adopts_the_field_before_the_coverage_gate():
     )
     sources = [m["source"] for m in result["plan"]["mappings"]]
     assert "tier" in sources, result["plan"]
+    blockers = " ".join(str(b.get("message") or b) for b in result.get("blockers") or [])
+    assert "neither mapped nor declared omitted" not in blockers, blockers
+
+
+def test_validate_creates_a_missing_table_with_the_new_column():
+    """Studio Validate and Execute share the cold-create decision (rule 12)."""
+    from services.preflight_service import run_file_preflight
+
+    result = run_file_preflight(
+        columns=["id", "name", "amount"],
+        column_types={"id": "INT", "name": "VARCHAR(40)", "amount": "DECIMAL(12,2)"},
+        row_count=1,
+        mappings=[
+            {"source": "id", "target": "id", "confidence": 0.99, "target_type": "INTEGER"},
+            {"source": "name", "target": "name", "confidence": 0.99, "target_type": "VARCHAR(40)"},
+        ],
+        sample_rows=[{"id": 1, "name": "a", "amount": "10.25"}],
+        source_kind="database",
+        source_format="mysql",
+        destination_connected=True,
+        destination_db_type="postgresql",
+        destination_table_exists=False,
+        destination_column_types={},
+        destination_can_write=True,
+        schema_policy="propagate_columns",
+        skip_population_fit=True,
+        sync_mode="full_refresh_overwrite",
+    )
+    amount = next(m for m in result["plan"]["mappings"] if m.get("source") == "amount")
+    stamped = str(amount.get("target_type") or "").upper().replace(" ", "")
+    assert "12" in stamped and "2" in stamped, stamped
     blockers = " ".join(str(b.get("message") or b) for b in result.get("blockers") or [])
     assert "neither mapped nor declared omitted" not in blockers, blockers

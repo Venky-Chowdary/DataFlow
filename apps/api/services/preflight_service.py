@@ -775,21 +775,16 @@ def run_file_preflight(
                 key_widens_approved=bool(schema_drift_acknowledged),
             )
         )
-    elif (
-        destination_table_exists is True
-        and not dest_recreated
-        and schema_policy in PROPAGATE_POLICIES
-        and not dest_declares_column_ddl(destination_db_type)
-    ):
-        # A sink with no column DDL still carries the new field. An existing
-        # collection can come back with an empty profile on a cold sample;
-        # that is not a create, and G13 must not refuse the field (D462).
-        from services.schema_drift import adopt_unmapped_columns
+    elif schema_policy in PROPAGATE_POLICIES:
+        # No live DDL contract: a table this run creates (D456), a recreated
+        # object, or a sink with no column DDL including an empty profile (D462).
+        from services.schema_drift import carry_propagated_source_columns
 
-        mappings, _adopted = adopt_unmapped_columns(
+        mappings = carry_propagated_source_columns(
             mappings,
             source_columns=list(columns),
             source_schema=column_types or {},
+            dest_db=str(destination_db_type or ""),
         )
 
     # Source nullability defaults to True (unknown), which is the safe reading
