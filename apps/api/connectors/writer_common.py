@@ -3692,10 +3692,10 @@ def physical_integer_carrier(type_str: str, dest_db: str) -> str:
     return physical
 
 
-# Oracle BINARY_DOUBLE, DB2 DOUBLE, Teradata FLOAT store NaN. Sybase does not.
+# IEEE NaN. Oracle, Teradata, Sybase and DB2 are not in this set.
 _NONFINITE_FLOAT_ENGINES = frozenset({
-    "postgresql", "postgres", "timescaledb", "supabase", "cockroachdb",
-    "oracle", "db2", "teradata",
+    "postgresql", "postgres", "timescaledb", "supabase", "cockroachdb", "redshift",
+    "snowflake", "bigquery", "clickhouse", "databricks", "duckdb",
 })
 
 
