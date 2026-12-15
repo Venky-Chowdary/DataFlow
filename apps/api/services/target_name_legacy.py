@@ -118,9 +118,14 @@ def strip_client_map_targets(mappings: Any) -> Any:
     """
     if not isinstance(mappings, list):
         return mappings
+    # ``declared_transform`` is a write-path note (DW-D464). A saved schedule
+    # and an inbound Execute request must not keep it: a Map edit
+    # ``{...row, transform: "upper"}`` would otherwise preserve an empty stamp
+    # and the CDC key guard would treat the key as identity.
+    drop = {MAP_TARGET, "declared_transform"}
     return [
-        {k: v for k, v in m.items() if k != MAP_TARGET}
-        if isinstance(m, dict) and MAP_TARGET in m else m
+        {k: v for k, v in m.items() if k not in drop}
+        if isinstance(m, dict) and drop.intersection(m) else m
         for m in mappings
     ]
 

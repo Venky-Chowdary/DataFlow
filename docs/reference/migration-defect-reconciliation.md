@@ -14,7 +14,9 @@ recorded reproduction on a named revision. Use one of: `Unverified`,
 `story-specific` in Rules means the inventory states the rule in prose
 rather than citing R1–R12.
 
-Totals: 127 stories — P0 11, P1 46, P2 49, P3 21.
+Totals: 128 stories — P0 12, P1 46, P2 49, P3 21.
+DW-D464 was added on 15 December 2026 (QA round 92). Other round-92 status
+corrections are not in this change.
 
 ## Note on stories marked PR #433
 
@@ -158,3 +160,4 @@ the strength of the PR.
 | DW-D386 | Resume refusal after cancel must match the job's own committed-row accounting | P3 | UX | S | Open | R9 | Unverified | | |
 | DW-D415 | The Overview throughput chart must plot the same conserved rows its badge totals | P3 | UX | S | Open | R11 | Unverified | | |
 | DW-D435 | The Schedules "Waiting on a decision" panel must name routes by connection name and give advice that fits the finding (not raw UUIDs and a generic "Open Validate") | P3 | UX | S | Open | story-specific | Unverified | | |
+| DW-D464 | A CDC schedule whose key is mapped with no transform must run, not be refused for a key transform "integer" that was never configured (regression) | P0 | CDC | S | — (new, QA round 92) | R6, R8, story-specific | Fixed (in PR #452) | | The write-path numeric wire guard rewrites a stored transform `none` on a numeric key to `integer`. The CDC guard exempts only that integer/decimal swap when the declaration is identity and both carriers are numeric. `upper`, `hash_pii`, `mask_pii`, `trim`, `datetime`, `uuid`, and a text→integer cast still refuse at save and at run. `declared_transform` is not returned by Map and is stripped before a schedule is stored. Proof: `apps/api/tests/test_d464_cdc_unconfigured_key_transform.py`. Not verified by QA. Retest S6h SQL Server→MySQL, S6i SQL Server→PostgreSQL, S6j MySQL→PostgreSQL CDC schedules (BR-31, BR-43, BR-47). |

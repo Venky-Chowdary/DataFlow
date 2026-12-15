@@ -335,16 +335,35 @@ def attach_transforms_to_mappings(
     dest_kind: str = "",
 ) -> list[dict]:
     """Ensure every mapping carries a resolved engine transform."""
+    from services.cdc_key_identity import stamp_declared_transform
+
     out: list[dict] = []
     for m in mappings:
         enriched = dict(m)
-        enriched["transform"] = resolve_transform(
+        # Resolve from the operator's current transform. ``stamp`` then
+        # recomputes ``declared_transform`` (write path only). Map rendering
+        # does not emit the field, so a later ``{...row, transform: "upper"}``
+        # cannot keep a stale empty declaration (DW-D464).
+        incoming = dict(enriched)
+        resolved = resolve_transform(
             enriched,
             column_types=column_types,
             dest_types=dest_types,
             for_write=for_write,
             dest_kind=dest_kind,
         )
+        stamp_declared_transform(
+            incoming,
+            resolved,
+            for_write=for_write,
+            column_types=column_types,
+            dest_types=dest_types,
+        )
+        enriched["transform"] = resolved
+        if for_write:
+            enriched["declared_transform"] = incoming["declared_transform"]
+        else:
+            enriched.pop("declared_transform", None)
         out.append(enriched)
     return out
 

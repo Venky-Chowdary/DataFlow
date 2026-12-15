@@ -2992,3 +2992,26 @@ As an operator scanning parked schedules, I want each one to show which connecti
 - Rules: Enterprise UI bar: no raw identifiers as primary labels, and every remediation hint must match the error class it is attached to.
 
 **Test notes:** Park schedules with a DNS failure, a mapping review and a deleted connector; open Schedules; check names, wrapping, and that each hint matches the finding.
+
+## DW-D464 — A CDC schedule whose key is mapped with no transform must run, not be refused for a key transform "integer" that was never configured (regression)
+
+**Historical severity:** — · **Priority:** P0 · **Area:** CDC · **Estimate:** S
+
+**Historical status:** — (new, QA round 92). Current status is in the reconciliation tracker.
+
+**Affected routes:** SQL Server (native CDC) → MySQL, SQL Server → PostgreSQL, MySQL (binlog) → PostgreSQL.
+
+As a CDC operator, I want a schedule whose primary key is mapped with no transform to run, and to be refused only when a real value-changing key transform is configured.
+
+**Acceptance criteria**
+
+- AC-1  Given an integer key mapped with transform `none`, empty, or identity and no recipe When the schedule runs 3 times with inserts, updates, and deletes Then each run completes and the destination equals the source by box read, deletes included. (BR-31, BR-43, BR-47)
+- AC-2  Given the same key edited to `upper`, `hash_pii`, `mask_pii`, `trim`, or a code crosswalk When the schedule is saved Then save refuses and names that transform. The run refuses it too. (R8)
+- AC-3  A column profile, a suggested carrier, or an inferred cast is not a user transform. A text→integer cast, `datetime`, and `uuid` are refused. Only `integer` or `decimal` on a numeric source and a numeric target is exempt.
+- AC-4  Regression tests cover the three pairs and the mapping shape GET /schedules returns, including a Map render followed by an edit.
+
+**Edge cases and migration rules**
+
+- Rules: R6, R8. BR-31, BR-43, BR-47.
+
+**Test notes:** `apps/api/tests/test_d464_cdc_unconfigured_key_transform.py`.

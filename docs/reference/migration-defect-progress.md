@@ -635,3 +635,17 @@ PostgreSQL mid-write residue tests could not run successfully with the local
 test credentials, and the requested multi-hour concurrent transfer and
 connector-test soak has not been performed. Do not infer bounded thread usage
 or production recovery from the unit tests alone.
+
+## DW-D464: numeric wire cast is not a CDC key transform
+
+`attach_transforms_to_mappings` recomputes `declared_transform` on every write
+pass and omits it when Map renders (`for_write=False`). A saved schedule
+strips the field (`strip_client_map_targets`). The CDC guard, in
+`services/cdc_key_identity.py`, exempts only `integer` or `decimal` when the
+declaration is identity and both the source and the target are numeric. An
+edited key (`upper`, `hash_pii`, `mask_pii`, `trim`), a text→integer cast,
+and `datetime` / `uuid` still refuse at schedule save and at run. Proof:
+`apps/api/tests/test_d464_cdc_unconfigured_key_transform.py` (PR #452). Live
+binlog / native CDC was not run. QA has not verified this. The gate id
+`g_cdc_key_transform` is on the API refusal; the web app has no dedicated
+label for it yet.

@@ -233,6 +233,14 @@ and which connector/mode combinations are safe to offer.
 - Publish a release decision based on recorded results, remaining risks and
   rollback/support ownership; do not claim readiness based on aggregate tests.
 
+### DW-D464 — CDC schedules refused for a key transform that is not configured (regression)
+
+**Priority:** P0 · **Status:** Fixed (in PR #452) · **Related:** BR-31, BR-43, BR-47
+
+A CDC schedule whose integer key is stored with transform `none` must run. The write-path `integer` / `decimal` stamp on a numeric source and target is not a configured transform. `upper`, `hash_pii`, `mask_pii`, `trim`, a code crosswalk, `datetime`, `uuid`, and a text→integer cast (`00042` → `42`) are refused at schedule save and at run, and the message names the transform. Map does not emit `declared_transform`. A saved schedule does not keep it.
+
+Not verified by QA. Retest S6h, S6i, and S6j.
+
 ## Product and interface stories
 
 ### DW-R11 — Consistent controls and responsive layouts
