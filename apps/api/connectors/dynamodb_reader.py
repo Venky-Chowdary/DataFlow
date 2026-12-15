@@ -16,6 +16,7 @@ import base64
 import json
 import logging
 import sys
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -110,6 +111,22 @@ def _deserialize(value: Any, *, set_kind: str | None = None) -> Any:
     return value
 
 
+class DynamoN(Decimal):
+    """A DynamoDB ``N`` literal. The type is exact decimal, never a binary float.
+
+    Up to 38 significant digits. ``1.5`` and ``19.99`` stay the text Dynamo
+    stored; a double is not the carrier (product ruling, superseding the
+    earlier "N with a fraction is FLOAT" line).
+    """
+
+    literal: str
+
+    def __new__(cls, text: str) -> "DynamoN":
+        obj = Decimal.__new__(cls, text)
+        obj.literal = str(text)
+        return obj
+
+
 def _item_to_record(item: dict) -> dict[str, Any]:
     """Typed AttributeValue → Python, preserving explicit NULL vs nested structure."""
     from boto3.dynamodb.types import TypeDeserializer
@@ -122,6 +139,9 @@ def _item_to_record(item: dict) -> dict[str, Any]:
             continue
         if "NULL" in av:
             out[key] = DDB_EXPLICIT_NULL
+            continue
+        if set(av) == {"N"}:
+            out[key] = DynamoN(str(av["N"]))
             continue
         set_kind = None
         if "SS" in av:
@@ -155,8 +175,8 @@ def infer_logical_from_native(value: Any) -> str | None:
         return None
     if isinstance(value, bool):
         return "BOOLEAN"
-    # N with a fraction that a float spells is FLOAT (DW-D451). ``1000.00``
-    # stays DECIMAL, and a fraction binary64 cannot spell stays DECIMAL.
+    if type(value).__name__ == "DynamoN":
+        return "DECIMAL"
     from services.type_lattice import observed_number_carrier
 
     number = observed_number_carrier(value)
@@ -383,18 +403,44 @@ def read_table_batch(
     numeric_notes: dict[str, str] = {}
     for h, votes in native_votes.items():
         vals = value_lists[h]
-        nums = [v for v in vals if observed_number_carrier(v)]
-        # A string sentinel beside the numbers must not fall through to the
-        # name-only join: that join's bare DECIMAL is the create-new floor.
-        share = (len(nums) / len(vals)) if vals else 0
-        if nums and (len(nums) == len(vals) or share >= 0.85):
+        # Explicit NULL does not vote. BOOL must not drag N down to the bare
+        # DECIMAL floor: the numbers keep a sized envelope, and the note says
+        # the booleans quarantine (BR-05).
+        voting = [v for v in vals if v is not None and v is not DDB_EXPLICIT_NULL]
+        nums: list[Any] = []
+        bools = 0
+        others = 0
+        for value in voting:
+            if isinstance(value, bool):
+                bools += 1
+            elif observed_number_carrier(value):
+                nums.append(value)
+            else:
+                others += 1
+        widened = widen_logical_votes(votes)
+        if nums and others == 0:
             env = envelope_for(nums)
-            native_types[h] = env.carrier() or widen_logical_votes(votes)
+            carrier = env.carrier() or widened
+            if carrier == "DECIMAL":
+                carrier = "TEXT"
+            native_types[h] = carrier
+            numeric_envelopes[h] = env.to_dict()
+            if bools:
+                numeric_notes[h] = (
+                    "boolean cells beside DynamoDB numbers — sized DECIMAL; "
+                    "booleans quarantine rather than bare DECIMAL (BR-05)"
+                )
+            elif env.note():
+                numeric_notes[h] = env.note()
+        elif nums and widened == "DECIMAL":
+            env = envelope_for(nums)
+            carrier = env.carrier() or "TEXT"
+            native_types[h] = carrier if carrier != "DECIMAL" else "TEXT"
             numeric_envelopes[h] = env.to_dict()
             if env.note():
                 numeric_notes[h] = env.note()
         else:
-            native_types[h] = widen_logical_votes(votes)
+            native_types[h] = widened
 
     rows = []
     for rec in records:

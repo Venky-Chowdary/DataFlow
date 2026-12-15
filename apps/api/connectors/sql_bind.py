@@ -1652,7 +1652,7 @@ def _refuse_nonfinite_float(num: float, engine: str, ddl_type: str | None) -> No
         return
     from connectors.writer_common import engine_stores_nonfinite_float
 
-    if engine_stores_nonfinite_float(eng):
+    if engine_stores_nonfinite_float(eng, ddl_type):
         return
     label = "NaN" if num != num else "Infinity"
     # The bind wrapper appends the single "quarantined" suffix. Saying it
