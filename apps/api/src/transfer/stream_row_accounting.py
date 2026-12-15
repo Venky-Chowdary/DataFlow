@@ -109,6 +109,7 @@ def begin_table_population(checkpoint: Any) -> None:
     checkpoint.es_search_after = None
     checkpoint.redis_scan_state = None
     checkpoint.kafka_cursor = None
+    checkpoint.qdrant_offset = None
     checkpoint.rejected_rows = 0
     checkpoint.coerced_null_rows = 0
     checkpoint.rejected_details = []
