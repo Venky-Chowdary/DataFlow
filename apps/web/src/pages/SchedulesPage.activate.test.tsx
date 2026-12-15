@@ -64,9 +64,10 @@ const paused = {
 type PatchGate = {
   calls: string[];
   previews: number;
-  preview: "ok" | "fail";
+  preview: "ok" | "fail" | "hold";
   mode: "ok" | "fail" | "hold";
   release: () => void;
+  releasePreview: () => void;
   pending: Promise<void> | null;
 };
 
@@ -76,6 +77,7 @@ const gate: PatchGate = {
   preview: "ok",
   mode: "ok",
   release: () => undefined,
+  releasePreview: () => undefined,
   pending: null,
 };
 
@@ -93,6 +95,21 @@ function installFetch() {
     if (method === "POST" && url.includes("/schedules/preview")) {
       gate.previews += 1;
       if (gate.preview === "fail") return json({ detail: "preview unavailable" }, 500);
+      if (gate.preview === "hold") {
+        return new Promise((resolve, reject) => {
+          const finish = () => resolve(json({ kind: "rolling", runs: ["2026-01-03T04:00:00Z"], every_minutes: 60 }));
+          const fail = () => reject(new DOMException("Aborted", "AbortError"));
+          if (init?.signal?.aborted) {
+            fail();
+            return;
+          }
+          init?.signal?.addEventListener("abort", fail, { once: true });
+          gate.releasePreview = () => {
+            init?.signal?.removeEventListener("abort", fail);
+            finish();
+          };
+        });
+      }
       return json({ kind: "rolling", runs: ["2026-01-03T04:00:00Z"], every_minutes: 1440 });
     }
     if (method === "PATCH" && url.includes("/schedules/sched-1")) {
@@ -135,6 +152,7 @@ describe("SchedulesPage activate", () => {
 
   afterEach(async () => {
     gate.release();
+    gate.releasePreview();
     gate.calls = [];
     gate.previews = 0;
     gate.preview = "ok";
@@ -277,6 +295,52 @@ describe("SchedulesPage activate", () => {
     const dialog = document.querySelector(".df2-confirm-dialog");
     assert.ok(dialog, "confirm dialog opened");
     assert.match(dialog.textContent || "", /computed on activation/);
+    assert.equal(gate.calls.length, 0);
+  });
+
+  it("opens one dialog and sends one preview when Activate is clicked again", async () => {
+    gate.preview = "hold";
+    const { act } = await renderPage();
+    await act(async () => {
+      buttonByName("Open Nightly orders details").click();
+    });
+    await act(async () => {
+      const button = buttonByName("Activate");
+      button.click();
+      button.click();
+    });
+    await settle(act);
+    assert.equal(document.querySelectorAll(".df2-confirm-dialog").length, 1);
+    assert.match(document.querySelector(".df2-confirm-dialog")?.textContent || "", /Calculating…/);
+    assert.match(document.querySelector(".df2-confirm-dialog")?.textContent || "", /Nightly orders/);
+    assert.equal(gate.previews, 1);
+    assert.equal(gate.calls.length, 0);
+  });
+
+  it("cancels while the preview is still pending and ignores a late answer", async () => {
+    gate.preview = "hold";
+    const { act } = await renderPage();
+    await act(async () => {
+      buttonByName("Open Nightly orders details").click();
+    });
+    await act(async () => {
+      buttonByName("Activate").click();
+    });
+    await settle(act);
+    assert.match(document.querySelector(".df2-confirm-dialog")?.textContent || "", /Calculating…/);
+    await act(async () => {
+      buttonByName("Keep paused").click();
+    });
+    await settle(act);
+    assert.equal(document.querySelector(".df2-confirm-dialog"), null);
+    assert.equal(gate.calls.length, 0);
+    const again = buttonByName("Activate");
+    assert.equal(again.disabled, false);
+    gate.releasePreview();
+    await settle(act);
+    await settle(act);
+    assert.equal(document.querySelector(".df2-confirm-dialog"), null);
+    assert.equal(document.body.textContent?.includes("11:00"), false);
     assert.equal(gate.calls.length, 0);
   });
 });

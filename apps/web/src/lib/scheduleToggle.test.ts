@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  ACTIVATE_NEXT_RUN_CALCULATING,
   activatePreviewInstant,
   scheduleActivateConfirm,
   scheduleNextRunLabel,
+  schedulePreviewRequest,
   scheduleToggleResult,
 } from "./scheduleToggle.ts";
 
@@ -63,6 +65,30 @@ describe("schedule activate confirm", () => {
     assert.equal(activatePreviewInstant(null), null);
     const fallback = scheduleActivateConfirm(sched, activatePreviewInstant(null));
     assert.equal(fallback.facts?.find((fact) => fact.label === "Next run")?.value, "computed on activation");
+  });
+
+  it("opens on Calculating and keeps the clicked schedule's name", () => {
+    const options = scheduleActivateConfirm({
+      ...sched,
+      name: "Hourly orders",
+      interval: "hourly",
+    }, "calculating");
+    assert.equal(options.title, "Activate “Hourly orders”?");
+    assert.equal(options.facts?.find((fact) => fact.label === "Cadence")?.value, "Every hour");
+    assert.equal(options.facts?.find((fact) => fact.label === "Next run")?.value, ACTIVATE_NEXT_RUN_CALCULATING);
+  });
+
+  it("sends the runner preset rather than a display label", () => {
+    const body = schedulePreviewRequest({
+      interval: "Every hour",
+      interval_preset: "hourly",
+      cron: "",
+      timezone: "America/New_York",
+    });
+    assert.equal(body.interval, "hourly");
+    assert.equal(body.cron, "");
+    assert.equal(body.timezone, "America/New_York");
+    assert.equal(body.enabled, true);
   });
 
   it("still names a schedule that has no name", () => {

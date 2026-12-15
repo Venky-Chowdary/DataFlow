@@ -11,8 +11,14 @@ import type { PipelineSchedule } from "./types";
 
 type ActivateSchedule = Pick<
   PipelineSchedule,
-  "name" | "interval" | "cron" | "cadence_label" | "timezone" | "next_run_at"
+  "name" | "interval" | "interval_preset" | "cron" | "cadence_label" | "timezone" | "next_run_at"
 >;
+
+/** Shown in the Next run row until the scheduler preview answers. */
+export const ACTIVATE_NEXT_RUN_CALCULATING = "Calculating…";
+
+/** Give up on the preview and show the fallback. The dialog is already open. */
+export const ACTIVATE_PREVIEW_TIMEOUT_MS = 5000;
 
 /**
  * The server stores a timestamp with no offset as UTC. `Date` would read that
@@ -60,14 +66,41 @@ export function scheduleNextRunLabel(
   }
 }
 
+/** Runner token for POST /schedules/preview. A stored preset beats a display label. */
+export function schedulePreviewRequest(
+  sched: Pick<PipelineSchedule, "interval" | "interval_preset" | "cron" | "timezone">,
+): {
+  interval: string;
+  cron: string;
+  timezone: string;
+  stored_next_run_at: null;
+  cadence_changed: true;
+  enabled: true;
+  count: 1;
+} {
+  const preset = (sched.interval_preset || "").trim();
+  const interval = preset || (sched.interval || "").trim() || "daily";
+  return {
+    interval,
+    cron: (sched.cron || "").trim(),
+    timezone: (sched.timezone || "").trim() || "UTC",
+    stored_next_run_at: null,
+    cadence_changed: true,
+    enabled: true,
+    count: 1,
+  };
+}
+
 export function scheduleActivateConfirm(
   sched: ActivateSchedule,
-  projectedNextRunAt?: string | null,
+  projected?: string | null | "calculating",
 ): ConfirmOptions {
   const label = (sched.name || "").trim() || "This schedule";
   // A paused schedule's stored next run is cleared. The projected instant is
   // what enable will arm; omitting it falls back to that stored value.
-  const nextRunAt = projectedNextRunAt === undefined ? sched.next_run_at : projectedNextRunAt;
+  const nextRun = projected === "calculating"
+    ? ACTIVATE_NEXT_RUN_CALCULATING
+    : scheduleNextRunLabel(projected === undefined ? sched.next_run_at : projected, sched.timezone);
   return {
     title: `Activate “${label}”?`,
     message: "Scheduled runs will start on this cadence.",
@@ -76,7 +109,7 @@ export function scheduleActivateConfirm(
     facts: [
       { label: "Schedule", value: label },
       { label: "Cadence", value: scheduleCadenceLabel(sched) },
-      { label: "Next run", value: scheduleNextRunLabel(nextRunAt, sched.timezone) },
+      { label: "Next run", value: nextRun },
     ],
   };
 }
