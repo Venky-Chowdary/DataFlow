@@ -6,9 +6,10 @@ Two causes, one per route family:
   coherent with this process's own DDL (5 minute TTL). A column added upstream
   inside that window was read with the old column list and silently never
   moved. A run now starts from the table as it is.
-* A schedule replays the mappings stored when the table was created. For an
-  existing destination, a propagate policy (or ``backfill_new_fields``) can
-  add a new column. First-run propagation into a new destination remains open.
+* A schedule replays the mappings stored when the table was created. A
+  propagate policy (or ``backfill_new_fields``) adds a new column on an
+  existing destination and on the table the first run creates (D456).
+  ``manual_review`` still refuses and does not create the destination.
 
 The engine routes below run with preflight ON. Unaccounted columns still
 block and the destination remains untouched when their history is unknown.
@@ -59,13 +60,13 @@ def _run(fake, request: TransferRequest):
     return UniversalTransferEngine().execute_tracked(request, job_id)
 
 
-def _stream(table: str) -> list[dict]:
+def _stream(table: str, mode: str = "incremental_append") -> list[dict]:
     return [
         {
             "name": table,
             "cursor_field": "id",
             "cursor_semantics": "monotonic_sequence",
-            "sync_mode": "incremental_append",
+            "sync_mode": mode,
             "selected": True,
         }
     ]
@@ -197,14 +198,15 @@ def _sqlite_source(tmp_path: Path):
 
 
 def _sqlite_request(src: Path, dst: Path, **extra):
-    return TransferRequest(
+    body = dict(
         source=EndpointConfig(kind="database", format="sqlite", database=str(src), table="t"),
         destination=EndpointConfig(kind="database", format="sqlite", database=str(dst), table="t"),
         sync_mode="incremental_append",
         stream_contracts=_stream("t"),
         validation_mode="strict",
-        **extra,
     )
+    body.update(extra)
+    return TransferRequest(**body)
 
 
 def _sqlite_dest(dst: Path):
@@ -255,10 +257,6 @@ def test_scheduled_replay_of_stored_mappings_adds_the_new_column(tmp_path, isola
     assert [r[2] for r in rows] == [None, None, "x3", "x4"]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="D456: first-run propagation does not adopt columns missing from stored mappings",
-)
 def test_scheduled_first_run_propagates_column_added_after_mapping(tmp_path, isolated):
     conn, src = _sqlite_source(tmp_path)
     dst = tmp_path / "dst.sqlite"
@@ -277,7 +275,8 @@ def test_scheduled_first_run_propagates_column_added_after_mapping(tmp_path, iso
     assert rows == [(1, "a", None), (2, "b", None), (3, "c", "x3"), (4, "d", "x4")]
 
 
-def test_first_run_does_not_assume_unmapped_existing_column_was_added(tmp_path, isolated):
+def test_first_run_manual_review_leaves_an_unmapped_column_unwritten(tmp_path, isolated):
+    """An unmapped column is refused unless the policy says to carry it."""
     conn, src = _sqlite_source(tmp_path)
     _grow_sqlite_source(conn)
     conn.close()
@@ -286,7 +285,7 @@ def test_first_run_does_not_assume_unmapped_existing_column_was_added(tmp_path, 
     result = _run(
         isolated,
         _sqlite_request(
-            src, dst, mappings=_stored_maps("id", "name"), schema_policy="propagate_columns"
+            src, dst, mappings=_stored_maps("id", "name"), schema_policy="manual_review"
         ),
     )
 
@@ -296,6 +295,59 @@ def test_first_run_does_not_assume_unmapped_existing_column_was_added(tmp_path, 
         assert destination.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name='t'"
         ).fetchone() is None
+
+
+def test_overwrite_cold_run_then_later_runs_keep_the_new_column(tmp_path, isolated):
+    """Run 1 creates the table with a column added after the map was stored.
+
+    Run 2 adds another column. Run 3 writes the same rows again and does not
+    drop either column. Overwrite, the mode QAR94-SB refused.
+    """
+    conn, src = _sqlite_source(tmp_path)
+    dst = tmp_path / "dst.sqlite"
+    stored = _stored_maps("id", "name")
+    _grow_sqlite_source(conn)
+
+    overwrite = {"sync_mode": "full_refresh_overwrite", "stream_contracts": _stream("t", "full_refresh_overwrite")}
+    first = _run(
+        isolated,
+        _sqlite_request(
+            src, dst, mappings=stored, schema_policy="propagate_columns", **overwrite,
+        ),
+    )
+    assert first.success, first.error
+    cols, rows = _sqlite_dest(dst)
+    assert cols == ["id", "name", "extra"]
+    assert rows == [(1, "a", None), (2, "b", None), (3, "c", "x3"), (4, "d", "x4")]
+
+    conn.execute("ALTER TABLE t ADD COLUMN note TEXT")
+    conn.execute("UPDATE t SET note = 'n' || id")
+    conn.commit()
+    second = _run(
+        isolated,
+        _sqlite_request(
+            src, dst, mappings=stored, schema_policy="propagate_columns", **overwrite,
+        ),
+    )
+    assert second.success, second.error
+    cols, rows = _sqlite_dest(dst)
+    assert cols == ["id", "name", "extra", "note"]
+    assert rows == [
+        (1, "a", None, "n1"),
+        (2, "b", None, "n2"),
+        (3, "c", "x3", "n3"),
+        (4, "d", "x4", "n4"),
+    ]
+
+    third = _run(
+        isolated,
+        _sqlite_request(
+            src, dst, mappings=stored, schema_policy="propagate_columns", **overwrite,
+        ),
+    )
+    assert third.success, third.error
+    assert _sqlite_dest(dst) == (cols, rows)
+    conn.close()
 
 
 def test_first_run_propagate_preserves_explicit_omission(tmp_path, isolated):

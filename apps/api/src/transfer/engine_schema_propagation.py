@@ -376,7 +376,7 @@ def _plan_schema_auto_propagate(
     from services.db_type_utils import dest_declares_column_ddl
     from services.schema_drift import (
         PROPAGATE_POLICIES,
-        adopt_unmapped_columns,
+        carry_propagated_source_columns,
         destination_evolution_approved,
         plan_destination_evolution,
     )
@@ -384,29 +384,12 @@ def _plan_schema_auto_propagate(
     # The decision Validate made, from the same function and the same plan:
     # propagate (or a backfill request) evolves the destination automatically,
     # manual_review only after the acknowledgement; type_locked / pause_on_change
-    # / block_all never ALTER. A document sink has no DDL, and a propagate
-    # policy still carries a source column the stored map does not name (D462).
+    # / block_all never ALTER. A propagate policy carries a source column the
+    # stored map does not name whether or not the destination exists yet
+    # (D456) and on a sink with no column DDL, including an empty profile (D462).
     dest_format = str(getattr(request.destination, "format", "") or "")
     declares_ddl = dest_declares_column_ddl(dest_format)
-    # A document collection that exists can still come back with an empty
-    # profile: the first sample raced and saw no documents (D462). table_exists
-    # is already true in that probe. An empty profile on a sink that does not
-    # exist yet stays a create from the stored map.
-    from src.transfer.source_column_coverage import DEST_EXISTED_PROBE_KEY
-
-    existed = (
-        (getattr(request.destination, "extra", None) or {}).get(DEST_EXISTED_PROBE_KEY)
-        is True
-    )
     if (
-        not declares_ddl
-        and schema_policy in PROPAGATE_POLICIES
-        and (dest_schema_types or existed)
-    ):
-        mappings, _adopted = adopt_unmapped_columns(
-            mappings, source_columns=columns, source_schema=schema
-        )
-    elif (
         dest_schema_types
         and declares_ddl
         and destination_evolution_approved(schema_policy, acknowledged=acknowledged)
@@ -422,6 +405,13 @@ def _plan_schema_auto_propagate(
             max_part_bytes=dest_key_limit(_dest_extra.get("indexes_meta")),
             key_charsets=dest_key_charsets(_dest_extra.get("indexes_meta")),
             key_widens_approved=acknowledged,
+        )
+    elif schema_policy in PROPAGATE_POLICIES:
+        mappings = carry_propagated_source_columns(
+            mappings,
+            source_columns=columns,
+            source_schema=schema,
+            dest_db=dest_format,
         )
     if not evolution.get("should_propagate"):
         return mappings
