@@ -167,6 +167,8 @@ function AppShell({
   const [jobHistory, setJobHistory] = useState<JobHistory>(EMPTY_JOB_HISTORY);
   const jobs = jobHistory.jobs;
   const [schedules, setSchedules] = useState<PipelineSchedule[]>([]);
+  const [schedulesLoading, setSchedulesLoading] = useState(true);
+  const [schedulesLoadError, setSchedulesLoadError] = useState("");
   const [bootLoading, setBootLoading] = useState(true);
   /** False while no list has loaded and a request may still answer — never a false “no connectors”. */
   const connectorsReady = connectorView.kind !== "loading";
@@ -394,15 +396,21 @@ function AppShell({
 
   const loadSchedules = useCallback(async () => {
     const gen = ++schedulesGen.current;
+    setSchedulesLoading(true);
+    setSchedulesLoadError("");
     try {
       const rows = await fetchSchedules();
       if (isStaleGeneration(gen, schedulesGen.current)) return;
       setSchedules(rows);
+      setSchedulesLoadError("");
       noteApiSuccess();
       setApiOnline(true);
-    } catch {
+    } catch (err) {
       if (isStaleGeneration(gen, schedulesGen.current)) return;
-      setSchedules([]);
+      const message = err instanceof Error && err.message ? err.message : "Couldn't load schedules";
+      setSchedulesLoadError(message);
+    } finally {
+      if (!isStaleGeneration(gen, schedulesGen.current)) setSchedulesLoading(false);
     }
   }, []);
 
@@ -927,6 +935,9 @@ function AppShell({
                     history={jobHistory}
                     listsLoading={bootLoading}
                     schedules={schedules}
+                    schedulesLoading={schedulesLoading}
+                    schedulesLoadError={schedulesLoadError}
+                    onRetrySchedules={() => void loadSchedules()}
                     onOpenConnectors={() => setScreen("connectors")}
                     onOpenJobs={() => setScreen("jobs")}
                     onOpenJob={(jobId, panel) => navigateFromSearch({ screen: "jobs", jobId, panel })}
