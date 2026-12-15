@@ -493,6 +493,7 @@ def _kafka_column_types(records: list[dict[str, Any]]) -> tuple[dict[str, str], 
 
     native: dict[str, str] = {}
     numbers: dict[str, str] = {}
+    number_values: dict[str, list[Any]] = {}
     strings: dict[str, bool] = {}
     other: set[str] = set()
     past_double: set[str] = set()
@@ -506,10 +507,26 @@ def _kafka_column_types(records: list[dict[str, Any]]) -> tuple[dict[str, str], 
                 strings[key] = strings.get(key, True) and bool(_PLAIN_DECIMAL.fullmatch(value))
             elif logical in _KAFKA_NUMERIC_LOGICALS and not isinstance(value, bool):
                 numbers[key] = merge_kafka_logicals(numbers.get(key), logical)
+                number_values.setdefault(key, []).append(value)
                 if isinstance(value, int) and abs(value) > 2**53:
                     past_double.add(key)
             else:
                 other.add(key)
+    from services.type_lattice import resolve_document_numbers
+
+    for key, vals in number_values.items():
+        if key in other or key in strings:
+            continue
+        resolved = resolve_document_numbers(vals)
+        # Kafka's word for a JSON float is DOUBLE. A mixed exact column keeps
+        # the sized DECIMAL the shared envelope computed. An INTEGER answer
+        # stays with merge_kafka_logicals, which already widened 3e9 to BIGINT.
+        if resolved == "FLOAT":
+            native[key] = "DOUBLE"
+            numbers[key] = "DOUBLE"
+        elif resolved.startswith("DECIMAL") or resolved == "TEXT":
+            native[key] = resolved
+            numbers[key] = resolved
     for key in past_double:
         # An integer binary64 cannot hold beside a fraction: DOUBLE would round it.
         for types in (native, numbers):

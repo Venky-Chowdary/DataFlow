@@ -1640,19 +1640,19 @@ def _float_magnitude_bounds(
 
 
 def _refuse_nonfinite_float(num: float, engine: str, ddl_type: str | None) -> None:
-    """Quarantine NaN and Infinity on engines whose binary float cannot store them.
+    """Quarantine NaN and Infinity where the destination cannot store them.
 
-    PostgreSQL ``double precision`` and Oracle ``BINARY_DOUBLE`` store both.
-    MySQL, MariaDB and SQL Server do not: a silent NULL or a rounded stand-in
-    would drop the value (BR-05). The raised message is the quarantine reason.
+    The decision is :func:`connectors.writer_common.engine_stores_nonfinite_float`,
+    the same helper the unfit-row quarantine uses. Tile ids fold through
+    ``_normalize_dest_db`` / ``family_or_kind``, so ``azure_database_for_mysql``
+    refuses with MySQL. An unnamed engine keeps the historical token bind.
     """
-    eng = str(engine or "").strip().lower()
-    if eng in {"mariadb", "maria"}:
-        eng = "mysql"
-    # An unnamed engine keeps the historical token bind (callers that have not
-    # said where the value is going). A named engine that cannot store NaN or
-    # Infinity quarantines it. Oracle BINARY_DOUBLE and PostgreSQL can.
-    if eng not in {"mysql", "sqlserver", "mssql", "sqlite"} and not eng.startswith("mssql"):
+    eng = str(engine or "").strip()
+    if not eng:
+        return
+    from connectors.writer_common import engine_stores_nonfinite_float
+
+    if engine_stores_nonfinite_float(eng):
         return
     label = "NaN" if num != num else "Infinity"
     raise ValueError(

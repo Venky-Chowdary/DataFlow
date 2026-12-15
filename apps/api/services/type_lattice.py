@@ -18,9 +18,10 @@ The lattice
     Booleans are 0/1. An integer inside ±2^53 fits in a double, so a float
     beside it is FLOAT. An exact decimal (a written scale, a fraction a
     double cannot spell, an integer past ±2^53) does not: joining it with a
-    float stays DECIMAL (BR-05 no silent precision loss, BR-06 scale is
-    preserved or disclosed). A value that then misses that scale is
-    quarantined with the scale-loss reason. It is never rounded through float.
+    float stays DECIMAL, sized to the exact literals and to each float's
+    shortest round-trip spelling (BR-05, BR-06). If that does not fit a
+    portable DECIMAL the column is TEXT and the cells keep the source
+    spelling. A float that can be spelled that way is never quarantined.
 
 ``DATE < TIMESTAMP < TIMESTAMPTZ``
     A date is a timestamp at midnight. Naive and aware timestamps do not
@@ -227,6 +228,12 @@ def _written_decimal(value: Any) -> Decimal | None:
             return Decimal(literal)
         except (InvalidOperation, ValueError):
             return None
+    if type(value).__name__ == "Decimal128":
+        try:
+            dec = value.to_decimal()
+        except (InvalidOperation, ValueError, AttributeError):
+            return None
+        return dec if isinstance(dec, Decimal) and dec.is_finite() else None
     if isinstance(value, Decimal):
         return value if value.is_finite() else None
     if isinstance(value, bool) or value is None:
@@ -294,6 +301,9 @@ def observed_number_carrier(value: Any) -> str | None:
             return observed_number_carrier(Decimal(literal))
         except (InvalidOperation, ValueError):
             return None
+    if type(value).__name__ == "Decimal128":
+        dec = _written_decimal(value)
+        return observed_number_carrier(dec) if dec is not None else None
     if isinstance(value, float):
         # NaN and Infinity are float values. The write path quarantines them
         # on engines whose binary float cannot store them.
@@ -315,31 +325,137 @@ def observed_number_carrier(value: Any) -> str | None:
     return None
 
 
-def decimal_envelope(values: list[Any]) -> str:
-    """``DECIMAL(p,s)`` holding every finite value, or ``TEXT`` when none fits.
+TEXT_OVERFLOW_NOTE = (
+    "exact numbers do not fit a portable DECIMAL — TEXT, not a silent float (BR-05)"
+)
 
-    Scale is the written scale (BR-06). Precision past 38, or scale past 30,
-    is text: a float would round it (BR-05).
+
+class NumericEnvelope:
+    """The one place a mixed exact-decimal and float column is sized.
+
+    The DECIMAL has to hold every exact literal and every float's shortest
+    round-trip spelling. Past precision 38 or scale 30 the column is TEXT
+    and the cells keep the source spelling (BR-05, BR-06).
     """
-    from services.decimal_observe import cell_int_digits_and_scale
 
-    max_int = 0
-    max_scale = 0
-    seen = False
-    for value in values:
+    def __init__(self) -> None:
+        self.max_int = 0
+        self.max_scale = 0
+        self.exact = False
+        self.floatish = False
+        self.integer = False
+        self.seen = False
+
+    def absorb(self, value: Any, *, json_numbers: bool = True) -> None:
+        if value is None or isinstance(value, bool):
+            return
+        if isinstance(value, float) and not isinstance(getattr(value, "literal", None), str):
+            if not math.isfinite(value):
+                return
+            self.seen = True
+            self.floatish = True
+            self._grow(_written_decimal(value))
+            return
         dec = _written_decimal(value)
         if dec is None:
-            continue
-        seen = True
+            return
+        self.seen = True
+        self._grow(dec)
+        if decimal_is_exact_only(dec) or (not json_numbers and not _long_float_spelling(dec)):
+            if _fractional(dec) or _fixed_scale(dec) or abs(dec) > Decimal(_FLOAT_EXACT_INT):
+                self.exact = True
+            else:
+                self.integer = True
+            return
+        if _fractional(dec):
+            self.floatish = True
+        else:
+            self.integer = True
+
+    def merge(self, other: "NumericEnvelope") -> "NumericEnvelope":
+        self.max_int = max(self.max_int, other.max_int)
+        self.max_scale = max(self.max_scale, other.max_scale)
+        self.exact = self.exact or other.exact
+        self.floatish = self.floatish or other.floatish
+        self.integer = self.integer or other.integer
+        self.seen = self.seen or other.seen
+        return self
+
+    def _grow(self, dec: Decimal | None) -> None:
+        if dec is None:
+            return
+        from services.decimal_observe import cell_int_digits_and_scale
+
         digits, scale = cell_int_digits_and_scale(dec)
-        max_int = max(max_int, digits)
-        max_scale = max(max_scale, scale)
-    if not seen:
-        return "DECIMAL"
-    if max_scale > _PORTABLE_DECIMAL_SCALE or max_int + max_scale > _PORTABLE_DECIMAL_PRECISION:
-        return "TEXT"
-    precision = max(1, max_int + max_scale)
-    return f"DECIMAL({precision},{max_scale})"
+        self.max_int = max(self.max_int, digits)
+        self.max_scale = max(self.max_scale, scale)
+
+    def overflows(self) -> bool:
+        return (
+            self.max_scale > _PORTABLE_DECIMAL_SCALE
+            or self.max_int + self.max_scale > _PORTABLE_DECIMAL_PRECISION
+        )
+
+    def carrier(self) -> str:
+        if not self.seen:
+            return ""
+        if self.exact and self.overflows():
+            return "TEXT"
+        if self.exact:
+            precision = max(1, self.max_int + self.max_scale)
+            return f"DECIMAL({precision},{self.max_scale})"
+        if self.floatish:
+            return "FLOAT"
+        if self.integer:
+            return "INTEGER"
+        return ""
+
+    def note(self) -> str | None:
+        if self.carrier() == "TEXT":
+            return TEXT_OVERFLOW_NOTE
+        return None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "max_int": self.max_int,
+            "max_scale": self.max_scale,
+            "exact": self.exact,
+            "floatish": self.floatish,
+            "integer": self.integer,
+            "seen": self.seen,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any] | None) -> "NumericEnvelope":
+        env = cls()
+        if not raw:
+            return env
+        env.max_int = int(raw.get("max_int") or 0)
+        env.max_scale = int(raw.get("max_scale") or 0)
+        env.exact = bool(raw.get("exact"))
+        env.floatish = bool(raw.get("floatish"))
+        env.integer = bool(raw.get("integer"))
+        env.seen = bool(raw.get("seen"))
+        return env
+
+
+def envelope_for(values: list[Any], *, json_numbers: bool = True) -> NumericEnvelope:
+    env = NumericEnvelope()
+    for value in values:
+        env.absorb(value, json_numbers=json_numbers)
+    return env
+
+
+def decimal_envelope(values: list[Any]) -> str:
+    """``DECIMAL(p,s)`` holding every finite value, or ``TEXT`` when none fits."""
+    env = envelope_for(values)
+    if not env.exact:
+        # Callers that only want the sized decimal still see TEXT past the cap.
+        if env.overflows() and env.seen:
+            return "TEXT"
+        if not env.seen:
+            return "DECIMAL"
+    return env.carrier() or "DECIMAL"
 
 
 def resolve_document_numbers(values: list[Any], *, json_numbers: bool = True) -> str:
@@ -351,35 +467,7 @@ def resolve_document_numbers(values: list[Any], *, json_numbers: bool = True) ->
     ``json_numbers=False`` is CSV text: a short decimal such as ``1.5`` stays
     exact, and only a 15-digit float spelling is FLOAT (D161).
     """
-    exact = False
-    floatish = False
-    integer = False
-    for value in values:
-        if value is None or isinstance(value, bool):
-            continue
-        if isinstance(value, float) and not isinstance(getattr(value, "literal", None), str):
-            floatish = True
-            continue
-        dec = _written_decimal(value)
-        if dec is None:
-            continue
-        if decimal_is_exact_only(dec) or (not json_numbers and not _long_float_spelling(dec)):
-            if _fractional(dec) or _fixed_scale(dec) or abs(dec) > Decimal(_FLOAT_EXACT_INT):
-                exact = True
-            else:
-                integer = True
-            continue
-        if _fractional(dec):
-            floatish = True
-        else:
-            integer = True
-    if exact:
-        return decimal_envelope(values)
-    if floatish:
-        return "FLOAT"
-    if integer:
-        return "INTEGER"
-    return ""
+    return envelope_for(values, json_numbers=json_numbers).carrier()
 
 
 def _long_float_spelling(value: Decimal) -> bool:
@@ -434,6 +522,28 @@ def document_field_carriers(records: list[Any]) -> dict[str, str]:
         if resolved:
             out[name] = resolved
     return out
+
+
+def document_field_notes(records: list[Any]) -> dict[str, str]:
+    """Warning when a field is TEXT because no portable DECIMAL holds it.
+
+    Same sentence ``infer_column`` records. Qdrant, DynamoDB and Redis attach
+    it to the batch so the plan can show it.
+    """
+    notes: dict[str, str] = {}
+    seen: dict[str, list[Any]] = {}
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        for key, value in record.items():
+            if value is None or observed_number_carrier(value) is None:
+                continue
+            seen.setdefault(str(key), []).append(value)
+    for name, values in seen.items():
+        note = envelope_for(values).note()
+        if note:
+            notes[name] = note
+    return notes
 
 
 def apply_document_number_carriers(

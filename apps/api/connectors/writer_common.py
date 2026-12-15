@@ -3692,24 +3692,24 @@ def physical_integer_carrier(type_str: str, dest_db: str) -> str:
     return physical
 
 
-#: Engines whose REAL / DOUBLE PRECISION store NaN and ±Infinity as values.
-_NONFINITE_FLOAT_ENGINES = frozenset(
-    {"postgresql", "postgres", "timescaledb", "supabase", "cockroachdb"}
-)
+# Oracle BINARY_DOUBLE, DB2 DOUBLE, Teradata FLOAT store NaN. Sybase does not.
+_NONFINITE_FLOAT_ENGINES = frozenset({
+    "postgresql", "postgres", "timescaledb", "supabase", "cockroachdb",
+    "oracle", "db2", "teradata",
+})
 
 
 def engine_stores_nonfinite_float(engine: str) -> bool:
-    """True when a non-finite float is data the destination keeps, not an invent.
-
-    MySQL / SQL Server have no NaN or Infinity (MySQL would store NULL), so
-    those are held out; PostgreSQL stores them, and refusing them made a
-    PG->PG copy of a NaN column impossible (D51).
-    """
+    """True when NaN/Infinity is data the destination keeps. Tile ids fold."""
     from services.type_system import _normalize_dest_db
+    from src.transfer.engine_family import family_or_kind
 
     eng = (engine or "").strip().lower()
-    return bool(eng) and _normalize_dest_db(eng) in _NONFINITE_FLOAT_ENGINES
-
+    folded = _normalize_dest_db(eng) or family_or_kind(eng) if eng else ""
+    # Sybase ASE rejects NaN or stores NULL.
+    if not eng or folded == "sybase" or eng == "sybase":
+        return False
+    return folded in _NONFINITE_FLOAT_ENGINES or eng in _NONFINITE_FLOAT_ENGINES
 
 def _is_nonfinite_float(value: Any) -> bool:
     return isinstance(value, float) and (

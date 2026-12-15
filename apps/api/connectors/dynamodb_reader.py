@@ -362,17 +362,36 @@ def read_table_batch(
     else:
         headers = page_keys
 
-    # Majority native types for this page (introspect / Map seed).
+    # Types for this page. A numeric column is sized from the values, so a
+    # float beside ``1000.00`` is a DECIMAL wide enough for both, not the
+    # bare DECIMAL floor (BR-05).
+    from services.type_lattice import envelope_for, observed_number_carrier
+
     native_votes: dict[str, dict[str, int]] = {h: {} for h in headers}
+    value_lists: dict[str, list[Any]] = {h: [] for h in headers}
     for rec in records:
         for h in headers:
             if h not in rec:
                 continue
+            value_lists[h].append(rec[h])
             lt = infer_logical_from_native(rec[h])
             if not lt:
                 continue
             native_votes[h][lt] = native_votes[h].get(lt, 0) + 1
-    native_types = {h: widen_logical_votes(votes) for h, votes in native_votes.items()}
+    native_types: dict[str, str] = {}
+    numeric_envelopes: dict[str, dict[str, Any]] = {}
+    numeric_notes: dict[str, str] = {}
+    for h, votes in native_votes.items():
+        vals = value_lists[h]
+        nums = [v for v in vals if observed_number_carrier(v)]
+        if nums and len(nums) == len(vals):
+            env = envelope_for(nums)
+            native_types[h] = env.carrier() or widen_logical_votes(votes)
+            numeric_envelopes[h] = env.to_dict()
+            if env.note():
+                numeric_notes[h] = env.note()
+        else:
+            native_types[h] = widen_logical_votes(votes)
 
     rows = []
     for rec in records:
@@ -399,7 +418,10 @@ def read_table_batch(
     meta: dict[str, Any] = {
         "native_types": native_types,
         "document_number_carriers": True,
+        "numeric_envelopes": numeric_envelopes,
     }
+    if numeric_notes:
+        meta["numeric_type_notes"] = numeric_notes
     if flatten_record is not None:
         meta[FLATTEN_RECORD_KEY] = flatten_record
     if approx is not None:
@@ -422,6 +444,10 @@ def read_all_paginated(cfg: dict[str, Any], table: str, limit: int = 100_000) ->
     offset = 0
     total_estimate: int | None = None
     native_acc: dict[str, dict[str, int]] = {}
+    from services.type_lattice import NumericEnvelope
+
+    envelope_acc: dict[str, NumericEnvelope] = {}
+    note_acc: dict[str, str] = {}
     flatten_records: list[Any] = []
 
     while len(all_rows) < limit:
@@ -457,18 +483,31 @@ def read_all_paginated(cfg: dict[str, Any], table: str, limit: int = 100_000) ->
             for name, lt in (meta.get("native_types") or {}).items():
                 votes = native_acc.setdefault(name, {})
                 votes[lt] = votes.get(lt, 0) + 1
+            for name, raw in (meta.get("numeric_envelopes") or {}).items():
+                env = NumericEnvelope.from_dict(raw if isinstance(raw, dict) else None)
+                envelope_acc[name] = envelope_acc.get(name, NumericEnvelope()).merge(env)
+            for name, note in (meta.get("numeric_type_notes") or {}).items():
+                note_acc[name] = str(note)
 
         offset += len(batch.rows)
         if not next_key or not batch.rows:
             break
 
-    native_types = {h: widen_logical_votes(votes) for h, votes in native_acc.items()}
+    native_types = {}
+    for h, votes in native_acc.items():
+        env = envelope_acc.get(h)
+        native_types[h] = env.carrier() if env and env.seen else widen_logical_votes(votes)
+        if env and env.note():
+            note_acc[h] = env.note() or note_acc.get(h, "")
     from services.json_intelligence import merge_flatten_records
 
     out_meta: dict[str, Any] = {
         "native_types": native_types,
         "document_number_carriers": True,
+        "numeric_envelopes": {n: e.to_dict() for n, e in envelope_acc.items()},
     }
+    if note_acc:
+        out_meta["numeric_type_notes"] = note_acc
     merged = merge_flatten_records(*flatten_records)
     if merged is not None:
         out_meta["flatten_record"] = merged

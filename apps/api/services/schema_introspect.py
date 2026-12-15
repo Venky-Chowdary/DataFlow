@@ -3216,27 +3216,42 @@ def _mongodb_types_with_notes(
     documents: Any,
 ) -> tuple[dict[str, str], dict[str, str]]:
     """``({field: logical type}, {field: type-mix warning})`` from BSON cells."""
+    from services.type_lattice import envelope_for, observed_number_carrier
+
     counts: dict[str, dict[str, int]] = {}
+    values: dict[str, list[Any]] = {}
     for doc in documents or []:
         if not isinstance(doc, dict):
             continue
         for key, val in doc.items():
             if val is None:
                 continue
-            observed = _sample_logical_type(val, str(key))
+            name = str(key)
+            observed = _sample_logical_type(val, name)
             if not observed:
                 continue
-            per = counts.setdefault(str(key), {})
+            per = counts.setdefault(name, {})
             per[observed] = int(per.get(observed, 0)) + 1
+            values.setdefault(name, []).append(val)
     types: dict[str, str] = {}
     notes: dict[str, str] = {}
     for key, per in counts.items():
-        resolved, note = _finalize_mongodb_type_with_note(per)
+        nums = [v for v in values.get(key, []) if observed_number_carrier(v) or _is_bson_decimal(v)]
+        if nums and len(nums) == len(values.get(key, [])):
+            env = envelope_for(nums)
+            resolved = env.carrier()
+            note = env.note()
+        else:
+            resolved, note = _finalize_mongodb_type_with_note(per)
         if resolved:
             types[key] = resolved
         if note:
             notes[key] = note
     return types, notes
+
+
+def _is_bson_decimal(value: Any) -> bool:
+    return bool(_BSON_DECIMAL) and isinstance(value, _BSON_DECIMAL)
 
 
 def mongodb_bson_column_types(documents: Any) -> dict[str, str]:
@@ -3492,6 +3507,7 @@ def _introspect_dynamodb(**kwargs) -> dict[str, Any]:
         }
         names, types = describe_table_schema(cfg, table)
         key_schema, index_attributes = describe_table_key_contract_or_empty(cfg, table)
+        meta: dict[str, Any] = {}
         # Sample real items — union every attribute (sparse keys) + native types.
         try:
             from connectors.dynamodb_reader import read_table_batch
@@ -3538,16 +3554,21 @@ def _introspect_dynamodb(**kwargs) -> dict[str, Any]:
 
         pk_names = [k["name"] for k in key_schema if k.get("name")]
         key_roles = {k["name"]: k.get("key_type", "HASH") for k in key_schema}
-        columns = [
-            {
+        type_notes = meta.get("numeric_type_notes") if isinstance(meta, dict) else {}
+        if not isinstance(type_notes, dict):
+            type_notes = {}
+        columns = []
+        for name in names:
+            column = {
                 "name": name,
                 "inferred_type": types.get(name, "TEXT"),
                 "nullable": name not in pk_names,
                 "is_primary_key": name in pk_names,
                 "dynamo_key_type": key_roles.get(name),
             }
-            for name in names
-        ]
+            if type_notes.get(name):
+                column["notes"] = [type_notes[name]]
+            columns.append(column)
         tables = [table]
         try:
             tables = list_tables(cfg) or [table]
@@ -4371,15 +4392,19 @@ def _introspect_qdrant(**kwargs: Any) -> dict[str, Any]:
             # Postgres NUMERIC(4,2). Bare DECIMAL is unbounded there and the
             # create-new floor elsewhere. A declared payload schema is kept.
             carrier = _unbound_sampled_decimal(carrier)
-        columns.append(
-            {
-                "name": name,
-                "inferred_type": carrier,
-                "nullable": True,
-                "data_type": carrier,
-                "source": "qdrant_payload",
-            }
-        )
+        column = {
+            "name": name,
+            "inferred_type": carrier,
+            "nullable": True,
+            "data_type": carrier,
+            "source": "qdrant_payload",
+        }
+        type_notes = {}
+        if isinstance(batch_meta, dict):
+            type_notes = batch_meta.get("numeric_type_notes") or {}
+        if type_notes.get(name):
+            column["notes"] = [type_notes[name]]
+        columns.append(column)
     return {"ok": True, "columns": columns, "tables": [collection], "schema": collection}
 
 

@@ -570,11 +570,13 @@ def read_keys_batch(
                 from services.type_lattice import (
                     apply_document_number_carriers,
                     document_field_carriers,
+                    document_field_notes,
                 )
 
                 types = apply_document_number_carriers(
                     types, document_field_carriers(object_values)
                 )
+                notes = document_field_notes(object_values)
                 if types:
                     meta = {
                         "native_types": types,
@@ -583,6 +585,8 @@ def read_keys_batch(
                             name: CARRIER_SAMPLED for name in types
                         },
                     }
+                    if notes:
+                        meta["numeric_type_notes"] = notes
             except Exception:
                 meta = {}
         return ReadBatch(
