@@ -1583,6 +1583,9 @@ def _stream_database_transfer_impl(
         enforce_stream_coverage(run, probe, write_columns, per_stream_coverage)
     run.cfg.omitted_sources = omitted_source_names(run.cfg.mappings)
     run.cfg.mappings = write_ready_mappings(run.cfg.mappings)
+    from connectors.column_widen_restore import remember_declared_source_types
+
+    remember_declared_source_types(run.cfg.mappings, run.cfg.schema)
     # Schemaless sources: always allow ADD COLUMN when attrs appear mid-transfer.
     if run.cfg.src_type in ("dynamodb", "mongodb", "elasticsearch", "redis", "kafka"):
         run.cfg.backfill_new_fields = True

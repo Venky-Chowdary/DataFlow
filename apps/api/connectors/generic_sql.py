@@ -5916,17 +5916,13 @@ def write_mapped_rows(
                     if col in explicit_stamps and col in target_column_types
                 }
                 alter_widen_refusals: list[dict[str, Any]] = []
-                _widen_source_types: dict[str, str] = {}
-                for _wcol in target_cols:
-                    _wmap = by_tgt.get(_wcol) or by_tgt.get(str(_wcol).lower()) or {}
-                    _wsrc = str(_wmap.get("source") or "")
-                    _wtype = (
-                        column_types.get(_wsrc)
-                        or _wmap.get("source_type")
-                        or ""
-                    )
-                    if _wtype:
-                        _widen_source_types[_wcol] = str(_wtype)
+                from connectors.column_widen_restore import widen_type_evidence
+
+                # column_types is ddl_carrier_type: INTEGER arrives as BIGINT.
+                # The mapping source_type is the type from before that rewrite.
+                _widen_types, _widen_authority, _widen_index = widen_type_evidence(
+                    target_cols, by_tgt, column_types, headers
+                )
                 _widen_existing_columns_sa(
                     conn,
                     engine,
@@ -5938,8 +5934,11 @@ def write_mapped_rows(
                     conflict_columns=conflict_columns,
                     stamp_ceiling_by_col=stamp_ceiling_by_col or None,
                     refusals_out=alter_widen_refusals,
-                    source_types=_widen_source_types,
+                    source_types=_widen_types,
                     restore_out=widen_restore,
+                    source_type_authority=_widen_authority,
+                    source_data_rows=data_rows,
+                    source_row_index=_widen_index,
                 )
                 if alter_widen_refusals:
                     logger.info(
