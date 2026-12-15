@@ -59,7 +59,7 @@ def _continuation_still_open(cfg, cur) -> bool:
 
     Qdrant ``next_page_offset`` and a Redis scan that is not exhausted mean
     the tail is still unread. Stopping there drops it, and a re-read of the
-    same prefix makes the counts agree (D451). Elasticsearch's ``sort`` token
+    same prefix makes the counts agree (DW-D485). Elasticsearch's ``sort`` token
     is present on the last page too, so a short page remains its end.
     """
     kind = cfg.src_type

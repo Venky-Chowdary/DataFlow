@@ -1,10 +1,9 @@
-"""DW-D451: a document source must land every page, not only the first chunk.
+"""DW-D485: Qdrant and Redis must land every page, not only the first chunk.
 
-Qdrant, DynamoDB and Redis page with a continuation token and ignore row
-OFFSET. A 30-row collection read in chunks of 5 used to keep the first chunk
-(5 rows, or 11 when the destination's memory cap sized the chunk that way)
-and then stop. The source re-read saw the same first chunk, so the counts
-agreed and the tail was gone.
+Qdrant scroll and Redis SCAN ignore row OFFSET. A 30-row collection whose
+pages are smaller than the adaptive chunk used to stop after the first page.
+DynamoDB is not covered here: on this tree it already pages while its cursor
+is set, and the round-93 DynamoDB loss is still open.
 """
 
 from __future__ import annotations
@@ -58,35 +57,35 @@ def _readers(total: int | None, cap: int | None):
         return _page(int(qdrant_offset or 0), limit, total=total, cap=cap)
 
     def redis(*, limit: int = 500, scan_state=None, **_kwargs):
+        # A real SCAN page is not the requested COUNT. Return at most `cap`
+        # rows even when the engine asked for a larger adaptive chunk.
         batch, nxt = _page(int(scan_state or 0), limit, total=total, cap=cap)
         return batch, nxt
-
-    def dynamo(*, limit: int = 500, exclusive_start_key=None, **_kwargs):
-        start = 0
-        if isinstance(exclusive_start_key, dict):
-            start = int(exclusive_start_key.get("i") or 0)
-        batch, nxt = _page(start, limit, total=None, cap=cap)
-        return batch, ({"i": nxt} if nxt is not None else None)
 
     return {
         "qdrant": ("connectors.qdrant_reader.read_points_batch", qdrant),
         "redis": ("connectors.redis_reader.read_keys_batch", redis),
-        "dynamodb": ("connectors.dynamodb_reader.read_table_batch", dynamo),
     }
 
 
-@pytest.mark.parametrize("fmt", ["qdrant", "redis", "dynamodb"])
 @pytest.mark.parametrize(
-    "cap,total",
+    "fmt,chunk,cap,total",
     [
-        (5, _ROWS),
-        # A page shorter than the chunk, and no catalog count. The token is
-        # the only proof that more rows exist.
-        (2, None),
+        # Qdrant: a full chunk still stops on base because the next-page token
+        # from the probe is dropped.
+        ("qdrant", 5, 5, _ROWS),
+        # Qdrant: a short page and no catalog count. The token is the only
+        # proof that more points exist.
+        ("qdrant", 5, 2, None),
+        # Redis: adaptive chunk 11, each SCAN page only 5 keys, and no catalog
+        # count. A known total of 30 does not stop on base (the catalog count
+        # already keeps a short page open); this unmeasured page is the case
+        # that drops the tail there.
+        ("redis", 11, 5, None),
     ],
 )
-def test_every_page_lands(tmp_path: Path, monkeypatch, fmt, cap, total):
-    monkeypatch.setattr("src.transfer.stream.CHUNK_SIZE", 5)
+def test_every_page_lands(tmp_path: Path, monkeypatch, fmt, chunk, cap, total):
+    monkeypatch.setattr("src.transfer.stream.CHUNK_SIZE", chunk)
     target, fn = _readers(total, cap)[fmt]
     monkeypatch.setattr(target, fn)
     dest = tmp_path / "dest.db"

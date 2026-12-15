@@ -1979,17 +1979,15 @@ def _stream_database_transfer_impl(
     running_cursor = checkpoint.cursor_value if checkpoint.cursor_value is not None else run.cfg.watermark
     run.cur.es_search_after = checkpoint.es_search_after or (run.cur.ddb_cursor if run.cfg.src_type == "elasticsearch" else None)
     run.cur.redis_scan_state = checkpoint.redis_scan_state or (run.cur.ddb_cursor if run.cfg.src_type == "redis" else None)
-    # The probe already consumed page one. Its next-page token has to be the
-    # next read, the same way Redis and DynamoDB keep theirs. Leaving it unset
-    # made a short chunk the whole load (D451): 5 or 11 of 30 rows, and the
-    # re-read saw the same prefix so the counts agreed.
+    # The probe parks the reader's continuation on ddb_cursor until this copy.
+    # For Qdrant that value is next_page_offset, not a DynamoDB key. 0 is a real
+    # point id, so only None means the scroll is finished (DW-D485).
+    probe_token = run.cur.ddb_cursor
     run.cur.qdrant_offset = (
-        (checkpoint.qdrant_offset if checkpoint.qdrant_offset is not None else run.cur.ddb_cursor)
-        if run.cfg.src_type == "qdrant"
-        else None
-    )
+        checkpoint.qdrant_offset if checkpoint.qdrant_offset is not None else probe_token
+    ) if run.cfg.src_type == "qdrant" else None
     # Preserve probe continuation tokens when checkpoint has none (fresh job).
-    probe_continuation = run.cur.ddb_cursor
+    probe_continuation = probe_token
     # Keyset (seek) pagination — Phase F2.
     # Bookmark the full primary key (including composite) so page boundaries
     # cannot skip tied leading-key values. Without a PK, fall back to OFFSET —
