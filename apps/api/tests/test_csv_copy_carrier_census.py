@@ -54,6 +54,12 @@ def _port_up(port: int) -> bool:
         (None, "integer", True),
         ("30", "integer", True),
         ("-7", "integer", True),
+        # A leading zero is a legal integer spelling that stores as 7 (D467).
+        ("007", "integer", False),
+        ("+007", "integer", False),
+        ("-007", "decimal", False),
+        ("0", "integer", True),
+        ("0.5", "decimal", True),
         ("30.0", "integer", False),
         ("not-a-number", "integer", False),
         ("1e3", "integer", False),

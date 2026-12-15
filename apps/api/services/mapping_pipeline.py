@@ -1281,11 +1281,15 @@ def run_mapping_pipeline(
                     ):
                         merged_schema[name] = "VARCHAR"
                         declared_source_types[name] = "VARCHAR"
+            from services.schema_inference import profile_samples_keeping_identifier
+
             source_schemas = [
                 {
                     **s,
                     "inferred_type": merged_schema.get(s["name"], s.get("inferred_type", "VARCHAR")),
-                    "samples": source_samples.get(s["name"], s.get("samples", []))[:8],
+                    "samples": profile_samples_keeping_identifier(
+                        source_samples.get(s["name"], s.get("samples", []))
+                    ),
                     "null_rate": observed_null_rate.get(
                         s["name"],
                         (col_profiles.get(s["name"]) or {}).get("null_rate"),
@@ -2053,6 +2057,20 @@ def run_mapping_pipeline(
                 row["confidence"] = min(float(row.get("confidence") or 0), 0.55)
             fixed.append(row)
         enriched_mappings = fixed
+    # Same-name text→number whose only odd cells are 007 is a row quarantine,
+    # not an ambiguous map. The type score alone sits under the confidence
+    # floor and stops the load (D467).
+    from services.schema_inference import population_is_numbers_and_leading_zero_codes
+
+    for _m in enriched_mappings:
+        if str(_m.get("fidelity") or "") != "preserve":
+            continue
+        _samples = samples_by_src.get(str(_m.get("source") or "")) or []
+        if (
+            population_is_numbers_and_leading_zero_codes(_samples)
+            and float(_m.get("confidence") or 0) < 0.9
+        ):
+            _m["confidence"] = 0.95
     # Reassert pending-Studio honesty after sample/quality boosts — never leave
     # invented preserve @ 0.99 when dest schema was never loaded.
     from services.type_system import destination_is_file_export
