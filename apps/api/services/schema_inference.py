@@ -721,6 +721,40 @@ def profile_samples_keeping_identifier(values: Any, limit: int = 8) -> list:
     return head
 
 
+def leading_zero_numeric_bind_error(raw: Any, mapping: Any) -> str | None:
+    """Refuse a leading-zero code bound for a numeric column.
+
+    An explicit CAST_AND_CONTINUE integer cast is the operator asking for the
+    number (``001`` → ``1``). MySQL ``YEAR`` ``00`` is the year 2000. Every
+    other numeric bind keeps the code out so it is not stored as 7 (D467).
+    """
+    if not isinstance(raw, str) or not isinstance(mapping, dict):
+        return None
+    if not _leading_zero_candidate(raw) or not leading_zero_identifier(raw):
+        return None
+    contract = mapping.get("risk_contract") or mapping.get("riskContract") or {}
+    if isinstance(contract, dict):
+        policy = str(contract.get("execution_policy") or "").upper()
+        cast = str(contract.get("transform") or mapping.get("transform") or "").lower()
+        if policy == "CAST_AND_CONTINUE" and cast in {
+            "integer", "decimal", "cast_integer", "to_int", "cast_decimal",
+        }:
+            return None
+    target = str(mapping.get("target_type") or "")
+    if "YEAR" in target.upper():
+        return None
+    from services.decision_kernel import normalize_logical_type
+
+    logical = normalize_logical_type(target)
+    if logical not in {"integer", "decimal"}:
+        return None
+    kind = "integer" if logical == "integer" else "decimal"
+    return (
+        f"Invalid {kind}: {raw.strip()!r} keeps a leading zero; "
+        f"a {kind} column would drop it"
+    )
+
+
 def _count_stray_numeric_votes(
     counts: "Counter[str]", non_empty: list[str], notes: list[str], field_name: str | None
 ) -> list[str]:

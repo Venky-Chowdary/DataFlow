@@ -2458,7 +2458,12 @@ def normalize_sql_bind_value(
             from services.type_system import normalize_logical_type
 
             logical = normalize_logical_type(ddl_type)
-            if logical in {"integer", "decimal"} and leading_zero_identifier(value):
+            # YEAR '00' is the year 2000, not a code (MySQL two-digit year).
+            if (
+                logical in {"integer", "decimal"}
+                and "YEAR" not in str(ddl_type).upper()
+                and leading_zero_identifier(value)
+            ):
                 # '007' bound to a numeric column would store 7 (D467).
                 token = value.strip()
                 kind = "integer" if logical == "integer" else "decimal"

@@ -88,8 +88,8 @@ def _leading_zero_text_quarantines(
     column, that row is quarantined and the plain numbers load (D467). A
     decimal comma, a fraction, and an exponent are numbers, not codes.
     """
+    from services.decision_kernel import normalize_logical_type
     from services.schema_inference import population_is_numbers_and_leading_zero_codes
-    from services.type_system import normalize_logical_type
 
     if normalize_logical_type(source_type) not in {"string", "text"}:
         return False
