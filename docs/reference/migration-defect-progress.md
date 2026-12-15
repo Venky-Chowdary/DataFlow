@@ -649,3 +649,24 @@ and `datetime` / `uuid` still refuse at schedule save and at run. Proof:
 binlog / native CDC was not run. QA has not verified this. The gate id
 `g_cdc_key_transform` is on the API refusal; the web app has no dedicated
 label for it yet.
+
+## DW-D463: unconfirmed cleanup is not a rollback
+
+A create-path undo treated a destination it could not read as a successful
+drop, said the table was byte-identical, and rolled the watermark back to
+unset. The rows stayed, and the next append wrote the source again.
+
+Confirmation is per table. A confirmed drop of the main table rewinds the
+cursor even when dropping `{table}_df_quarantine` cannot connect. An
+object-store delete that returns rewinds even when the follow-up listing
+fails. An unconfirmed main table does not rewind: the cursor keeps its
+position and stores `cleanup_reconciliation` (restore point, rows that may
+remain, table, cause). `resolve_incremental_read_scope` settles that marker
+before the next incremental read. Absent or 0 rows rewinds. The expected
+count keeps the position. Any other count, or a destination that still
+cannot be read, refuses and names the cause. Missing-object checks use
+MySQL 1146, PostgreSQL 42P01, and SQL Server 208; "database/role does not
+exist" is not a confirmed drop. A count of None is not treated as 0.
+Proof (PR #453): `apps/api/tests/test_d463_unconfirmed_cleanup.py`. Live
+PostgreSQL→MySQL with the destination taken down between write and cleanup
+was not run. QA has not verified this.

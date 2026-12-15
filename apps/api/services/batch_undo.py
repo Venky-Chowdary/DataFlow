@@ -15,6 +15,7 @@ destination is left untouched and the job says so.
 from __future__ import annotations
 
 import logging
+import re
 import sqlite3
 from contextlib import closing
 from typing import Any
@@ -129,6 +130,10 @@ def undo_failed_batch_if_dest_was_empty(
                 job_id=str(job_id or dest_summary.get("job_id") or ""),
             )
         dest_summary["partial_batch_undo"] = decision
+        if dest_summary.get("cleanup_unconfirmed"):
+            from services.cleanup_reconciliation import remember_unconfirmed_cleanup
+
+            remember_unconfirmed_cleanup(dest_summary)
         wm_note = restore_route_watermark_after_undo(dest_summary)
         if wm_note:
             note = f"{note}{wm_note}"
@@ -647,6 +652,110 @@ def _mode_merges_append(mode: str) -> bool:
         return False
 
 
+# Phrases that name a missing table without a numeric code. "invalid object
+# name" is not here: SQL Server 208 is accepted only beside that phrase.
+_MISSING_OBJECT_PHRASES = (
+    "undefined table",
+    "unknown table",
+    "no such table",
+    "base table or view not found",
+)
+_MISSING_SQLSTATES = frozenset({"42P01", "42S02"})
+
+
+def _missing_object_error(exc: BaseException) -> bool:
+    """True when the driver says this table is already gone, not unreachable.
+
+    PostgreSQL is ``pgcode`` / ``sqlstate`` 42P01 (42S02 is the same fact on
+    ODBC). MySQL is ``args[0] == 1146``. SQL Server text counts only as
+    ``Msg 208`` or ``(208)`` next to ``Invalid object name``. A 1146 or 208
+    that appears in a host, a port, or a duration is not a missing table.
+    Snowflake ``does not exist or not authorized`` is not a confirmed drop.
+    """
+    seen: set[int] = set()
+
+    def _one(err: BaseException) -> bool:
+        if id(err) in seen:
+            return False
+        seen.add(id(err))
+        code = str(
+            getattr(err, "pgcode", "") or getattr(err, "sqlstate", "") or ""
+        ).upper()
+        if code in _MISSING_SQLSTATES:
+            return True
+        args = getattr(err, "args", ()) or ()
+        head = args[0] if args else None
+        if isinstance(head, str) and head.upper() in _MISSING_SQLSTATES:
+            return True
+        # bool is an int. A driver code is a real int.
+        if type(head) is int and head == 1146:
+            return True
+        text = str(err)
+        low = text.lower()
+        sqlserver_text = "invalid object name" in low and (
+            "(208)" in text or re.search(r"\bmsg\s+208\b", low) is not None
+        )
+        sqlserver_code = type(head) is int and head == 208 and "invalid object name" in low
+        if sqlserver_text or sqlserver_code:
+            return True
+        # A role, database, schema, or user that does not exist is not a
+        # dropped table. That check comes before "object … does not exist":
+        # a role named object_owner contains the word object. "or not
+        # authorized" means the object may exist and this login cannot see it.
+        names_other = any(word in low for word in ("database", "role", "schema", "user"))
+        if "not authorized" not in low and not names_other:
+            if any(phrase in low for phrase in _MISSING_OBJECT_PHRASES):
+                return True
+            if "object" in low and "does not exist" in low:
+                return True
+            if ("doesn't exist" in low or "does not exist" in low) and "table" in low:
+                return True
+        orig = getattr(err, "orig", None)
+        if isinstance(orig, BaseException) and orig is not err:
+            return _one(orig)
+        return False
+
+    return _one(exc)
+
+
+def _rows_that_may_remain(dest_summary: dict[str, Any]) -> int | None:
+    for key in ("rows_written", "records_written", "written_rows"):
+        raw = dest_summary.get(key)
+        if isinstance(raw, bool):
+            continue
+        try:
+            if raw is not None and str(raw).strip() != "":
+                return max(0, int(raw))
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _unconfirmed_cleanup_note(dest_summary: dict[str, Any], *, cause: str) -> str:
+    """The main table's drop was not confirmed. Do not rewind yet.
+
+    The route cursor keeps its position and gains a reconciliation marker.
+    The next incremental run reads the live destination before the source:
+    absent or empty rewinds, the expected count keeps the position, and any
+    other count refuses (DW-D463, BR-40, BR-20).
+    """
+    dest_summary["partial_batch_removed"] = False
+    dest_summary["cleanup_unconfirmed"] = True
+    dest_summary["needs_reconciliation"] = True
+    dest_summary["cleanup_unconfirmed_cause"] = cause
+    count = _rows_that_may_remain(dest_summary)
+    if count is None:
+        remain = "The rows this run wrote may remain."
+    else:
+        remain = f"{count:,} row(s) may remain."
+        dest_summary["rows_may_remain"] = count
+    return (
+        "The drop could not be confirmed because "
+        f"{cause}. {remain} The incremental watermark was not rolled back. "
+        "The next run checks this destination before reading the source."
+    )
+
+
 def _clear(destination: Any, dest_summary: dict[str, Any]) -> str:
     from src.transfer.adapters import resolve_connector_config, resolve_dest_table
 
@@ -691,73 +800,108 @@ def _clear(destination: Any, dest_summary: dict[str, Any]) -> str:
         )
         is False
     )
+    data_tables = list(tables)
+    dlq_tables: list[str] = []
     if drop_created:
         # FAIL_JOB litters the {table}_df_quarantine DLQ beside the dest
-        # table (D1): a destination that had no table before holds no
-        # quarantine table either — drop this run's litter with it.
+        # table (D1). The DLQ is litter, not the data: a connection error
+        # while dropping it must not keep the cursor after the main table
+        # is confirmed gone (DW-D463).
         from services.dest_quarantine import dlq_table_name
 
-        tables = tables + [dlq_table_name(_t) for _t in tables]
+        dlq_tables = [dlq_table_name(_t) for _t in data_tables]
     removed_any = False
     remaining_after: list[int] = []
-    dropped_all = drop_created
-    for _t in tables:
-        if drop_created:
+    dropped_all = False
+    unconfirmed_cause = ""
+
+    def _classify_drop(name: str) -> tuple[str, str]:
+        """``(dropped|unconfirmed|present, cause)`` for one created table.
+
+        The cause belongs to this table. A quarantine drop must not replace
+        the main table's cause.
+        """
+        try:
+            dropped = _drop_run_created(db_type, cfg, name, schema)
+        except Exception as drop_exc:  # noqa: BLE001
+            if _missing_object_error(drop_exc):
+                return "dropped", ""
+            logger.warning("drop of %s could not be confirmed: %s", name, drop_exc)
+            return "unconfirmed", "the destination could not be read after the write"
+        if dropped:
+            return "dropped", ""
+        try:
+            still = precount_table(db_type, cfg, name)
+        except Exception as probe_exc:  # noqa: BLE001
+            if _missing_object_error(probe_exc):
+                return "dropped", ""
+            logger.warning("count of %s could not be confirmed: %s", name, probe_exc)
+            return "unconfirmed", "the destination could not be read after the write"
+        if still is None:
+            return (
+                "unconfirmed",
+                "this destination did not drop the table and the row count "
+                "could not be taken",
+            )
+        if still == 0:
+            return "dropped", ""
+        return "present", ""
+
+    if drop_created:
+        outcomes: dict[str, str] = {}
+        main_cause = ""
+        for name in data_tables:
+            state, why = _classify_drop(name)
+            outcomes[name] = state
+            if state == "unconfirmed" and not main_cause:
+                main_cause = why
+        quarantine_drop: list[dict[str, str]] = []
+        for litter in dlq_tables:
+            state, why = _classify_drop(litter)
+            quarantine_drop.append({"table": litter, "result": state, "cause": why})
+        if quarantine_drop:
+            dest_summary["quarantine_drop"] = quarantine_drop
+        unconfirmed_cause = main_cause
+        if outcomes and all(state == "dropped" for state in outcomes.values()):
+            dest_summary["partial_batch_removed"] = True
+            dest_summary["partial_batch_rows_after_undo"] = 0
+            refused = 0
             try:
-                dropped = _drop_run_created(db_type, cfg, _t, schema)
-            except Exception as drop_exc:  # noqa: BLE001
-                # A table the run never reached CREATE on is already
-                # 'byte-identical to before' — missing-object errors (SQL
-                # Server 'Invalid object name' 208) must not fall through to
-                # a DELETE against the same phantom ref.
-                _missing = any(
-                    tok in str(drop_exc).lower()
-                    for tok in (
-                        "invalid object",
-                        "does not exist",
-                        "unknown table",
-                        "no such table",
-                        "not exist",
-                    )
+                refused = int(dest_summary.get("rejected_rows") or 0)
+            except (TypeError, ValueError):
+                refused = 0
+            held = ""
+            if refused:
+                held = (
+                    f" {refused:,} row(s) were refused and are listed on the job; "
+                    "the rows that had landed were dropped with the table."
                 )
-                dropped = _missing
-            if not dropped:
-                # drop_table answered False without erroring — check whether
-                # the table is even there before attempting a DELETE.
-                try:
-                    _still_there = precount_table(db_type, cfg, _t)
-                except Exception:  # noqa: BLE001
-                    _still_there = None
-                if _still_there is None:
-                    dropped = True
-            if dropped:
-                remaining_after.append(0)
-                continue
-            dropped_all = False
-        # A table the run never reached CREATE on is already 'byte-identical
-        # to before' — a DELETE against it only raises a missing-object error
-        # (SQL Server 'Invalid object name' 208, MySQL 1146, PG 42P01) that
-        # then logs as a failed undo. Probe the row count first: 0 — missing
-        # or genuinely empty — means there is nothing to DELETE.
+            return (
+                "The destination had no such table before this run. The table "
+                "this run created was dropped, so the destination is "
+                "byte-identical to before."
+                + held
+            )
+        if any(state == "unconfirmed" for state in outcomes.values()):
+            return _unconfirmed_cleanup_note(dest_summary, cause=unconfirmed_cause)
+        tables = [name for name in data_tables if outcomes.get(name) == "present"]
+        dropped_all = False
+    for _t in tables:
+        # A table the run never reached CREATE on is already gone — a DELETE
+        # against it only raises a missing-object error. Probe first: 0 means
+        # missing or empty, and None means the count could not be taken.
         _probe: int | None
         try:
             _probe = precount_table(db_type, cfg, _t)
         except Exception as _probe_exc:  # noqa: BLE001
-            _missing = any(
-                tok in str(_probe_exc).lower()
-                for tok in (
-                    "invalid object",
-                    "does not exist",
-                    "unknown table",
-                    "no such table",
-                    "not exist",
-                    "undefined table",
-                    "base table or view not found",
-                )
-            )
-            if not _missing:
+            if not _missing_object_error(_probe_exc):
                 raise
             _probe = 0
+        # An unknown count is not proof the table is empty, but this run
+        # found the destination empty before it wrote. Deleting every row is
+        # still a true rollback. Mark the cleanup unconfirmed only when that
+        # DELETE fails or the count after it is unknown (BigQuery's client
+        # path counts, then deletes).
         if _probe == 0:
             removed = True
             remaining_after.append(0)
@@ -771,29 +915,25 @@ def _clear(destination: Any, dest_summary: dict[str, Any]) -> str:
                 job_id=str(dest_summary.get("job_id") or ""),
             )
         except Exception as del_exc:  # noqa: BLE001
-            # Belt-and-suspenders for engines whose probe cannot distinguish
-            # 'missing' from 'unknowable' (returned None): a missing-object
-            # error on the DELETE itself means the table is already gone,
-            # not that the rollback failed.
-            _missing = any(
-                tok in str(del_exc).lower()
-                for tok in (
-                    "invalid object",
-                    "does not exist",
-                    "unknown table",
-                    "no such table",
-                    "not exist",
-                    "undefined table",
-                    "base table or view not found",
+            if _missing_object_error(del_exc):
+                removed = True
+                remaining_after.append(0)
+                continue
+            if _probe is None:
+                logger.warning("delete of uncounted %s failed: %s", _t, del_exc)
+                return _unconfirmed_cleanup_note(
+                    dest_summary,
+                    cause=f"the delete failed ({del_exc})",
                 )
-            )
-            if not _missing:
-                raise
-            removed = True
-            remaining_after.append(0)
-            continue
+            raise
         removed_any = removed_any or removed
-        remaining_after.append(precount_table(db_type, cfg, _t) or 0)
+        after_delete = precount_table(db_type, cfg, _t)
+        if after_delete is None:
+            return _unconfirmed_cleanup_note(
+                dest_summary,
+                cause="the row count could not be taken after the delete",
+            )
+        remaining_after.append(after_delete)
     removed = removed_any
     after = max(remaining_after) if remaining_after else 0
     dest_summary["partial_batch_rows_after_undo"] = after
@@ -1014,16 +1154,20 @@ def _clear_object_store(
             f"could not be removed ({base}). The failed file is still in the bucket."
             + (f" {error}" if error else "")
         )
-    if deleted or present == []:
+    # Listing failed. A delete that returned is a confirmed removal: keep the
+    # cursor and the next run would skip rows that are gone (DW-D463). A
+    # delete that did not return is unconfirmed and waits for the next read.
+    if deleted and not error:
+        # The rewind runs after this note, and it adds the watermark sentence.
+        # Saying it here as well claimed a rollback that had not happened yet.
         dest_summary["partial_batch_removed"] = True
         return (
-            "The destination object was absent before this run. "
-            "The partial object was removed."
+            "The partial object was deleted, but the bucket could not be listed "
+            "afterwards, so this run does not claim the bucket is empty."
         )
-    return (
-        "The destination was empty before this run. The bucket listing did not "
-        "confirm whether the object remains, so this run does not claim the "
-        "failed file is still in the bucket."
+    return _unconfirmed_cleanup_note(
+        dest_summary,
+        cause="the bucket could not be listed after the write",
     )
 
 
