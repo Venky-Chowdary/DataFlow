@@ -236,7 +236,133 @@ def test_run2_truncates_the_seventh_digit_and_warns(tmp_path, isolated, engine):
         assert str(rows[3]).endswith("23:59:59.999999"), rows
         warnings = (job2.get("preflight") or {}).get("warnings") or []
         text = " ".join(str(w.get("message") if isinstance(w, dict) else w) for w in warnings)
-        assert "truncat" in text and "ts" in text, warnings
+        assert "truncat" in text and "sampled source rows" in text and "ts" in text, warnings
+    finally:
+        with conn.cursor() as cur:
+            cur.execute(drop)
+        conn.close()
+
+
+def _open_typed(engine: str, table: str, ts_ddl: str):
+    creds, conn, drop, _read = _open_dest(engine, table)
+    with conn.cursor() as cur:
+        cur.execute(drop)
+        if engine == "postgresql":
+            cur.execute(
+                f'CREATE TABLE "{table}" (id bigint PRIMARY KEY, ts {ts_ddl})'
+            )
+            read = f'SELECT id, ts::text FROM "{table}" ORDER BY id'
+            show = (
+                "SELECT format_type(a.atttypid, a.atttypmod) FROM pg_attribute a "
+                f"JOIN pg_class c ON c.oid=a.attrelid WHERE c.relname='{table}' AND a.attname='ts'"
+            )
+        else:
+            cur.execute(f"CREATE TABLE `{table}` (id bigint PRIMARY KEY, ts {ts_ddl})")
+            read = f"SELECT id, CAST(ts AS CHAR) FROM `{table}` ORDER BY id"
+            show = f"SHOW COLUMNS FROM `{table}` LIKE 'ts'"
+    return creds, conn, drop, read, show
+
+
+def _append(fake, src: Path, creds: dict, table: str, engine: str, source_type: str):
+    import src.transfer.engine as engine_mod
+    from src.transfer.models import EndpointConfig, TransferRequest
+
+    request = TransferRequest(
+        source=EndpointConfig(kind="database", format="sqlite", database=str(src), table="t"),
+        destination=EndpointConfig(
+            kind="database", format=engine, host=creds["host"], port=int(creds["port"]),
+            username=creds["username"], password=creds["password"],
+            database=creds["database"], table=table,
+        ),
+        mappings=[
+            {
+                "source": "id", "target": "id", "source_type": "BIGINT",
+                "target_type": "BIGINT", "confidence": 1.0,
+            },
+            {
+                "source": "ts", "target": "ts", "source_type": source_type,
+                "target_type": "DATETIME" if engine == "mysql" else "TIMESTAMP",
+                "confidence": 0.99,
+            },
+        ],
+        sync_mode="full_refresh_append",
+        schema_policy="manual_review",
+        validation_mode="strict",
+    )
+    job_id = "d468" + uuid.uuid4().hex[:12]
+    fake.update_job_status(job_id, "pending")
+    result = engine_mod.UniversalTransferEngine().execute_tracked(request, job_id)
+    return result, fake.jobs.get(job_id) or {}
+
+
+@pytest.mark.parametrize(
+    "engine,ddl,source_type,proceeds",
+    [
+        ("mysql", "datetime", "TIMESTAMP_NTZ(7)", False),
+        ("mysql", "datetime(0)", "TIMESTAMP_NTZ(7)", False),
+        ("mysql", "datetime(3)", "TIMESTAMP_NTZ(7)", False),
+        ("mysql", "datetime(5)", "TIMESTAMP_NTZ(7)", False),
+        ("mysql", "datetime(6)", "TIMESTAMP_NTZ(7)", True),
+        ("mysql", "datetime", "DATETIME(6)", False),
+        ("postgresql", "timestamp", "TIMESTAMP_NTZ(7)", True),
+        ("postgresql", "timestamp(3)", "TIMESTAMP_NTZ(7)", False),
+        ("postgresql", "timestamp(6)", "TIMESTAMP_NTZ(7)", True),
+    ],
+)
+def test_existing_column_fsp_decides_block_or_truncate(
+    tmp_path, isolated, engine, ddl, source_type, proceeds
+):
+    from tests.helpers.live_env import mysql_up, pg_up
+
+    if engine == "postgresql" and not pg_up():
+        pytest.skip("PostgreSQL not reachable")
+    if engine == "mysql" and not mysql_up():
+        pytest.skip("MySQL not reachable")
+    src = tmp_path / "src.db"
+    table = "d468f_" + uuid.uuid4().hex[:8]
+    creds, conn, drop, read, show = _open_typed(engine, table, ddl)
+    try:
+        if proceeds:
+            _sqlite_source(src, [
+                (1, "2024-01-02 03:04:05.1234567", 1),
+                (2, "1999-12-31 23:59:59.9999999", 2),
+            ])
+            result, job = _run(isolated, src, creds, table, engine)
+        else:
+            with sqlite3.connect(src) as db:
+                db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, ts TEXT)")
+                db.executemany(
+                    "INSERT INTO t VALUES (?, ?)",
+                    [
+                        (1, "2024-01-02 03:04:05.1234567"),
+                        (2, "2024-01-02 10:00:00.5"),
+                    ],
+                )
+            result, job = _append(
+                fake=isolated, src=src, creds=creds, table=table,
+                engine=engine, source_type=source_type,
+            )
+        with conn.cursor() as cur:
+            cur.execute(show)
+            column = cur.fetchall()
+            cur.execute(read)
+            rows = cur.fetchall()
+        warnings = (job.get("preflight") or {}).get("warnings") or []
+        text = " ".join(str(w.get("message") if isinstance(w, dict) else w) for w in warnings)
+        if not proceeds:
+            assert not result.success, result.error
+            assert list(rows) == [], rows
+            cause = (result.error or "").lower()
+            assert any(word in cause for word in ("widen", "fidelity", "narrow", "precision")), result.error
+            assert "truncates it" not in text, text
+            return
+        assert result.success, result.error
+        stored = {row[0]: str(row[1]) for row in rows}
+        assert stored[1].endswith("03:04:05.123456"), stored
+        assert stored[2].endswith("23:59:59.999999"), stored
+        assert "00:00:00" not in stored[2]
+        assert "sampled source rows" in text and "truncat" in text, text
+        assert "DATETIME(6)" not in text or engine == "mysql"
     finally:
         with conn.cursor() as cur:
             cur.execute(drop)

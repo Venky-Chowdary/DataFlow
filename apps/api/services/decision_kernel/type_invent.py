@@ -2546,6 +2546,11 @@ def temporal_tick_disclosure(
     keep at most microseconds, so no carrier there holds the 7th digit. When
     the destination column is already at that maximum, the extra digit is an
     expected truncation of at most 100 ns: a warning, not a block (D468).
+    This applies whenever the existing destination column is at the engine's
+    max fractional precision, including a first run into a column the
+    operator created at that precision. MySQL's bare DATETIME and TIMESTAMP
+    are fractional precision 0; PostgreSQL's bare timestamp is 6. A column
+    below that maximum still blocks.
     When every row was measured and none has one, nothing is lost and this
     returns ``""``. Otherwise it names the column and, when the sample shows
     the digit, how many cells are truncated. ``population_complete`` is the
@@ -2566,9 +2571,9 @@ def temporal_tick_disclosure(
     nth = _ordinal(tick_digits + 1)
     if past:
         return (
-            f"{label}{source_type} → {target_type} ({unit}): {past} value(s) carry a "
-            f"{nth} fractional digit; {target_type} truncates it (at most 100 ns) "
-            "and does not round."
+            f"{label}{source_type} → {target_type} ({unit}): {past} value(s) in "
+            f"sampled source rows carry a {nth} fractional digit; {target_type} "
+            "truncates it (at most 100 ns) and does not round."
         )
     return (
         f"{label}{source_type} → {target_type} ({unit}): a {nth} "
