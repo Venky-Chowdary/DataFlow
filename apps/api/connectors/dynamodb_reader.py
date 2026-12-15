@@ -16,7 +16,6 @@ import base64
 import json
 import logging
 import sys
-from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -156,27 +155,13 @@ def infer_logical_from_native(value: Any) -> str | None:
         return None
     if isinstance(value, bool):
         return "BOOLEAN"
-    if isinstance(value, int) and not isinstance(value, bool):
-        return "INTEGER"
-    if isinstance(value, Decimal):
-        # Whole numbers stay INTEGER when within bigint; else DECIMAL (never invent FLOAT).
-        # A declared scale still makes it a decimal: ``Decimal("1000.00")`` is
-        # integral in value but carries two fractional digits, and calling that
-        # column INTEGER drops the scale a money field depends on.
-        try:
-            exponent = value.as_tuple().exponent
-            scaled = isinstance(exponent, int) and exponent < 0
-            if (
-                not scaled
-                and value == value.to_integral_value()
-                and abs(value) <= Decimal("9223372036854775807")
-            ):
-                return "INTEGER"
-        except Exception as exc:
-            logger.warning("Exception suppressed: %s", exc, exc_info=exc)
-        return "DECIMAL"
-    if isinstance(value, float):
-        return "FLOAT"
+    # N with a fraction that a float spells is FLOAT (DW-D451). ``1000.00``
+    # stays DECIMAL, and a fraction binary64 cannot spell stays DECIMAL.
+    from services.type_lattice import observed_number_carrier
+
+    number = observed_number_carrier(value)
+    if number:
+        return number
     if isinstance(value, (bytes, bytearray)) or value.__class__.__name__ == "Binary":
         return "BINARY"
     if isinstance(value, dict):
@@ -411,7 +396,10 @@ def read_table_batch(
     next_key = resp.get("LastEvaluatedKey")
     # DescribeTable.ItemCount is approximate — never use it as a hard Scan bound.
     # LastEvaluatedKey is the sole completion authority for multi-page reads.
-    meta: dict[str, Any] = {"native_types": native_types}
+    meta: dict[str, Any] = {
+        "native_types": native_types,
+        "document_number_carriers": True,
+    }
     if flatten_record is not None:
         meta[FLATTEN_RECORD_KEY] = flatten_record
     if approx is not None:
@@ -477,7 +465,10 @@ def read_all_paginated(cfg: dict[str, Any], table: str, limit: int = 100_000) ->
     native_types = {h: widen_logical_votes(votes) for h, votes in native_acc.items()}
     from services.json_intelligence import merge_flatten_records
 
-    out_meta: dict[str, Any] = {"native_types": native_types}
+    out_meta: dict[str, Any] = {
+        "native_types": native_types,
+        "document_number_carriers": True,
+    }
     merged = merge_flatten_records(*flatten_records)
     if merged is not None:
         out_meta["flatten_record"] = merged

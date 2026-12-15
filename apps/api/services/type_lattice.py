@@ -60,8 +60,10 @@ here — see ``schema_introspect._finalize_mongodb_type_with_note``.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterable, Mapping
-from typing import Final
+from decimal import Decimal, InvalidOperation, Overflow
+from typing import Any, Final
 
 #: Carriers that hold any value once serialized — the top of the lattice.
 TEXTUAL_TYPES: Final[frozenset[str]] = frozenset({"TEXT", "VARCHAR", "STRING"})
@@ -176,3 +178,125 @@ def resolve_observed_types(observed: Mapping[str, int] | Iterable[str]) -> str:
     for name in names:
         resolved = join_logical_types(resolved, name)
     return resolved
+
+
+# Signed 64-bit bound. A wider integral value is an exact decimal, not a float.
+_BIGINT_MAX = 9223372036854775807
+
+#: Families a document number vote may replace a string-inferred carrier with.
+_NUMBER_FAMILIES: Final[frozenset[str]] = frozenset({"INTEGER", "DECIMAL", "FLOAT"})
+
+
+def _float_spells_decimal(value: Decimal) -> bool:
+    """True when ``float(value)``'s shortest spelling is ``value`` itself.
+
+    The same test ``json_loads_exact`` uses before it demotes a JSON number
+    to a float. ``1.5`` and ``0.14285714285714285`` pass. ``99999999999.999999``
+    does not — that number is an exact decimal, and a double would change it.
+    """
+    try:
+        as_float = float(value)
+    except (OverflowError, ValueError):
+        return False
+    if not math.isfinite(as_float):
+        return False
+    try:
+        return Decimal(repr(as_float)) == value
+    except (InvalidOperation, Overflow, ValueError):
+        return False
+
+
+def observed_number_carrier(value: Any) -> str | None:
+    """Carrier of one document or key-value number, or ``None`` if it is not one.
+
+    A non-integral JSON number, and a DynamoDB ``N`` whose shortest float
+    spelling is the number itself, is ``FLOAT``. A fixed-scale ``DECIMAL``
+    cannot hold the decimal expansion of that binary64 value, so the writer
+    quarantines a row ``DOUBLE`` would have kept (DW-D451).
+
+    An integral value that was written with a scale (``1000.00``) stays
+    ``DECIMAL``: calling it an integer or a float drops the scale. A fraction
+    binary64 cannot spell stays ``DECIMAL`` too, so the existing scale-loss
+    rule can quarantine it with a reason instead of rounding it through float.
+    Booleans are not numbers here — callers classify them themselves.
+    """
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        if abs(value) <= _BIGINT_MAX:
+            return "INTEGER"
+        return "DECIMAL"
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return "FLOAT"
+        if value.is_integer() and abs(int(value)) <= _BIGINT_MAX:
+            return "INTEGER"
+        return "FLOAT"
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            return None
+        exponent = value.as_tuple().exponent
+        scaled = isinstance(exponent, int) and exponent < 0
+        try:
+            integral = value == value.to_integral_value()
+        except (InvalidOperation, Overflow, ValueError):
+            return "DECIMAL"
+        if integral and not scaled:
+            if abs(value) <= Decimal(_BIGINT_MAX):
+                return "INTEGER"
+            return "DECIMAL"
+        if integral and scaled:
+            return "DECIMAL"
+        if _float_spells_decimal(value):
+            return "FLOAT"
+        return "DECIMAL"
+    return None
+
+
+def document_field_carriers(records: list[Any]) -> dict[str, str]:
+    """Join the numeric carriers actually present on each field.
+
+    A field that also holds a non-number is left out: string inference owns
+    mixed columns. Nulls do not vote.
+    """
+    votes: dict[str, dict[str, int]] = {}
+    blocked: set[str] = set()
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        for key, value in record.items():
+            name = str(key)
+            if value is None or name in blocked:
+                continue
+            carrier = observed_number_carrier(value)
+            if carrier is None:
+                blocked.add(name)
+                votes.pop(name, None)
+                continue
+            bucket = votes.setdefault(name, {})
+            bucket[carrier] = bucket.get(carrier, 0) + 1
+    out: dict[str, str] = {}
+    for name, counts in votes.items():
+        resolved = resolve_observed_types(counts)
+        if resolved:
+            out[name] = resolved
+    return out
+
+
+def apply_document_number_carriers(
+    schema: Mapping[str, str] | None,
+    native: Mapping[str, str] | None,
+) -> dict[str, str]:
+    """Prefer an observed number over the carrier its decimal text inferred.
+
+    String inference reads ``0.14285714285714285`` as a fixed decimal. The
+    value was a float. ``FLOAT`` replaces that decimal; an observed integer
+    or exact decimal replaces it too. Text, dates and JSON are left alone.
+    """
+    out = {str(k): str(v) for k, v in (schema or {}).items()}
+    for name, carrier in (native or {}).items():
+        token = canonical_logical(str(carrier).split("(", 1)[0])
+        if token not in _NUMBER_FAMILIES:
+            continue
+        out[str(name)] = "FLOAT" if token == "FLOAT" else str(carrier)
+    return out

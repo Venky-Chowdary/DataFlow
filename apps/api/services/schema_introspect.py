@@ -4347,11 +4347,17 @@ def _introspect_qdrant(**kwargs: Any) -> dict[str, Any]:
     for name in declared:
         if name and name not in names and name not in QDRANT_OMIT_PAYLOAD_KEYS:
             names.append(name)
+    observed = {}
+    batch_meta = getattr(batch, "meta", None)
+    if isinstance(batch_meta, dict) and isinstance(batch_meta.get("native_types"), dict):
+        observed = batch_meta["native_types"]
     columns: list[dict[str, Any]] = []
     for name in names:
         if name in QDRANT_OMIT_PAYLOAD_KEYS:
             continue
-        carrier = str(declared.get(name) or "").strip()
+        # A payload schema wins. Otherwise the scroll's own numbers do: a
+        # non-integral JSON number is FLOAT, not a fixed decimal (DW-D451).
+        carrier = str(declared.get(name) or observed.get(name) or "").strip()
         if not carrier:
             inferred = infer_column(samples.get(name) or [], field_name=name)
             carrier = str(

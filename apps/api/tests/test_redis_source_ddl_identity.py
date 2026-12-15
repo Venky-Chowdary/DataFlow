@@ -224,5 +224,8 @@ def test_redis_reader_stamps_sampled_native_types(monkeypatch):
     native = (batch.meta or {}).get("native_types") or {}
     assert "id" in batch.headers
     assert normalize_logical_type(native.get("id")) == "integer"
-    assert normalize_logical_type(native.get("amount")) == "decimal"
+    # 1000.00 is an integral JSON number. 2000.50 is a fraction a double
+    # spells, so the column is FLOAT — a fixed DECIMAL would quarantine a
+    # later expansion of the same field (DW-D451). No sample width is kept.
+    assert normalize_logical_type(native.get("amount")) == "float"
     assert "(" not in str(native.get("amount") or "")

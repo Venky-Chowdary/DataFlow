@@ -562,9 +562,21 @@ def read_keys_batch(
                 types = profile_schemaless_source_schema(
                     headers, rows, source_format="redis"
                 )
+                # JSON numbers are still typed on ``object_values``. Their
+                # cell text infers a fixed decimal and then quarantines the
+                # expansion (DW-D451).
+                from services.type_lattice import (
+                    apply_document_number_carriers,
+                    document_field_carriers,
+                )
+
+                types = apply_document_number_carriers(
+                    types, document_field_carriers(object_values)
+                )
                 if types:
                     meta = {
                         "native_types": types,
+                        "document_number_carriers": True,
                         "native_types_authority": {
                             name: CARRIER_SAMPLED for name in types
                         },
