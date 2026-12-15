@@ -135,7 +135,13 @@ def _oracle_to_logical(dtype: str) -> str:
         if unit in {"BYTE", "CHAR"}:
             return f"{prefix}({m.group(2)} {unit})"
         return f"{prefix}({m.group(2)})"
-    if d in {"CLOB", "NCLOB", "LONG", "VARCHAR2", "NVARCHAR2", "CHAR", "NCHAR", "VARCHAR"}:
+    # Keep the LOB spelling. Folding CLOB/NCLOB to TEXT made run 2 grade the
+    # NVARCHAR(MAX) Datawrap stored in that LOB as a fidelity collapse (D453).
+    if d == "NCLOB":
+        return "NCLOB"
+    if d == "CLOB":
+        return "CLOB"
+    if d in {"LONG", "VARCHAR2", "NVARCHAR2", "CHAR", "NCHAR", "VARCHAR"}:
         return "TEXT"
     if d in {"BLOB", "RAW", "LONGRAW", "BFILE"} or d.startswith("RAW("):
         return "BINARY"

@@ -3,10 +3,10 @@
 Run 2 grades source JSON against the destination type *introspection* reports.
 "Is this column DataFlow's own JSON carrier?" was answered by matching that
 read-back spelling against a token list (JSON/JSONB/VARIANT/NVARCHAR(MAX)/CLOB…).
-Introspection does not hand back the DDL spelling: Oracle's writer creates
-JSON as ``CLOB`` and Oracle introspection reads ``CLOB`` back as ``TEXT``, which
-is not in the list. JSON -> TEXT then graded as a document collapse, and that one
-answer drove the two gates QA had to override on Oracle:
+Oracle's writer creates JSON as ``CLOB``. Introspection keeps that name
+(folding it to ``TEXT`` made a later ``NVARCHAR(MAX)`` load look like a
+collapse, D453). JSON onto that CLOB is not a document collapse. The old
+TEXT fold drove the two gates QA had to override on Oracle:
 
 * the type gate / Migration Risk Contract (``is_lossy_coercion`` ->
   ``g3_schema_contract``), and
@@ -107,11 +107,12 @@ def _oracle_introspected(created: dict[str, str]) -> list[dict]:
     return out
 
 
-def test_oracle_reads_its_own_json_carrier_back_as_text():
-    # The shape of the defect: what DataFlow creates is not what it reads back.
+def test_oracle_reads_its_own_json_carrier_back_as_clob():
+    # The LOB Datawrap creates is the type the next run reads. Folding it to
+    # TEXT made NVARCHAR(MAX) look like a collapse on that same column (D453).
     created = _oracle_create_table_types()
     introspected = {c["name"]: c["inferred_type"] for c in _oracle_introspected(created)}
-    assert introspected["PAYLOAD"] == "TEXT"
+    assert introspected["PAYLOAD"] == "CLOB"
 
 
 def test_oracle_run_two_maps_json_onto_its_own_clob_without_review_or_contract():

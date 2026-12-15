@@ -4875,6 +4875,13 @@ def national_charset_would_collapse(
     """
     if not is_national_string_carrier(source_type):
         return False
+    # NVARCHAR(MAX) → Oracle CLOB/NCLOB is the LOB Datawrap creates (D453).
+    src_compact = strip_identity_qualifier(source_type).upper().replace(" ", "")
+    tgt_compact = strip_identity_qualifier(target_type).upper().replace(" ", "")
+    if src_compact == "NVARCHAR(MAX)" and tgt_compact in {"CLOB", "NCLOB"} and (
+        not dest_db or "oracle" in dest_db
+    ):
+        return False
     if dest_db and _target_holds_full_unicode(dest_db, target_type):
         # A stamp that declares its own full-Unicode character set keeps every
         # scalar the national source held, whatever the type is *named*:
