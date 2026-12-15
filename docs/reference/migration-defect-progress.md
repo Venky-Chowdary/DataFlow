@@ -649,3 +649,21 @@ and `datetime` / `uuid` still refuse at schedule save and at run. Proof:
 binlog / native CDC was not run. QA has not verified this. The gate id
 `g_cdc_key_transform` is on the API refusal; the web app has no dedicated
 label for it yet.
+
+## DW-D463: unconfirmed cleanup is not a rollback
+
+A create-path undo treated a destination it could not read as a successful
+drop. The job then said the table was dropped and the destination was
+byte-identical, and the watermark was rolled back to unset. The rows stayed,
+and the next incremental append wrote the source again.
+
+`_clear` now treats a connection error, and a count that returns None, as
+unconfirmed. A driver error that says the object does not exist is still a
+confirmed absence. The note names how many rows may remain, does not say
+dropped or byte-identical, and does not roll the watermark back.
+`needs_reconciliation` is set on the summary. An object-store listing that
+cannot be read takes the same note. History keeps `rows_written` because the
+undo is retained, not cleared. Proof:
+`apps/api/tests/test_d463_unconfirmed_cleanup.py`. Live PostgreSQL→MySQL with
+the destination taken down between write and cleanup was not run. QA has not
+verified this.

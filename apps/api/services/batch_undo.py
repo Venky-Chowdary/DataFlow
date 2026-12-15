@@ -647,6 +647,62 @@ def _mode_merges_append(mode: str) -> bool:
         return False
 
 
+_MISSING_OBJECT_TOKENS = (
+    "invalid object",
+    "does not exist",
+    "doesn't exist",
+    "doesnt exist",
+    "unknown table",
+    "no such table",
+    "not exist",
+    "undefined table",
+    "base table or view not found",
+)
+
+
+def _missing_object_error(exc: BaseException) -> bool:
+    """True when the driver says the object is already gone, not unreachable."""
+    text = str(exc).lower()
+    return any(token in text for token in _MISSING_OBJECT_TOKENS)
+
+
+def _rows_that_may_remain(dest_summary: dict[str, Any]) -> int | None:
+    for key in ("rows_written", "records_written", "written_rows"):
+        raw = dest_summary.get(key)
+        if isinstance(raw, bool):
+            continue
+        try:
+            if raw is not None and str(raw).strip() != "":
+                return max(0, int(raw))
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _unconfirmed_cleanup_note(dest_summary: dict[str, Any]) -> str:
+    """The destination could not be read after the write. Do not claim a rollback.
+
+    A failed probe is not a drop. ``partial_batch_removed`` stays false, so
+    the watermark is not rolled back (DW-D463, BR-40, BR-20). The next
+    incremental append keeps the cursor this run advanced and does not
+    re-append the source on top of rows that may still be there.
+    """
+    dest_summary["partial_batch_removed"] = False
+    dest_summary["cleanup_unconfirmed"] = True
+    dest_summary["needs_reconciliation"] = True
+    count = _rows_that_may_remain(dest_summary)
+    if count is None:
+        remain = "The rows this run wrote may remain."
+    else:
+        remain = f"{count:,} row(s) may remain."
+        dest_summary["rows_may_remain"] = count
+    return (
+        "The drop could not be confirmed because the destination could not be "
+        f"read after the write. {remain} The incremental watermark was not "
+        "rolled back. Reconcile this destination before the next run."
+    )
+
+
 def _clear(destination: Any, dest_summary: dict[str, Any]) -> str:
     from src.transfer.adapters import resolve_connector_config, resolve_dest_table
 
@@ -701,35 +757,40 @@ def _clear(destination: Any, dest_summary: dict[str, Any]) -> str:
     removed_any = False
     remaining_after: list[int] = []
     dropped_all = drop_created
+    # A destination that cannot be read is not an empty destination. Treating
+    # that probe as a successful drop claimed "byte-identical" and rolled the
+    # watermark back, so the next append wrote the source again (DW-D463).
+    unconfirmed = False
     for _t in tables:
         if drop_created:
             try:
                 dropped = _drop_run_created(db_type, cfg, _t, schema)
             except Exception as drop_exc:  # noqa: BLE001
-                # A table the run never reached CREATE on is already
-                # 'byte-identical to before' — missing-object errors (SQL
-                # Server 'Invalid object name' 208) must not fall through to
-                # a DELETE against the same phantom ref.
-                _missing = any(
-                    tok in str(drop_exc).lower()
-                    for tok in (
-                        "invalid object",
-                        "does not exist",
-                        "unknown table",
-                        "no such table",
-                        "not exist",
-                    )
-                )
-                dropped = _missing
-            if not dropped:
+                # A table the run never reached CREATE on is already gone —
+                # missing-object errors (SQL Server 'Invalid object name' 208)
+                # must not fall through to a DELETE against the same phantom
+                # ref. Any other error (the host did not answer) does not
+                # prove the drop.
+                dropped = _missing_object_error(drop_exc)
+                if not dropped:
+                    unconfirmed = True
+            if not dropped and not unconfirmed:
                 # drop_table answered False without erroring — check whether
                 # the table is even there before attempting a DELETE.
                 try:
                     _still_there = precount_table(db_type, cfg, _t)
-                except Exception:  # noqa: BLE001
-                    _still_there = None
-                if _still_there is None:
-                    dropped = True
+                except Exception as probe_exc:  # noqa: BLE001
+                    if _missing_object_error(probe_exc):
+                        dropped = True
+                    else:
+                        unconfirmed = True
+                else:
+                    if _still_there is None:
+                        # None is "could not count", not "counted zero rows".
+                        unconfirmed = True
+            if unconfirmed:
+                dropped_all = False
+                continue
             if dropped:
                 remaining_after.append(0)
                 continue
@@ -794,6 +855,8 @@ def _clear(destination: Any, dest_summary: dict[str, Any]) -> str:
             continue
         removed_any = removed_any or removed
         remaining_after.append(precount_table(db_type, cfg, _t) or 0)
+    if unconfirmed:
+        return _unconfirmed_cleanup_note(dest_summary)
     removed = removed_any
     after = max(remaining_after) if remaining_after else 0
     dest_summary["partial_batch_rows_after_undo"] = after
@@ -998,6 +1061,9 @@ def _clear_object_store(
     dest_summary["partial_batch_rows_after_undo"] = (
         None if after_keys is None else len(after_keys)
     )
+    # A listing we could not take is not proof the object is gone (DW-D463).
+    if after_keys is None:
+        return _unconfirmed_cleanup_note(dest_summary)
     if after_keys == []:
         dest_summary["partial_batch_removed"] = True
         if present == []:
