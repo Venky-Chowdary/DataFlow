@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 from typing import Any
 
 from connectors.sql_identifiers import quote_sql_identifier
@@ -18,12 +19,39 @@ from connectors.sql_identifiers import quote_sql_identifier
 logger = logging.getLogger(__name__)
 
 
+# One short pause, then one fresh connection. A dead cursor cannot succeed.
+_CATALOG_RETRY_BACKOFF_SECONDS = 0.05
+
+# Transient catalog failures. "timeout" is the retry kind the callers already use.
+_TRANSIENT_CATALOG_TOKENS = (
+    "timeout",
+    "timed out",
+    "login timeout",
+    "(2006",
+    "server has gone away",
+    "(2013",
+    "lost connection",
+    "1205",
+    "deadlock",
+    "connection reset",
+    "connection was reset",
+)
+# Real permission errors only. A bare "denied" also matches a refused connection.
+_PERMISSION_CATALOG_TOKENS = (
+    "permission denied",
+    "access denied",
+    "not authorized",
+    "command denied",
+    "view definition",
+)
+
+
 def catalog_failure_kind(exc: BaseException) -> str:
-    """Timeouts are retried once. A permission error is the cause, not a missing key."""
+    """Transient failures are retried once. A permission error is the cause, not a missing key."""
     text = f"{type(exc).__name__}: {exc}".lower()
-    if any(tok in text for tok in ("timeout", "timed out", "login timeout")):
+    if any(tok in text for tok in _TRANSIENT_CATALOG_TOKENS):
         return "timeout"
-    if any(tok in text for tok in ("permission", "access denied", "not authorized", "denied")):
+    if any(tok in text for tok in _PERMISSION_CATALOG_TOKENS):
         return "permission"
     return "catalog"
 
@@ -496,7 +524,9 @@ def read_sqlserver_uniqueness_rows(
         return None
 
 
-def _sqlserver_fetch_unique_keys(conn: Any, schema: str, table: str) -> dict[str, Any]:
+def _sqlserver_fetch_unique_keys(
+    conn: Any, schema: str, table: str, *, reconnect: Any = None
+) -> dict[str, Any]:
     """Return PRIMARY KEY + UNIQUE indexes from ``sys.indexes``.
 
     Also resolves computed-column definitions (``LOWER(email)``) so Validate
@@ -508,9 +538,23 @@ def _sqlserver_fetch_unique_keys(conn: Any, schema: str, table: str) -> dict[str
     unique_keys: list[dict[str, Any]] = []
     errors: list[BaseException] = []
     rows = read_sqlserver_uniqueness_rows(conn, schema, table, errors)
-    if rows is None and errors and catalog_failure_kind(errors[-1]) == "timeout":
+    if (
+        rows is None
+        and errors
+        and reconnect is not None
+        and catalog_failure_kind(errors[-1]) == "timeout"
+    ):
+        time.sleep(_CATALOG_RETRY_BACKOFF_SECONDS)
+        try:
+            fresh = reconnect()
+        except Exception as exc:  # noqa: BLE001 - the reconnect error is the cause
+            logger.warning(
+                "SQL Server unique-key catalog reconnect failed for %s.%s: %s",
+                schema, table, exc,
+            )
+            return catalog_key_failure(exc)
         errors.clear()
-        rows = read_sqlserver_uniqueness_rows(conn, schema, table, errors)
+        rows = read_sqlserver_uniqueness_rows(fresh, schema, table, errors)
     if rows is None:
         exc = errors[-1] if errors else RuntimeError("SQL Server unique-key catalog did not answer")
         logger.warning(
@@ -1032,7 +1076,7 @@ def _snowflake_table_kind(cur: Any, schema: str, table: str) -> str:
 
 
 def _mysql_fetch_unique_keys(
-    cur: Any, schema: str, table: str, *, _retry: bool = True
+    cur: Any, schema: str, table: str, *, _retry: bool = True, reconnect: Any = None
 ) -> dict[str, Any]:
     """Return PRIMARY / UNIQUE indexes from ``STATISTICS`` (incl. functional exprs)."""
     from services.type_system import parse_case_insensitive_index_expression
@@ -1057,7 +1101,10 @@ def _mysql_fetch_unique_keys(
             )
             rows = cur.fetchall() or []
             has_expr = True
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 - a lost connection must not use this cursor
+            # A lost connection cannot answer the fallback on the same cursor.
+            if catalog_failure_kind(exc) == "timeout":
+                raise
             cur.execute(
                 """
                 SELECT INDEX_NAME, COLUMN_NAME, SEQ_IN_INDEX, NON_UNIQUE
@@ -1110,8 +1157,17 @@ def _mysql_fetch_unique_keys(
                 pk = list(bucket["columns"])
             unique_keys.append(bucket)
     except Exception as exc:  # noqa: BLE001 - the catalog error is the cause we report
-        if _retry and catalog_failure_kind(exc) == "timeout":
-            return _mysql_fetch_unique_keys(cur, schema, table, _retry=False)
+        if _retry and reconnect is not None and catalog_failure_kind(exc) == "timeout":
+            time.sleep(_CATALOG_RETRY_BACKOFF_SECONDS)
+            try:
+                fresh = reconnect()
+            except Exception as again:  # noqa: BLE001 - the reconnect error is the cause
+                logger.warning(
+                    "MySQL unique-key catalog reconnect failed for %s.%s: %s",
+                    schema, table, again,
+                )
+                return catalog_key_failure(again)
+            return _mysql_fetch_unique_keys(fresh, schema, table, _retry=False)
         logger.warning("MySQL unique-key catalog unavailable for %s.%s: %s", schema, table, exc)
         return catalog_key_failure(exc)
     names = [col for col, _seq, _non_unique, _expr in primary_parts]

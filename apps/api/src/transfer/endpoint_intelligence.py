@@ -1628,6 +1628,11 @@ def _attach_db_sample(out: dict, endpoint: EndpointConfig, sample_limit: int = 1
                 physical_carriers=physical_carriers,
             )
         probe_error = str((schema_keys or {}).get("probe_error") or "").strip()
+        if probe_error:
+            out["probe_error"] = probe_error
+        pk_err = str((schema_keys or {}).get("primary_key_error") or "")
+        if pk_err:
+            out["primary_key_error"] = pk_err
         if not schema_map and probe_error and not _is_absent_object_error(probe_error):
             # Login / warehouse / role failure is not "table missing → create-new".
             raise RuntimeError(probe_error)
@@ -1649,6 +1654,9 @@ def _attach_db_sample(out: dict, endpoint: EndpointConfig, sample_limit: int = 1
             )
             if "primary_key_observed" in (schema_keys or {}):
                 out["primary_key_observed"] = schema_keys["primary_key_observed"]
+            out["primary_key_error"] = schema_keys.get("primary_key_error", "")
+            if schema_keys.get("probe_error"):
+                out["probe_error"] = schema_keys.get("probe_error")
             out["unique_keys"] = list((schema_keys or {}).get("unique_keys") or [])
             # Every index, plain ones included: a keyed column widens by the
             # key budget (schema_drift.dest_key_groups).

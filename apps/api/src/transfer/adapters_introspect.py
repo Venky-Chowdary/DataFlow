@@ -109,6 +109,7 @@ def _introspect_table_schema_rich(
     empty_keys: dict[str, Any] = {
         "primary_key_columns": [],
         "primary_key_observed": False,
+        "primary_key_error": "",
         "unique_keys": [],
         "defaults": {},
         "identity_columns": [],
@@ -153,6 +154,7 @@ def _introspect_table_schema_rich(
         return {
             "primary_key_columns": list(payload.get("primary_key_columns") or []),
             "primary_key_observed": payload.get("primary_key_observed") is True,
+            "primary_key_error": str(payload.get("primary_key_error") or ""),
             "unique_keys": list(payload.get("unique_keys") or []),
             "defaults": dict(defaults or {}),
             "identity_columns": list(identity_columns or []),
