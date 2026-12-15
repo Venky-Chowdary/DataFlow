@@ -3209,23 +3209,37 @@ def _mongodb_types_with_notes(
     notes: dict[str, str] = {}
     for key, per in counts.items():
         vals = values.get(key, [])
-        nums = [v for v in vals if observed_number_carrier(v) or _is_bson_decimal(v)]
-        finalized, note = _finalize_mongodb_type_with_note(per)
-        # A text sentinel must not throw away the numbers. The name-only join
-        # of DECIMAL and FLOAT is the bare word DECIMAL, and create-new turns
-        # that into the platform floor, which then quarantines a float the
-        # sample already held (BR-05).
-        typed_share = (len(nums) / len(vals)) if vals else 0
-        if nums and (len(nums) == len(vals) or (finalized != "TEXT" and typed_share >= 0.85)):
-            if all(_is_bson_decimal(v) for v in nums):
-                # Decimal128 is the declared domain. Sizing it from the sample
-                # would replace a profiled DECIMAL(10,2) with a narrower guess.
-                resolved = "DECIMAL"
-                note = note if len(nums) != len(vals) else None
+        nums: list[Any] = []
+        bools = 0
+        others = 0
+        for value in vals:
+            if isinstance(value, bool):
+                bools += 1
+            elif observed_number_carrier(value) or _is_bson_decimal(value):
+                nums.append(value)
             else:
-                env = envelope_for(nums)
-                resolved = env.carrier() or finalized
-                note = env.note() or (note if len(nums) != len(vals) else None)
+                others += 1
+        finalized, note = _finalize_mongodb_type_with_note(per)
+        # A text sentinel or a bool must not throw the numbers away onto the
+        # bare word DECIMAL. Create-new turns that word into the platform
+        # floor, which then refuses a float the sample already held (BR-05).
+        # Homogeneous Decimal128 stays the unsized word: that is the declared
+        # domain, and prefer_bson keeps a profiled DECIMAL(p,s).
+        pure_decimal128 = bool(nums) and all(_is_bson_decimal(v) for v in nums)
+        if nums and others == 0 and pure_decimal128 and bools == 0:
+            resolved = "DECIMAL"
+            note = None
+        elif nums and (others == 0 or finalized == "DECIMAL"):
+            env = envelope_for(nums)
+            resolved = env.carrier() or finalized
+            if resolved == "DECIMAL":
+                resolved = "TEXT"
+            note = env.note() or note
+            if bools:
+                note = (
+                    "boolean cells beside numbers — sized DECIMAL; booleans "
+                    "quarantine rather than bare DECIMAL (BR-05)"
+                )
         else:
             resolved = finalized
         if resolved:

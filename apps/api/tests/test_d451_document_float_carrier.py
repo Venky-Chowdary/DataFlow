@@ -63,30 +63,43 @@ def test_float_expansion_does_not_fit_the_fixed_decimal_floor():
     assert fits_decimal(str(_WIDE), 38, 10) is False
 
 
-def test_dynamodb_fractional_n_that_a_float_spells_is_float():
-    assert infer_logical_from_native(Decimal("1.5")) == "FLOAT"
-    assert infer_logical_from_native(Decimal(str(_RATIOS[3]))) == "FLOAT"
+def test_dynamodb_n_is_an_exact_decimal_never_a_float():
+    """DynamoDB N is a declared decimal (38 digits), like BSON Decimal128.
+
+    A fraction is not FLOAT. A Python float is, and that is the Qdrant / Redis
+    / Mongo double rule, not the N rule.
+    """
+    from connectors.dynamodb_reader import DynamoN
+
+    assert infer_logical_from_native(DynamoN("1.5")) == "DECIMAL"
+    assert infer_logical_from_native(DynamoN(str(_RATIOS[3]))) == "DECIMAL"
+    assert infer_logical_from_native(DynamoN("19.99")) == "DECIMAL"
     assert infer_logical_from_native(3.0) == "FLOAT"
-    assert infer_logical_from_native(Decimal("3")) == "INTEGER"
     assert infer_logical_from_native(5) == "INTEGER"
-    # A written scale stays decimal (BR-06). A double would drop the zeros.
-    assert infer_logical_from_native(Decimal("1000.00")) == "DECIMAL"
-    assert infer_logical_from_native(Decimal("2000.50")) == "DECIMAL"
-    # A fraction binary64 cannot spell stays an exact decimal (BR-05).
-    assert infer_logical_from_native(_EXACT) == "DECIMAL"
-    assert infer_logical_from_native(_WIDE) == "DECIMAL"
+    assert infer_logical_from_native(DynamoN("1000.00")) == "DECIMAL"
+    assert infer_logical_from_native(DynamoN("2000.50")) == "DECIMAL"
+    assert infer_logical_from_native(DynamoN(str(_EXACT))) == "DECIMAL"
 
 
-def test_dynamodb_ratio_auto_create_is_ieee_on_every_fixed_decimal_engine():
-    carrier = infer_logical_from_native(Decimal(str(_RATIOS[1])))
-    assert carrier == "FLOAT"
+def test_dynamodb_n_literals_size_a_decimal_create_new_can_hold():
+    """N literals size the DECIMAL. The bare word is not the create-new type."""
+    from services.type_lattice import envelope_for
+    from connectors.dynamodb_reader import DynamoN
+
+    prices = envelope_for([DynamoN("19.99"), DynamoN("5.25")])
+    assert prices.carrier() == "DECIMAL(4,2)"
+    mixed = envelope_for([
+        DynamoN("1000.00"),
+        DynamoN("0.14285714285714285"),
+        DynamoN("1.5"),
+    ])
+    assert mixed.carrier() == "DECIMAL(21,17)"
+    precision, scale = _sized(mixed.carrier())
+    for text in ("1000.00", "0.14285714285714285", "1.5"):
+        assert fits_decimal(text, precision, scale)
+    # A real binary float (not N) is still the IEEE create-new stamp.
     for dest, expected in _CREATE_NEW.items():
-        assert _float_stamp(carrier, dest, "dynamodb") == expected
-    # The exact decimal is not relabelled as float, so the scale-loss rule
-    # still applies on the fixed floor.
-    assert infer_logical_from_native(_WIDE) == "DECIMAL"
-    mysql = create_new_mapping_target_type("DECIMAL", "mysql", source_db="dynamodb")
-    assert "DECIMAL" in mysql.upper()
+        assert _float_stamp("FLOAT", dest, "qdrant") == expected
 
 
 def _qdrant_collection(monkeypatch):
@@ -334,14 +347,17 @@ def test_json_number_text_uses_the_same_lattice():
 
 
 def test_nonfinite_floats_quarantine_where_the_engine_cannot_store_them():
-    """MySQL, MariaDB, SQL Server, Oracle, Teradata and Sybase quarantine NaN."""
+    """MySQL, MariaDB, SQL Server, Teradata and Sybase quarantine NaN.
+
+    Teradata FLOAT is IEEE-754 in the engine manual. This driver was not
+    probed live, so NaN still quarantines rather than being claimed stored.
+    """
     from connectors.sql_bind import coerce_float_wire
 
     for engine, ddl in (
         ("mysql", "DOUBLE"),
         ("mariadb", "DOUBLE"),
         ("sqlserver", "FLOAT"),
-        ("oracle", "BINARY_DOUBLE"),
         ("teradata", "FLOAT"),
         ("sybase", "FLOAT"),
     ):
@@ -405,9 +421,48 @@ def test_dynamodb_mixed_page_sizes_the_decimal(monkeypatch):
     batch, _next = read_table_batch(cfg={}, table="t", limit=10)
     carrier = batch.meta["native_types"]["amount"]
     assert carrier.startswith("DECIMAL("), carrier
+    assert carrier != "DECIMAL"
     precision, scale = _sized(carrier)
     for value in ("1000.00", "1.5", "0.14285714285714285"):
         assert fits_decimal(value, precision, scale), (value, carrier)
+
+
+def _dynamo_page(monkeypatch, items):
+    from connectors.dynamodb_reader import read_table_batch
+
+    class _Client:
+        def scan(self, **_kwargs):
+            return {"Items": items}
+
+    monkeypatch.setattr(
+        "connectors.dynamodb_reader.boto3_client", lambda *_a, **_k: _Client()
+    )
+    batch, _next = read_table_batch(cfg={}, table="t", limit=20)
+    notes = batch.meta.get("numeric_type_notes") or {}
+    return batch.meta["native_types"]["amount"], notes.get("amount")
+
+
+def test_dynamodb_null_does_not_vote_the_column_down_to_bare_decimal(monkeypatch):
+    """8 N values and 3 explicit NULLs stay a sized DECIMAL. NULL does not vote."""
+    numbers = ["19.99", "5.25", "1.5", "0.14285714285714285", "1000.00", "2.50", "7", "8.125"]
+    items = [{"amount": {"N": text}} for text in numbers]
+    items += [{"amount": {"NULL": True}} for _ in range(3)]
+    carrier, _note = _dynamo_page(monkeypatch, items)
+    assert carrier.startswith("DECIMAL("), carrier
+    precision, scale = _sized(carrier)
+    assert fits_decimal("0.14285714285714285", precision, scale)
+
+
+def test_dynamodb_bool_does_not_drag_n_to_bare_decimal(monkeypatch):
+    """BOOL beside N keeps the sized envelope and says the booleans quarantine."""
+    numbers = ["19.99", "5.25", "1.5", "0.14285714285714285", "1000.00", "2.50", "7", "8.125"]
+    items = [{"amount": {"N": text}} for text in numbers]
+    items += [{"amount": {"BOOL": True}}, {"amount": {"BOOL": False}}]
+    carrier, note = _dynamo_page(monkeypatch, items)
+    assert carrier.startswith("DECIMAL("), carrier
+    assert note and "boolean" in note
+    precision, scale = _sized(carrier)
+    assert fits_decimal("0.14285714285714285", precision, scale)
 
 
 def test_decimal128_is_exact_even_when_a_double_spells_it():
@@ -452,6 +507,43 @@ def test_mongo_sentinel_does_not_leave_a_bare_decimal():
         )
 
 
+def test_mongo_bool_beside_decimal128_and_double_is_sized(monkeypatch):
+    """6 Decimal128, 2 doubles, and True/False are not the bare DECIMAL floor."""
+    from bson.decimal128 import Decimal128
+
+    from services.schema_introspect import (
+        mongodb_bson_column_types,
+        prefer_bson_numeric_carrier,
+        _mongodb_types_with_notes,
+    )
+
+    docs = [{"amount": Decimal128("1000.00")} for _ in range(6)]
+    docs += [
+        {"amount": 1.5},
+        {"amount": 0.14285714285714285},
+        {"amount": True},
+        {"amount": False},
+    ]
+    types, notes = _mongodb_types_with_notes(docs)
+    carrier = types["amount"]
+    assert carrier.startswith("DECIMAL("), carrier
+    assert mongodb_bson_column_types(docs)["amount"] == carrier
+    precision, scale = _sized(carrier)
+    assert fits_decimal(Decimal("1000.00"), precision, scale)
+    assert fits_decimal(0.14285714285714285, precision, scale)
+    assert notes["amount"] and "boolean" in notes["amount"]
+    # prefer_bson replaces a sample only when the BSON type is an inexact
+    # double/int. A sized exact envelope is not that, so it does not install
+    # bare DECIMAL and it does not turn the column into FLOAT.
+    kept = prefer_bson_numeric_carrier({"amount": "DECIMAL(10,2)"}, types)
+    assert kept["amount"] == "DECIMAL(10,2)"
+    # An inexact BSON double still replaces a sample-sized decimal. The sized
+    # exact envelope above is not in that set, so it does not.
+    assert prefer_bson_numeric_carrier(
+        {"amount": "DECIMAL(3,2)"}, {"amount": "FLOAT"}
+    )["amount"] == "FLOAT"
+
+
 def test_mongo_double_and_decimal128_share_one_sized_decimal():
     from services.schema_introspect import _mongodb_types_with_notes
 
@@ -478,7 +570,6 @@ def test_kafka_mixed_numbers_and_infer_topic_schema(monkeypatch):
     """``infer_topic_schema`` sees a float. A JSON string ``1.5`` is FLOAT."""
     from connectors.kafka_reader import (
         _kafka_column_types,
-        _records_to_batch,
         infer_topic_schema,
     )
     from services.schema_inference import infer_column
@@ -560,6 +651,24 @@ def test_hosted_sql_tiles_refuse_nan(engine):
 
     with pytest.raises(ValueError, match="NaN"):
         coerce_float_wire(float("nan"), ddl_type="DOUBLE", engine=engine)
+
+
+def test_oracle_nan_only_on_binary_float_columns():
+    """Create-new FLOAT/DOUBLE on Oracle is BINARY_DOUBLE, which stores NaN.
+
+    NUMBER and FLOAT(126) are decimal carriers and refuse it.
+    """
+    import math
+
+    from connectors.sql_bind import coerce_float_wire
+
+    assert create_new_mapping_target_type("FLOAT", "oracle") == "BINARY_DOUBLE"
+    assert create_new_mapping_target_type("DOUBLE", "oracle") == "BINARY_DOUBLE"
+    for ddl in ("BINARY_DOUBLE", "BINARY_FLOAT"):
+        assert math.isnan(coerce_float_wire(float("nan"), ddl_type=ddl, engine="oracle"))
+    for ddl in ("NUMBER(38,10)", "FLOAT(126)", "NUMBER"):
+        with pytest.raises(ValueError, match="non-finite"):
+            coerce_float_wire(float("nan"), ddl_type=ddl, engine="oracle")
 
 
 @pytest.mark.parametrize("engine", _STORED_TILES)

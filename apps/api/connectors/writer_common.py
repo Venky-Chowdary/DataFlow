@@ -3692,23 +3692,23 @@ def physical_integer_carrier(type_str: str, dest_db: str) -> str:
     return physical
 
 
-# IEEE NaN. Oracle, Teradata, Sybase and DB2 are not in this set.
 _NONFINITE_FLOAT_ENGINES = frozenset({
     "postgresql", "postgres", "timescaledb", "supabase", "cockroachdb", "redshift",
     "snowflake", "bigquery", "clickhouse", "databricks", "duckdb",
 })
 
-
-def engine_stores_nonfinite_float(engine: str) -> bool:
-    """True when NaN/Infinity is data the destination keeps. Tile ids fold."""
+def engine_stores_nonfinite_float(engine: str, ddl_type: str | None = None) -> bool:
+    """NaN is kept. Oracle only for BINARY_DOUBLE / BINARY_FLOAT."""
     from services.type_system import _normalize_dest_db
     from src.transfer.engine_family import family_or_kind
 
     eng = (engine or "").strip().lower()
-    folded = _normalize_dest_db(eng) or family_or_kind(eng) if eng else ""
-    # Sybase ASE rejects NaN or stores NULL.
+    folded = (_normalize_dest_db(eng) or family_or_kind(eng)) if eng else ""
     if not eng or folded == "sybase" or eng == "sybase":
         return False
+    if folded == "oracle":
+        base = (ddl_type or "").strip().upper().split("(", 1)[0].replace(" ", "")
+        return base in {"BINARY_DOUBLE", "BINARY_FLOAT"}
     return folded in _NONFINITE_FLOAT_ENGINES or eng in _NONFINITE_FLOAT_ENGINES
 
 def _is_nonfinite_float(value: Any) -> bool:
@@ -3812,7 +3812,7 @@ def bind_rows_keeping_numbers(
                 bound = normalize_sql_bind_value(
                     val, ddl, engine=engine
                 )
-                if _is_nonfinite_float(bound) and not engine_stores_nonfinite_float(engine):
+                if _is_nonfinite_float(bound) and not engine_stores_nonfinite_float(engine, ddl):
                     raise ValueError(
                         f"non-finite float into {dialect_label}({ddl}) "
                         "— quarantined (refuse silent NULL)"
