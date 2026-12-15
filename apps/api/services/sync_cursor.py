@@ -793,6 +793,20 @@ def resolve_incremental_read_scope(
     else:
         watermark, metadata = get_watermark_record(cursor_key)
     metadata = dict(metadata or {})
+    if metadata.get("cleanup_reconciliation"):
+        # A previous run left this route unsure whether its rows remain.
+        # Settle that against the live destination before this read (DW-D463).
+        from services.cleanup_reconciliation import settle_cleanup_marker
+
+        watermark, metadata = settle_cleanup_marker(
+            cursor_key,
+            watermark,
+            metadata,
+            destination=destination,
+            dest_type=dest_type,
+            table=dest_object,
+        )
+        metadata = dict(metadata or {})
     tiebreak = incremental_tiebreak_column(source_type, cursor_column, pk_cols)
     stored_tiebreak = str(metadata.get("tiebreak_column") or "").strip()
     # QA ACC-02: a composite watermark is a value of (cursor, tie-break) and can

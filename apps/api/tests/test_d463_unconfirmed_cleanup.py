@@ -122,6 +122,177 @@ def test_a_missing_object_error_is_still_a_confirmed_absence(monkeypatch):
     assert summary.get("needs_reconciliation") is not True
 
 
+def test_main_table_drop_rewinds_even_when_the_quarantine_drop_cannot_connect(monkeypatch):
+    """Case (a): the data table is gone. A later DLQ timeout must not keep the cursor."""
+    import services.batch_undo as bu
+
+    cleared: list[str] = []
+
+    def _drop(*args, **kwargs):
+        table = args[2] if len(args) > 2 else kwargs.get("table")
+        if str(table).endswith("_df_quarantine"):
+            raise OSError("Can't connect to MySQL server on 'db.internal' (timed out)")
+        return True
+
+    monkeypatch.setattr(bu, "_drop_run_created", _drop)
+    monkeypatch.setattr("services.sync_cursor.get_watermark", lambda _key: "100")
+    monkeypatch.setattr(
+        "services.sync_cursor.clear_watermark",
+        lambda key: cleared.append(key) or {"cleared": True},
+    )
+    summary = _summary()
+    note = undo_failed_batch_if_dest_was_empty(
+        destination=_mysql(),
+        dest_summary=summary,
+        sync_mode="incremental_append",
+    )
+    assert summary.get("partial_batch_removed") is True
+    assert "byte-identical" in note.lower()
+    assert summary.get("cleanup_unconfirmed") is not True
+    assert cleared, "the main table was dropped, so the cursor must rewind"
+
+
+def test_object_store_delete_then_failed_listing_rewinds(monkeypatch):
+    """Case (b): S3 deletes returned, then the follow-up listing failed."""
+    calls = {"n": 0}
+
+    def _list(*_a, **_k):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return ["qa/out/orders.csv"]
+        return None
+
+    monkeypatch.setattr(
+        "connectors.object_store_leftover._delete_object_key",
+        lambda *_a, **_k: None,
+    )
+    monkeypatch.setattr("services.dest_precount.observed_object_export_keys", _list)
+    cleared: list[str] = []
+    monkeypatch.setattr("services.sync_cursor.get_watermark", lambda _key: "100")
+    monkeypatch.setattr(
+        "services.sync_cursor.clear_watermark",
+        lambda key: cleared.append(key) or {"cleared": True},
+    )
+    summary = {
+        PRECOUNT_KEY: 0,
+        "table": "out/orders.csv",
+        "rows_written": 30,
+        "watermark_restore_point": {"cursor_key": "route-s3", "watermark": None},
+    }
+    note = undo_failed_batch_if_dest_was_empty(
+        destination=EndpointConfig(
+            kind="database",
+            format="s3",
+            database="bucket",
+            schema="qa",
+            table="out/orders.csv",
+        ),
+        dest_summary=summary,
+        sync_mode="incremental_append",
+    )
+    assert summary.get("partial_batch_removed") is True
+    assert "rolled back" in note.lower()
+    assert "byte-identical" not in note.lower()
+    assert cleared
+
+
+def test_database_or_role_missing_is_not_a_confirmed_table_drop():
+    from services.batch_undo import _missing_object_error
+
+    assert _missing_object_error(RuntimeError("role \"app\" does not exist")) is False
+    assert _missing_object_error(RuntimeError("database \"app\" does not exist")) is False
+    assert _missing_object_error(RuntimeError("(1146, \"Table 'app.orders' doesn't exist\")")) is True
+    assert _missing_object_error(RuntimeError("relation \"orders\" does not exist\n42P01")) is True
+    assert _missing_object_error(RuntimeError("Invalid object name 'dbo.orders'. (208)")) is True
+
+
+def test_next_incremental_run_settles_the_marker_before_reading(tmp_path, monkeypatch):
+    """Absent or empty rewinds; the expected count keeps the position; anything else refuses."""
+    import services.sync_cursor as sync_cursor
+    from services.cleanup_reconciliation import CleanupReconciliationNeeded
+    from services.sync_cursor import resolve_incremental_read_scope
+
+    monkeypatch.setattr(sync_cursor, "STORE_PATH", tmp_path / "cursors.json")
+    monkeypatch.setattr(sync_cursor, "_mongo_cursors", lambda: None)
+    destination = _mysql()
+    contracts = [{
+        "name": "orders",
+        "selected": True,
+        "sync_mode": "incremental_append",
+        "cursor_field": "updated_at",
+        "primary_key": "id",
+    }]
+
+    def _scope():
+        return resolve_incremental_read_scope(
+            sync_mode="incremental_append",
+            stream_contracts=contracts,
+            source_type="postgresql",
+            source_database="app",
+            source_object="orders",
+            dest_type="mysql",
+            dest_database="app",
+            dest_object="orders",
+            destination=destination,
+        )
+
+    key = _scope().cursor_key
+    sync_cursor.set_watermark(
+        key,
+        "100",
+        metadata={
+            "cursor_column": "updated_at",
+            "cleanup_reconciliation": {
+                "restore_point": None,
+                "rows_may_remain": 30,
+                "table": "orders",
+                "cause": "the destination could not be read after the write",
+            },
+        },
+    )
+
+    monkeypatch.setattr("services.dest_precount.precount_table", lambda *_a, **_k: 0)
+    rewound = _scope()
+    assert rewound.watermark in (None, "")
+    assert sync_cursor.get_watermark(key) in (None, "")
+
+    sync_cursor.set_watermark(
+        key,
+        "100",
+        metadata={
+            "cursor_column": "updated_at",
+            "cleanup_reconciliation": {
+                "restore_point": None,
+                "rows_may_remain": 30,
+                "table": "orders",
+                "cause": "the destination could not be read after the write",
+            },
+        },
+    )
+    monkeypatch.setattr("services.dest_precount.precount_table", lambda *_a, **_k: 30)
+    kept = _scope()
+    assert kept.watermark == "100"
+    _value, meta = sync_cursor.get_watermark_record(key)
+    assert not meta.get("cleanup_reconciliation")
+
+    sync_cursor.set_watermark(
+        key,
+        "100",
+        metadata={
+            "cursor_column": "updated_at",
+            "cleanup_reconciliation": {
+                "restore_point": None,
+                "rows_may_remain": 30,
+                "table": "orders",
+                "cause": "the destination could not be read after the write",
+            },
+        },
+    )
+    monkeypatch.setattr("services.dest_precount.precount_table", lambda *_a, **_k: 12)
+    with pytest.raises(CleanupReconciliationNeeded, match="could not be read"):
+        _scope()
+
+
 def test_unreachable_object_store_does_not_claim_the_file_was_removed(monkeypatch):
     """AC-5: a non-transactional sink (S3) whose listing cannot be read."""
     monkeypatch.setattr(
