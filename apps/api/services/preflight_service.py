@@ -596,7 +596,13 @@ def run_file_preflight(
             from services.data_profiler import merge_profiler_schema, profile_dataset
             from services.type_system import destination_carriers_are_inferred
 
-            profiled = profile_dataset(columns, sample_rows).get("schema") or {}
+            from services.preflight_source_kind import source_is_record_batch
+
+            profiled = profile_dataset(
+                columns,
+                sample_rows,
+                invalid_calendar_votes=source_is_record_batch(source_kind, source_format),
+            ).get("schema") or {}
             if profiled:
                 declared_types = dict(column_types or {})
                 column_types = merge_profiler_schema(

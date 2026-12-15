@@ -293,18 +293,12 @@ primary keys as safe for production.
 
 ## D319: mixed file types and operator visibility
 
-**Status: partial.** File and object-source validation warns when a sampled
-text-mapped column has a dominant numeric or temporal type with a small
-minority of incompatible values. The warning appears in both Studio validation
-layouts and does not apply to declared database text columns. It is
-sample-based and does not establish the whole file's contents.
-
-The existing default still preserves mixed values as text. It does **not**
-meet the original story's requested default of inferring the dominant type and
-quarantining outliers. Implementing that behavior must explicitly account for
-operator-selected text, leading-zero identifiers, the rejection policy,
-threshold boundaries, plan/execute parity and all execution routes. The
-original SFTP/S3-to-PostgreSQL acceptance tests also remain to be run.
+**Status: plan type fixed in review; QA has not verified.** A file or object
+plan now keeps a numeric column when the stray values are a small share of
+the sample. `qty` with 29 integers and `NOTANUMBER` maps to an integer, and
+the stray row is quarantined at write. A declared database sample is not
+re-voted. An operator who forces TEXT still gets the mixed-type warning.
+The original SFTP/S3-to-PostgreSQL acceptance run was not repeated here.
 
 ## D402: saved-plan deduplication
 
