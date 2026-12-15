@@ -663,7 +663,7 @@ confirmed absence. The note names how many rows may remain, does not say
 dropped or byte-identical, and does not roll the watermark back.
 `needs_reconciliation` is set on the summary. An object-store listing that
 cannot be read takes the same note. History keeps `rows_written` because the
-undo is retained, not cleared. Proof:
+undo is retained, not cleared. Proof (PR #453):
 `apps/api/tests/test_d463_unconfirmed_cleanup.py`. Live PostgreSQL→MySQL with
 the destination taken down between write and cleanup was not run. QA has not
 verified this.
