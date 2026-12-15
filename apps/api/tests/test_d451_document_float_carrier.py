@@ -357,3 +357,153 @@ def test_nonfinite_floats_quarantine_where_the_engine_cannot_store_them():
 def test_each_source_float_stamp_is_ieee(source_db):
     for dest, expected in _CREATE_NEW.items():
         assert _float_stamp("FLOAT", dest, source_db) == expected
+
+
+def _sized(carrier: str) -> tuple[int, int]:
+    from services.type_system import parse_numeric_precision_scale
+
+    precision, scale = parse_numeric_precision_scale(carrier)
+    assert precision is not None and scale is not None, carrier
+    return precision, scale
+
+
+def test_mixed_exact_and_float_decimal_holds_the_float_spelling():
+    """A float beside ``1000.00`` is not the create-new DECIMAL floor.
+
+    The floor (38,15) or (38,10) quarantines ``0.14285714285714285``. The
+    sized DECIMAL holds the exact literal and that float's shortest spelling.
+    """
+    from services.type_lattice import decimal_envelope, document_field_notes
+
+    values = [Decimal("1000.00"), 1.5, 0.14285714285714285]
+    carrier = decimal_envelope(values)
+    assert carrier.startswith("DECIMAL"), carrier
+    precision, scale = _sized(carrier)
+    for value in values:
+        assert fits_decimal(value, precision, scale), (value, carrier)
+    # Past the portable cap the column is TEXT and the plan says so.
+    overflow = [Decimal("1e-300"), Decimal("99999999999.999999")]
+    assert decimal_envelope(overflow) == "TEXT"
+    notes = document_field_notes([{"amount": v} for v in overflow])
+    assert "TEXT" in notes["amount"]
+    assert "BR-05" in notes["amount"]
+
+
+def test_dynamodb_mixed_page_sizes_the_decimal(monkeypatch):
+    from connectors.dynamodb_reader import read_table_batch
+
+    items = [
+        {"amount": {"N": "1000.00"}},
+        {"amount": {"N": "1.5"}},
+        {"amount": {"N": "0.14285714285714285"}},
+    ]
+
+    class _Client:
+        def scan(self, **_kwargs):
+            return {"Items": items}
+
+    monkeypatch.setattr(
+        "connectors.dynamodb_reader.boto3_client", lambda *_a, **_k: _Client()
+    )
+    batch, _next = read_table_batch(cfg={}, table="t", limit=10)
+    carrier = batch.meta["native_types"]["amount"]
+    assert carrier.startswith("DECIMAL("), carrier
+    precision, scale = _sized(carrier)
+    for value in ("1000.00", "1.5", "0.14285714285714285"):
+        assert fits_decimal(value, precision, scale), (value, carrier)
+
+
+def test_mongo_double_and_decimal128_share_one_sized_decimal():
+    from services.schema_introspect import _mongodb_types_with_notes
+
+    class Decimal128:
+        def __init__(self, text: str):
+            self._text = text
+
+        def to_decimal(self):
+            return Decimal(self._text)
+
+    types, _notes = _mongodb_types_with_notes([
+        {"amount": Decimal128("1000.00")},
+        {"amount": 1.5},
+        {"amount": 0.14285714285714285},
+    ])
+    carrier = types["amount"]
+    assert carrier.startswith("DECIMAL("), carrier
+    precision, scale = _sized(carrier)
+    for value in (Decimal("1000.00"), 1.5, 0.14285714285714285):
+        assert fits_decimal(value, precision, scale), (value, carrier)
+
+
+def test_kafka_mixed_numbers_and_infer_topic_schema(monkeypatch):
+    """``infer_topic_schema`` sees a float. A JSON string ``1.5`` is FLOAT."""
+    from connectors.kafka_reader import (
+        _kafka_column_types,
+        _records_to_batch,
+        infer_topic_schema,
+    )
+    from services.schema_inference import infer_column
+
+    native, _decisions = _kafka_column_types([
+        {"amount": Decimal("1000.00")},
+        {"amount": 1.5},
+        {"amount": 0.14285714285714285},
+    ])
+    carrier = native["amount"]
+    assert carrier.startswith("DECIMAL("), carrier
+    precision, scale = _sized(carrier)
+    assert fits_decimal(Decimal("1000.00"), precision, scale)
+    assert fits_decimal(1.5, precision, scale)
+    assert fits_decimal(0.14285714285714285, precision, scale)
+    pure, _ = _kafka_column_types([{"ratio": 1.5}, {"ratio": 2.5}])
+    assert pure["ratio"] == "DOUBLE"
+
+    batch = _records_to_batch([{"ratio": 1.5}, {"ratio": 3.0}], None, 2)
+
+    def _sample(**_kwargs):
+        return batch
+
+    monkeypatch.setattr("connectors.kafka_reader.sample_topic_batch", _sample)
+    monkeypatch.setattr(
+        "connectors.kafka_reader.read_topic_to_end",
+        lambda **_kwargs: (batch, True),
+    )
+    schema, native_out, _warning = infer_topic_schema(cfg={}, topic="t")
+    assert schema["ratio"] == "DOUBLE"
+    assert native_out["ratio"] == "DOUBLE"
+    # Disclosed: a Kafka JSON *string* ``1.5`` is typed FLOAT under json_numbers.
+    assert infer_column(["1.5"], json_numbers=True)["logical_type"] == "FLOAT"
+
+
+_REFUSED_TILES = [
+    "azure_database_for_mysql",
+    "amazon_rds_mysql",
+    "aurora_mysql",
+    "amazon_rds_mariadb",
+    "sql_server",
+    "azure_sql",
+    "amazon_rds_sql_server",
+    "tidb",
+    "singlestore",
+    "planetscale",
+    "sybase",
+]
+_STORED_TILES = ["db2", "teradata", "oracle", "postgresql"]
+
+
+@pytest.mark.parametrize("engine", _REFUSED_TILES)
+def test_hosted_sql_tiles_refuse_nan(engine):
+    from connectors.sql_bind import coerce_float_wire
+
+    with pytest.raises(ValueError, match="NaN"):
+        coerce_float_wire(float("nan"), ddl_type="DOUBLE", engine=engine)
+
+
+@pytest.mark.parametrize("engine", _STORED_TILES)
+def test_ieee_engines_keep_nan(engine):
+    import math
+
+    from connectors.sql_bind import coerce_float_wire
+
+    bound = coerce_float_wire(float("nan"), ddl_type="DOUBLE", engine=engine)
+    assert math.isnan(bound)

@@ -135,7 +135,8 @@ def read_points_batch(
         raise RuntimeError(
             f"Qdrant scroll failed: {resp.status_code} {resp.text[:300]}"
         )
-    payload = load_http_json(resp) if resp.content else {}
+    # keep_literals so a TEXT column can write ``-0.000001``, not ``-1e-06``.
+    payload = load_http_json(resp, keep_literals=True) if resp.content else {}
     result = payload.get("result") if isinstance(payload, dict) else None
     if not isinstance(result, dict):
         raise RuntimeError("Qdrant scroll returned no result object")
@@ -187,6 +188,11 @@ def read_points_batch(
     if merged:
         meta["native_types"] = merged
         meta["document_number_carriers"] = True
+        from services.type_lattice import document_field_notes
+
+        notes = document_field_notes(records)
+        if notes:
+            meta["numeric_type_notes"] = notes
         authority = {name: CARRIER_SAMPLED for name in voted}
         authority.update({name: CARRIER_DECLARED for name in declared})
         meta["native_types_authority"] = authority
