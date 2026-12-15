@@ -3,7 +3,7 @@
  */
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { presentedJobTrust } from "./jobTrustScore.js";
+import { CDC_GAP_ERROR_CODES, isCdcGapErrorCode, presentedJobTrust, snapshotModeRecoversGap } from "./jobTrustScore.js";
 
 function serverTrust() {
   return {
@@ -15,6 +15,32 @@ function serverTrust() {
     next_action: { code: "ok", label: "Trust posture healthy", detail: "No action required from composite factors." },
   };
 }
+
+describe("CDC helpers still used by the gap panel", () => {
+  it("recognizes every cursor-gap error code and nothing else", () => {
+    for (const code of CDC_GAP_ERROR_CODES) {
+      assert.equal(isCdcGapErrorCode(code), true, code);
+    }
+    assert.equal(isCdcGapErrorCode("cdc_ct_gap"), true);
+    assert.equal(isCdcGapErrorCode("cdc_oplog_gap"), true);
+    assert.equal(isCdcGapErrorCode(null), false);
+    assert.equal(isCdcGapErrorCode(undefined), false);
+    assert.equal(isCdcGapErrorCode(""), false);
+    assert.equal(isCdcGapErrorCode("failed"), false);
+  });
+
+  it("recovers a gap only for when_needed, always, and initial_only", () => {
+    assert.equal(snapshotModeRecoversGap("when_needed"), true);
+    assert.equal(snapshotModeRecoversGap("when-needed"), true);
+    assert.equal(snapshotModeRecoversGap(" always "), true);
+    assert.equal(snapshotModeRecoversGap("initial_only"), true);
+    assert.equal(snapshotModeRecoversGap("initial-only"), true);
+    assert.equal(snapshotModeRecoversGap("never"), false);
+    assert.equal(snapshotModeRecoversGap("initial"), false);
+    assert.equal(snapshotModeRecoversGap(""), false);
+    assert.equal(snapshotModeRecoversGap(null), false);
+  });
+});
 
 describe("presentedJobTrust", () => {
   it("shows the server 100 A for a ddl hash that lives only on the preflight bundle", () => {

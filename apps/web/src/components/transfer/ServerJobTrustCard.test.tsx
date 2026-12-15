@@ -113,4 +113,54 @@ describe("ServerJobTrustCard", () => {
     assert.doesNotMatch(document.body.textContent || "", /Trust unavailable/);
     assert.doesNotMatch(document.body.textContent || "", /100/);
   });
+
+  it("retries a terminal job with no usable trust, then says Trust unavailable", async () => {
+    const resolvers: Array<(job: { status: string; trust: unknown }) => void> = [];
+    const loadJob = () => new Promise<{ status: string; trust: unknown }>((resolve) => {
+      resolvers.push(resolve);
+    });
+    const act = await render({ jobId: "job-1", loadJob });
+    assert.equal(resolvers.length, 1);
+    await act(async () => {
+      resolvers[0]({ status: "completed", trust: null });
+      await new Promise((resolve) => queueMicrotask(() => queueMicrotask(resolve)));
+    });
+    assert.equal(resolvers.length, 2);
+    assert.match(document.body.textContent || "", /Pending/);
+    await act(async () => {
+      resolvers[1]({
+        status: "completed",
+        trust: { ...serverTrust, grade: "pending" },
+      });
+      await new Promise((resolve) => queueMicrotask(() => queueMicrotask(resolve)));
+    });
+    assert.match(document.body.textContent || "", /Trust unavailable/);
+    assert.doesNotMatch(document.body.textContent || "", /Pending/);
+  });
+
+  it("keeps Pending for a live job that has no score yet", async () => {
+    const resolvers: Array<(job: { status: string; trust: null }) => void> = [];
+    const loadJob = () => new Promise<{ status: string; trust: null }>((resolve) => {
+      resolvers.push(resolve);
+    });
+    const act = await render({ jobId: "job-1", loadJob });
+    await act(async () => {
+      resolvers[0]({ status: "running", trust: null });
+      await new Promise((resolve) => queueMicrotask(() => queueMicrotask(resolve)));
+    });
+    assert.equal(resolvers.length, 1);
+    assert.match(document.body.textContent || "", /Pending/);
+    assert.doesNotMatch(document.body.textContent || "", /Trust unavailable/);
+  });
+
+  it("says Trust unavailable when there is no job id, and does not read", async () => {
+    let calls = 0;
+    const loadJob = async () => {
+      calls += 1;
+      return { status: "completed", trust: serverTrust };
+    };
+    await render({ jobId: "", loadJob });
+    assert.equal(calls, 0);
+    assert.match(document.body.textContent || "", /Trust unavailable/);
+  });
 });
