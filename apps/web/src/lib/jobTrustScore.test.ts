@@ -19,11 +19,48 @@ describe("computeJobTrustScore", () => {
         source_checksum: "aaa",
         target_checksum: "aaa",
         phase: "post_write_verified",
+        identity_hash_aligned: true,
       },
+      mapping_proof: { mapping_hash: "map-1" },
+      connector_versions: { source: "psycopg 3.2.1", destination: "snowflake-connector 3.6.0" },
     });
     assert.ok(t.score >= 90);
     assert.equal(t.grade, "A");
     assert.equal(t.next_action.code, "ok");
+  });
+
+  it("matches the certificate cap: a mapping hash and releases stay A, a missing certificate does not", () => {
+    const reconciliation = {
+      passed: true,
+      assurance_level: "full_checksum",
+      coverage: "full_checksum",
+      checksum_scope: "whole_table",
+      source_checksum_provenance: "independent_source_reread",
+      source_checksum: "abc",
+      target_checksum: "abc",
+      phase: "post_write",
+      identity_hash_aligned: true,
+    };
+    const certified = computeJobTrustScore({
+      status: "completed",
+      records_processed: 1000,
+      rejected_rows: 0,
+      reconciliation,
+      mapping_proof: { mapping_hash: "map-abc" },
+      connector_versions: { source: "psycopg 3.2.1", destination: "snowflake-connector 3.6.0" },
+    });
+    const bare = computeJobTrustScore({
+      status: "completed",
+      records_processed: 1000,
+      rejected_rows: 0,
+      reconciliation,
+    });
+    assert.equal(certified.score, 100);
+    assert.equal(certified.grade, "A");
+    assert.ok(bare.score < 90);
+    assert.notEqual(bare.grade, "A");
+    const note = bare.factors.find((f) => f.id === "reconcile")?.note || "";
+    assert.match(note, /certificate will not say proven/);
   });
 
   it("does not grade-A on passed without full_checksum assurance", () => {

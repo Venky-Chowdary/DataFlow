@@ -825,7 +825,11 @@ async def patch_transfer_job(job_id: str, request: Request):
         for key in ("created_at", "updated_at", "started_at", "completed_at"):
             if updated.get(key) and hasattr(updated[key], "isoformat"):
                 updated[key] = updated[key].isoformat()
-        return sanitize_job_for_api(updated)
+        from services.job_trust import present_job_trust
+
+        safe = sanitize_job_for_api(updated)
+        present_job_trust(safe, updated)
+        return safe
     except HTTPException:
         raise
     except Exception as e:
@@ -1757,6 +1761,9 @@ def _job_stream_frame(job_id: str) -> tuple[str | None, bool]:
             job[key] = job[key].isoformat()
     safe = sanitize_job_for_api(job)
     safe["runtime_estimate"] = estimate_for_job_doc(job)
+    from services.job_trust import present_job_trust
+
+    present_job_trust(safe, job)
     return f"data: {json.dumps(safe, default=json_default)}\n\n", is_terminal(safe.get("status"))
 
 

@@ -557,6 +557,7 @@ export function TransferResultDashboard({
           coerced_null_rows: coercedNull,
           reconciliation: (gate8Report ?? result.reconciliation) as Record<string, unknown> | undefined,
           destination_summary: ds as Record<string, unknown> | undefined,
+          mapping_proof: result.mapping_proof,
           cdc_cursor_gap: result.cdc_cursor_gap,
           error_code: result.error_code,
           source_ha_role: result.source_ha_role,

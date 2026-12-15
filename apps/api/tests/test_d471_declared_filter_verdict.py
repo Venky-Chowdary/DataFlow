@@ -107,6 +107,126 @@ def test_job_api_and_parity_report_share_the_score_for_the_checksum_shape():
     assert job["trust_score"] == 100
 
 
+def test_list_projection_keeps_the_mapping_hash_so_scores_match():
+    """A mapping hash with connector releases and no ddl hash is 100 A everywhere.
+
+    The list query used to drop ``mapping_proof``, so this shape scored 89 B
+    on the list and 100 A on detail and on the parity report.
+    """
+    import json
+
+    from services.job_list_view import (
+        apply_job_list_projection,
+        job_list_mongo_projection,
+        slim_job_for_list,
+    )
+    from services.job_trust import present_job_trust
+    from src.transfer.models import sanitize_job_for_api
+
+    job = _job(
+        {
+            "passed": True,
+            "phase": "post_write",
+            "coverage": "full_checksum",
+            "checksum_scope": "whole_table",
+            "source_checksum_provenance": "independent_source_reread",
+            "source_checksum": "abc",
+            "target_checksum": "abc",
+            "source_rows": 10,
+            "target_rows": 10,
+            "identity_hash_aligned": True,
+        },
+        mapping_proof={
+            "mapping_hash": "map-abc",
+            "pairs": [{"source": "id", "dest": "id"}] * 40,
+            "mappings": [{"source": "id"}] * 40,
+        },
+        connector_versions={
+            "source": "psycopg 3.2.1",
+            "destination": "snowflake-connector 3.6.0",
+        },
+    )
+    job["trust_score"] = 100
+    projection = job_list_mongo_projection()
+    assert projection.get("mapping_proof") != 0
+    assert projection["mapping_proof.pairs"] == 0
+    listed_doc = apply_job_list_projection(job)
+    assert listed_doc["mapping_proof"] == {"mapping_hash": "map-abc"}
+    listed = slim_job_for_list(listed_doc)
+    detail = present_job_trust(sanitize_job_for_api(job), job)
+    report = build_parity_report(job, reread=False)
+    shown = report["evidence"]["trust_score"]
+    assert listed["trust_score"] == detail["trust_score"] == shown
+    assert shown == 100
+    assert listed["trust"]["grade"] == detail["trust"]["grade"] == "A"
+    assert listed["trust_score_recorded"] == 100
+    assert job["trust_score"] == 100
+
+    # The stream and the rename response recompute the stored score too.
+    bare = _job(
+        {
+            "passed": True,
+            "phase": "post_write",
+            "coverage": "full_checksum",
+            "checksum_scope": "whole_table",
+            "source_checksum_provenance": "independent_source_reread",
+            "source_checksum": "abc",
+            "target_checksum": "abc",
+            "source_rows": 10,
+            "target_rows": 10,
+            "identity_hash_aligned": True,
+        },
+    )
+    bare["trust_score"] = 100
+    bare["name"] = "orders"
+    bare["_id"] = "job-stream"
+
+    class _Store:
+        def get_job(self, job_id):
+            return dict(bare)
+
+        def is_job_name_taken(self, *_args, **_kwargs):
+            return False
+
+        def update_job_fields(self, _job_id, fields):
+            bare.update(fields)
+            return True
+
+    import importlib
+
+    router = importlib.import_module("src.routers.connectors_router")
+
+    previous_store = router.get_mongodb_service
+    previous_access = router._can_access_job
+    previous_mutate = router._can_mutate_job
+    router.get_mongodb_service = lambda: _Store()
+    router._can_access_job = lambda _request, _job: True
+    router._can_mutate_job = lambda _request, _job: True
+    try:
+        frame, _terminal = router._job_stream_frame("job-stream")
+        payload = json.loads(frame.removeprefix("data: ").strip())
+        assert payload["trust_score"] == compute_job_trust(bare)["score"]
+        assert payload["trust_score"] != 100
+        assert payload["trust_score_recorded"] == 100
+        assert payload["trust"]["grade"] != "A"
+
+        import asyncio
+
+        class _Request:
+            async def json(self):
+                return {"name": "orders renamed"}
+
+        renamed = asyncio.run(router.patch_transfer_job("job-stream", _Request()))
+        assert renamed["trust_score"] == compute_job_trust(bare)["score"]
+        assert renamed["trust_score"] != 100
+        assert renamed["trust_score_recorded"] == 100
+        assert renamed["trust"]["grade"] != "A"
+    finally:
+        router.get_mongodb_service = previous_store
+        router._can_access_job = previous_access
+        router._can_mutate_job = previous_mutate
+
+
 def test_full_checksum_without_a_certificate_is_not_grade_a():
     """Job 6b01ca93: cells match, the certificate refuses proven, the score was 100 A."""
     job = _job({

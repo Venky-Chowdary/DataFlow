@@ -1,7 +1,8 @@
 """Slim job documents for list endpoints — full detail stays on GET /jobs/{id}.
 
-List payloads that include rejected_details / logs / mapping_proof / preflight
+List payloads that include rejected_details / logs / mapping bodies / preflight
 routinely exceed ~100KB on Railway and trip browser timeouts + false offline banners.
+``mapping_proof.mapping_hash`` stays: the trust certificate reads it.
 """
 
 from __future__ import annotations
@@ -234,6 +235,65 @@ def parity_stamp(job: dict[str, Any] | None) -> str:
     if block:
         stamp = f"{stamp}|{block.get('state') or ''}:{block.get('finished_at') or ''}"
     return stamp
+
+
+# The list query drops heavy arrays. ``mapping_proof`` is not dropped whole:
+# ``mapping_hash`` is what the trust certificate reads, and the pairs/mappings
+# bodies are the heavy part.
+JOB_LIST_EXCLUSIONS: tuple[str, ...] = (
+    "rejected_details",
+    "logs",
+    "log_lines",
+    "events",
+    "chunks",
+    "sample_rows",
+    "preview_rows",
+    "quarantine_rows",
+    "quarantine_samples",
+    "destination_summary.rejected_details",
+    "destination_summary.sample_rows",
+    "destination_summary.preview_rows",
+    "source_summary.sample_rows",
+    "reconciliation.mismatches",
+    "reconciliation.sample_mismatches",
+    "mapping_proof.pairs",
+    "mapping_proof.mappings",
+    "mapping_proof.columns",
+    "mapping_proof.rows",
+)
+
+
+def job_list_mongo_projection() -> dict[str, int]:
+    """The exclusion projection ``list_jobs`` sends to Mongo."""
+    return {path: 0 for path in JOB_LIST_EXCLUSIONS}
+
+
+def _delete_path(doc: dict[str, Any], path: str) -> None:
+    parts = path.split(".")
+    cursor: Any = doc
+    for part in parts[:-1]:
+        if not isinstance(cursor, dict):
+            return
+        cursor = cursor.get(part)
+    if isinstance(cursor, dict):
+        cursor.pop(parts[-1], None)
+
+
+def apply_job_list_projection(doc: dict[str, Any] | None) -> dict[str, Any]:
+    """The list document, matching the Mongo projection, with only ``mapping_hash`` kept."""
+    import copy
+
+    out = copy.deepcopy(doc or {})
+    for path in JOB_LIST_EXCLUSIONS:
+        _delete_path(out, path)
+    proof = out.get("mapping_proof")
+    if isinstance(proof, dict):
+        mapping_hash = str(proof.get("mapping_hash") or "").strip()
+        if mapping_hash:
+            out["mapping_proof"] = {"mapping_hash": mapping_hash}
+        else:
+            out.pop("mapping_proof", None)
+    return out
 
 
 def slim_job_for_list(job: dict[str, Any] | None) -> dict[str, Any]:

@@ -1574,7 +1574,7 @@ class MongoDBService:
     ) -> list[dict]:
         """List recent transfer jobs, optionally filtered to a workspace."""
         from services.connector_request_limits import bounded_job_list_limit
-        from services.job_list_view import slim_job_for_list
+        from services.job_list_view import apply_job_list_projection, job_list_mongo_projection, slim_job_for_list
         from services.job_list_filters import mongo_job_list_query
 
         limit = bounded_job_list_limit(limit)
@@ -1600,30 +1600,13 @@ class MongoDBService:
         )
         jobs = []
         # Projection drops the heaviest arrays at the Mongo layer when possible.
-        projection = {
-            "rejected_details": 0,
-            "logs": 0,
-            "log_lines": 0,
-            "events": 0,
-            "chunks": 0,
-            "mapping_proof": 0,
-            "sample_rows": 0,
-            "preview_rows": 0,
-            "quarantine_rows": 0,
-            "quarantine_samples": 0,
-            "destination_summary.rejected_details": 0,
-            "destination_summary.sample_rows": 0,
-            "destination_summary.preview_rows": 0,
-            "source_summary.sample_rows": 0,
-            "reconciliation.mismatches": 0,
-            "reconciliation.sample_mismatches": 0,
-        }
+        projection = job_list_mongo_projection()
         for doc in collection.find(query, projection).sort([("created_at", -1), ("_id", -1)]).skip(offset).limit(limit):
             doc["_id"] = str(doc["_id"])
             for key in ("created_at", "updated_at", "started_at", "completed_at"):
                 if doc.get(key) and hasattr(doc[key], "isoformat"):
                     doc[key] = doc[key].isoformat()
-            jobs.append(slim_job_for_list(doc))
+            jobs.append(slim_job_for_list(apply_job_list_projection(doc)))
         return jobs
 
     _indexed_fields: set[str] = set()
@@ -2378,7 +2361,7 @@ class MemoryMongoDBService:
         verification: str = "",
     ) -> list[dict]:
         from services.connector_request_limits import bounded_job_list_limit
-        from services.job_list_view import slim_job_for_list
+        from services.job_list_view import apply_job_list_projection, slim_job_for_list
         from services.job_list_filters import memory_job_matches
 
         limit = bounded_job_list_limit(limit)
@@ -2405,7 +2388,7 @@ class MemoryMongoDBService:
         items = items[offset : offset + limit]
         out = []
         for rec in items:
-            job = dict(rec)
+            job = apply_job_list_projection(dict(rec))
             job["_id"] = str(job["_id"])
             for key in ("created_at", "updated_at", "started_at", "completed_at"):
                 if job.get(key) and hasattr(job[key], "isoformat"):

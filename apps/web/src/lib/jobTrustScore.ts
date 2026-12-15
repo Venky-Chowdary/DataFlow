@@ -45,12 +45,41 @@ type TrustJobInput = {
   source_ha_role?: string | null;
   trust?: JobTrustScore | null;
   trust_score?: number | null;
+  mapping_proof?: { mapping_hash?: unknown } | null;
+  connector_versions?: { source?: unknown; destination?: unknown } | null;
   quarantine_closure?: {
     verdict?: string | null;
     open_count?: number | null;
     promoted_count?: number | null;
   } | null;
 };
+function releaseNamed(value: unknown): boolean {
+  return typeof value === "string" && /\d/.test(value);
+}
+
+/** Mirrors ``migration_proven_blockers`` for the client fallback. */
+function certificateRefusesProven(
+  job: TrustJobInput | null | undefined,
+  recon: Record<string, unknown> | null,
+): boolean {
+  if (!recon || !isGate8FullChecksumProof(recon as Gate8Reconciliation)) return false;
+  const provenance = String(recon.source_checksum_provenance || "");
+  const independent =
+    provenance === "independent_source_reread"
+    || recon.source_independently_reread === true
+    || String(recon.checksum_mode || "") === "source_reread";
+  if (independent && recon.identity_hash_aligned !== true) return true;
+  const mappingHash = String(job?.mapping_proof?.mapping_hash || "").trim();
+  const ddl = String(job?.destination_summary?.ddl_hash || "").trim();
+  if (!mappingHash && !ddl) return true;
+  const versions =
+    job?.connector_versions
+    || (job?.destination_summary?.connector_versions as { source?: unknown; destination?: unknown } | undefined)
+    || (recon.connector_versions as { source?: unknown; destination?: unknown } | undefined);
+  if (!versions || !releaseNamed(versions.source) || !releaseNamed(versions.destination)) return true;
+  return false;
+}
+
 function num(value: unknown, fallback = 0): number {
   const n = Number(value);
   return Number.isFinite(n) ? n : fallback;
@@ -382,6 +411,16 @@ export function computeJobTrustScore(job: TrustJobInput | null | undefined): Job
     score = Math.min(score, 84);
   } else if (!fullProof) {
     score = Math.min(score, 89);
+  }
+  // Same certificate refusal as migration_proven_blockers: a full checksum
+  // with no mapping hash and no ddl hash, no connector release, or an
+  // independent re-read that never aligned identity, is not grade A.
+  if (certificateRefusesProven(job, recon)) {
+    score = Math.min(score, 89);
+    const reconcile = factors.find((f) => f.id === "reconcile");
+    if (reconcile) {
+      reconcile.note = `${reconcile.note || ""} The certificate will not say proven.`.trim();
+    }
   }
 
   const covered = 3 + factors.filter((f) => f.present === true).length;
