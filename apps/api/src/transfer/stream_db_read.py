@@ -54,6 +54,34 @@ def _batch_limit(run, offset: int = 0, *, default: int | None = None) -> int:
     return default
 
 
+def _continuation_still_open(cfg, cur) -> bool:
+    """A short page is not the end when the source said another page exists.
+
+    Qdrant ``next_page_offset`` and a Redis scan that is not exhausted mean
+    the tail is still unread. Stopping there drops it, and a re-read of the
+    same prefix makes the counts agree (DW-D485). Elasticsearch's ``sort`` token
+    is present on the last page too, so a short page remains its end.
+    """
+    kind = cfg.src_type
+    if kind == "qdrant":
+        return cur.qdrant_offset is not None
+    if kind != "redis":
+        return False
+    state = cur.redis_scan_state
+    if state is None:
+        return False
+    if isinstance(state, dict):
+        if state.get("pending_keys"):
+            return True
+        return not state.get("exhausted") and not state.get("scan_complete")
+    if getattr(state, "exhausted", False):
+        return False
+    pending = getattr(state, "pending_keys", None) or []
+    if getattr(state, "scan_complete", False) and not pending:
+        return False
+    return True
+
+
 def _fetch_source_batch(run, last_batch):
     cfg = run.cfg
     cur = run.cur
@@ -124,6 +152,7 @@ def _fetch_source_batch(run, last_batch):
         last_batch is not None
         and _raw_page_rows(last_batch) < cfg.chunk_size
         and not page_may_be_partial
+        and not _continuation_still_open(cfg, cur)
     ):
         if (
             cfg.src_read_type
