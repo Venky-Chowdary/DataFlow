@@ -62,7 +62,9 @@ def test_infer_logical_from_native():
     # Explicit NULL must not invent VARCHAR — skip the vote.
     assert infer_logical_from_native(DDB_EXPLICIT_NULL) is None
     assert infer_logical_from_native(None) is None
-    assert infer_logical_from_native(Decimal("1.5")) == "DECIMAL"
+    # 1.5 is a float DynamoDB stored as N. A fixed decimal cannot hold every
+    # such expansion (DW-D451). 1000.00 (declared scale) stays DECIMAL.
+    assert infer_logical_from_native(Decimal("1.5")) == "FLOAT"
     assert infer_logical_from_native(Decimal("3")) == "INTEGER"
     assert infer_logical_from_native({"city": "x"}) == "JSON"
     assert infer_logical_from_native(["a"]) == "ARRAY"
