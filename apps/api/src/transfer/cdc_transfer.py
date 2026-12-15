@@ -54,6 +54,10 @@ from services.cdc_capability import (
     LogCaptureUnavailable,
     classify_log_capture_failure,
 )
+from services.cdc_key_identity import (
+    cdc_key_transform_refusal,
+    refuse_cdc_key_transforms as _refuse_cdc_key_transforms,
+)
 from services.cdc_catchup import stamp_capture_identity
 from services.ops_events import emit_event
 from services.cdc_effectively_once import gate_cdc_destination
@@ -1737,119 +1741,11 @@ def _refuse_cdc_without_deletes(dest_type: str, destination: Any, dest_cfg: dict
 
 
 class CdcKeyTransformUnsupported(ValueError):
-    """CDC cannot safely apply a key mapping to delete identities."""
+    """CDC cannot safely apply a key mapping to delete identities.
 
-
-# Operator spellings that do not change a delete identity. A write-path
-# cast (``integer``, ``decimal``) is not in this set: it is a configured
-# transform when the operator stored it, and it is not one when
-# ``declared_transform`` says they stored none (DW-D464).
-_CDC_IDENTITY_KEY_TRANSFORMS = frozenset(
-    {"", "none", "null", "direct", "identity", "passthrough"}
-)
-
-
-def _configured_key_transform(mapping: dict[str, Any]) -> str:
-    """The transform the operator configured for this column.
-
-    A column profile, a suggested carrier and the write-path wire cast are
-    not operator transforms. ``attach_transforms_to_mappings`` records the
-    stored value on ``declared_transform`` before it rewrites ``transform``
-    to ``integer`` / ``decimal`` so a bad cell quarantines. When that field
-    is absent, ``transform`` is the declaration (an explicit ``integer``
-    still refuses).
+    The refusal itself lives in ``services.cdc_key_identity`` so this module
+    stays inside its line budget. Callers still import the exception here.
     """
-    if "declared_transform" in mapping:
-        raw = mapping.get("declared_transform")
-    else:
-        raw = mapping.get("transform")
-    return str(raw or "").strip().lower()
-
-
-def _refuse_cdc_key_transforms(
-    mappings: list[dict[str, Any]],
-    source_keys: list[str],
-    target_keys: list[str],
-) -> None:
-    """Refuse key rules that delete identities cannot currently follow."""
-    from services.mapping_constraints import is_intentional_omit
-
-    source_names = {str(key).strip().lower() for key in source_keys}
-    target_names = {str(key).strip().lower() for key in target_keys}
-    if len(target_names) != len(target_keys):
-        raise CdcKeyTransformUnsupported(
-            "CDC primary-key parts must map to distinct destination columns. "
-            "Correct the mapping before running CDC."
-        )
-    target_sources: dict[str, set[str]] = {}
-    for mapping in mappings:
-        if is_intentional_omit(mapping):
-            continue
-        source = str(mapping.get("source") or "").strip().lower()
-        target = str(mapping.get("target") or mapping.get("source") or "").strip().lower()
-        if target in target_names:
-            target_sources.setdefault(target, set()).add(source)
-    if any(len(sources) > 1 for sources in target_sources.values()):
-        raise CdcKeyTransformUnsupported(
-            "CDC primary-key target cannot map from multiple source columns. "
-            "Correct the mapping before running CDC."
-        )
-    for mapping in mappings:
-        source = str(mapping.get("source") or "").strip().lower()
-        target = str(mapping.get("target") or mapping.get("source") or "").strip().lower()
-        if source not in source_names and target not in target_names:
-            continue
-        if source not in source_names and is_intentional_omit(mapping):
-            continue
-        if source_names and target in target_names and source not in source_names:
-            raise CdcKeyTransformUnsupported(
-                f"CDC primary-key target {target!r} cannot also map from "
-                f"non-key source {source!r}. Correct the mapping before running CDC."
-            )
-        if is_intentional_omit(mapping):
-            raise CdcKeyTransformUnsupported(
-                f"CDC primary-key mapping for {source!r} cannot be omitted. "
-                "The run was refused before applying this batch."
-            )
-        if mapping.get("code_crosswalk") is not None:
-            raise CdcKeyTransformUnsupported(
-                f"CDC primary-key code crosswalk on {source!r} cannot be safely "
-                "applied to delete identities. Use an untransformed key; "
-                "the run was refused before applying this batch."
-            )
-        transform = _configured_key_transform(mapping)
-        if transform not in _CDC_IDENTITY_KEY_TRANSFORMS:
-            raise CdcKeyTransformUnsupported(
-                f"CDC primary-key transform {transform!r} on {source!r} cannot "
-                "be safely applied to delete identities. Use an untransformed key; "
-                "the run was refused before applying this batch."
-            )
-
-
-def cdc_key_transform_refusal(
-    mappings: list[dict[str, Any]] | None,
-    source_keys: list[str],
-) -> str:
-    """The CDC key-transform refusal for these rows, or ``""``.
-
-    The same function the run asks, so a schedule save (R8) refuses a
-    configured value-changing key transform and allows a key whose stored
-    transform is none. An inferred cast is not a configured transform.
-    """
-    keys = [str(key).strip() for key in source_keys if str(key).strip()]
-    if not keys:
-        return ""
-    rows = [dict(m) for m in (mappings or []) if isinstance(m, dict)]
-    from services.primary_key import mapped_catalog_upsert_key
-
-    _sources, targets = mapped_catalog_upsert_key(keys, rows)
-    if not targets:
-        targets = list(keys)
-    try:
-        _refuse_cdc_key_transforms(rows, keys, list(targets))
-    except CdcKeyTransformUnsupported as exc:
-        return str(exc)
-    return ""
 
 
 def _apply_cdc_deletes(

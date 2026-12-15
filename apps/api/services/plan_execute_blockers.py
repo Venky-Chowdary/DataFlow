@@ -446,7 +446,7 @@ def cdc_configured_key_transform_refusal(request: Any) -> str:
     keys = _cdc_source_keys(request)
     if not keys:
         return ""
-    from src.transfer.cdc_transfer import cdc_key_transform_refusal
+    from services.cdc_key_identity import cdc_key_transform_refusal
 
     for rows in _request_mapping_sets(request):
         refusal = cdc_key_transform_refusal(rows, keys)

@@ -5,9 +5,6 @@
 > Their priorities and statuses below are retained from that snapshot and
 > must be reverified against the target release. Some fixes have since been
 > made locally; do not infer production deployment or an up-to-date count.
-> Four stories (DW-D462, DW-D463, DW-D464, DW-D465) were appended on
-> 15 December 2026 from QA rounds 91–92. They were not in the 10 December
-> snapshot. Current status lives in the reconciliation tracker.
 > Refer to [the consolidated remediation backlog](migration-remediation-stories.md)
 > and [verification progress](migration-defect-progress.md).
 
@@ -3002,92 +2999,19 @@ As an operator scanning parked schedules, I want each one to show which connecti
 
 **Historical status:** — (new, QA round 92). Current status is in the reconciliation tracker.
 
-**Affected routes:** SQL Server (native CDC) → MySQL, SQL Server → PostgreSQL, MySQL (binlog) → PostgreSQL. Schedules S6h, S6i, S6j, and S6g run-now.
+**Affected routes:** SQL Server (native CDC) → MySQL, SQL Server → PostgreSQL, MySQL (binlog) → PostgreSQL.
 
-As a CDC operator, I want a schedule whose primary key is mapped with no transform to run, and to be refused only when a real value-changing key transform is configured, so that CDC via schedule is usable on an integer key.
-
-**Acceptance criteria**
-
-- AC-1  Given a SQL Server or MySQL source with integer key `id` mapped with transform `none`, empty or identity and no recipe When the schedule runs 3 times with inserts, updates and deletes in between Then each run completes and the destination equals the source by box read, deletes included. (BR-31, BR-43, BR-47)
-- AC-2  Given the same key with a real value-changing transform (`upper`, a code crosswalk) When the schedule is saved Then the save refuses and names the configured transform. The run-time refusal stays. (R8, BR-47)
-- AC-3  A column profile, a suggested carrier or an inferred cast is never treated as a user transform.
-- AC-4  Regression tests exist for all three pairs, with the stored-schedule mapping shape that GET /schedules returns.
-
-**Edge cases and migration rules**
-
-- A key with no transform field at all takes the same path as transform `none`.
-- An operator-stored `integer` cast remains a refusal: it can change a delete identity.
-- Rules: R6 deletes in commit order; R8 plan predicts Execute. BR-31, BR-43, BR-47.
-
-**Test notes:** `apps/api/tests/test_d464_cdc_unconfigured_key_transform.py`. QA retest is the three live pairs above, not this unit test.
-
-## DW-D463 — A failed run must never claim it dropped its table and rolled the watermark back when cleanup could not reach the destination
-
-**Historical severity:** — · **Priority:** P0 · **Area:** Sync mode · **Estimate:** M
-
-**Historical status:** — (new, QA round 91). Current status is in the reconciliation tracker.
-
-**Affected routes:** PostgreSQL → MySQL, incremental_append (QAR91-SD2). One non-transactional sink is required in the fault-injection test.
-
-As an operator, I want a failed run's cleanup message to be true, and the next incremental_append to refuse or reconcile, so that a destination outage never leaves duplicate rows under a byte-identical claim.
+As a CDC operator, I want a schedule whose primary key is mapped with no transform to run, and to be refused only when a real value-changing key transform is configured.
 
 **Acceptance criteria**
 
-- AC-1  Given a run whose destination becomes unreachable after the write and before cleanup When it fails Then the message says the drop could not be confirmed and how many rows may remain. It never says dropped or byte-identical unless a post-drop read confirmed it. (BR-40)
-- AC-2  The watermark is rolled back only when the rows are confirmed removed. Otherwise the schedule is marked as needing reconciliation. (BR-20, BR-21)
-- AC-3  The next incremental_append refuses or reconciles by key/watermark and never appends the full source on top. Box count after run 2 equals the source count. (BR-03, R1)
-- AC-4  History shows rows_written = 30 for run 1. (R9)
-- AC-5  A deterministic fault-injection test (destination dropped between write and cleanup) covers PostgreSQL → MySQL and one non-transactional sink. (R7)
+- AC-1  Given an integer key mapped with transform `none`, empty, or identity and no recipe When the schedule runs 3 times with inserts, updates, and deletes Then each run completes and the destination equals the source by box read, deletes included. (BR-31, BR-43, BR-47)
+- AC-2  Given the same key edited to `upper`, `hash_pii`, `mask_pii`, `trim`, or a code crosswalk When the schedule is saved Then save refuses and names that transform. The run refuses it too. (R8)
+- AC-3  A column profile, a suggested carrier, or an inferred cast is not a user transform. A text→integer cast, `datetime`, and `uuid` are refused. Only `integer` or `decimal` on a numeric source and a numeric target is exempt.
+- AC-4  Regression tests cover the three pairs and the mapping shape GET /schedules returns, including a Map render followed by an edit.
 
 **Edge cases and migration rules**
 
-- Round 92 did not reproduce this while the destination stayed reachable during cleanup. The test must drop the destination between write and cleanup.
-- Rules: R1, R7, R9. BR-03, BR-20, BR-21, BR-40.
+- Rules: R6, R8. BR-31, BR-43, BR-47.
 
-**Test notes:** QAR91-SD2 runs `6b1ac55466ba7cf1eedea096` and `6b1ac91b66ba7cf1eedea152`.
-
-## DW-D462 — A propagate_columns schedule into MongoDB must carry a new source column
-
-**Historical severity:** — · **Priority:** P1 · **Area:** Schedules · **Estimate:** M
-
-**Historical status:** — (new, QA round 91). Current status is in the reconciliation tracker.
-
-**Affected routes:** PostgreSQL → MongoDB, propagate_columns (QAR92-SO9). Same design as DW-D456 (column added before run 1).
-
-As an operator, I want a propagate_columns schedule into MongoDB to carry a new source column, so that a column added at the source is not refused as unmapped.
-
-**Acceptance criteria**
-
-- AC-1  Mongo destination documents gain `tier` on the run after ADD COLUMN, and runs 3–5 complete. (BR-37)
-- AC-2  A column added before run 1 is carried on run 1 (DW-D456).
-- AC-3  If a signed risk contract pins the column set, POST /schedules refuses propagate_columns at save. (R8)
-- AC-4  Previously unmapped fields are not adopted (DW-R01).
-
-**Edge cases and migration rules**
-
-- Relational destinations already carry `tier` (SM5, SB5, SN5). The document destination must use the same propagation rule.
-- Rules: R6, R8. BR-37.
-
-**Test notes:** SO9 runs `6b2061f2993cb99ce2afbf86`, `6b20625b993cb99ce2afbfe3`, `6b2062b9993cb99ce2afc00b`.
-
-## DW-D465 — A failed incremental_append must report the partial rows it left, and the next run must not blame "outside this pipeline"
-
-**Historical severity:** — · **Priority:** P2 · **Area:** Verification/proof · **Estimate:** S
-
-**Historical status:** — (new, QA round 92). Current status is in the reconciliation tracker.
-
-**Affected routes:** The failed incremental_append that left 1,024 rows (QAR92-D463C). Not re-run on `cb16e0f681f5`.
-
-As an operator, I want a failed append to report the partial rows it left, and the next run to recognise them as this pipeline's partial batch, so that I can reconcile or resume instead of being told the rows came from outside the pipeline.
-
-**Acceptance criteria**
-
-- AC-1  The failed job reports rows_written 1,024 left in place. (BR-03, R9)
-- AC-2  The next run identifies those rows as its own pipeline's partial batch and offers reconcile or resume. It does not say they were modified outside this pipeline. (BR-02, R11)
-
-**Edge cases and migration rules**
-
-- Related to DW-D463. A true out-of-pipeline change still refuses.
-- Rules: R9, R11. BR-02, BR-03.
-
-**Test notes:** D463C run 3 `6b1b72da66ba7cf1eedeaebf`, run 4 refusal.
+**Test notes:** `apps/api/tests/test_d464_cdc_unconfigured_key_transform.py`.

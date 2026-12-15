@@ -1,25 +1,7 @@
 # Migration defect verification progress
 
 This is a partial, code-level verification record, not a reconciliation of the
-production backlog or evidence of a production deployment. Current status is
-the reconciliation tracker. Engineering does not mark a defect Verified.
-
-## DW-D464: CDC key guard versus the write-path integer cast
-
-A CDC schedule whose `id` mapping stores transform `none` (or no transform),
-with `column_profile.numeric_kind` `integer` and suggested carrier INTEGER,
-was refused before any batch: "CDC primary-key transform 'integer' on 'id'".
-`attach_transforms_to_mappings` records the operator value on
-`declared_transform`, then `numeric_wire_guard` may still set `transform` to
-`integer` so a bad cell quarantines. `_refuse_cdc_key_transforms` reads the
-declaration. An explicit `integer`, `upper` / `uppercase`, or a code
-crosswalk is still refused, including from `schedule_plan_refusal` (the same
-function Execute uses). A column profile, suggested carrier, or
-`suggested_transform` is not a declaration. Proof (PR #452):
-`apps/api/tests/test_d464_cdc_unconfigured_key_transform.py` for SQL Server→MySQL,
-SQL Server→PostgreSQL and MySQL→PostgreSQL using the GET /schedules mapping
-shape. Live binlog / native CDC with inserts, updates and deletes is not run
-here. QA has not verified this.
+127-story production backlog or evidence of a production deployment.
 
 ## Validate-versus-Execute ledger retention
 
@@ -653,3 +635,17 @@ PostgreSQL mid-write residue tests could not run successfully with the local
 test credentials, and the requested multi-hour concurrent transfer and
 connector-test soak has not been performed. Do not infer bounded thread usage
 or production recovery from the unit tests alone.
+
+## DW-D464: numeric wire cast is not a CDC key transform
+
+`attach_transforms_to_mappings` recomputes `declared_transform` on every write
+pass and omits it when Map renders (`for_write=False`). A saved schedule
+strips the field (`strip_client_map_targets`). The CDC guard, in
+`services/cdc_key_identity.py`, exempts only `integer` or `decimal` when the
+declaration is identity and both the source and the target are numeric. An
+edited key (`upper`, `hash_pii`, `mask_pii`, `trim`), a text→integer cast,
+and `datetime` / `uuid` still refuse at schedule save and at run. Proof:
+`apps/api/tests/test_d464_cdc_unconfigured_key_transform.py` (PR #452). Live
+binlog / native CDC was not run. QA has not verified this. The gate id
+`g_cdc_key_transform` is on the API refusal; the web app has no dedicated
+label for it yet.

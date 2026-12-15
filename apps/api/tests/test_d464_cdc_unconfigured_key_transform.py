@@ -20,6 +20,7 @@ import pytest
 
 from services.plan_execute_blockers import schedule_plan_refusal
 from services.schedule_store import PipelineSchedule
+from services.transform_resolver import attach_transforms_to_mappings
 from src.transfer.mapping_write_stamp import enrich_mappings_with_types
 
 # The three pairs QA refused on cb16e0f681f5, with each engine's integer spelling.
@@ -181,6 +182,99 @@ def test_schedule_save_allows_an_unconfigured_integer_key():
     refusal = str(schedule_plan_refusal(body))
     assert "primary-key transform" not in refusal.lower()
     assert "crosswalk" not in refusal.lower()
+
+
+@pytest.mark.parametrize("edited", ["upper", "hash_pii", "mask_pii", "trim"])
+def test_map_render_then_edit_is_refused_at_save_and_at_run(edited):
+    """A Map row copied as ``{...row, transform: edited}`` must not keep a stale stamp.
+
+    The mapping screen resolves with ``for_write=False`` and must not emit
+    ``declared_transform``. Save and the run both refuse the edited key.
+    """
+    from src.transfer.cdc_transfer import _refuse_cdc_key_transforms
+
+    rendered = attach_transforms_to_mappings(
+        [_stored_key_mapping(transform="none")],
+        column_types={"id": "int"},
+        dest_types={"id": "int"},
+        for_write=False,
+    )
+    assert "declared_transform" not in rendered[0]
+    edited_row = {**rendered[0], "transform": edited}
+    # A client that still sends the old empty stamp cannot hide the edit.
+    stale = {**edited_row, "declared_transform": ""}
+    for row in (edited_row, stale):
+        body = {
+            "sync_mode": "cdc",
+            "primary_key": "id",
+            "mappings": [row],
+            "stream_contracts": [{
+                "name": "widget",
+                "sync_mode": "cdc",
+                "primary_key": "id",
+                "selected": True,
+            }],
+        }
+        refusal = str(schedule_plan_refusal(body))
+        assert edited in refusal.lower(), refusal
+        enriched = attach_transforms_to_mappings(
+            [row],
+            column_types={"id": "int"},
+            dest_types={"id": "int"},
+            for_write=True,
+        )
+        with pytest.raises(ValueError, match=edited):
+            _refuse_cdc_key_transforms(enriched, ["id"], ["id"])
+    stored = PipelineSchedule(
+        id="sched-d464-edit",
+        name="s6",
+        source_connector_id="src",
+        source_table="widget",
+        dest_connector_id="dst",
+        dest_table="widget",
+        interval="hourly",
+        sync_mode="cdc",
+        primary_key="id",
+        mappings=[stale],
+    ).to_dict()
+    assert "declared_transform" not in stored["mappings"][0]
+    assert stored["mappings"][0]["transform"] == edited
+
+
+@pytest.mark.parametrize("mapping", [
+    {"source": "id", "target": "id", "transform": "integer", "declared_transform": "none",
+     "source_type": "VARCHAR", "target_type": "INTEGER"},
+    {"source": "id", "target": "id", "transform": "datetime", "declared_transform": "none",
+     "source_type": "TIMESTAMP", "target_type": "TIMESTAMP"},
+    {"source": "id", "target": "id", "transform": "uuid", "declared_transform": "",
+     "source_type": "UUID", "target_type": "UUID"},
+])
+def test_non_identity_casts_are_not_exempt(mapping):
+    """Only integer/decimal on a numeric source and target is an identity wire cast."""
+    from src.transfer.cdc_transfer import _refuse_cdc_key_transforms
+
+    with pytest.raises(ValueError, match="CDC primary-key transform"):
+        _refuse_cdc_key_transforms([mapping], ["id"], ["id"])
+
+
+def test_text_integer_cast_of_00042_is_refused_after_the_write_stamp():
+    rendered = attach_transforms_to_mappings(
+        [{
+            "source": "id",
+            "target": "id",
+            "transform": "none",
+            "source_type": "VARCHAR",
+            "target_type": "INTEGER",
+        }],
+        column_types={"id": "VARCHAR"},
+        dest_types={"id": "INTEGER"},
+        for_write=True,
+    )
+    from src.transfer.cdc_transfer import _refuse_cdc_key_transforms
+
+    assert rendered[0]["transform"] == "integer"
+    with pytest.raises(ValueError, match="integer"):
+        _refuse_cdc_key_transforms(rendered, ["id"], ["id"])
 
 
 def test_schedule_save_allows_a_key_with_no_transform_field():
