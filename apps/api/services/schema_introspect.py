@@ -4359,7 +4359,9 @@ def _introspect_qdrant(**kwargs: Any) -> dict[str, Any]:
         # non-integral JSON number is FLOAT, not a fixed decimal (DW-D451).
         carrier = str(declared.get(name) or observed.get(name) or "").strip()
         if not carrier:
-            inferred = infer_column(samples.get(name) or [], field_name=name)
+            inferred = infer_column(
+                samples.get(name) or [], field_name=name, json_numbers=True
+            )
             carrier = str(
                 (inferred.get("logical_type") if isinstance(inferred, dict) else inferred)
                 or "TEXT"

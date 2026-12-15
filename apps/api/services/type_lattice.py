@@ -14,13 +14,13 @@ is one answer, and so a new source only has to describe what it saw.
 
 The lattice
 -----------
-``BOOLEAN < INTEGER < DECIMAL < FLOAT``
-    Booleans are 0/1; integers are exact decimals. FLOAT sits above DECIMAL
-    rather than beside it because an observed IEEE value means the field's
-    domain is already approximate — declaring DECIMAL there would promise an
-    exactness the data does not have. (Above 2^53 an integer no longer round
-    trips through a float; that is a genuine conflict, not something a wider
-    carrier can fix, and it is left to the write-time quarantine to catch.)
+``BOOLEAN < INTEGER < FLOAT``, and ``DECIMAL`` does not widen to ``FLOAT``.
+    Booleans are 0/1. An integer inside ±2^53 fits in a double, so a float
+    beside it is FLOAT. An exact decimal (a written scale, a fraction a
+    double cannot spell, an integer past ±2^53) does not: joining it with a
+    float stays DECIMAL (BR-05 no silent precision loss, BR-06 scale is
+    preserved or disclosed). A value that then misses that scale is
+    quarantined with the scale-loss reason. It is never rounded through float.
 
 ``DATE < TIMESTAMP < TIMESTAMPTZ``
     A date is a timestamp at midnight. Naive and aware timestamps do not
@@ -152,6 +152,10 @@ def join_logical_types(left: str | None, right: str | None) -> str:
     if family != right_family[0]:
         return _TOP
 
+    # BR-05 / BR-06: an exact DECIMAL is not widened to FLOAT. A double would
+    # round 1000.00, 1.10, or an integer past ±2^53.
+    if {a, b} == {"DECIMAL", "FLOAT"}:
+        return "DECIMAL"
     right_rank = right_family[1]
     if left_rank == right_rank:
         # Siblings: ARRAY and OBJECT are both documents, neither holds the
@@ -206,60 +210,211 @@ def _float_spells_decimal(value: Decimal) -> bool:
         return False
 
 
+# IEEE-754 binary64 is exact for integers in this closed range. Past it, a
+# float silently rounds (BR-05).
+_FLOAT_EXACT_INT = 1 << 53
+# Every bounded SQL decimal Datawrap creates accepts this much. Past it the
+# column is text, not a float (BR-05).
+_PORTABLE_DECIMAL_PRECISION = 38
+_PORTABLE_DECIMAL_SCALE = 30
+
+
+def _written_decimal(value: Any) -> Decimal | None:
+    """The decimal the source wrote, including a JSON literal's trailing zeros."""
+    literal = getattr(value, "literal", None)
+    if isinstance(literal, str):
+        try:
+            return Decimal(literal)
+        except (InvalidOperation, ValueError):
+            return None
+    if isinstance(value, Decimal):
+        return value if value.is_finite() else None
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return Decimal(value)
+    if isinstance(value, float) and math.isfinite(value):
+        return Decimal(repr(value))
+    return None
+
+
+def _fixed_scale(value: Decimal) -> bool:
+    """True when the source wrote a scale that a double would drop (BR-06).
+
+    ``1.10`` and ``2000.50`` and ``1000.00`` count. ``0.0`` and ``3.0`` do
+    not: that is how JSON spells a whole float, and a later ``2.5`` must
+    still land.
+    """
+    exponent = value.as_tuple().exponent
+    digits = value.as_tuple().digits
+    if not (isinstance(exponent, int) and exponent < 0 and digits and digits[-1] == 0):
+        return False
+    if _fractional(value):
+        return True
+    return -exponent >= 2
+
+
+def _fractional(value: Decimal) -> bool:
+    try:
+        return value != value.to_integral_value()
+    except (InvalidOperation, Overflow, ValueError):
+        return True
+
+
+def decimal_is_exact_only(value: Decimal) -> bool:
+    """True when putting this decimal through a double would drop digits or scale.
+
+    BR-05 / BR-06. A written scale (``1000.00``, ``1.10``, ``2000.50``), a
+    fraction a double cannot spell, and an integer past ±2^53 are exact.
+    ``1.5`` and ``0.14285714285714285`` are not: a double spells them back.
+    """
+    if not value.is_finite():
+        return False
+    if _fixed_scale(value):
+        return True
+    exponent = value.as_tuple().exponent
+    if isinstance(exponent, int) and exponent >= 0:
+        return abs(value) > Decimal(_FLOAT_EXACT_INT)
+    return not _float_spells_decimal(value)
+
+
 def observed_number_carrier(value: Any) -> str | None:
     """Carrier of one document or key-value number, or ``None`` if it is not one.
 
-    A non-integral JSON number, and a DynamoDB ``N`` whose shortest float
-    spelling is the number itself, is ``FLOAT``. A fixed-scale ``DECIMAL``
-    cannot hold the decimal expansion of that binary64 value, so the writer
-    quarantines a row ``DOUBLE`` would have kept (DW-D451).
-
-    An integral value that was written with a scale (``1000.00``) stays
-    ``DECIMAL``: calling it an integer or a float drops the scale. A fraction
-    binary64 cannot spell stays ``DECIMAL`` too, so the existing scale-loss
-    rule can quarantine it with a reason instead of rounding it through float.
+    A Python float votes FLOAT even when it is whole (``3.0``). A sample of
+    whole floats must not become BIGINT and then refuse ``2.5`` (BR-05).
+    A DynamoDB ``N`` or JSON literal with a written scale stays DECIMAL.
     Booleans are not numbers here — callers classify them themselves.
     """
     if isinstance(value, bool) or value is None:
         return None
+    literal = getattr(value, "literal", None)
+    if isinstance(literal, str):
+        try:
+            return observed_number_carrier(Decimal(literal))
+        except (InvalidOperation, ValueError):
+            return None
+    if isinstance(value, float):
+        # NaN and Infinity are float values. The write path quarantines them
+        # on engines whose binary float cannot store them.
+        return "FLOAT"
     if isinstance(value, int):
-        if abs(value) <= _BIGINT_MAX:
+        if abs(value) <= _FLOAT_EXACT_INT:
             return "INTEGER"
         return "DECIMAL"
-    if isinstance(value, float):
-        if not math.isfinite(value):
-            return "FLOAT"
-        if value.is_integer() and abs(int(value)) <= _BIGINT_MAX:
-            return "INTEGER"
-        return "FLOAT"
     if isinstance(value, Decimal):
         if not value.is_finite():
-            return None
-        exponent = value.as_tuple().exponent
-        scaled = isinstance(exponent, int) and exponent < 0
-        try:
-            integral = value == value.to_integral_value()
-        except (InvalidOperation, Overflow, ValueError):
-            return "DECIMAL"
-        if integral and not scaled:
-            if abs(value) <= Decimal(_BIGINT_MAX):
-                return "INTEGER"
-            return "DECIMAL"
-        if integral and scaled:
-            return "DECIMAL"
-        if _float_spells_decimal(value):
             return "FLOAT"
+        if decimal_is_exact_only(value):
+            return "DECIMAL"
+        if _fractional(value):
+            return "FLOAT"
+        if abs(value) <= Decimal(_FLOAT_EXACT_INT):
+            return "INTEGER"
         return "DECIMAL"
     return None
+
+
+def decimal_envelope(values: list[Any]) -> str:
+    """``DECIMAL(p,s)`` holding every finite value, or ``TEXT`` when none fits.
+
+    Scale is the written scale (BR-06). Precision past 38, or scale past 30,
+    is text: a float would round it (BR-05).
+    """
+    from services.decimal_observe import cell_int_digits_and_scale
+
+    max_int = 0
+    max_scale = 0
+    seen = False
+    for value in values:
+        dec = _written_decimal(value)
+        if dec is None:
+            continue
+        seen = True
+        digits, scale = cell_int_digits_and_scale(dec)
+        max_int = max(max_int, digits)
+        max_scale = max(max_scale, scale)
+    if not seen:
+        return "DECIMAL"
+    if max_scale > _PORTABLE_DECIMAL_SCALE or max_int + max_scale > _PORTABLE_DECIMAL_PRECISION:
+        return "TEXT"
+    precision = max(1, max_int + max_scale)
+    return f"DECIMAL({precision},{max_scale})"
+
+
+def resolve_document_numbers(values: list[Any], *, json_numbers: bool = True) -> str:
+    """One carrier for every number in ``values``.
+
+    Any exact-only value (written scale, a fraction a double cannot spell, an
+    integer past ±2^53) keeps the column DECIMAL sized to those values.
+    Otherwise a float — including a whole Python ``3.0`` — is FLOAT.
+    ``json_numbers=False`` is CSV text: a short decimal such as ``1.5`` stays
+    exact, and only a 15-digit float spelling is FLOAT (D161).
+    """
+    exact = False
+    floatish = False
+    integer = False
+    for value in values:
+        if value is None or isinstance(value, bool):
+            continue
+        if isinstance(value, float) and not isinstance(getattr(value, "literal", None), str):
+            floatish = True
+            continue
+        dec = _written_decimal(value)
+        if dec is None:
+            continue
+        if decimal_is_exact_only(dec) or (not json_numbers and not _long_float_spelling(dec)):
+            if _fractional(dec) or _fixed_scale(dec) or abs(dec) > Decimal(_FLOAT_EXACT_INT):
+                exact = True
+            else:
+                integer = True
+            continue
+        if _fractional(dec):
+            floatish = True
+        else:
+            integer = True
+    if exact:
+        return decimal_envelope(values)
+    if floatish:
+        return "FLOAT"
+    if integer:
+        return "INTEGER"
+    return ""
+
+
+def _long_float_spelling(value: Decimal) -> bool:
+    """A decimal text long enough to be a double's spelling, not a short price."""
+    if not _float_spells_decimal(value) or _fixed_scale(value):
+        return False
+    from services.decimal_observe import significant_digit_count
+
+    return significant_digit_count(value) >= 15
+
+
+def classify_numeric_texts(samples: list[str], *, json_numbers: bool = False) -> str:
+    """``resolve_document_numbers`` for decimal text. One helper for both paths."""
+    values: list[Decimal] = []
+    for sample in samples:
+        text = str(sample).strip()
+        if not text:
+            continue
+        try:
+            values.append(Decimal(text))
+        except (InvalidOperation, ValueError):
+            return ""
+    if not values:
+        return ""
+    return resolve_document_numbers(values, json_numbers=json_numbers)
 
 
 def document_field_carriers(records: list[Any]) -> dict[str, str]:
     """Join the numeric carriers actually present on each field.
 
     A field that also holds a non-number is left out: string inference owns
-    mixed columns. Nulls do not vote.
+    mixed columns. Nulls do not vote. An exact-only value keeps DECIMAL
+    (BR-05, BR-06); it is not joined up to FLOAT.
     """
-    votes: dict[str, dict[str, int]] = {}
+    seen: dict[str, list[Any]] = {}
     blocked: set[str] = set()
     for record in records:
         if not isinstance(record, dict):
@@ -268,16 +423,14 @@ def document_field_carriers(records: list[Any]) -> dict[str, str]:
             name = str(key)
             if value is None or name in blocked:
                 continue
-            carrier = observed_number_carrier(value)
-            if carrier is None:
+            if observed_number_carrier(value) is None:
                 blocked.add(name)
-                votes.pop(name, None)
+                seen.pop(name, None)
                 continue
-            bucket = votes.setdefault(name, {})
-            bucket[carrier] = bucket.get(carrier, 0) + 1
+            seen.setdefault(name, []).append(value)
     out: dict[str, str] = {}
-    for name, counts in votes.items():
-        resolved = resolve_observed_types(counts)
+    for name, values in seen.items():
+        resolved = resolve_document_numbers(values)
         if resolved:
             out[name] = resolved
     return out

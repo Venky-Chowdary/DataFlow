@@ -43,16 +43,17 @@ def test_column_type_widens_instead_of_taking_the_majority():
 
 
 def test_scaled_decimal_is_not_reported_as_an_integer():
-    """``Decimal("1000.00")`` is integral in value but carries a scale.
+    """``Decimal("1000.00")`` and ``Decimal("2000.50")`` keep their written scale.
 
-    ``2000.50`` is a fraction a float spells, so it is FLOAT rather than an
-    integer or a fixed decimal (DW-D451). A fraction binary64 cannot spell
-    stays DECIMAL.
+    A double would spell them back as ``1000.0`` and ``2000.5`` (BR-06).
+    ``Decimal("1.5")`` has no written scale and is FLOAT. A fraction a double
+    cannot spell stays DECIMAL (BR-05).
     """
     from connectors.dynamodb_reader import infer_logical_from_native
 
     assert infer_logical_from_native(Decimal("1000.00")) == "DECIMAL"
-    assert infer_logical_from_native(Decimal("2000.50")) == "FLOAT"
+    assert infer_logical_from_native(Decimal("2000.50")) == "DECIMAL"
+    assert infer_logical_from_native(Decimal("1.5")) == "FLOAT"
     assert infer_logical_from_native(Decimal("99999999999.999999")) == "DECIMAL"
     assert infer_logical_from_native(Decimal("1000")) == "INTEGER"
     assert infer_logical_from_native(5) == "INTEGER"
