@@ -775,6 +775,22 @@ def run_file_preflight(
                 key_widens_approved=bool(schema_drift_acknowledged),
             )
         )
+    elif (
+        destination_table_exists is True
+        and not dest_recreated
+        and destination_column_types
+        and schema_policy in PROPAGATE_POLICIES
+        and not dest_declares_column_ddl(destination_db_type)
+    ):
+        # A document sink has no column to ALTER. The new source field is
+        # still carried, or G13 refuses it as unanswered (D462).
+        from services.schema_drift import adopt_unmapped_columns
+
+        mappings, _adopted = adopt_unmapped_columns(
+            mappings,
+            source_columns=list(columns),
+            source_schema=column_types or {},
+        )
 
     # Source nullability defaults to True (unknown), which is the safe reading
     # for files. For an introspected database source it is knowable, and
