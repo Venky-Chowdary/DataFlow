@@ -789,6 +789,9 @@ def _write_mapped_csv(
     _MEMO_CAP = 500_000
 
     def _flush(rows: list[dict[str, str | None]], writer: Any) -> int:
+        from services.decision_kernel import normalize_logical_type
+        from services.schema_inference import leading_zero_identifier
+
         written = 0
         bound_rows: list[dict[str, str | None]] = []
         for rec in rows:
@@ -808,6 +811,19 @@ def _write_mapped_csv(
                     if len(memo) < _MEMO_CAP:
                         memo[cell] = bound
                 copy_cells[col] = bound
+                # SQLite rewrites the cell through its row serializer before
+                # the census, and int('007') is 7. Judge the original text
+                # (D467) so a leading zero declines COPY before that rewrite.
+                if isinstance(bound, str):
+                    logical = carriers[index] if index < len(carriers) else ""
+                    if (
+                        normalize_logical_type(logical) in {"integer", "decimal", "float"}
+                        and leading_zero_identifier(bound.strip())
+                    ):
+                        raise FastPathUnavailable(
+                            f"{col!r} cell {bound!r} (data row {count + written + 1}) "
+                            "keeps a leading zero; the row path quarantines it"
+                        )
             # DATA-21: the digest reads the cell the write binds (a quoted ""
             # in a number/date column is NULL), not the parsed text — on a
             # SQLite TEXT carrier '' and NULL fingerprint apart.

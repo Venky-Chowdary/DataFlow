@@ -220,6 +220,68 @@ def _to_sqlite_value(value: Any, source_type: str) -> Any:
     return unescape_wire_text(value)
 
 
+def _drop_leading_zero_numeric_rows(
+    rows: list[tuple],
+    row_numbers: list[int] | None,
+    tgt_types: list[str],
+    target_cols: list[str],
+    rejected_details: list,
+) -> tuple[list[tuple], list[int] | None]:
+    """Hold out ``007`` before SQLite's integer affinity stores 7 (D467)."""
+    if not rows:
+        return rows, row_numbers
+    from connectors.writer_common import append_write_quarantine_detail
+    from services.schema_inference import leading_zero_identifier
+    from services.type_system import normalize_logical_type
+
+    kept: list[tuple] = []
+    kept_numbers: list[int] | None = [] if row_numbers is not None else None
+    for index, row in enumerate(rows):
+        bad: tuple[int, str, str] | None = None
+        for col_index, value in enumerate(row):
+            if not isinstance(value, str):
+                continue
+            ddl = tgt_types[col_index] if col_index < len(tgt_types) else ""
+            if not ddl:
+                continue
+            logical = normalize_logical_type(ddl)
+            token = value.strip()
+            if logical in {"integer", "decimal"} and leading_zero_identifier(token):
+                kind = "integer" if logical == "integer" else "decimal"
+                bad = (col_index, token, kind)
+                break
+        if bad is None:
+            kept.append(row)
+            if kept_numbers is not None and row_numbers is not None and index < len(row_numbers):
+                kept_numbers.append(row_numbers[index])
+            continue
+        col_index, token, kind = bad
+        column = target_cols[col_index] if col_index < len(target_cols) else f"col_{col_index}"
+        row_number = (
+            row_numbers[index]
+            if row_numbers is not None and index < len(row_numbers)
+            else index + 1
+        )
+        append_write_quarantine_detail(
+            rejected_details,
+            {
+                "row": row_number,
+                "column": column,
+                "target": column,
+                "value": token,
+                "reason": (
+                    f"Invalid {kind}: {token!r} keeps a leading zero; "
+                    f"a {kind} column would drop it"
+                ),
+                "policy": "write_quarantine",
+                "chars": [],
+            },
+            mapped_row=list(row),
+            target_cols=target_cols,
+        )
+    return kept, kept_numbers
+
+
 def _sqlite_polish_bound_rows(
     rows: list[tuple],
     tgt_types: list[str],
@@ -323,6 +385,14 @@ def _sqlite_finish_mapped_bundle(
         dialect_label="SQLite",
         mappings=list(mappings or []) or None,
         row_numbers=finished.sparse_row_numbers or None,
+    )
+    finished.dense_rows, finished.dense_row_numbers = _drop_leading_zero_numeric_rows(
+        finished.dense_rows, finished.dense_row_numbers, tgt_types, target_cols,
+        finished.rejected_details,
+    )
+    finished.sparse_rows, finished.sparse_row_numbers = _drop_leading_zero_numeric_rows(
+        finished.sparse_rows, finished.sparse_row_numbers, tgt_types, target_cols,
+        finished.rejected_details,
     )
     finished.dense_rows = _sqlite_polish_bound_rows(finished.dense_rows, tgt_types)
     finished.sparse_rows = _sqlite_polish_bound_rows(finished.sparse_rows, tgt_types)

@@ -102,6 +102,45 @@ def test_an_omitted_field_is_not_carried_into_a_document_sink():
     )
 
 
+def test_an_existing_sink_with_an_empty_profile_still_carries_the_field():
+    """A cold sample of a collection that exists returns no fields.
+
+    The probe still says the collection exists. Leaving the profile empty
+    refused ``tier`` once and then succeeded once the sample was warm.
+    """
+    from src.transfer.source_column_coverage import DEST_EXISTED_PROBE_KEY
+
+    request = _request("mongodb")
+    request.destination.extra = {DEST_EXISTED_PROBE_KEY: True}
+    planned = _plan_schema_auto_propagate(
+        request=request,
+        columns=["id", "name", "tier"],
+        schema={"id": "INTEGER", "name": "TEXT", "tier": "TEXT"},
+        mappings=list(request.mappings),
+        dest_schema_types={},
+    )
+    assert "tier" in {m.get("source") for m in planned}
+    _record_schema_propagation(
+        _Store(), "job", ["id", "name", "tier"], planned, {}, request,
+    )
+
+
+def test_an_existing_object_store_with_an_empty_profile_carries_the_field():
+    """The same rule is every sink with no column DDL, not one engine."""
+    from src.transfer.source_column_coverage import DEST_EXISTED_PROBE_KEY
+
+    request = _request("s3")
+    request.destination.extra = {DEST_EXISTED_PROBE_KEY: True}
+    planned = _plan_schema_auto_propagate(
+        request=request,
+        columns=["id", "name", "tier"],
+        schema={"id": "INTEGER", "name": "TEXT", "tier": "TEXT"},
+        mappings=list(request.mappings),
+        dest_schema_types={},
+    )
+    assert "tier" in {m.get("source") for m in planned}
+
+
 def test_a_new_document_sink_does_not_invent_columns_from_a_stored_subset():
     """No existing collection: the stored map is the create, not an ADD."""
     request = _request("mongodb")

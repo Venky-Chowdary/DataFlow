@@ -79,6 +79,25 @@ DEFAULT_SAMPLE_LIMIT = DEFAULT_SCREENING_LIMIT
 PREFLIGHT_SAMPLE_LIMIT = DEFAULT_SCREENING_LIMIT
 
 
+def _leading_zero_text_quarantines(
+    source_type: str, target_type: str, values: Any
+) -> bool:
+    """Text into a number, where the only non-numbers are leading-zero codes.
+
+    ``007`` makes inference keep the column text (D319). Bound for a numeric
+    column, that row is quarantined and the plain numbers load (D467). A
+    decimal comma, a fraction, and an exponent are numbers, not codes.
+    """
+    from services.decision_kernel import normalize_logical_type
+    from services.schema_inference import population_is_numbers_and_leading_zero_codes
+
+    if normalize_logical_type(source_type) not in {"string", "text"}:
+        return False
+    if normalize_logical_type(target_type) not in {"integer", "decimal", "float"}:
+        return False
+    return population_is_numbers_and_leading_zero_codes(values)
+
+
 def _effective_source_type(source_type: str, transform: Any) -> str:
     from services.timezone_policy import effective_source_type
 
@@ -1108,6 +1127,10 @@ def analyze_coercion(
                         except Exception as wire_exc:
                             wire_failures += 1
                             failed += 1
+                            if mode_holds_out_refusal(
+                                mode, str(wire_exc), record_batch=file_row_quarantine
+                            ):
+                                held_failed += 1
                             if len(sample_failures) < SAMPLE_FAILURE_LIMIT:
                                 sample_failures.append({
                                     "row": idx,
@@ -1186,6 +1209,13 @@ def analyze_coercion(
             )
             or is_nested_shape_collapse(src_type, tgt_type, dest_db=dest_db_type)
         )
+        # A file column is VARCHAR only because it contains 007. The integers
+        # fit the numeric destination; those identifier rows are quarantined
+        # at write. That is not a VARCHAR→BIGINT collapse of the column (D467).
+        if fidelity_collapse and _leading_zero_text_quarantines(
+            src_type, tgt_type, code_page_population
+        ):
+            fidelity_collapse = False
         coercion_required = src_logical != tgt_logical
         structural_pair = (
             src_logical in _STRUCTURAL_LOGICALS and tgt_logical in _STRUCTURAL_LOGICALS

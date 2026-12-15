@@ -2451,6 +2451,26 @@ def normalize_sql_bind_value(
     for it, without the generic dispatch. Everything else — every refusal and
     every coercion — takes the full path.
     """
+    if isinstance(value, str) and ddl_type and value:
+        head = value[0]
+        if head in "0+-" or head.isspace():
+            from services.schema_inference import leading_zero_identifier
+            from services.type_system import normalize_logical_type
+
+            logical = normalize_logical_type(ddl_type)
+            # YEAR '00' is the year 2000, not a code (MySQL two-digit year).
+            if (
+                logical in {"integer", "decimal"}
+                and "YEAR" not in str(ddl_type).upper()
+                and leading_zero_identifier(value)
+            ):
+                # '007' bound to a numeric column would store 7 (D467).
+                token = value.strip()
+                kind = "integer" if logical == "integer" else "decimal"
+                raise ValueError(
+                    f"Invalid {kind}: {token!r} keeps a leading zero; "
+                    f"a {kind} column would drop it"
+                )
     if ddl_type:
         fast = _cell_fastpath.fast_bind(value, ddl_type, engine)
         if fast is not _cell_fastpath.MISS:

@@ -2099,12 +2099,7 @@ def _convert_mapped_cell(
     dest_nullability: dict[str, bool],
     target: str,
 ) -> tuple[Any, str | None]:
-    """One cell through the full write pipeline: transform → code crosswalk →
-    file blank→NULL rule → execute-enforced business-rule contracts.
-
-    First attempt and RETRY re-attempt both run this — an error may only be
-    cleared by the identical pipeline succeeding, never by skipping stages.
-    """
+    """Transform, then crosswalk, blank cells, and business-rule contracts."""
     from services.blank_cell_contract import blank_typed_cell_is_sql_null
     from services.code_crosswalk import apply_code_crosswalk
 
@@ -2129,6 +2124,11 @@ def _convert_mapped_cell(
     converted, err = apply_transform(
         val, transform, accept_informal_boolean=operator_boolean
     )
+    if err is None:
+        from services.schema_inference import leading_zero_numeric_bind_error
+        refusal = leading_zero_numeric_bind_error(val, mapping)
+        if refusal:
+            converted, err = None, refusal
     if not err and isinstance(mapping, dict):
         converted, xwalk_err = apply_code_crosswalk(converted, mapping)
         if xwalk_err:
