@@ -207,6 +207,7 @@ def test_database_or_role_missing_is_not_a_confirmed_table_drop():
             super().__init__(1146, "Table 'app.orders' doesn't exist")
 
     assert _missing_object_error(RuntimeError("role \"app\" does not exist")) is False
+    assert _missing_object_error(RuntimeError("role \"object_owner\" does not exist")) is False
     assert _missing_object_error(RuntimeError("database \"app\" does not exist")) is False
     assert _missing_object_error(RuntimeError("(1146, \"Table 'app.orders' doesn't exist\")")) is True
     assert _missing_object_error(_Mysql()) is True

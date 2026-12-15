@@ -698,17 +698,18 @@ def _missing_object_error(exc: BaseException) -> bool:
         sqlserver_code = type(head) is int and head == 208 and "invalid object name" in low
         if sqlserver_text or sqlserver_code:
             return True
-        # "or not authorized" means the object may exist and this login cannot
-        # see it. That is not proof the table was dropped.
-        if "not authorized" not in low:
+        # A role, database, schema, or user that does not exist is not a
+        # dropped table. That check comes before "object … does not exist":
+        # a role named object_owner contains the word object. "or not
+        # authorized" means the object may exist and this login cannot see it.
+        names_other = any(word in low for word in ("database", "role", "schema", "user"))
+        if "not authorized" not in low and not names_other:
             if any(phrase in low for phrase in _MISSING_OBJECT_PHRASES):
                 return True
             if "object" in low and "does not exist" in low:
                 return True
-            if "doesn't exist" in low or "does not exist" in low:
-                named_other = any(word in low for word in ("database", "role", "schema", "user"))
-                if not named_other and "table" in low:
-                    return True
+            if ("doesn't exist" in low or "does not exist" in low) and "table" in low:
+                return True
         orig = getattr(err, "orig", None)
         if isinstance(orig, BaseException) and orig is not err:
             return _one(orig)
