@@ -15,7 +15,7 @@ was refused before any batch: "CDC primary-key transform 'integer' on 'id'".
 declaration. An explicit `integer`, `upper` / `uppercase`, or a code
 crosswalk is still refused, including from `schedule_plan_refusal` (the same
 function Execute uses). A column profile, suggested carrier, or
-`suggested_transform` is not a declaration. Proof:
+`suggested_transform` is not a declaration. Proof (PR #452):
 `apps/api/tests/test_d464_cdc_unconfigured_key_transform.py` for SQL Server→MySQL,
 SQL Server→PostgreSQL and MySQL→PostgreSQL using the GET /schedules mapping
 shape. Live binlog / native CDC with inserts, updates and deletes is not run

@@ -243,7 +243,7 @@ and which connector/mode combinations are safe to offer.
 
 ### DW-D464 — CDC schedules refused for a key transform that is not configured (regression)
 
-**Priority:** P0 · **Status:** Fixed (in PR) · **Related:** DW-R04, DW-R05, BR-31, BR-43, BR-47
+**Priority:** P0 · **Status:** Fixed (in PR #452) · **Related:** DW-R04, DW-R05, BR-31, BR-43, BR-47
 
 As a CDC operator, I need a CDC schedule whose primary key is mapped with no transform to run, as it did on `1a83a0054ce6`, and to be refused only when a real value-changing key transform is configured.
 
