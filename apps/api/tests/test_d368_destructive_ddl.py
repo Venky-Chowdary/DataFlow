@@ -153,17 +153,7 @@ def test_sa_widen_leaves_nvarchar_and_int_alone(monkeypatch) -> None:
     assert restore == []
 
 
-def test_nvarchar_widen_does_not_also_alter_an_unrelated_int(monkeypatch) -> None:
-    """D466: the NVARCHAR ALTER must not also change qty INT to BIGINT.
-
-    Job 6b2098e32a78d1be17b27be0. The source integer is spelled BIGINT, which
-    is how SQL Server materializes a logical INTEGER. Beside a real NVARCHAR
-    widen that spelling is not a reason to alter the live INT.
-    """
-    from connectors import generic_sql as gs
-
-    executed: list[str] = []
-
+def _nvarchar_and_int_columns():
     class _Type:
         def __init__(self, spelling: str) -> None:
             self.spelling = spelling
@@ -171,9 +161,17 @@ def test_nvarchar_widen_does_not_also_alter_an_unrelated_int(monkeypatch) -> Non
         def compile(self, dialect=None):  # noqa: ARG002
             return self.spelling
 
+    return [
+        {"name": "name", "type": _Type("NVARCHAR(400)")},
+        {"name": "qty", "type": _Type("INT")},
+    ]
+
+
+def _run_nvarchar_and_qty_widen(monkeypatch, **kwargs):
+    from connectors import generic_sql as gs
+
     class _Conn:
         def execute(self, stmt):
-            executed.append(str(stmt))
             return MagicMock()
 
         def commit(self):
@@ -181,18 +179,14 @@ def test_nvarchar_widen_does_not_also_alter_an_unrelated_int(monkeypatch) -> Non
 
     class _Inspector:
         def get_columns(self, table_name, schema=None):  # noqa: ARG002
-            return [
-                {"name": "name", "type": _Type("NVARCHAR(400)")},
-                {"name": "qty", "type": _Type("INT")},
-            ]
+            return _nvarchar_and_int_columns()
 
     monkeypatch.setattr(
         "connectors.column_widen_restore.sa.inspect", lambda _conn: _Inspector()
     )
-    engine = SimpleNamespace(dialect=SimpleNamespace(name="mssql"))
-    log = gs._widen_existing_columns_sa(
+    return gs._widen_existing_columns_sa(
         _Conn(),
-        engine,
+        SimpleNamespace(dialect=SimpleNamespace(name="mssql")),
         "sqlserver",
         "dbo",
         "q3_ms_up",
@@ -200,11 +194,38 @@ def test_nvarchar_widen_does_not_also_alter_an_unrelated_int(monkeypatch) -> Non
         {"name": "NVARCHAR(MAX)", "qty": "BIGINT"},
         source_types={"name": "NVARCHAR(MAX)", "qty": "BIGINT"},
         restore_out=[],
+        **kwargs,
+    )
+
+
+def test_real_bigint_source_next_to_a_string_widen_still_widens(monkeypatch) -> None:
+    """A catalog BIGINT into a live INT still widens beside an NVARCHAR change."""
+    log = _run_nvarchar_and_qty_widen(monkeypatch)
+    text = "\n".join(log).upper()
+    assert "NVARCHAR(MAX)" in text, log
+    assert "QTY" in text and "BIGINT" in text, log
+
+
+def test_inferred_bigint_beside_a_string_widen_does_not_alter_int(monkeypatch) -> None:
+    """An inferred BIGINT whose samples fit in int32 is not a reason to ALTER INT."""
+    log = _run_nvarchar_and_qty_widen(
+        monkeypatch,
+        source_type_authority={"name": "declared", "qty": "sampled"},
+        source_samples={"qty": ["1", "2", "42"]},
     )
     text = "\n".join(log)
     assert "NVARCHAR(MAX)" in text, log
-    assert not any("qty" in stmt.lower() and "BIGINT" in stmt.upper() for stmt in log), log
-    assert executed == [] or all("qty" not in stmt.lower() for stmt in executed), executed
+    assert not any("qty" in stmt.lower() for stmt in log), log
+
+
+def test_sampled_value_past_int32_beside_a_string_widen_still_widens(monkeypatch) -> None:
+    log = _run_nvarchar_and_qty_widen(
+        monkeypatch,
+        source_type_authority={"qty": "sampled"},
+        source_samples={"qty": ["1", "3000000000"]},
+    )
+    text = "\n".join(log).upper()
+    assert "QTY" in text and "BIGINT" in text, log
 
 
 def test_a_real_bigint_widen_records_a_restore(monkeypatch) -> None:

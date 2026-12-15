@@ -5917,16 +5917,38 @@ def write_mapped_rows(
                 }
                 alter_widen_refusals: list[dict[str, Any]] = []
                 _widen_source_types: dict[str, str] = {}
+                _widen_authority: dict[str, str] = {}
+                _widen_samples: dict[str, list] = {}
+                _header_at = {str(h): i for i, h in enumerate(headers)}
                 for _wcol in target_cols:
                     _wmap = by_tgt.get(_wcol) or by_tgt.get(str(_wcol).lower()) or {}
                     _wsrc = str(_wmap.get("source") or "")
-                    _wtype = (
-                        column_types.get(_wsrc)
-                        or _wmap.get("source_type")
-                        or ""
-                    )
-                    if _wtype:
-                        _widen_source_types[_wcol] = str(_wtype)
+                    _catalog = column_types.get(_wsrc) or column_types.get(_wsrc.lower())
+                    _mapped = _wmap.get("source_type")
+                    if _catalog:
+                        _widen_source_types[_wcol] = str(_catalog)
+                        _widen_authority[_wcol] = "declared"
+                    elif _mapped:
+                        # The mapping's source type can be the create-new BIGINT
+                        # spelling of a logical INTEGER. That is not a catalog
+                        # measurement (D466).
+                        _widen_source_types[_wcol] = str(_mapped)
+                        _widen_authority[_wcol] = "sampled"
+                    _idx = _header_at.get(_wsrc)
+                    if _idx is None:
+                        continue
+                    peeked: list = []
+                    for _row in data_rows[:2000]:
+                        if _idx >= len(_row):
+                            continue
+                        peeked.append(_row[_idx])
+                        _text = str(_row[_idx]).strip()
+                        try:
+                            if abs(int(_text)) > 2**31 - 1:
+                                break
+                        except (TypeError, ValueError):
+                            continue
+                    _widen_samples[_wcol] = peeked
                 _widen_existing_columns_sa(
                     conn,
                     engine,
@@ -5940,6 +5962,8 @@ def write_mapped_rows(
                     refusals_out=alter_widen_refusals,
                     source_types=_widen_source_types,
                     restore_out=widen_restore,
+                    source_type_authority=_widen_authority,
+                    source_samples=_widen_samples,
                 )
                 if alter_widen_refusals:
                     logger.info(
