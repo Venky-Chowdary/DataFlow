@@ -778,12 +778,12 @@ def run_file_preflight(
     elif (
         destination_table_exists is True
         and not dest_recreated
-        and destination_column_types
         and schema_policy in PROPAGATE_POLICIES
         and not dest_declares_column_ddl(destination_db_type)
     ):
-        # A document sink has no column to ALTER. The new source field is
-        # still carried, or G13 refuses it as unanswered (D462).
+        # A sink with no column DDL still carries the new field. An existing
+        # collection can come back with an empty profile on a cold sample;
+        # that is not a create, and G13 must not refuse the field (D462).
         from services.schema_drift import adopt_unmapped_columns
 
         mappings, _adopted = adopt_unmapped_columns(
