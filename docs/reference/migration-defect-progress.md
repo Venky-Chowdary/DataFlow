@@ -308,12 +308,13 @@ original SFTP/S3-to-PostgreSQL acceptance tests also remain to be run.
 
 ## D402: saved-plan deduplication
 
-**Status: open on the plan-then-start path; a fix is in review.** A
-``plan_transfer`` that keeps the last row of a key is remembered for that
-route. ``start_transfer`` applies that key when the caller does not repeat
-it and does not ask for a different sync mode. An explicit key still wins.
-REST ``/transfer/execute`` and ``/transfer/run`` already applied a saved
-plan policy; this closes the separate plan-then-start gap.
+**Status: fixed in review; QA has not verified.** A ``plan_transfer`` that
+keeps the last row of a key is remembered for that route. ``start_transfer``,
+``POST /transfer/run``, ``POST /transfer/execute``, and schedule create apply
+that key when the caller does not repeat it and does not send a ``plan_id``.
+A saved plan policy is applied only when ``plan_id`` is sent. An explicit
+key still wins. A file overwrite whose planned key cannot be lined up with
+the connectors is refused instead of writing both copies.
 
 **Earlier status: partial; original production route unverified.** Local REST tests
 reproduced a separate saved-plan gap: a plan policy containing `dedupe_key`

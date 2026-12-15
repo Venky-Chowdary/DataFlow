@@ -1048,6 +1048,16 @@ def _share_catalog_reads(fn):
     return wrapper
 
 
+def _remember_plan_dedupe(**kwargs: Any) -> None:
+    """Save the plan's keep-last key. A store error must not fail the plan."""
+    try:
+        from services.planned_dedupe import remember_planned_dedupe
+
+        remember_planned_dedupe(**kwargs)
+    except OSError as exc:
+        logging.getLogger(__name__).warning("planned dedupe was not saved: %s", exc)
+
+
 @_share_catalog_reads
 def plan_transfer(
     source_connector_id: str = "",
@@ -1826,10 +1836,9 @@ def plan_transfer(
     if contract:
         preflight = attach_contract_to_preflight(preflight, contract)
 
-    from services.planned_dedupe import remember_planned_dedupe
     from services.row_filter import null_dropping_warnings
 
-    remember_planned_dedupe(
+    _remember_plan_dedupe(
         source_connector_id=str(src_conn.get("id") or source_connector_id or ""),
         source_connector_name=str(src_conn.get("name") or source_connector_name or ""),
         source_table=str(src_table or ""),
@@ -3283,28 +3292,36 @@ def start_transfer(
 ):
     """Stage a transfer for explicit Confirm. This never moves data by itself."""
     tool = "start_transfer"
-    from services.planned_dedupe import dedupe_for_start
+    from services.planned_dedupe import PlannedDedupeUnresolved, dedupe_for_start
 
     # The plan already named the key. A start that does not repeat it still
     # collapses on that key (DW-D402). An explicit key, or a different mode,
     # is the caller's own decision.
-    planned_key, planned_equality, planned_mode = dedupe_for_start(
-        source_connector_id=source_connector_id,
-        source_connector_name=source_connector_name,
-        source_table=source_table,
-        dest_connector_id=dest_connector_id,
-        dest_connector_name=dest_connector_name,
-        dest_table=dest_table,
-        sync_mode=sync_mode,
-        dedupe_key=dedupe_key,
-        dedupe_key_equality=dedupe_key_equality,
-    )
+    asked_sync_mode = sync_mode
+    try:
+        planned_key, planned_equality, planned_mode = dedupe_for_start(
+            source_connector_id=source_connector_id,
+            source_connector_name=source_connector_name,
+            source_table=source_table,
+            dest_connector_id=dest_connector_id,
+            dest_connector_name=dest_connector_name,
+            dest_table=dest_table,
+            sync_mode=sync_mode,
+            dedupe_key=dedupe_key,
+            dedupe_key_equality=dedupe_key_equality,
+        )
+    except PlannedDedupeUnresolved as exc:
+        return _tool_result(tool, success=False, error=str(exc))
+    inherited_sync_mode = ""
+    inherited_dedupe_key = ""
     if not str(dedupe_key or "").strip() and planned_key:
         dedupe_key = planned_key
+        inherited_dedupe_key = planned_key
         if not str(dedupe_key_equality or "").strip():
             dedupe_key_equality = planned_equality
-        if not str(sync_mode or "").strip() and planned_mode:
+        if not str(asked_sync_mode or "").strip() and planned_mode:
             sync_mode = planned_mode
+            inherited_sync_mode = planned_mode
     planned = plan_transfer(
         source_connector_id=source_connector_id,
         source_connector_name=source_connector_name,
@@ -3567,6 +3584,11 @@ def start_transfer(
             "That assumes the source maintains the column on every change. "
             "Pass cursor_column and cursor_semantics to choose a different watermark."
         )
+    if inherited_dedupe_key:
+        preview["dedupe_key_inherited"] = inherited_dedupe_key
+    if inherited_sync_mode:
+        preview["sync_mode_inherited"] = inherited_sync_mode
+        preview["sync_mode"] = inherited_sync_mode
     if payload.get("limit"):
         preview["row_limit"] = payload["limit"]
     if rules_preview.get("cadence_not_scheduled"):

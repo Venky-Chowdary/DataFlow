@@ -119,7 +119,29 @@ def create_schedule(
                 "watermark column so each run only moves new rows."
             ),
         )
+    from services.planned_dedupe import PlannedDedupeUnresolved, dedupe_for_start
     from services.sync_cursor import normalize_sync_mode
+
+    try:
+        planned_key, planned_equality, planned_mode = dedupe_for_start(
+            source_connector_id=source_connector_id,
+            source_connector_name=source_connector_name,
+            source_table=source_table,
+            dest_connector_id=dest_connector_id,
+            dest_connector_name=dest_connector_name,
+            dest_table=dest_table,
+            sync_mode=sync_mode,
+            dedupe_key=dedupe_key,
+            dedupe_key_equality=dedupe_key_equality,
+        )
+    except PlannedDedupeUnresolved as exc:
+        return _tool_result(tool, success=False, error=str(exc))
+    if not str(dedupe_key or "").strip() and planned_key:
+        dedupe_key = planned_key
+        if not str(dedupe_key_equality or "").strip():
+            dedupe_key_equality = planned_equality
+        if not str(sync_mode or "").strip() and planned_mode:
+            sync_mode = planned_mode
 
     raw_mode = (sync_mode or "").strip()
     # incremental_upsert is the tool spelling of incremental_deduped. The raw
