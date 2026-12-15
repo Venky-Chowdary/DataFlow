@@ -682,6 +682,9 @@ class IncrementalReadScope:
     #: Source keys this route quarantined (services.incremental_census).
     quarantined_keys: list = field(default_factory=list)
     quarantined_keys_complete: bool = True
+    #: Set when a pending cleanup reconciliation could not be settled. Validate
+    #: shows this text as a blocker. The run path raises before the read.
+    reconciliation_refusal: str = ""
     #: This run's commit-safe window (services.commit_safe_window), attached by
     #: a read path that de-duplicates re-read rows. None = read from the mark.
     commit_safe: Any = None

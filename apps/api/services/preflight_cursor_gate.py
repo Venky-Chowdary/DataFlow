@@ -290,6 +290,8 @@ def resolve_read_scope(
         source_type = (source_format or "").strip().lower()
     src_cfg = _source_identity_config(source_config, source_connector_id)
     dst_cfg = _transfer_destination_config(destination_db_type, destination_config)
+    from services.cleanup_reconciliation import CleanupReconciliationNeeded
+
     try:
         return resolve_incremental_read_scope(
             sync_mode=sync_mode,
@@ -303,6 +305,10 @@ def resolve_read_scope(
             dest_object=destination_table,
             destination=dst_cfg,
         )
+    except CleanupReconciliationNeeded as exc:
+        # A dict destination is enough to count. Hiding this exception made
+        # Validate look like a route with no watermark (DW-D463).
+        return IncrementalReadScope(reconciliation_refusal=str(exc))
     except Exception as exc:
         logger.warning("incremental read scope unresolved: %s", exc, exc_info=exc)
         return IncrementalReadScope()
@@ -778,6 +784,9 @@ def build_sync_contract_gate(
     cursor_conflict = cursor_identity_issue(read_scope)
     if cursor_conflict:
         issues.append(cursor_conflict)
+    reconciliation = str(getattr(read_scope, "reconciliation_refusal", "") or "")
+    if reconciliation and reconciliation not in issues:
+        issues.insert(0, reconciliation)
 
     if issues:
         return {

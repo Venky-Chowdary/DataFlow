@@ -15,6 +15,7 @@ destination is left untouched and the job says so.
 from __future__ import annotations
 
 import logging
+import re
 import sqlite3
 from contextlib import closing
 from typing import Any
@@ -651,10 +652,8 @@ def _mode_merges_append(mode: str) -> bool:
         return False
 
 
-# Driver codes for "this table is not there", not "the server is not there".
 # A bare "does not exist" also matches "database/role does not exist" and must
 # not be treated as a confirmed drop (DW-D463).
-_MISSING_OBJECT_CODES = ("1146", "42p01", "(208", " 208)")
 _MISSING_OBJECT_PHRASES = (
     "invalid object name",
     "undefined table",
@@ -667,19 +666,42 @@ _MISSING_OBJECT_PHRASES = (
 def _missing_object_error(exc: BaseException) -> bool:
     """True when the driver says this table is already gone, not unreachable.
 
-    MySQL 1146, PostgreSQL 42P01, and SQL Server 208. A database, role, or
-    schema that does not exist is a different failure and stays unconfirmed.
+    PostgreSQL puts 42P01 on ``pgcode`` / ``sqlstate``, not always in the
+    text. MySQL 1146 and SQL Server 208 are matched on a word boundary so a
+    longer number cannot collide. Snowflake says ``Object ... does not exist``.
+    A database, role, or schema that does not exist stays unconfirmed.
     """
-    text = str(exc).lower()
-    if any(code in text for code in _MISSING_OBJECT_CODES):
-        return True
-    if any(phrase in text for phrase in _MISSING_OBJECT_PHRASES):
-        return True
-    if "doesn't exist" in text or "does not exist" in text:
-        if any(word in text for word in ("database", "role", "schema", "user")):
+    seen: set[int] = set()
+
+    def _one(err: BaseException) -> bool:
+        if id(err) in seen:
             return False
-        return "table" in text
-    return False
+        seen.add(id(err))
+        code = str(
+            getattr(err, "pgcode", "") or getattr(err, "sqlstate", "") or ""
+        ).upper()
+        if code in {"42P01", "42S02"}:
+            return True
+        text = str(err)
+        if re.search(r"\b1146\b", text) or re.search(r"\b208\b", text):
+            return True
+        if "42P01" in text.upper():
+            return True
+        low = text.lower()
+        if any(phrase in low for phrase in _MISSING_OBJECT_PHRASES):
+            return True
+        if "object" in low and "does not exist" in low:
+            return True
+        if "doesn't exist" in low or "does not exist" in low:
+            if any(word in low for word in ("database", "role", "schema", "user")):
+                return False
+            return "table" in low
+        orig = getattr(err, "orig", None)
+        if isinstance(orig, BaseException) and orig is not err:
+            return _one(orig)
+        return False
+
+    return _one(exc)
 
 
 def _rows_that_may_remain(dest_summary: dict[str, Any]) -> int | None:
@@ -779,39 +801,53 @@ def _clear(destination: Any, dest_summary: dict[str, Any]) -> str:
     dropped_all = False
     unconfirmed_cause = ""
 
-    def _classify_drop(name: str) -> str:
-        """``dropped``, ``unconfirmed``, or ``present`` for one created table."""
-        nonlocal unconfirmed_cause
+    def _classify_drop(name: str) -> tuple[str, str]:
+        """``(dropped|unconfirmed|present, cause)`` for one created table.
+
+        The cause belongs to this table. A quarantine drop must not replace
+        the main table's cause.
+        """
         try:
             dropped = _drop_run_created(db_type, cfg, name, schema)
         except Exception as drop_exc:  # noqa: BLE001
             if _missing_object_error(drop_exc):
-                return "dropped"
-            unconfirmed_cause = "the destination could not be read after the write"
-            return "unconfirmed"
+                return "dropped", ""
+            logger.warning("drop of %s could not be confirmed: %s", name, drop_exc)
+            return "unconfirmed", "the destination could not be read after the write"
         if dropped:
-            return "dropped"
+            return "dropped", ""
         try:
             still = precount_table(db_type, cfg, name)
         except Exception as probe_exc:  # noqa: BLE001
             if _missing_object_error(probe_exc):
-                return "dropped"
-            unconfirmed_cause = "the destination could not be read after the write"
-            return "unconfirmed"
+                return "dropped", ""
+            logger.warning("count of %s could not be confirmed: %s", name, probe_exc)
+            return "unconfirmed", "the destination could not be read after the write"
         if still is None:
-            unconfirmed_cause = (
+            return (
+                "unconfirmed",
                 "this destination did not drop the table and the row count "
-                "could not be taken"
+                "could not be taken",
             )
-            return "unconfirmed"
         if still == 0:
-            return "dropped"
-        return "present"
+            return "dropped", ""
+        return "present", ""
 
     if drop_created:
-        outcomes = {name: _classify_drop(name) for name in data_tables}
+        outcomes: dict[str, str] = {}
+        main_cause = ""
+        for name in data_tables:
+            state, why = _classify_drop(name)
+            outcomes[name] = state
+            if state == "unconfirmed" and not main_cause:
+                main_cause = why
+        quarantine_drop: list[dict[str, str]] = []
         for litter in dlq_tables:
-            _classify_drop(litter)
+            state, why = _classify_drop(litter)
+            quarantine_drop.append({"table": litter, "result": state, "cause": why})
+        if quarantine_drop:
+            dest_summary["quarantine_drop"] = quarantine_drop
+        unconfirmed_cause = main_cause
         if outcomes and all(state == "dropped" for state in outcomes.values()):
             dest_summary["partial_batch_removed"] = True
             dest_summary["partial_batch_rows_after_undo"] = 0
@@ -847,11 +883,11 @@ def _clear(destination: Any, dest_summary: dict[str, Any]) -> str:
             if not _missing_object_error(_probe_exc):
                 raise
             _probe = 0
-        if _probe is None:
-            return _unconfirmed_cleanup_note(
-                dest_summary,
-                cause="the row count could not be taken after the write",
-            )
+        # An unknown count is not proof the table is empty, but this run
+        # found the destination empty before it wrote. Deleting every row is
+        # still a true rollback. Mark the cleanup unconfirmed only when that
+        # DELETE fails or the count after it is unknown (BigQuery's client
+        # path counts, then deletes).
         if _probe == 0:
             removed = True
             remaining_after.append(0)
@@ -865,11 +901,17 @@ def _clear(destination: Any, dest_summary: dict[str, Any]) -> str:
                 job_id=str(dest_summary.get("job_id") or ""),
             )
         except Exception as del_exc:  # noqa: BLE001
-            if not _missing_object_error(del_exc):
-                raise
-            removed = True
-            remaining_after.append(0)
-            continue
+            if _missing_object_error(del_exc):
+                removed = True
+                remaining_after.append(0)
+                continue
+            if _probe is None:
+                logger.warning("delete of uncounted %s failed: %s", _t, del_exc)
+                return _unconfirmed_cleanup_note(
+                    dest_summary,
+                    cause=f"the delete failed ({del_exc})",
+                )
+            raise
         removed_any = removed_any or removed
         after_delete = precount_table(db_type, cfg, _t)
         if after_delete is None:
@@ -1102,11 +1144,12 @@ def _clear_object_store(
     # cursor and the next run would skip rows that are gone (DW-D463). A
     # delete that did not return is unconfirmed and waits for the next read.
     if deleted and not error:
+        # The rewind runs after this note, and it adds the watermark sentence.
+        # Saying it here as well claimed a rollback that had not happened yet.
         dest_summary["partial_batch_removed"] = True
         return (
             "The partial object was deleted, but the bucket could not be listed "
-            "afterwards. The incremental watermark was rolled back so the next "
-            "run does not skip those rows."
+            "afterwards, so this run does not claim the bucket is empty."
         )
     return _unconfirmed_cleanup_note(
         dest_summary,

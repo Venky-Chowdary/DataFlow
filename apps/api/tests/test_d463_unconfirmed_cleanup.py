@@ -199,11 +199,65 @@ def test_object_store_delete_then_failed_listing_rewinds(monkeypatch):
 def test_database_or_role_missing_is_not_a_confirmed_table_drop():
     from services.batch_undo import _missing_object_error
 
+    class _Pg(Exception):
+        pgcode = "42P01"
+
     assert _missing_object_error(RuntimeError("role \"app\" does not exist")) is False
     assert _missing_object_error(RuntimeError("database \"app\" does not exist")) is False
     assert _missing_object_error(RuntimeError("(1146, \"Table 'app.orders' doesn't exist\")")) is True
-    assert _missing_object_error(RuntimeError("relation \"orders\" does not exist\n42P01")) is True
+    assert _missing_object_error(RuntimeError("error 11460 is unrelated")) is False
+    assert _missing_object_error(_Pg("relation \"orders\" does not exist")) is True
+    assert _missing_object_error(RuntimeError("Object 'DB.SCH.T' does not exist")) is True
     assert _missing_object_error(RuntimeError("Invalid object name 'dbo.orders'. (208)")) is True
+
+
+def test_validate_shows_a_pending_reconciliation_as_a_blocker():
+    from services.cleanup_reconciliation import CleanupReconciliationNeeded
+    from services.preflight_cursor_gate import build_sync_contract_gate, resolve_read_scope
+    from services.sync_cursor import IncrementalReadScope
+
+    gate = build_sync_contract_gate(
+        [{"name": "orders", "sync_mode": "incremental_append", "cursor_field": "id", "selected": True}],
+        sync="incremental_append",
+        validation="strict",
+        dest="mysql",
+        src="postgresql",
+        kind="database",
+        source_columns=["id"],
+        pass_status="pass",
+        block_status="block",
+        read_scope=IncrementalReadScope(
+            reconciliation_refusal=(
+                "The previous run could not confirm cleanup of orders: "
+                "the destination could not be read after the write."
+            ),
+        ),
+    )
+    assert gate["status"] == "block"
+    assert "could not confirm cleanup" in gate["message"]
+
+    def _raise(**_kwargs):
+        raise CleanupReconciliationNeeded("pending reconciliation: count failed")
+
+    import services.preflight_cursor_gate as gate_mod
+
+    original = gate_mod.resolve_incremental_read_scope
+    gate_mod.resolve_incremental_read_scope = _raise
+    try:
+        scope = resolve_read_scope(
+            sync_mode="incremental_append",
+            stream_contracts=[{"name": "orders", "sync_mode": "incremental_append",
+                               "cursor_field": "id", "selected": True}],
+            source_format="postgresql",
+            source_config={"database": "app"},
+            source_table="orders",
+            destination_db_type="mysql",
+            destination_config={"database": "app", "host": "db"},
+            destination_table="orders",
+        )
+    finally:
+        gate_mod.resolve_incremental_read_scope = original
+    assert "count failed" in scope.reconciliation_refusal
 
 
 def test_next_incremental_run_settles_the_marker_before_reading(tmp_path, monkeypatch):

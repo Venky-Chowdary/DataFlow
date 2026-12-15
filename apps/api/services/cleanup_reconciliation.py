@@ -15,7 +15,10 @@ before it reads the source.
 
 from __future__ import annotations
 
+import logging
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 
 class CleanupReconciliationNeeded(ValueError):
@@ -51,30 +54,46 @@ def remember_unconfirmed_cleanup(dest_summary: dict[str, Any]) -> None:
     set_watermark(cursor_key, str(current), metadata=meta)
 
 
-def _live_count(destination: Any, dest_type: str, table: str) -> tuple[int | None, bool]:
-    """``(count, missing)``. ``count is None`` means the destination could not be read."""
+def _live_count(
+    destination: Any, dest_type: str, table: str
+) -> tuple[int | None, bool, str]:
+    """``(count, missing, error)``. ``count is None`` means it could not be counted.
+
+    Validate passes a plain connector dict. Execute passes an endpoint.
+    The error text is the driver message, kept for the refusal.
+    """
     if destination is None or not table:
-        return None, False
+        return None, False, "no destination was supplied to count"
     from services.batch_undo import _missing_object_error
     from services.dest_precount import count_dialect, precount_table
-    from src.transfer.adapters import resolve_connector_config
 
-    try:
-        cfg = resolve_connector_config(destination)
-    except Exception:
-        return None, False
+    if isinstance(destination, dict):
+        cfg = destination
+    else:
+        from src.transfer.adapters import resolve_connector_config
+
+        try:
+            cfg = resolve_connector_config(destination)
+        except Exception as exc:  # noqa: BLE001 - config resolution has no shared error type
+            logger.warning(
+                "cleanup reconciliation could not read %s config: %s", table, exc
+            )
+            return None, False, str(exc)
     dialect = count_dialect(
-        dest_type or str(getattr(destination, "format", "") or "")
+        dest_type or str(cfg.get("type") or cfg.get("format") or "")
     )
     try:
         count = precount_table(dialect, cfg, table)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - drivers raise their own error types
         if _missing_object_error(exc):
-            return 0, True
-        return None, False
+            return 0, True, ""
+        logger.warning(
+            "cleanup reconciliation count failed for %s: %s", table, exc, exc_info=exc
+        )
+        return None, False, str(exc)
     if count is None:
-        return None, False
-    return int(count), False
+        return None, False, "this engine does not report a row count"
+    return int(count), False, ""
 
 
 def settle_cleanup_marker(
@@ -93,7 +112,7 @@ def settle_cleanup_marker(
     table_name = str(marker.get("table") or table or "the destination")
     cause = str(marker.get("cause") or "cleanup could not be confirmed")
     expected = marker.get("rows_may_remain")
-    count, missing = _live_count(destination, dest_type, table_name)
+    count, missing, count_error = _live_count(destination, dest_type, table_name)
     from services.sync_cursor import clear_watermark, set_watermark
 
     # File-backed cursors merge metadata, so omitting the key would leave it.
@@ -110,10 +129,12 @@ def settle_cleanup_marker(
         set_watermark(cursor_key, str(watermark), metadata=kept)
         return watermark, kept
     if count is None:
+        detail = count_error or "this engine does not report a row count"
         raise CleanupReconciliationNeeded(
             f"The previous run could not confirm cleanup of {table_name}: {cause}. "
-            "This run could not read the destination either, so it will not guess "
-            f"whether {expected} row(s) remain. Reconcile {table_name}, then run again."
+            f"This run could not count the destination ({detail}). "
+            "Truncate the table, run a full refresh, or reset the cursor "
+            f"({cursor_key}) before the next incremental run."
         )
     raise CleanupReconciliationNeeded(
         f"The previous run could not confirm cleanup of {table_name}: {cause}. "
