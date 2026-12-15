@@ -1568,8 +1568,9 @@ def propagated_mapping_entry(
         "assignment_strategy": "create_compatible_new",
         "propagate_reason": reason,
     }
-    if name in (source_schema or {}):
-        entry["source_type"] = (source_schema or {})[name]
+    typed = ci_get(source_schema or {}, name)
+    if typed:
+        entry["source_type"] = typed
     if renamed_from:
         entry["renamed_from"] = renamed_from
     return entry
@@ -1603,6 +1604,55 @@ def adopt_unmapped_columns(
         covered.add(name.lower())
         applied.append(entry)
     return planned, applied
+
+
+def carry_propagated_source_columns(
+    mappings: list[dict[str, Any]] | None,
+    *,
+    source_columns: list[str],
+    source_schema: dict[str, str] | None = None,
+    dest_db: str = "",
+) -> list[dict[str, Any]]:
+    """Carry unmapped source columns when there is no live DDL contract to ALTER.
+
+    That is a destination this run creates (D456), an object the run recreates,
+    and every sink with no column DDL, including a sample that returned no
+    fields (D462). A column the operator declared omitted is already covered
+    and is not carried. Each carried column is stamped with the destination
+    engine's CREATE type for the source catalog type, the same invent path as
+    any other new column, so a ``DECIMAL(12,2)`` is not stored as text.
+    """
+    planned, adopted = adopt_unmapped_columns(
+        mappings, source_columns=source_columns, source_schema=source_schema
+    )
+    if not adopted:
+        return planned
+    from services.decision_kernel.invent import stamp_additive_mapping_types
+
+    stamped, unstamped = stamp_additive_mapping_types(
+        adopted,
+        dest_db=dest_db,
+        live_dest_types={},
+        source_types=dict(source_schema or {}),
+        samples_by_source={},
+        backfill_new_fields=True,
+        dest_table_exists=False,
+    )
+    if unstamped:
+        # A type the engine cannot invent must not fall through as an untyped
+        # column. The job stops before the write and names the column.
+        raise ValueError(
+            "Propagated column(s) "
+            + ", ".join(unstamped[:5])
+            + f" have no faithful {dest_db or 'destination'} type for the source catalog type."
+        )
+    by_source = {str(row.get("source") or "").lower(): row for row in stamped}
+    return [
+        by_source[str(row.get("source") or "").lower()]
+        if row.get("propagated") and str(row.get("source") or "").lower() in by_source
+        else row
+        for row in planned
+    ]
 
 
 def apply_propagate_mappings(
