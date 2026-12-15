@@ -388,10 +388,20 @@ def _plan_schema_auto_propagate(
     # policy still carries a source column the stored map does not name (D462).
     dest_format = str(getattr(request.destination, "format", "") or "")
     declares_ddl = dest_declares_column_ddl(dest_format)
+    # A document collection that exists can still come back with an empty
+    # profile: the first sample raced and saw no documents (D462). table_exists
+    # is already true in that probe. An empty profile on a sink that does not
+    # exist yet stays a create from the stored map.
+    from src.transfer.source_column_coverage import DEST_EXISTED_PROBE_KEY
+
+    existed = (
+        (getattr(request.destination, "extra", None) or {}).get(DEST_EXISTED_PROBE_KEY)
+        is True
+    )
     if (
-        dest_schema_types
-        and not declares_ddl
+        not declares_ddl
         and schema_policy in PROPAGATE_POLICIES
+        and (dest_schema_types or existed)
     ):
         mappings, _adopted = adopt_unmapped_columns(
             mappings, source_columns=columns, source_schema=schema
