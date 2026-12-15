@@ -34,7 +34,7 @@ import {
   campaignBadgeClass,
   campaignLabel,
 } from "../lib/contractBreakerUi";
-import { computeJobTrustScore } from "../lib/jobTrustScore";
+import { presentedJobTrust } from "../lib/jobTrustScore";
 import { PERMISSIONS, useWriteGate } from "../lib/PermissionsContext";
 import { destHeadline } from "../lib/conservationLedger";
 import { LoadHistoryPanel } from "./transfer/LoadHistoryPanel";
@@ -236,7 +236,7 @@ export function PipelineDetailDrawer({
   const syncLabel = formatSyncModeLabel(sched.sync_mode);
   const rejected = Number(lastJob?.rejected_rows ?? 0);
   const coerced = Number(lastJob?.coerced_null_rows ?? 0);
-  const lastTrust = lastJob ? computeJobTrustScore(lastJob) : null;
+  const lastTrust = lastJob ? presentedJobTrust(lastJob) : null;
   const lastDest = destHeadline(lastJob);
   // D204: one "accept as baseline" control. The held panel already offers it
   // when the schedule is stalled on the finding; a caller who may not manage

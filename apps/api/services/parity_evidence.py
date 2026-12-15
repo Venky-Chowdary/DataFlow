@@ -668,6 +668,10 @@ def _count_observations(job: dict[str, Any], ev: TableEvidence) -> list[Observat
                 explained=True,
             ),
         ))
+        if ev.check in {"none", "count_only"}:
+            # The gap is explained, and the table still did not compare values.
+            sentence = f"{declared:,} row(s) were excluded by a declared source filter."
+            ev.note = f"{ev.note} {sentence}".strip() if ev.note else sentence
     if skipped > 0:
         policy = _skip_policy(dest)
         out.append(Observation(

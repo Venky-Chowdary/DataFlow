@@ -10,8 +10,27 @@ from services.job_trust import (
 )
 
 
+def _with_certificate(job: dict) -> dict:
+    """A complete certificate: ddl hash, mapping hash, and connector releases."""
+    out = dict(job)
+    out.setdefault("mapping_proof", {"mapping_hash": "map-1"})
+    dest = dict(out.get("destination_summary") or {})
+    dest.setdefault("ddl_hash", "ddl-1")
+    out["destination_summary"] = dest
+    out.setdefault("connector_versions", {
+        "source": "psycopg 3.2.1",
+        "destination": "snowflake-connector 3.6.0",
+    })
+    recon = out.get("reconciliation")
+    if isinstance(recon, dict) and recon.get("source_checksum_provenance") == "independent_source_reread":
+        recon = dict(recon)
+        recon.setdefault("identity_hash_aligned", True)
+        out["reconciliation"] = recon
+    return out
+
+
 def test_clean_completed_job_high_trust() -> None:
-    trust = compute_job_trust({
+    trust = compute_job_trust(_with_certificate({
         "status": "completed",
         "records_processed": 1000,
         "rejected_rows": 0,
@@ -25,10 +44,34 @@ def test_clean_completed_job_high_trust() -> None:
             "source_checksum": "aaa",
             "target_checksum": "aaa",
         },
-    })
+    }))
     assert trust["score"] >= 90
     assert trust["grade"] == "A"
     assert trust["next_action"]["code"] == "ok"
+
+
+def test_missing_certificate_is_not_grade_a() -> None:
+    """The same clean checksum without ddl, mapping, or connector releases."""
+    trust = compute_job_trust({
+        "status": "completed",
+        "records_processed": 1000,
+        "rejected_rows": 0,
+        "coerced_null_rows": 0,
+        "reconciliation": {
+            "passed": True,
+            "assurance_level": "full_checksum",
+            "source_checksum_provenance": "independent_source_reread",
+            "coverage": "full_checksum",
+            "phase": "post_write_verified",
+            "source_checksum": "aaa",
+            "target_checksum": "aaa",
+            "identity_hash_aligned": True,
+        },
+    })
+    assert trust["score"] < 90
+    assert trust["grade"] != "A"
+    note = next(f["note"] for f in trust["factors"] if f["id"] == "reconcile")
+    assert "certificate will not say proven" in note.lower()
 
 
 def test_passed_without_assurance_not_grade_a() -> None:
@@ -335,7 +378,7 @@ def test_attach_trust_only_on_terminal() -> None:
     attach_trust_to_updates("running", running)
     assert "trust" not in running
 
-    done: dict = {
+    done: dict = _with_certificate({
         "records_processed": 10,
         "rejected_rows": 0,
         "reconciliation": {
@@ -345,7 +388,7 @@ def test_attach_trust_only_on_terminal() -> None:
             "source_checksum": "a",
             "target_checksum": "a",
         },
-    }
+    })
     attach_trust_to_updates("completed", done)
     assert done["trust_score"] >= 90
     assert done["trust"]["grade"] == "A"

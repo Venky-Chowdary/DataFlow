@@ -1,6 +1,6 @@
 import { DtIcon } from "../DtIcon";
 import { Button } from "../ui/Button";
-import { computeJobTrustScore, type JobTrustScore } from "../../lib/jobTrustScore";
+import { presentedJobTrust, type JobTrustScore } from "../../lib/jobTrustScore";
 import type { JobProgress, TransferJob } from "../../lib/types";
 
 interface JobTrustScoreCardProps {
@@ -51,7 +51,7 @@ export function JobTrustScoreCard({
   onOpenPipeline,
   verified,
 }: JobTrustScoreCardProps) {
-  const trust: JobTrustScore = computeJobTrustScore(job as Parameters<typeof computeJobTrustScore>[0]);
+  const trust: JobTrustScore = presentedJobTrust(job as Parameters<typeof presentedJobTrust>[0]);
   if (!trust || Number.isNaN(trust.score)) return null;
 
   const tone = verified === undefined ? trust.tone : verified && trust.tone === "ok" ? "ok" : "muted";

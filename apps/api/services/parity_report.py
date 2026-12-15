@@ -561,11 +561,9 @@ def _table(ev: TableEvidence, diffs: list[dict[str, Any]]) -> dict[str, Any]:
         status = "verifying"
     elif bad:
         status = "unexplained"
-    elif differ and ev.check == "count_only" and not ev.capped and not ev.gate8_unaccounted:
-        # The count gap is entirely a declared exclusion (a source filter, a
-        # quarantine). Values were not compared, and nothing is left unexplained.
-        status = "explained"
     elif ev.check in {"none", "count_only"} or ev.capped or ev.gate8_unaccounted:
+        # A count never compared values. A declared filter may explain the gap
+        # (the note names it) and must not promote the table past unverifiable.
         status = "unverifiable"
     elif differ:
         status = "explained"

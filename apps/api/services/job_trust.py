@@ -588,6 +588,25 @@ def compute_job_trust(job: dict[str, Any] | None) -> dict[str, Any]:
     }
 
 
+def present_job_trust(view: dict[str, Any], source: dict[str, Any] | None = None) -> dict[str, Any]:
+    """The score a reader sees. Recomputed on read.
+
+    ``trust_score`` on the stored document is the audit copy from when the job
+    finished. List and detail responses replace the displayed score and keep
+    that copy as ``trust_score_recorded``. The stored document is not written.
+    """
+    job = source if source is not None else view
+    if not is_terminal_status(str(job.get("status") or "")):
+        return view
+    trust = compute_job_trust(job)
+    recorded = job.get("trust_score")
+    if recorded is not None:
+        view["trust_score_recorded"] = recorded
+    view["trust_score"] = trust["score"]
+    view["trust"] = trust
+    return view
+
+
 def attach_trust_to_updates(status: str, updates: dict[str, Any], *, previous: dict[str, Any] | None = None) -> dict[str, Any]:
     """Merge trust_score into terminal job updates (mutates and returns ``updates``)."""
     if not is_terminal_status(status):

@@ -41,7 +41,11 @@ def test_slim_job_for_list_whitelist_drops_heavy_payload():
     assert slim["rejected_rows"] == 3
     assert slim["row_accounting"]["dest_count"] == 4
     assert slim["row_accounting"]["writer_ack"] == 1000
-    assert slim["trust_score"] == 91
+    from services.job_trust import compute_job_trust
+
+    assert slim["trust_score_recorded"] == 91
+    assert slim["trust_score"] == compute_job_trust(job)["score"]
+    assert job["trust_score"] == 91
     assert "rejected_details" not in slim
     assert "logs" not in slim
     assert "mapping_proof" not in slim

@@ -774,6 +774,9 @@ def get_transfer_job(job_id: str, request: Request):
         hydrate_job_quarantine_sample(job)
         safe = sanitize_job_for_api(job)
         safe["runtime_estimate"] = estimate_for_job_doc(job)
+        from services.job_trust import present_job_trust
+
+        present_job_trust(safe, job)
         return safe
     except HTTPException:
         raise

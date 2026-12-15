@@ -132,6 +132,17 @@ function isAppendDeltaProof(recon: Record<string, unknown> | null | undefined): 
 
 const KEYED_DUPLICATE_POLICIES = new Set(["dedupe_skip", "skip_duplicates", "upsert", "merge"]);
 
+/** The score on screen. The API recomputes it; the client copy is only a fallback. */
+export function presentedJobTrust(job: TrustJobInput | null | undefined): JobTrustScore {
+  const served = job && typeof job === "object"
+    ? (job as TrustJobInput & { trust?: JobTrustScore }).trust
+    : undefined;
+  if (served && typeof served.score === "number" && typeof served.grade === "string" && served.next_action) {
+    return served;
+  }
+  return computeJobTrustScore(job);
+}
+
 export function computeJobTrustScore(job: TrustJobInput | null | undefined): JobTrustScore {
   if (job?.trust && typeof job.trust.score === "number") {
     return job.trust;

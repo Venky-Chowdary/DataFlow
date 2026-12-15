@@ -304,4 +304,7 @@ def slim_job_for_list(job: dict[str, Any] | None) -> dict[str, Any]:
             for k in ("chunk_index", "offset", "rows_processed", "phase", "status", "cursor_column")
             if k in cp
         }
+    from services.job_trust import present_job_trust
+
+    present_job_trust(out, job)
     return out
