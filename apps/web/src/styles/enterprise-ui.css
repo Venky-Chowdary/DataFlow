@@ -9838,6 +9838,11 @@ html.df2-resizing-x * {
   opacity: 0.75;
 }
 
+.df2-trust-score-ring span.is-pending {
+  font-size: 8px;
+  letter-spacing: -0.03em;
+}
+
 .df2-trust-score h3 {
   margin: 0;
   font-size: 15px;

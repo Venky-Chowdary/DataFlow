@@ -5,12 +5,12 @@ import { ConnectorIcon } from "../../app/brand-icons";
 import { CopyIdChip } from "../ui/CopyIdChip";
 import { readJobEventLog } from "../../lib/jobEventLog";
 import { useActiveData } from "../../lib/DataContext";
-import type { Gate8ReconciliationPayload, LoadHistoryReport, TransferResult } from "../../lib/types";
+import type { Gate8ReconciliationPayload, JobProgress, LoadHistoryReport, TransferResult } from "../../lib/types";
 import { LiveEventLog } from "../ui/LiveEventLog";
 import { LoadHistoryPanel } from "./LoadHistoryPanel";
 import { NotificationDeliveryStrip } from "./NotificationDeliveryStrip";
 import { QuarantinePanel } from "./QuarantinePanel";
-import { downloadJobExport, type RepairMapping } from "../../lib/api";
+import { downloadJobExport, fetchJob, type RepairMapping } from "../../lib/api";
 import { exportDownloadTarget, exportRetentionNote } from "../../lib/jobExportDownload";
 import { Gate8ProofCard } from "./Gate8ProofCard";
 import { classifyGate8Status, gate8AppendIdentity, isGate8AppendDelta, isGate8KeyedBatch, isGate8LastStream, presentMultiStreamGate8, type Gate8Reconciliation } from "./gate8Status";
@@ -116,6 +116,31 @@ export function TransferResultDashboard({
 }: TransferResultDashboardProps) {
   const { setActiveData } = useActiveData();
   const [proofOpen, setProofOpen] = useState(false);
+  const [detailTrust, setDetailTrust] = useState<NonNullable<JobProgress["trust"]> | null>(null);
+  useEffect(() => {
+    const id = String(result.job_id || "").trim();
+    setDetailTrust(null);
+    if (!id) return;
+    let cancelled = false;
+    void fetchJob(id)
+      .then((job) => {
+        if (cancelled) return;
+        const trust = job.trust;
+        if (trust && typeof trust.score === "number" && trust.grade && trust.next_action) {
+          setDetailTrust(trust);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setDetailTrust(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [result.job_id]);
+  const servedTrust = detailTrust
+    ?? (result.trust && typeof result.trust.score === "number" && result.trust.grade && result.trust.next_action
+      ? result.trust
+      : null);
   const [exportBusy, setExportBusy] = useState(false);
   const [exportError, setExportError] = useState("");
   const exportTarget = exportDownloadTarget(result);
@@ -548,20 +573,7 @@ export function TransferResultDashboard({
       )}
 
       <JobTrustScoreCard
-        job={{
-          status: result.success
-            ? (rejected > 0 || coercedNull > 0 ? "completed_with_quarantine" : "completed")
-            : "failed",
-          records_processed: rec,
-          rejected_rows: rejected,
-          coerced_null_rows: coercedNull,
-          reconciliation: (gate8Report ?? result.reconciliation) as Record<string, unknown> | undefined,
-          destination_summary: ds as Record<string, unknown> | undefined,
-          mapping_proof: result.mapping_proof,
-          cdc_cursor_gap: result.cdc_cursor_gap,
-          error_code: result.error_code,
-          source_ha_role: result.source_ha_role,
-        }}
+        job={servedTrust ? { trust: servedTrust } : {}}
         onOpenValidate={onOpenValidate}
         onResume={onResume}
         onOpenGate8={() => {

@@ -1,6 +1,6 @@
 import { DtIcon } from "../DtIcon";
 import { Button } from "../ui/Button";
-import { presentedJobTrust, type JobTrustScore } from "../../lib/jobTrustScore";
+import { isPendingJobTrust, presentedJobTrust, type JobTrustScore } from "../../lib/jobTrustScore";
 import type { JobProgress, TransferJob } from "../../lib/types";
 
 interface JobTrustScoreCardProps {
@@ -53,15 +53,22 @@ export function JobTrustScoreCard({
 }: JobTrustScoreCardProps) {
   const trust: JobTrustScore = presentedJobTrust(job as Parameters<typeof presentedJobTrust>[0]);
   if (!trust || Number.isNaN(trust.score)) return null;
+  const pending = isPendingJobTrust(trust);
 
-  const tone = verified === undefined ? trust.tone : verified && trust.tone === "ok" ? "ok" : "muted";
-  const factors = verified
+  const tone = pending
+    ? "muted"
+    : verified === undefined
+      ? trust.tone
+      : verified && trust.tone === "ok"
+        ? "ok"
+        : "muted";
+  const factors = !pending && verified
     ? trust.factors.map((f) =>
         f.id === "reconcile" && f.present ? { ...f, note: "Verified: the Trust Report covers this run." } : f,
       )
     : trust.factors;
   const action =
-    verified && GATE8_ACTIONS.has(trust.next_action.code)
+    !pending && verified && GATE8_ACTIONS.has(trust.next_action.code)
       ? { code: "ok", label: "No action needed", detail: "The Trust Report verdict covers this run." }
       : trust.next_action;
   const cta =
@@ -88,12 +95,12 @@ export function JobTrustScoreCard({
   return (
     <section
       className={`df2-trust-score ${toneClass(tone)} ${compact ? "is-compact" : ""} ${className}`.trim()}
-      aria-label={`Job trust score ${trust.score}`}
+      aria-label={pending ? "Job trust score pending" : `Job trust score ${trust.score}`}
     >
       <div className="df2-trust-score-head">
         <div className="df2-trust-score-ring" aria-hidden>
-          <strong>{trust.score}</strong>
-          <span>{trust.grade}</span>
+          <strong>{pending ? "—" : trust.score}</strong>
+          <span className={pending ? "is-pending" : undefined}>{pending ? "pending" : trust.grade}</span>
         </div>
         <div>
           <h3>Trust score</h3>

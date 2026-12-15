@@ -1,6 +1,7 @@
 /**
  * Composite per-job trust score — mirrors apps/api/services/job_trust.py.
- * Prefer server `job.trust` when present; otherwise compute client-side.
+ * The number on screen is the server's `job.trust`. Until that arrives the
+ * surface says pending and does not grade the job itself.
  */
 
 import {
@@ -47,39 +48,15 @@ type TrustJobInput = {
   trust_score?: number | null;
   mapping_proof?: { mapping_hash?: unknown } | null;
   connector_versions?: { source?: unknown; destination?: unknown } | null;
+  preflight?: {
+    proof_bundle?: { ddl_identity?: { ddl_identity_hash?: unknown } | null } | null;
+  } | null;
   quarantine_closure?: {
     verdict?: string | null;
     open_count?: number | null;
     promoted_count?: number | null;
   } | null;
 };
-function releaseNamed(value: unknown): boolean {
-  return typeof value === "string" && /\d/.test(value);
-}
-
-/** Mirrors ``migration_proven_blockers`` for the client fallback. */
-function certificateRefusesProven(
-  job: TrustJobInput | null | undefined,
-  recon: Record<string, unknown> | null,
-): boolean {
-  if (!recon || !isGate8FullChecksumProof(recon as Gate8Reconciliation)) return false;
-  const provenance = String(recon.source_checksum_provenance || "");
-  const independent =
-    provenance === "independent_source_reread"
-    || recon.source_independently_reread === true
-    || String(recon.checksum_mode || "") === "source_reread";
-  if (independent && recon.identity_hash_aligned !== true) return true;
-  const mappingHash = String(job?.mapping_proof?.mapping_hash || "").trim();
-  const ddl = String(job?.destination_summary?.ddl_hash || "").trim();
-  if (!mappingHash && !ddl) return true;
-  const versions =
-    job?.connector_versions
-    || (job?.destination_summary?.connector_versions as { source?: unknown; destination?: unknown } | undefined)
-    || (recon.connector_versions as { source?: unknown; destination?: unknown } | undefined);
-  if (!versions || !releaseNamed(versions.source) || !releaseNamed(versions.destination)) return true;
-  return false;
-}
-
 function num(value: unknown, fallback = 0): number {
   const n = Number(value);
   return Number.isFinite(n) ? n : fallback;
@@ -161,15 +138,48 @@ function isAppendDeltaProof(recon: Record<string, unknown> | null | undefined): 
 
 const KEYED_DUPLICATE_POLICIES = new Set(["dedupe_skip", "skip_duplicates", "upsert", "merge"]);
 
-/** The score on screen. The API recomputes it; the client copy is only a fallback. */
+/** Shown until the job detail or the stream frame carries `trust`. */
+export function pendingJobTrust(): JobTrustScore {
+  const note = "Waiting for the server trust score.";
+  return {
+    score: 0,
+    grade: "pending",
+    tone: "muted",
+    confidence: "low",
+    factors: [
+      { id: "completeness", label: "Completeness", score: null, weight: 0.25, note, present: false },
+      { id: "quarantine", label: "Quarantine", score: null, weight: 0.25, note, present: false },
+      { id: "coercion", label: "Coercion", score: null, weight: 0.1, note, present: false },
+      { id: "reconcile", label: "Reconcile", score: null, weight: 0.3, note, present: false },
+      { id: "freshness", label: "Freshness", score: null, weight: 0.1, note, present: false },
+    ],
+    next_action: {
+      code: "pending",
+      label: "Trust score pending",
+      detail: "The score shown here is the one the server computed for this job.",
+    },
+  };
+}
+
+export function isPendingJobTrust(trust: { grade?: string | null } | null | undefined): boolean {
+  return trust?.grade === "pending";
+}
+
+/** The score on screen. Only the server's `job.trust`. Otherwise pending. */
 export function presentedJobTrust(job: TrustJobInput | null | undefined): JobTrustScore {
   const served = job && typeof job === "object"
     ? (job as TrustJobInput & { trust?: JobTrustScore }).trust
     : undefined;
-  if (served && typeof served.score === "number" && typeof served.grade === "string" && served.next_action) {
+  if (
+    served
+    && typeof served.score === "number"
+    && typeof served.grade === "string"
+    && served.grade !== "pending"
+    && served.next_action
+  ) {
     return served;
   }
-  return computeJobTrustScore(job);
+  return pendingJobTrust();
 }
 
 export function computeJobTrustScore(job: TrustJobInput | null | undefined): JobTrustScore {
@@ -411,16 +421,6 @@ export function computeJobTrustScore(job: TrustJobInput | null | undefined): Job
     score = Math.min(score, 84);
   } else if (!fullProof) {
     score = Math.min(score, 89);
-  }
-  // Same certificate refusal as migration_proven_blockers: a full checksum
-  // with no mapping hash and no ddl hash, no connector release, or an
-  // independent re-read that never aligned identity, is not grade A.
-  if (certificateRefusesProven(job, recon)) {
-    score = Math.min(score, 89);
-    const reconcile = factors.find((f) => f.id === "reconcile");
-    if (reconcile) {
-      reconcile.note = `${reconcile.note || ""} The certificate will not say proven.`.trim();
-    }
   }
 
   const covered = 3 + factors.filter((f) => f.present === true).length;

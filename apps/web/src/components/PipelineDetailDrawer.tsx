@@ -34,7 +34,7 @@ import {
   campaignBadgeClass,
   campaignLabel,
 } from "../lib/contractBreakerUi";
-import { presentedJobTrust } from "../lib/jobTrustScore";
+import { isPendingJobTrust, presentedJobTrust } from "../lib/jobTrustScore";
 import { PERMISSIONS, useWriteGate } from "../lib/PermissionsContext";
 import { destHeadline } from "../lib/conservationLedger";
 import { LoadHistoryPanel } from "./transfer/LoadHistoryPanel";
@@ -254,7 +254,7 @@ export function PipelineDetailDrawer({
     || !sched.enabled
     || breakerOpen
     || campaign?.verdict === "diverging"
-    || (lastTrust != null && lastTrust.score < 60);
+    || (lastTrust != null && !isPendingJobTrust(lastTrust) && lastTrust.score < 60);
 
   const liveCampaign = campaign || sched.fidelity_campaign;
   const campaignVerdict = liveCampaign?.verdict;
@@ -603,9 +603,7 @@ export function PipelineDetailDrawer({
                 className={lastTrust.tone === "danger" ? "df2-text-warn" : undefined}
                 title={lastTrust.next_action.detail}
               >
-                {lastTrust.score}
-                {" · "}
-                {lastTrust.grade}
+                {isPendingJobTrust(lastTrust) ? "pending" : `${lastTrust.score} · ${lastTrust.grade}`}
               </strong>
             </div>
           )}

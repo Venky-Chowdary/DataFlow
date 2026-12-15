@@ -6718,6 +6718,7 @@ export function TransferPage({
       row_accounting: job.row_accounting,
       explanation: job.explanation,
       mapping_proof: job.mapping_proof,
+      trust: job.trust,
       ddl_executed: job.ddl_executed ?? job.ddl_log,
       // The server stamps its lines in UTC; the session copy is already local.
       event_log: job.event_log?.length
