@@ -70,9 +70,10 @@ def test_the_preview_rows_a_plan_judges_block_as_execute_does(dest: str, carrier
     preview = [{k: _jsonify_value(v) for k, v in row.items()} for row in reader]
     assert preview[0]["dt"] == "2026-01-01T00:00:00.1234567"
     assert preview[1]["dt"] == "2026-01-01T00:00:00.0000001"
-    execute_verdict = _fidelity_blockers(reader, dest, carrier)
-    assert execute_verdict, "Execute's rows carry a used 7th digit: a Risk Contract item"
-    assert _fidelity_blockers(preview, dest, carrier) == execute_verdict
+    # A used 7th digit into a max-fsp column is a truncation warning, not a
+    # fidelity block. Plan and Execute still agree (D468).
+    assert _fidelity_blockers(reader, dest, carrier) == []
+    assert _fidelity_blockers(preview, dest, carrier) == []
 
 
 def test_a_seventh_digit_of_zero_is_not_a_loss_on_either_side() -> None:

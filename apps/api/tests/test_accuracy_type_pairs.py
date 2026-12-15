@@ -53,6 +53,11 @@ FIVE = [
 def test_the_old_carrier_is_not_graded_safe(engine, src, dest, old) -> None:
     population = SEVENTH if src.startswith("datetime2") else None
     conv, lossy, _sem = _grade(engine, src, dest, old, population)
+    if src.startswith("datetime2"):
+        # A 7th digit into TIMESTAMP(6) is truncated, not a risk contract (D468).
+        assert lossy is False, conv
+        assert "truncat" in conv.get("unmeasured_loss", ""), conv
+        return
     assert lossy is True
     assert conv["conversion_class"] not in SAFE, conv
 
@@ -84,9 +89,10 @@ def test_create_new_reason_for_a_7_digit_tick_is_not_lossless() -> None:
         assert "lossless" not in text and "truncated" in text, text
 
 
-def test_a_measured_seventh_digit_needs_a_risk_contract() -> None:
+def test_a_measured_seventh_digit_is_truncated_not_a_risk_contract() -> None:
     conv, lossy, _ = _grade("sqlserver", "datetime2(7)", "postgresql", "TIMESTAMP(6)", SEVENTH)
-    assert lossy and conv["requires_risk_contract"] is True
+    assert lossy is False and conv["requires_risk_contract"] is False, conv
+    assert "truncat" in conv.get("unmeasured_loss", ""), conv
     clean, lossy2, _ = _grade("sqlserver", "datetime2(7)", "postgresql", "TIMESTAMP(6)",
                               ["2024-01-01 10:00:00.123456"])
     assert not lossy2

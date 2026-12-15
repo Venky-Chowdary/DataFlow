@@ -11,7 +11,7 @@ SQL Server ``tinyint`` → MySQL ``TINYINT``   128..255 (unsigned into signed)
 Oracle ``DATE`` → PostgreSQL ``DATE``        the time of day
 MySQL ``timestamp`` → PostgreSQL ``TIMESTAMP``  the instant's zone
 PostgreSQL ``numeric`` → MySQL ``DECIMAL(38,15)``  digits past 23.15
-SQL Server ``datetime2(7)`` → PG ``TIMESTAMP(6)``  the 100 ns digit
+SQL Server ``datetime2(7)`` → PG ``TIMESTAMP(6)``  the 100 ns digit is truncated, not lossy (D468)
 ==========================================  ==================================
 
 They were deferred because each target is what create-new emitted, so grading
@@ -46,7 +46,6 @@ PAIRS = [
     ("oracle", "DATE", "postgresql", "DATE", None),
     ("mysql", "timestamp", "postgresql", "TIMESTAMP", None),
     ("postgresql", "numeric", "mysql", "DECIMAL(38,15)", None),
-    ("sqlserver", "datetime2(7)", "postgresql", "TIMESTAMP(6)", SEVENTH_DIGIT),
 ]
 
 
@@ -93,7 +92,8 @@ def test_create_new_emits_a_carrier_that_keeps_every_value(engine, src, dest, ex
 
 def test_datetime2_into_postgres_microseconds_is_judged_on_the_values():
     kw = {"dest_db": "postgresql", "source_db": "sqlserver", "dest_table_exists": True}
-    assert is_lossy_coercion("datetime2(7)", "TIMESTAMP(6)", population=SEVENTH_DIGIT, **kw) is True
+    # A measured 7th digit into TIMESTAMP(6) is truncated, not lossy (D468).
+    assert is_lossy_coercion("datetime2(7)", "TIMESTAMP(6)", population=SEVENTH_DIGIT, **kw) is False
     assert is_lossy_coercion("datetime2(7)", "TIMESTAMP(6)", population=MICROS_ONLY, **kw) is False
     # Unmeasured: the dialect-default tick stays runnable (D-route exemption).
     assert is_lossy_coercion("datetime2(7)", "TIMESTAMP(6)", **kw) is False

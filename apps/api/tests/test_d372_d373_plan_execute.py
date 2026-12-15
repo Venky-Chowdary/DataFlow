@@ -1,10 +1,11 @@
 """D372 and D373: plan and execute use the same fidelity and reversibility rules.
 
 datetime2(7) into a 6-digit carrier is judged on the measured values by the
-one shared predicate plan and execute both call: a non-zero 7th digit is a
-risk contract on every new and existing PostgreSQL/MySQL target, a 7th digit
-of 0 is not a value loss, and the unmeasured SQL Server default tick is the
-product's own create-new carrier (no microsecond engine holds 100 ns).
+one shared predicate plan and execute both call: a non-zero 7th digit into a
+column already at the engine maximum is truncated and disclosed, not a risk
+contract (D468). A 7th digit of 0 is not a value loss, and the unmeasured
+SQL Server default tick is the product's own create-new carrier (no
+microsecond engine holds 100 ns).
 A schedule that requires reversibility is refused at create when a transform
 cannot be undone.
 """
@@ -31,9 +32,13 @@ from services.reversibility_schedule import (  # noqa: E402
 def test_datetime2_7_into_6_digits_is_flagged_until_values_fit() -> None:
     seventh = ["2026-01-01 00:00:00.1234567", "2026-01-01 00:00:00.0000001"]
     for dest, carrier in (("mysql", "DATETIME(6)"), ("postgresql", "TIMESTAMP(6)")):
-        assert temporal_precision_would_narrow(
+        assert not temporal_precision_would_narrow(
             "TIMESTAMP_NTZ(7)", carrier, dest_db=dest, population=seventh,
         )
+        note = temporal_tick_disclosure(
+            "TIMESTAMP_NTZ(7)", carrier, dest_db=dest, column="dt", population=seventh,
+        )
+        assert "2 value(s)" in note and "truncat" in note, note
         # The 7th digit is 0: the profiler says this value is not lossy.
         assert not temporal_precision_would_narrow(
             "TIMESTAMP_NTZ(7)", carrier, dest_db=dest,
@@ -62,19 +67,23 @@ def test_plan_and_execute_grade_new_and_existing_targets_alike() -> None:
             )
             for exists in (False, True)
         }
-        assert verdicts == {True}, (dest, verdicts)
+        assert verdicts == {False}, (dest, verdicts)
 
 
 def test_the_tick_disclosure_follows_what_was_measured() -> None:
-    """Observed 7th digit: lossy, no note. Every row read, none has one: nothing.
+    """Observed 7th digit: truncated and named. Every row read, none has one: nothing.
     A sample or no measurement: disclosed, naming the column."""
     sampled_fit = ["2026-01-01 00:00:00.1234560", None]
     for dest, carrier in (("mysql", "DATETIME(6)"), ("postgresql", "TIMESTAMP(6)")):
         seventh = ["2026-01-01 00:00:00.1234567"]
-        assert temporal_precision_would_narrow("datetime2(7)", carrier, dest_db=dest, population=seventh)
-        assert temporal_tick_disclosure(
-            "datetime2(7)", carrier, dest_db=dest, population=seventh, population_complete=True
-        ) == ""
+        assert not temporal_precision_would_narrow(
+            "datetime2(7)", carrier, dest_db=dest, population=seventh
+        )
+        observed = temporal_tick_disclosure(
+            "datetime2(7)", carrier, dest_db=dest, population=seventh, population_complete=True,
+            column="dt",
+        )
+        assert "1 value(s)" in observed and "truncat" in observed, observed
         assert temporal_tick_disclosure(
             "datetime2(7)", carrier, dest_db=dest, population=sampled_fit, population_complete=True
         ) == ""
