@@ -140,3 +140,52 @@ def test_plan_then_run_keeps_leading_zeros(transfer_client, local_object_store, 
 
     _run(f"d319_plain_{token}", None)
     _run(f"d319_signed_{token}", _ACCEPTANCE)
+
+
+def test_run_without_mappings_skips_acceptance_and_fails_on_the_blocker(
+    transfer_client, tmp_path, caplog
+):
+    """No mappings plus risk_acceptance is 200. The job still fails its blocker."""
+    import logging
+
+    # An existing BIGINT column cannot hold 007. That is a real preflight
+    # blocker. The acceptance names qty but is not applied, because this run
+    # has no mappings yet, so it must not clear the blocker.
+    db_path = tmp_path / "blocked.db"
+    with sqlite3.connect(db_path) as db:
+        db.execute("CREATE TABLE t (id INTEGER, qty BIGINT)")
+    lines = ["id,qty"]
+    for i in range(1, 30):
+        lines.append(f"{i},{i}")
+    lines.append("30,007")
+    caplog.set_level(logging.WARNING)
+    resp = transfer_client.post(
+        "/api/v1/transfer/run",
+        data={
+            "source_kind": "file",
+            "source_format": "csv",
+            "dest_kind": "database",
+            "dest_format": "sqlite",
+            "dest_database": str(db_path),
+            "dest_table": "t",
+            "sync_mode": "full_refresh_append",
+            "validation_mode": "strict",
+            "async_mode": "true",
+            "risk_acceptance": json.dumps({
+                **_ACCEPTANCE,
+                "columns": ["qty"],
+            }),
+        },
+        files={"file": ("codes.csv", ("\n".join(lines) + "\n").encode(), "text/csv")},
+    )
+    assert resp.status_code == 200, resp.text
+    assert "risk_acceptance" not in resp.text.lower()
+    job = _wait_job(str(resp.json().get("job_id") or ""))
+    assert str(job.get("status") or "") == "failed", (job.get("status"), job.get("error"))
+    error = str(job.get("error") or "")
+    assert "risk_acceptance" not in error.lower(), error
+    assert "Blocking issues" in error, error
+    assert any(
+        "risk_acceptance was not applied" in r.getMessage()
+        for r in caplog.records
+    ), [r.getMessage() for r in caplog.records]
