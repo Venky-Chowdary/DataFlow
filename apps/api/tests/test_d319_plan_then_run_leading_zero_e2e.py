@@ -145,12 +145,16 @@ def test_plan_then_run_keeps_leading_zeros(transfer_client, local_object_store, 
 def test_run_without_mappings_skips_acceptance_and_fails_on_the_blocker(
     transfer_client, tmp_path, caplog
 ):
-    """No mappings plus risk_acceptance is 200. The job still fails its blocker."""
+    """No mappings plus risk_acceptance is 200. The job still refuses 007.
+
+    Strict mode holds the cell out at write ("keeps a leading zero") instead
+    of stopping at a preflight "Blocking issues" gate. Nothing is written.
+    """
     import logging
 
-    # An existing BIGINT column cannot hold 007. That is a real preflight
-    # blocker. The acceptance names qty but is not applied, because this run
-    # has no mappings yet, so it must not clear the blocker.
+    # An existing BIGINT column cannot hold 007. The acceptance names qty but
+    # is not applied, because this run has no mappings yet, so it must not
+    # clear the refusal.
     db_path = tmp_path / "blocked.db"
     with sqlite3.connect(db_path) as db:
         db.execute("CREATE TABLE t (id INTEGER, qty BIGINT)")
@@ -184,7 +188,10 @@ def test_run_without_mappings_skips_acceptance_and_fails_on_the_blocker(
     assert str(job.get("status") or "") == "failed", (job.get("status"), job.get("error"))
     error = str(job.get("error") or "")
     assert "risk_acceptance" not in error.lower(), error
-    assert "Blocking issues" in error, error
+    assert "keeps a leading zero" in error and "007" in error, error
+    with sqlite3.connect(db_path) as db:
+        written = db.execute("SELECT COUNT(*) FROM t").fetchone()[0]
+    assert written == 0, written
     assert any(
         "risk_acceptance was not applied" in r.getMessage()
         for r in caplog.records

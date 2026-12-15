@@ -2657,10 +2657,14 @@ def apply_transform(
 
     A plain text cell under a canonical cast is answered by
     ``services.cell_fastpath.fast_transform`` (the same result).
+
+    ``apply_transform("007", "integer")`` returns ``7``. That is the cast the
+    operator asked for (D40, D123). It does not quarantine. A numeric column
+    that receives the original text must still refuse it at bind
+    (``normalize_sql_bind_value`` and ``leading_zero_numeric_bind_error``),
+    or ``007`` is stored as 7 (D467). A caller that keeps only the transformed
+    integer and drops the source text skips that check.
     """
-    # An explicit integer/decimal cast rewrites 001 to 1. That is the cast the
-    # operator asked for (D40, D123). A numeric column that receives the original
-    # text is refused later, at bind, so 007 is not stored as 7 (D467).
     fast = _cell_fastpath.fast_transform(raw, transform)
     if fast is not _cell_fastpath.MISS:
         return fast

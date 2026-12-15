@@ -638,8 +638,9 @@ def leading_zero_identifier(text: str) -> bool:
     A comma or dot in that second place is a fraction (``0,5`` / ``0.5``).
     An exponent (``e`` / ``E``) is a number. A decimal token is an identifier
     only when the digits before the separator are a run of 2 or more that
-    starts with ``0`` and contains a non-zero digit (``007.5``). A run of only
-    zeros (``00.5``) is the number zero.
+    starts with ``0`` and contains a non-zero digit (``007.5``, ``01,5``).
+    Storing those would drop the padding (``01,5`` → 1.5). A run of only
+    zeros (``00.5``, ``00,5``) is the number zero.
     """
     if not isinstance(text, str):
         text = str(text or "")

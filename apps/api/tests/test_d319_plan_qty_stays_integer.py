@@ -79,8 +79,14 @@ def test_signed_leading_zero_is_an_identifier_not_a_quarantine_stray():
     assert not leading_zero_identifier("-0")
     assert not leading_zero_identifier("0.5")
     # A fraction, a decimal comma, and an exponent are numbers (D467).
-    for number in ("0,5", "0,07", "0,500", "00.5", "01e3", "0e5", "0E0", "12,50"):
+    for number in ("0,5", "0,07", "0,500", "00.5", "00,5", "01e3", "0e5", "0E0", "12,50"):
         assert not leading_zero_identifier(number), number
+    # A 2+ digit integer part that starts with 0 and is not all zeros is
+    # padding. '01,5' and '007.5' would store 1.5 and 7.5 and drop the zero,
+    # so they stay identifiers. '0,5' and '00.5' are the number zero (D467).
+    assert leading_zero_identifier("01,5")
+    assert leading_zero_identifier("007.5")
+    assert leading_zero_identifier("+01.50")
     from services.transform_engine import apply_transform
 
     for number in ("0,5", "0,07", "00.5", "0e5", "01e3"):
