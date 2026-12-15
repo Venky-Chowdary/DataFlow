@@ -934,39 +934,39 @@ def _introspect_sqlserver(**kwargs) -> dict[str, Any]:
                     else ([], None)
                 )
                 result = {
-                "ok": True,
-                "columns": columns,
-                "tables": tables,
-                "schema": schema,
-                "primary_key_columns": unique_meta.get("primary_key_columns") or [],
-                "primary_key_observed": (
-                    unique_meta.get("primary_key_observed") is True
-                    and all(
-                        str(pk).casefold() in {
-                            str(column.get("name") or "").casefold() for column in columns
-                        }
-                        for pk in unique_meta.get("primary_key_columns") or []
-                    )
-                ),
-                "primary_key_error": str(unique_meta.get("primary_key_error") or ""),
-                "unique_keys": unique_meta.get("unique_keys") or [],
-                "foreign_keys": foreign_keys,
-                "foreign_keys_meta": foreign_keys_meta,
-                "physical_storage": (
-                    probe_physical_storage("sqlserver", live, schema, table).to_dict()
-                    if columns
-                    else None
-                ),
-                "check_constraints_meta": (
-                    probe_check_constraints("sqlserver", live, schema, table).to_dict()
-                    if columns
-                    else None
-                ),
-                "indexes_meta": (
-                    probe_secondary_indexes("sqlserver", live, schema, table).to_dict()
-                    if columns
-                    else None
-                ),
+                    "ok": True,
+                    "columns": columns,
+                    "tables": tables,
+                    "schema": schema,
+                    "primary_key_columns": unique_meta.get("primary_key_columns") or [],
+                    "primary_key_observed": (
+                        unique_meta.get("primary_key_observed") is True
+                        and all(
+                            str(pk).casefold() in {
+                                str(column.get("name") or "").casefold() for column in columns
+                            }
+                            for pk in unique_meta.get("primary_key_columns") or []
+                        )
+                    ),
+                    "primary_key_error": str(unique_meta.get("primary_key_error") or ""),
+                    "unique_keys": unique_meta.get("unique_keys") or [],
+                    "foreign_keys": foreign_keys,
+                    "foreign_keys_meta": foreign_keys_meta,
+                    "physical_storage": (
+                        probe_physical_storage("sqlserver", live, schema, table).to_dict()
+                        if columns
+                        else None
+                    ),
+                    "check_constraints_meta": (
+                        probe_check_constraints("sqlserver", live, schema, table).to_dict()
+                        if columns
+                        else None
+                    ),
+                    "indexes_meta": (
+                        probe_secondary_indexes("sqlserver", live, schema, table).to_dict()
+                        if columns
+                        else None
+                    ),
                 }
             finally:
                 for extra in fresh_conns:

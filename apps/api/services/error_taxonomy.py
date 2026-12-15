@@ -702,6 +702,31 @@ def driver_sentence(exc: Any, *, limit: int = _SENTENCE_MAX) -> str:
     return _shorten(text, limit)
 
 
+_FOR_USER = re.compile(r"\s+for user\s+'[^']*'", re.I)
+_USER_ASSIGN = re.compile(r"\b(?:user|uid|username)\s*=\s*[^\s,;]+", re.I)
+_BARE_HOST = re.compile(
+    r"\b(?:[a-z0-9-]+\.)+(?:internal|local|corp|example|invalid|com|net|io|lan|org|edu|cloud)\b",
+    re.I,
+)
+
+
+def scrub_catalog_cause(text: str) -> str:
+    """Driver class and code stay. Host, address, login and connection string do not.
+
+    The same sanitiser as ``driver_sentence`` (SQL, values, DSN, quoted hosts,
+    IP addresses), plus a login name and a bare hostname that sanitiser keeps.
+    """
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    sentence = driver_sentence(raw, limit=400)
+    sentence = _FOR_USER.sub("", sentence)
+    sentence = _USER_ASSIGN.sub("", sentence)
+    sentence = _BARE_HOST.sub("the host", sentence)
+    sentence = _WS.sub(" ", sentence).strip(" :;,")
+    return _shorten(sentence, 400)
+
+
 # -- object extraction --------------------------------------------------------
 
 def _last_part(name: str) -> str:

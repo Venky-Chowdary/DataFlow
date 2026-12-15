@@ -22,37 +22,75 @@ logger = logging.getLogger(__name__)
 # One short pause, then one fresh connection. A dead cursor cannot succeed.
 _CATALOG_RETRY_BACKOFF_SECONDS = 0.05
 
-# Transient catalog failures. "timeout" is the retry kind the callers already use.
-_TRANSIENT_CATALOG_TOKENS = (
+# Phrases. Codes are matched separately so 12050 is not error 1205.
+_TRANSIENT_CATALOG_PHRASES = (
     "timeout",
     "timed out",
     "login timeout",
-    "(2006",
     "server has gone away",
-    "(2013",
     "lost connection",
-    "1205",
     "deadlock",
     "connection reset",
     "connection was reset",
+    "communication link failure",
+    "forcibly closed",
+    "broken pipe",
+    "brokenpipeerror",
+    "serializationfailure",
 )
+_TRANSIENT_CATALOG_CODES = (
+    "2006", "2013", "2003", "1205", "3960", "40001", "08S01", "10054",
+)
+# A dead session cannot run the plain STATISTICS fallback. A statement timeout can.
+_DEAD_CONNECTION_PHRASES = (
+    "server has gone away",
+    "lost connection",
+    "connection reset",
+    "connection was reset",
+)
+_DEAD_CONNECTION_CODES = ("2006", "2013")
 # Real permission errors only. A bare "denied" also matches a refused connection.
-_PERMISSION_CATALOG_TOKENS = (
+# 229 is SQL Server "permission was denied", which does not contain "permission denied".
+_PERMISSION_CATALOG_PHRASES = (
     "permission denied",
+    "permission was denied",
     "access denied",
     "not authorized",
     "command denied",
     "view definition",
 )
+_PERMISSION_CATALOG_CODES = ("1142", "1044", "1045", "229")
+_ERROR_CODE = re.compile(r"(?<![\w])([0-9A-Za-z]{3,5})(?![\w])")
+
+
+def _catalog_text(exc: BaseException) -> str:
+    return f"{type(exc).__name__}: {exc}".lower()
+
+
+def _catalog_codes(text: str) -> set[str]:
+    return {match.group(1).lower() for match in _ERROR_CODE.finditer(text)}
+
+
+def catalog_connection_is_dead(exc: BaseException) -> bool:
+    """MySQL 2006/2013 and a connection reset. The cursor cannot be reused."""
+    text = _catalog_text(exc)
+    if any(phrase in text for phrase in _DEAD_CONNECTION_PHRASES):
+        return True
+    return bool(_catalog_codes(text) & {code.lower() for code in _DEAD_CONNECTION_CODES})
 
 
 def catalog_failure_kind(exc: BaseException) -> str:
     """Transient failures are retried once. A permission error is the cause, not a missing key."""
-    text = f"{type(exc).__name__}: {exc}".lower()
-    if any(tok in text for tok in _TRANSIENT_CATALOG_TOKENS):
-        return "timeout"
-    if any(tok in text for tok in _PERMISSION_CATALOG_TOKENS):
+    text = _catalog_text(exc)
+    codes = _catalog_codes(text)
+    if any(phrase in text for phrase in _PERMISSION_CATALOG_PHRASES):
         return "permission"
+    if codes & {code.lower() for code in _PERMISSION_CATALOG_CODES}:
+        return "permission"
+    if any(phrase in text for phrase in _TRANSIENT_CATALOG_PHRASES):
+        return "timeout"
+    if codes & {code.lower() for code in _TRANSIENT_CATALOG_CODES}:
+        return "timeout"
     return "catalog"
 
 
@@ -69,11 +107,13 @@ def catalog_key_failure(exc: BaseException) -> dict[str, Any]:
 
 def primary_key_unavailable_message(cause: BaseException | str | None) -> str:
     """The schedule sentence, plus the catalog's own words when we have them."""
+    from services.error_taxonomy import scrub_catalog_cause
+
     base = (
         "Source primary-key metadata is unavailable; the previously observed key "
         "cannot be verified. No key change has been inferred."
     )
-    text = str(cause or "").strip()
+    text = scrub_catalog_cause(str(cause or ""))
     if text:
         return f"{base} Cause: {text[:500]}"
     return base
@@ -1102,8 +1142,10 @@ def _mysql_fetch_unique_keys(
             rows = cur.fetchall() or []
             has_expr = True
         except Exception as exc:  # noqa: BLE001 - a lost connection must not use this cursor
-            # A lost connection cannot answer the fallback on the same cursor.
-            if catalog_failure_kind(exc) == "timeout":
+            # A dead connection cannot answer the plain query. A statement
+            # timeout still can: older MySQL has no EXPRESSION column, and a
+            # timeout of that probe is not a missing key (D469).
+            if catalog_connection_is_dead(exc):
                 raise
             cur.execute(
                 """

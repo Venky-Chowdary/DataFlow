@@ -94,13 +94,46 @@ class _Cur:
 
 
 def test_mysql_timeout_is_retried_once_on_a_fresh_cursor():
+    # The EXPRESSION probe times out, the plain query on that same cursor times
+    # out too, and only then does a fresh cursor answer.
     dead = _Cur(TimeoutError("query timed out"))
     fresh = _Cur()
     meta = _mysql_fetch_unique_keys(dead, "app", "users", reconnect=lambda: fresh)
-    assert dead.calls == 1
+    assert dead.calls == 2
     assert fresh.calls == 1
     assert meta["primary_key_columns"] == ["id"]
     assert meta["primary_key_observed"] is True
+
+
+def test_expression_timeout_falls_back_to_the_plain_query():
+    """A statement timeout is not a dead cursor. The plain STATISTICS query still runs."""
+
+    class _ExprTimesOut:
+        def __init__(self):
+            self.sqls: list[str] = []
+
+        def execute(self, sql, params=()):
+            self.sqls.append(sql)
+            if "EXPRESSION" in sql:
+                raise TimeoutError("query timed out")
+            return None
+
+        def fetchall(self):
+            return [("PRIMARY", "id", 1, 0, None)]
+
+    used = {"n": 0}
+
+    def reconnect():
+        used["n"] += 1
+        raise AssertionError("the plain query runs on the same cursor")
+
+    cur = _ExprTimesOut()
+    meta = _mysql_fetch_unique_keys(cur, "app", "users", reconnect=reconnect)
+    assert meta["primary_key_observed"] is True
+    assert meta["primary_key_columns"] == ["id"]
+    assert used["n"] == 0
+    assert any("EXPRESSION" in sql for sql in cur.sqls)
+    assert any("EXPRESSION" not in sql for sql in cur.sqls)
 
 
 def test_mysql_lost_connection_retries_on_a_fresh_cursor():
@@ -114,6 +147,156 @@ def test_mysql_lost_connection_retries_on_a_fresh_cursor():
         assert dead.calls == 1
         assert fresh.calls == 1
         assert meta["primary_key_columns"] == ["id"]
+
+
+@pytest.mark.parametrize("message,kind", [
+    ("(8180, 'packet sequence 12050')", "catalog"),
+    ("(1205, 'Transaction was deadlocked and chosen as the victim')", "timeout"),
+    ("('08S01', 'Communication link failure')", "timeout"),
+    ("(10054, 'An existing connection was forcibly closed by the remote host')", "timeout"),
+    ("(3960, 'Snapshot isolation transaction aborted due to update conflict')", "timeout"),
+    ("SerializationFailure: could not serialize access (40001)", "timeout"),
+    ("(2003, \"Can't connect to MySQL server on 'db.internal' (timed out)\")", "timeout"),
+    ("(2006, 'MySQL server has gone away')", "timeout"),
+    ("(2013, 'Lost connection to MySQL server during query')", "timeout"),
+    ("(1142, 'SELECT command denied to user')", "permission"),
+    ("(1044, 'Access denied for user to database')", "permission"),
+    ("(1045, \"Access denied for user 'u'@'h'\")", "permission"),
+    ("(229, 'The SELECT permission was denied on the object')", "permission"),
+    ("(1146, \"Table 'app.users' doesn't exist\")", "catalog"),
+    ("(208, 'Invalid object name dbo.users')", "catalog"),
+    ("(4060, 'Cannot open database requested by the login')", "catalog"),
+    ("(207, 'Invalid column name id')", "catalog"),
+    ("(1049, \"Unknown database 'app'\")", "catalog"),
+])
+def test_catalog_error_codes_are_bounded(message, kind):
+    from services.unique_key_introspect import catalog_failure_kind
+
+    assert catalog_failure_kind(RuntimeError(message)) == kind
+
+
+def test_broken_pipe_is_retried_on_a_fresh_connection():
+    dead = _Flaky([BrokenPipeError("Broken pipe")], _ok_row())
+    fresh = _Flaky([], _ok_row())
+    meta = _sqlserver_fetch_unique_keys(dead, "dbo", "users", reconnect=lambda: fresh)
+    assert dead.calls == 1
+    assert fresh.calls == 1
+    assert meta["primary_key_columns"] == ["id"]
+
+
+@pytest.mark.parametrize("message", [
+    "(1142, 'SELECT command denied to user')",
+    "(1044, 'Access denied for user to database')",
+    "(1045, \"Access denied for user 'u'@'h'\")",
+    "(1146, \"Table 'app.users' doesn't exist\")",
+    "(1049, \"Unknown database 'app'\")",
+])
+def test_mysql_permission_and_missing_object_are_not_retried(message):
+    dead = _Cur(RuntimeError(message))
+    fresh = _Cur()
+    meta = _mysql_fetch_unique_keys(dead, "app", "users", reconnect=lambda: fresh)
+    assert dead.calls >= 1
+    assert fresh.calls == 0
+    assert meta["primary_key_observed"] is False
+
+
+@pytest.mark.parametrize("message", [
+    "(229, 'The SELECT permission was denied on the object')",
+    "(208, 'Invalid object name dbo.users')",
+    "(4060, 'Cannot open database requested by the login')",
+    "(207, 'Invalid column name id')",
+    "(8180, 'packet sequence 12050')",
+])
+def test_sqlserver_permission_and_missing_object_are_not_retried(message):
+    dead = _Flaky([RuntimeError(message)], _ok_row())
+    fresh = _Flaky([], _ok_row())
+    meta = _sqlserver_fetch_unique_keys(dead, "dbo", "users", reconnect=lambda: fresh)
+    assert dead.calls == 1
+    assert fresh.calls == 0
+    assert meta["primary_key_observed"] is False
+    if message.startswith("(229"):
+        assert meta["primary_key_error_kind"] == "permission"
+
+
+def test_new_transient_failures_retry_on_a_fresh_connection():
+    for message in (
+        "('08S01', 'Communication link failure')",
+        "(10054, 'An existing connection was forcibly closed by the remote host')",
+        "(3960, 'Snapshot isolation transaction aborted due to update conflict')",
+        "SerializationFailure: could not serialize access (40001)",
+    ):
+        dead = _Flaky([RuntimeError(message)], _ok_row())
+        fresh = _Flaky([], _ok_row())
+        meta = _sqlserver_fetch_unique_keys(dead, "dbo", "users", reconnect=lambda f=fresh: f)
+        assert fresh.calls == 1, message
+        assert meta["primary_key_columns"] == ["id"]
+    dead = _Cur(RuntimeError("(2003, \"Can't connect to MySQL server\")"))
+    fresh = _Cur()
+    meta = _mysql_fetch_unique_keys(dead, "app", "users", reconnect=lambda: fresh)
+    assert fresh.calls == 1
+    assert meta["primary_key_columns"] == ["id"]
+
+
+def test_catalog_cause_keeps_the_class_and_code_and_drops_the_host(monkeypatch):
+    import services.schedule_runner as runner
+    from tests.test_schedule_schema_baseline import BASE, _Sched
+
+    leak = (
+        "OperationalError: (2013, \"Lost connection to MySQL server at "
+        "'db-prod.internal.example.com' (115)\") "
+        "for user 'migrate'@'10.1.2.3' "
+        "mysql://migrate:s3cret@db-prod.internal.example.com:3306/app"
+    )
+    sched = _Sched(BASE)
+    sched.source_primary_key = ["id"]
+    with pytest.raises(ValueError) as excinfo:
+        _guard_through_introspect_schema(
+            monkeypatch,
+            sched,
+            _catalog_payload(
+                primary_key_columns=[],
+                primary_key_observed=False,
+                primary_key_error=leak,
+            ),
+        )
+    text = str(excinfo.value)
+    assert "OperationalError" in text
+    assert "2013" in text
+    assert "db-prod" not in text
+    assert "10.1.2.3" not in text
+    assert "migrate" not in text
+    assert "s3cret" not in text
+    assert "mysql://" not in text
+    # The endpoint the schedule read is the same object Studio shows.
+    from src.transfer.endpoint_intelligence import introspect_endpoint
+    from src.transfer.models import EndpointConfig
+
+    shown = introspect_endpoint(EndpointConfig(
+        kind="database", format="mysql", host="127.0.0.1", port=3306,
+        database="dataflow", table="orders", username="dataflow", password="x",
+    ))
+    shown_error = str(shown.get("primary_key_error") or "")
+    assert "OperationalError" in shown_error and "2013" in shown_error
+    assert "db-prod" not in shown_error and "migrate" not in shown_error
+    assert "db-prod" not in str(shown) and "s3cret" not in str(shown)
+
+
+def test_probe_error_is_scrubbed_before_the_refusal(monkeypatch):
+    from tests.test_schedule_schema_baseline import BASE, _Sched
+
+    leak = (
+        "OperationalError: (2003, \"Can't connect to MySQL server on "
+        "'db-prod.internal.example.com'\") for user 'migrate'@'10.0.0.8'"
+    )
+    sched = _Sched(BASE)
+    sched.source_primary_key = ["id"]
+    with pytest.raises(ValueError) as excinfo:
+        _guard_through_introspect_schema(
+            monkeypatch, sched, {"ok": False, "error": leak, "columns": []},
+        )
+    text = str(excinfo.value)
+    assert "OperationalError" in text and "2003" in text
+    assert "db-prod" not in text and "migrate" not in text and "10.0.0.8" not in text
 
 
 def test_schedule_names_the_catalog_cause_and_does_not_invent_a_removal(monkeypatch):
