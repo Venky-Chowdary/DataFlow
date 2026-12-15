@@ -13,6 +13,7 @@ import {
   jobStatusShortLabel,
   jobVerdict,
   jobVerdictTitle,
+  jobVerdictUnexplained,
   jobsCsv,
   JOBS_CSV_HEADER,
   jobVerification,
@@ -107,8 +108,62 @@ describe("jobVerdict (the Trust Report's five words, never a grid-only vocabular
 
   it("waits honestly: live runs are not checked yet, a loading verdict is Checking, a failed read says so", () => {
     assert.equal(jobVerdict(job("r", { status: "running", parity_verdict: listed("proven") })), "not_checked");
-    assert.equal(jobVerdict(job("l", { verification_summary: independent })), "checking");
-    assert.equal(jobVerdict(job("e", { verification_summary: independent, parity_verdict: null })), "not_loaded");
+    assert.equal(jobVerdict(job("l", { verification_summary: independent })), "proven", "a stored full checksum is the verdict");
+    assert.equal(jobVerdict(job("sample", {
+      verification_summary: { passed: true, coverage: "sample", sample_compare: { passed: true, compared: 50 } },
+    })), "checking", "a sample still waits for the trust verdict");
+    assert.equal(jobVerdict(job("e", { verification_summary: independent, parity_verdict: null })), "proven", "a failed parity read cannot hide a stored full checksum");
+    assert.equal(jobVerdict(job("miss", {
+      verification_summary: { passed: true, coverage: "sample", sample_compare: { passed: true, compared: 50 } },
+      parity_verdict: null,
+    })), "not_loaded");
+  });
+
+  it("a full checksum pass is Proven even when the parity list says unverifiable", () => {
+    const row = job("g8", {
+      verification_summary: independent,
+      parity_verdict: listed("unverifiable", 0),
+    });
+    assert.equal(jobVerdict(row), "proven");
+    assert.equal(jobVerdictUnexplained(row), null);
+    assert.match(jobVerdictTitle(row), /Checked by: Independent re-read/);
+  });
+
+  it("a balanced declared filter is Explained, not Unexplained · 1 row", () => {
+    const row = job("flt", {
+      parity_verdict: listed("unexplained", 1),
+      row_accounting: {
+        conservation_kind: "overwrite",
+        rows_written_source: "dest_count",
+        rows_read: 30,
+        dest_count: 29,
+        rows_quarantined: 0,
+        rows_skipped: 0,
+        rows_source_filtered: 1,
+        unaccounted: 0,
+        balanced: true,
+      },
+    });
+    assert.equal(jobVerdict(row), "explained");
+    assert.equal(jobVerdictUnexplained(row), null);
+    assert.match(jobVerdictTitle(row), /1 row removed by a declared filter/);
+  });
+
+  it("a real unexplained count past the filter stays unexplained", () => {
+    const row = job("real", {
+      parity_verdict: listed("unexplained", 4),
+      row_accounting: {
+        conservation_kind: "overwrite",
+        rows_written_source: "dest_count",
+        rows_read: 30,
+        dest_count: 25,
+        rows_source_filtered: 1,
+        unaccounted: 4,
+        balanced: false,
+      },
+    });
+    assert.equal(jobVerdict(row), "unexplained");
+    assert.equal(jobVerdictUnexplained(row), 4);
   });
 
   it("a run Gate-8 never reconciled is Unverifiable (the API's rule), with no read needed", () => {
@@ -211,7 +266,7 @@ describe("jobsCsv", () => {
     assert.ok(lines[1].startsWith('6731abcd,"orders, ""east""",Failed,postgresql,src,snowflake,'));
     assert.match(csv, /Incremental append/);
     assert.match(csv, /,38s,2026-11-10T10:00:00\.000Z,2026-11-10T10:00:38\.000Z,"line one\nline two"/);
-    assert.match(lines.at(-2) || "", /,Checking,Independent re-read,3,/);
+    assert.match(lines.at(-2) || "", /,Proven,Independent re-read,3,/);
     assert.match(lines[1], /,Unverifiable,Not run,,/, "a failed run Gate-8 never checked");
     assert.equal(lines.at(-1), "", "the file ends with a line break");
   });

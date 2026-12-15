@@ -60,6 +60,7 @@ import {
   jobNeedsAttention,
   jobVerdict,
   jobVerdictTitle,
+  jobVerdictUnexplained,
   jobRouteLabel,
   LIVE_JOB_STATUSES,
   shortJobId,
@@ -380,7 +381,7 @@ function SelectedVerdict({ row }: { row: TransferJob }) {
   const state = jobVerdict(row);
   return (
     <>
-      <VerdictChip state={state} unexplainedRows={row.parity_verdict?.unexplained} title={jobVerdictTitle(row)} />
+      <VerdictChip state={state} unexplainedRows={jobVerdictUnexplained(row)} title={jobVerdictTitle(row)} />
       <ExplainPopover explanation={explainVerdict(state)} label="Explain this verdict" />
     </>
   );
