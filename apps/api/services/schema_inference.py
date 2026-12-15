@@ -619,20 +619,27 @@ def describe_numeric_strays(strays: list[str], total: int, *, kind: str) -> str:
 
 
 def leading_zero_identifier(text: str) -> bool:
-    """``007`` and ``0042`` are identifiers. ``0`` and ``0.5`` are numbers.
+    """``007``, ``+007`` and ``-007`` are identifiers. ``0``, ``-0`` and ``0.5`` are numbers.
 
-    Same rule ``classify_value`` uses before it returns VARCHAR: the numeric
-    text is longer than one character, starts with ``0``, and the next
-    character is not ``.``. A numeric carrier would store 7 for ``007``.
+    A numeric carrier stores 7 for every one of those identifiers. An optional
+    sign, then a zero, then more digits, and the second character is not
+    ``.``. ``+007`` is refused as a plain number by the numeric parser and
+    would otherwise be called a stray that gets quarantined, while the integer
+    cast still writes 7.
     """
     token = str(text or "").strip()
-    if not token or _refuses_numeric_inference(token):
+    if not token:
         return False
-    if _parse_decimal(token) is None:
+    body = token[1:] if token[:1] in "+-" else token
+    if len(body) <= 1 or body[:1] != "0" or body[1:2] == ".":
+        return False
+    if body.isdigit():
+        return True
+    if _refuses_numeric_inference(token) or _parse_decimal(token) is None:
         return False
     from services.transform_engine import numeric_text_without_markers
 
-    marked = numeric_text_without_markers(token) or token
+    marked = numeric_text_without_markers(body) or body
     digits_only = marked[1:] if marked[:1] in "+-" else marked
     return len(digits_only) > 1 and digits_only[:1] == "0" and digits_only[1:2] != "."
 

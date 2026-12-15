@@ -278,18 +278,32 @@ def resolve_callable_plan_source(
 
 
 def _column_samples(rows: list[dict[str, Any]], columns: list[str]) -> dict[str, list[str]]:
-    """Per-column sample values, nulls excluded, in the pipeline's shape."""
+    """Per-column sample values, nulls excluded, in the pipeline's shape.
+
+    The first 20 values are the profile. A leading-zero identifier later in
+    the same sample (``007`` on row 29) is kept too: stopping at 20 typed the
+    column integer and the run stored 7.
+    """
+    from services.schema_inference import leading_zero_identifier
     from services.value_serializer import evidence_text
 
     out: dict[str, list[str]] = {}
     for name in columns:
         vals: list[str] = []
+        saw_identifier = False
         for row in rows:
             v = row.get(name)
             if v is None or v == "":
                 continue
-            vals.append(evidence_text(v))
-            if len(vals) >= 20:
+            text = evidence_text(v)
+            if len(vals) < 20:
+                vals.append(text)
+                saw_identifier = saw_identifier or leading_zero_identifier(text)
+                continue
+            if saw_identifier:
+                break
+            if leading_zero_identifier(text):
+                vals.append(text)
                 break
         out[name] = vals
     return out

@@ -1,0 +1,142 @@
+"""DW-D319: plan_transfer then POST /transfer/run must keep a leading zero.
+
+QA (S3 CSV → Postgres): 29 integers plus ``007`` / ``0042``, including when
+those values sit on rows 29–30. The plan mapped INTEGER → BIGINT. Without a
+risk acceptance the run stopped on ``VARCHAR → BIGINT``. With one, it wrote
+7 and 42. The plan has to map text, say an integer column would drop the
+zero, and both runs have to store ``007``.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import uuid
+
+import pytest
+
+from tests.conftest import LOCAL_OBJECT_STORE_BUCKET
+from tests.test_upsert_infile_duplicate_start_transfer_e2e import (  # noqa: F401
+    _wait_job,
+    transfer_client,
+)
+
+_ACCEPTANCE = {
+    "approved_by": "qa@example.com",
+    "reason": "hold out values that are not integers",
+    "execution_policy": "CAST_AND_CONTINUE",
+    "on_cast_failure": "quarantine",
+    "columns": ["qty"],
+}
+
+
+def _csv() -> bytes:
+    lines = ["id,qty"]
+    for i in range(1, 61):
+        if i == 29:
+            lines.append(f"{i},007")
+        elif i == 30:
+            lines.append(f"{i},0042")
+        elif i == 31:
+            lines.append(f"{i},+007")
+        else:
+            lines.append(f"{i},{i}")
+    return ("\n".join(lines) + "\n").encode()
+
+
+def _qty_mapping(planned) -> dict:
+    body = planned.output or {}
+    mappings = (
+        body.get("engine_mappings")
+        or body.get("mappings")
+        or (body.get("plan") or {}).get("mappings")
+        or []
+    )
+    qty = next((m for m in mappings if m.get("target") == "qty" or m.get("source") == "qty"), None)
+    assert qty, body.keys()
+    return qty
+
+
+def _assert_plan_keeps_text(planned) -> None:
+    from services.type_system import normalize_logical_type
+
+    assert planned.success, planned.error
+    qty = _qty_mapping(planned)
+    assert normalize_logical_type(str(qty.get("target_type") or "")) in {"string", "text"}, qty
+    assert normalize_logical_type(str(qty.get("source_type") or "")) in {"string", "text"}, qty
+    warnings = []
+    out = planned.output or {}
+    for bucket in (
+        out.get("warnings"),
+        (out.get("preflight") or {}).get("warnings"),
+        ((out.get("plan") or {}).get("preflight") or {}).get("warnings"),
+    ):
+        warnings.extend(w for w in (bucket or []) if isinstance(w, dict))
+    text = " ".join(str(w.get("message") or "") for w in warnings)
+    assert "007" in text and "leading zero" in text, warnings
+    assert "VARCHAR → BIGINT" not in text and "VARCHAR -> BIGINT" not in text
+
+
+def test_plan_then_run_keeps_leading_zeros(transfer_client, local_object_store, tmp_path):
+    if not local_object_store:
+        pytest.skip("moto is required for the S3 plan_transfer route")
+    import boto3
+    from services.connector_store import create_connector
+    from src.ai.copilot.transfer_tools import plan_transfer
+
+    key = f"d319/{uuid.uuid4().hex[:6]}/codes.csv"
+    boto3.client(
+        "s3", endpoint_url=local_object_store, aws_access_key_id="test",
+        aws_secret_access_key="test", region_name="us-east-1",
+    ).put_object(Bucket=LOCAL_OBJECT_STORE_BUCKET, Key=key, Body=_csv())
+    token = uuid.uuid4().hex[:6]
+    src = create_connector({
+        "name": f"d319-s3-{token}", "type": "s3", "role": "source",
+        "host": "us-east-1", "port": int(local_object_store.rsplit(":", 1)[1]),
+        "database": LOCAL_OBJECT_STORE_BUCKET, "username": "test", "password": "test",
+        "schema": "", "ssl": False, "endpoint_url": local_object_store, "path_style": True,
+    })
+    db_path = tmp_path / "d319.db"
+    dst = create_connector({
+        "name": f"d319-sqlite-{token}", "type": "sqlite", "role": "destination",
+        "database": str(db_path),
+    })
+
+    def _run(table: str, acceptance: dict | None) -> None:
+        planned = plan_transfer(
+            source_connector_id=src.id, source_table=key,
+            dest_connector_id=dst.id, dest_table=table,
+            sync_mode="full_refresh_overwrite", validation_mode="balanced",
+        )
+        _assert_plan_keeps_text(planned)
+        data = {
+            "source_kind": "database",
+            "source_format": "s3",
+            "source_connector_id": src.id,
+            "source_table": key,
+            "dest_kind": "database",
+            "dest_format": "sqlite",
+            "dest_connector_id": dst.id,
+            "dest_table": table,
+            "sync_mode": "full_refresh_overwrite",
+            "validation_mode": "balanced",
+        }
+        if acceptance is not None:
+            data["risk_acceptance"] = json.dumps(acceptance)
+        resp = transfer_client.post("/api/v1/transfer/run", data=data)
+        assert resp.status_code < 300, resp.text
+        job = _wait_job(str(resp.json().get("job_id") or ""))
+        assert str(job.get("status") or "").startswith("completed"), (
+            job.get("status"), job.get("error"),
+        )
+        with sqlite3.connect(db_path) as db:
+            types = {r[1]: str(r[2]).upper() for r in db.execute(f"PRAGMA table_info({table})")}
+            stored = {str(i): str(v) for i, v in db.execute(f"SELECT id, qty FROM {table}")}
+        assert "INT" not in types.get("qty", ""), types
+        assert stored["29"] == "007", stored
+        assert stored["30"] == "0042", stored
+        assert stored["31"] == "+007", stored
+        assert "7" not in {stored["29"], stored["30"], stored["31"]}
+
+    _run(f"d319_plain_{token}", None)
+    _run(f"d319_signed_{token}", _ACCEPTANCE)

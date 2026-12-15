@@ -1267,6 +1267,20 @@ def run_mapping_pipeline(
                 if normalize_logical_type(merged_schema.get(name)) in {"json", "array"}:
                     merged_schema[name] = "VARCHAR"
                     declared_source_types[name] = "VARCHAR"
+            if file_votes:
+                # A file schema that already says INTEGER (the first rows, or a
+                # typed declaration that must not become text) still drops a
+                # leading zero. On a file or object that identifier wins (D319).
+                from services.schema_inference import leading_zero_identifier
+
+                for name, vals in (source_samples or {}).items():
+                    if any(
+                        leading_zero_identifier(str(v))
+                        for v in vals
+                        if v is not None and str(v).strip()
+                    ):
+                        merged_schema[name] = "VARCHAR"
+                        declared_source_types[name] = "VARCHAR"
             source_schemas = [
                 {
                     **s,

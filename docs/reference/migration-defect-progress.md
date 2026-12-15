@@ -296,13 +296,14 @@ primary keys as safe for production.
 **Status: fixed in review; QA has not verified.** A file or object plan
 keeps a numeric column when at least 20 sampled values are numbers and the
 strays are under one fifth. The plan names each stray and says those rows
-will be quarantined. `007` and `0042` stay text; the plan says an integer
-column would drop the zero, and the run writes `007`. `-` among decimals
-is quarantined. `nan` is written as NaN and the plan says so. A declared database sample is not
-re-voted. A 13-digit whole number is still classified as a timestamp, so
-that column stays text. An empty risk acceptance that matches no column is
-still refused. The original SFTP/S3-to-PostgreSQL acceptance run was not
-repeated on this host.
+will be quarantined. A leading zero (`007`, `+007`, `-007`) wins over a
+declared file integer schema, including when it is past the first 20
+samples. The plan maps text. `plan_transfer` then `POST /transfer/run`
+(moto S3 → sqlite) wrote `007`, `0042` and `+007` with and without a risk
+acceptance. This host has no Postgres. `-` among decimals is quarantined.
+`nan` is written as NaN and the plan says so. A declared database sample is
+not re-voted. A 13-digit whole number is still classified as a timestamp.
+An acceptance that matches no column does not refuse the run.
 
 ## D402: saved-plan deduplication
 

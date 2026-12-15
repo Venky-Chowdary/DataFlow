@@ -66,6 +66,112 @@ def test_numeric_promotion_needs_twenty_numbers_and_under_one_fifth_strays():
     assert kind(20, ["a", "b", "c", "d"]) == "INTEGER"  # 4 of 24 is under one fifth
 
 
+def test_signed_leading_zero_is_an_identifier_not_a_quarantine_stray():
+    """'+007' and '-007' stay text. '0', '-0' and '0.5' stay numbers."""
+    from services.schema_inference import infer_column, leading_zero_identifier
+
+    assert leading_zero_identifier("+007") and leading_zero_identifier("-007")
+    assert leading_zero_identifier("007")
+    assert not leading_zero_identifier("0")
+    assert not leading_zero_identifier("-0")
+    assert not leading_zero_identifier("0.5")
+    values = [str(i) for i in range(1, 30)] + ["+007"]
+    intel = infer_column(values, field_name="qty", invalid_calendar_votes=True)
+    assert intel["logical_type"] == "VARCHAR", intel
+
+
+def test_declared_integer_file_schema_loses_to_a_leading_zero():
+    """The file declaration must not keep INTEGER once a sample has 007."""
+    from services.mapping_pipeline import run_mapping_pipeline
+    from services.preflight_service import run_file_preflight
+    from services.type_system import normalize_logical_type
+
+    values = [str(i) for i in range(1, 30)] + ["007", "0042"]
+    for declared, name in (("INTEGER", "qty"), ("BIGINT", "code"), ("INTEGER", "qty")):
+        planned = run_mapping_pipeline(
+            [name], [],
+            source_schemas=[{"name": name, "inferred_type": declared}],
+            source_samples={name: values},
+            file_format="csv",
+            destination_db_type="postgresql",
+            source_db_type="s3",
+            destination_table_exists=False,
+            source_types_authoritative=False,
+            use_llm=False,
+        )
+        mapping = planned["mappings"][0]
+        assert normalize_logical_type(str(mapping.get("target_type") or "")) in {"string", "text"}, (
+            declared, name, mapping,
+        )
+        assert normalize_logical_type(str(mapping.get("source_type") or "")) in {"string", "text"}, mapping
+    rows = [{"qty": v} for v in values]
+    preflight = run_file_preflight(
+        columns=["qty"],
+        column_types={"qty": "VARCHAR"},
+        row_count=len(rows),
+        mappings=[planned["mappings"][0]],
+        destination_connected=True,
+        sample_rows=rows,
+        source_kind="database",
+        source_format="s3",
+        destination_db_type="postgresql",
+        destination_table_exists=False,
+        destination_can_create=True,
+        destination_can_write=True,
+        sync_mode="full_refresh_overwrite",
+    )
+    kept = [w for w in preflight.get("warnings") or [] if w.get("id") == "mixed_type_text"]
+    assert kept and "007" in kept[0]["message"] and "leading zero" in kept[0]["message"], kept
+    blockers = " ".join(str(b) for b in (preflight.get("blockers") or []))
+    assert "VARCHAR → BIGINT" not in blockers and "VARCHAR -> BIGINT" not in blockers, blockers
+
+
+def test_plan_sample_keeps_a_leading_zero_past_the_first_twenty():
+    """plan_transfer profiles 20 values. Row 29's 007 still has to be one of them."""
+    from src.ai.copilot.transfer_tools import _column_samples
+
+    rows = [{"qty": str(i)} for i in range(1, 30)]
+    rows.append({"qty": "007"})
+    rows.append({"qty": "0042"})
+    sampled = _column_samples(rows, ["qty"])["qty"]
+    assert "007" in sampled, sampled
+    from services.mapping_pipeline import run_mapping_pipeline
+    from services.type_system import normalize_logical_type
+
+    planned = run_mapping_pipeline(
+        ["qty"], [],
+        source_schemas=[{"name": "qty", "inferred_type": "VARCHAR"}],
+        source_samples={"qty": sampled},
+        file_format="csv",
+        destination_db_type="postgresql",
+        source_db_type="s3",
+        destination_table_exists=False,
+        source_types_authoritative=False,
+        use_llm=False,
+    )
+    mapping = planned["mappings"][0]
+    assert normalize_logical_type(str(mapping.get("target_type") or "")) in {"string", "text"}, mapping
+
+
+def test_database_integer_declaration_is_not_demoted_by_a_leading_zero():
+    from services.mapping_pipeline import run_mapping_pipeline
+    from services.type_system import normalize_logical_type
+
+    planned = run_mapping_pipeline(
+        ["qty"], [],
+        source_schemas=[{"name": "qty", "inferred_type": "INTEGER"}],
+        source_samples={"qty": [str(i) for i in range(1, 10)] + ["007"]},
+        file_format="",
+        destination_db_type="postgresql",
+        source_db_type="postgresql",
+        destination_table_exists=False,
+        source_types_authoritative=True,
+        use_llm=False,
+    )
+    mapping = planned["mappings"][0]
+    assert normalize_logical_type(str(mapping.get("target_type") or "")) == "integer", mapping
+
+
 def test_leading_zero_identifier_keeps_the_column_text():
     """29 integers plus 007 and 0042 are codes. 0 and 0.5 stay numbers."""
     from services.schema_inference import infer_column

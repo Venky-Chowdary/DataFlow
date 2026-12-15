@@ -99,6 +99,7 @@ def test_d319_leading_zero_identifier_is_written_unchanged(store, tmp_path):
     for i in range(1, 30):
         lines.append(f"{i},{i}")
     lines.append("30,007")
+    lines.append("31,+007")
     dest = tmp_path / "d319z.db"
     request = TransferRequest(
         source=EndpointConfig(kind="file", format="csv"),
@@ -116,6 +117,7 @@ def test_d319_leading_zero_identifier_is_written_unchanged(store, tmp_path):
         stored = {str(i): str(v) for i, v in db.execute("SELECT id, qty FROM t")}
     assert "INT" not in types.get("qty", ""), types
     assert stored["30"] == "007", stored
+    assert stored["31"] == "+007", stored
     assert stored["7"] == "7"
 
 
