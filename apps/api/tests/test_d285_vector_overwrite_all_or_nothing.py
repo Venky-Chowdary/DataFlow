@@ -559,7 +559,7 @@ def test_weaviate_decimal_into_an_existing_number_property_is_still_a_collapse(m
     res = _run(monkeypatch, QdrantSource({1: "99999999999.999999", 2: "1.5"}), wv,
                sync_mode="full_refresh_append")
     assert not res.success
-    assert "amount DECIMAL → FLOAT" in str(res.error)
+    assert "amount DECIMAL(17,6) → FLOAT" in str(res.error)
     assert wv.batch_bodies == [] and wv.objects[CLS] == {}
 
 

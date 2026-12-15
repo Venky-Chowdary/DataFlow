@@ -853,12 +853,12 @@ def _pack_source_read(
     batch: Any = None,
     stamp_total: dict[str, Any] | None = None,
 ) -> tuple[list[dict], list[str], dict[str, str]]:
-    """Return the read triple and optionally stamp the measured population.
-
-    Readers already run ``COUNT(*)`` (or equivalent) onto ``batch.total_rows``.
-    Introspect used to throw that away and treat ``len(records)`` (the 100-row
-    preview) as the transfer size.
-    """
+    """Return the read triple and stamp ``batch.total_rows`` when asked."""
+    # document_number_carriers: a JSON float must not be re-typed from its text.
+    meta = getattr(batch, "meta", None) or {}
+    if meta.get("document_number_carriers"):
+        from services.type_lattice import apply_document_number_carriers
+        schema = apply_document_number_carriers(schema, meta.get("native_types"))
     if stamp_total is not None:
         total = getattr(batch, "total_rows", None) if batch is not None else None
         stamp_total["total_rows"] = int(total) if total is not None else None

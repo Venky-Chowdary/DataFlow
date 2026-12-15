@@ -360,6 +360,14 @@ def introspect_redis_keys(
     # on every Redis source introspect.
     batch = result[0] if isinstance(result, tuple) else result
     profiled = profile_object_batch(batch.headers, batch.rows)
+    meta = getattr(batch, "meta", None)
+    native = meta.get("native_types") if isinstance(meta, dict) else None
+    if isinstance(native, dict) and native:
+        from services.type_lattice import apply_document_number_carriers
+
+        profiled["schema"] = apply_document_number_carriers(
+            profiled.get("schema") or {}, native
+        )
     return {
         **profiled,
         "pattern": pattern,

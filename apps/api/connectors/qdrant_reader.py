@@ -135,7 +135,8 @@ def read_points_batch(
         raise RuntimeError(
             f"Qdrant scroll failed: {resp.status_code} {resp.text[:300]}"
         )
-    payload = load_http_json(resp) if resp.content else {}
+    # keep_literals so a TEXT column can write ``-0.000001``, not ``-1e-06``.
+    payload = load_http_json(resp, keep_literals=True) if resp.content else {}
     result = payload.get("result") if isinstance(payload, dict) else None
     if not isinstance(result, dict):
         raise RuntimeError("Qdrant scroll returned no result object")
@@ -165,6 +166,17 @@ def read_points_batch(
                 row.append(_cell(rec[h]))
         rows.append(row)
     meta: dict[str, Any] = {}
+    # Payload values are still Python numbers here. Their decimal text is not
+    # a precision contract: a non-integral JSON number is FLOAT (DW-D451).
+    from services.dest_schema_authority import CARRIER_DECLARED, CARRIER_SAMPLED
+    from services.type_lattice import document_field_carriers
+
+    voted = {
+        name: carrier
+        for name, carrier in document_field_carriers(records).items()
+        if name not in QDRANT_OMIT_PAYLOAD_KEYS
+    }
+    declared: dict[str, str] = {}
     if qdrant_offset is None:
         native = _qdrant_live_payload_types(info if isinstance(info, dict) else None)
         declared = {
@@ -172,10 +184,18 @@ def read_points_batch(
             for k, v in native.items()
             if k and k not in QDRANT_OMIT_PAYLOAD_KEYS and v
         }
-        if declared:
-            from services.dest_schema_authority import declared_native_types_meta
+    merged = {**voted, **declared}
+    if merged:
+        meta["native_types"] = merged
+        meta["document_number_carriers"] = True
+        from services.type_lattice import document_field_notes
 
-            meta.update(declared_native_types_meta(declared))
+        notes = document_field_notes(records)
+        if notes:
+            meta["numeric_type_notes"] = notes
+        authority = {name: CARRIER_SAMPLED for name in voted}
+        authority.update({name: CARRIER_DECLARED for name in declared})
+        meta["native_types_authority"] = authority
     nxt = result.get("next_page_offset")
     batch = ReadBatch(
         headers=headers_out,

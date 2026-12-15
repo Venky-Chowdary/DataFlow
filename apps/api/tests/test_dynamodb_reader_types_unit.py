@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import sys
-from decimal import Decimal
 from pathlib import Path
 
 _API_ROOT = Path(__file__).resolve().parents[1]
@@ -62,8 +61,11 @@ def test_infer_logical_from_native():
     # Explicit NULL must not invent VARCHAR — skip the vote.
     assert infer_logical_from_native(DDB_EXPLICIT_NULL) is None
     assert infer_logical_from_native(None) is None
-    assert infer_logical_from_native(Decimal("1.5")) == "DECIMAL"
-    assert infer_logical_from_native(Decimal("3")) == "INTEGER"
+    # N is a declared exact decimal, including a float-spellable 1.5.
+    from connectors.dynamodb_reader import DynamoN
+
+    assert infer_logical_from_native(DynamoN("1.5")) == "DECIMAL"
+    assert infer_logical_from_native(DynamoN("3")) == "DECIMAL"
     assert infer_logical_from_native({"city": "x"}) == "JSON"
     assert infer_logical_from_native(["a"]) == "ARRAY"
     assert infer_logical_from_native({SET_KIND_KEY: "BS", "v": ["aGVsbG8="]}) == "BINARY"

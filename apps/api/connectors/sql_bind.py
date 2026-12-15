@@ -1639,6 +1639,30 @@ def _float_magnitude_bounds(
     return None
 
 
+def _refuse_nonfinite_float(num: float, engine: str, ddl_type: str | None) -> None:
+    """Quarantine NaN and Infinity where the destination cannot store them.
+
+    The decision is :func:`connectors.writer_common.engine_stores_nonfinite_float`,
+    the same helper the unfit-row quarantine uses. Tile ids fold through
+    ``_normalize_dest_db`` / ``family_or_kind``, so ``azure_database_for_mysql``
+    refuses with MySQL. An unnamed engine keeps the historical token bind.
+    """
+    eng = str(engine or "").strip()
+    if not eng:
+        return
+    from connectors.writer_common import engine_stores_nonfinite_float
+
+    if engine_stores_nonfinite_float(eng, ddl_type):
+        return
+    label = "NaN" if num != num else "Infinity"
+    # The bind wrapper appends the single "quarantined" suffix. Saying it
+    # here doubled it and dropped the word the quarantine contract matches.
+    raise ValueError(
+        f"non-finite {ddl_type or 'FLOAT'} on {engine or 'destination'} "
+        f"cannot store {label}"
+    )
+
+
 def coerce_float_wire(
     value: Any, *, ddl_type: str | None = None, engine: str = ""
 ) -> Any:
@@ -1656,7 +1680,10 @@ def coerce_float_wire(
             # PostgreSQL negates as numeric 0 before the float8 cast. Text keeps
             # the sign ('-0'::float8 is -0).
             return "-0"
-        if num != num or num in {float("inf"), float("-inf")} or num == 0.0:
+        if num != num or num in {float("inf"), float("-inf")}:
+            _refuse_nonfinite_float(num, engine, ddl_type)
+            return num
+        if num == 0.0:
             return num
         bounds = _float_magnitude_bounds(ddl_type, engine)
         if bounds is None:
@@ -1698,9 +1725,12 @@ def coerce_float_wire(
             ) from exc
         return _within_carrier(num)
     if isinstance(value, Decimal):
-        if not value.is_finite() and str(engine or "").lower() in _NONFINITE_FLOAT_ENGINES:
-            # DATA-8: NaN / ±Infinity are values these engines' floats hold.
-            return float(value)
+        if not value.is_finite():
+            # Oracle BINARY_DOUBLE and PostgreSQL store NaN and Infinity.
+            # MySQL, MariaDB and SQL Server quarantine them (BR-05).
+            num = float(value)
+            _refuse_nonfinite_float(num, engine, ddl_type)
+            return num
         try:
             num = float_carrier_or_refuse(value)
         except ValueError as exc:
@@ -1721,7 +1751,9 @@ def coerce_float_wire(
                 f"refuse invent float from boolean token {value!r}"
             )
         if low in _IEEE_NONFINITE_TOKENS:
-            return float(token)
+            num = float(token)
+            _refuse_nonfinite_float(num, engine, ddl_type)
+            return num
         from services.transform_engine import decimal_wire_value
 
         parsed = decimal_wire_value(token)

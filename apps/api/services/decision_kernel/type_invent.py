@@ -1139,7 +1139,7 @@ def _stamp_create_new_mapping_target_type(
         source_dialect=source_db or active_source_engine(),
         source_type=src_type,
     )
-    return collated
+    return _sql_long_residue_float(collated, src_type, dest_db_type, samples)
 
 
 #: A varying-character type declared with no length (PostgreSQL ``varchar``,
@@ -1147,6 +1147,35 @@ def _stamp_create_new_mapping_target_type(
 _UNSIZED_VARCHAR_RE: Final = re.compile(
     r"^(?:VARCHAR2?|CHAR(?:ACTER)?\s+VARYING)$", re.IGNORECASE
 )
+
+
+def _sql_long_residue_float(
+    stamp: str, src_type: str, dest_db_type: str, samples: list | None
+) -> str:
+    """SQL create-new of a long CSV residue is FLOAT. Text sinks keep the spelling.
+
+    ``0.14285714285714285`` used to invent ``DECIMAL(17,17)``. That column
+    quarantines other binary64 values. Kafka, JSONL, CSV, files and documents
+    still write the source text (D418).
+    """
+    from services.numeric_fit import dest_lacks_fixed_point_decimal
+    from services.type_lattice import classify_numeric_texts
+    from services.type_system import LOGICAL_DECIMAL, ddl_type, normalize_logical_type
+
+    if normalize_logical_type(src_type) != LOGICAL_DECIMAL:
+        return stamp
+    from src.transfer.engine_family import is_schemaless_family
+
+    if dest_lacks_fixed_point_decimal(dest_db_type) or is_schemaless_family(dest_db_type):
+        return stamp
+    texts = [str(s).strip() for s in (samples or []) if s is not None and str(s).strip()]
+    if not texts or classify_numeric_texts(texts, json_numbers=False) != "FLOAT":
+        return stamp
+    db = (dest_db_type or "").strip()
+    floated = ddl_type(db, "FLOAT") if db else "FLOAT"
+    if normalize_logical_type(floated) != "float":
+        return stamp
+    return floated
 
 
 def oracle_unsized_varchar_stamp(src_type: str, stamp: str, dest_db_type: str) -> str:

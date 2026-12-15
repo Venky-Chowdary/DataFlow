@@ -771,7 +771,7 @@ def compact_json_text(text: str) -> str:
     return "".join(out)
 
 
-def load_http_json(resp: Any) -> Any:
+def load_http_json(resp: Any, *, keep_literals: bool = False) -> Any:
     """HTTP JSON body. Numbers match ``json_loads_exact``.
 
     ``Response.json()`` is stdlib ``json.loads``, so a long fraction in an
@@ -782,12 +782,12 @@ def load_http_json(resp: Any) -> Any:
     if isinstance(text, (bytes, bytearray, memoryview)):
         text = bytes(text).decode("utf-8")
     if isinstance(text, str) and text.strip():
-        return json_loads_exact(text)
+        return json_loads_exact(text, keep_literals=keep_literals)
     content = getattr(resp, "content", None)
     if isinstance(content, (bytes, bytearray, memoryview)):
         raw = bytes(content).decode("utf-8")
         if raw.strip():
-            return json_loads_exact(raw)
+            return json_loads_exact(raw, keep_literals=keep_literals)
     json_fn = getattr(resp, "json", None)
     if callable(json_fn):
         payload = json_fn()
@@ -1176,6 +1176,11 @@ def cell_to_string(value: Any, *, preserve_sql_null: bool = False) -> str:
         return base64.b64encode(bytes(value)).decode("ascii")
 
     if isinstance(value, Decimal):
+        # A JSON literal (``-0.000001``, ``1e-300``) is the source spelling.
+        # ``str(float)`` and scientific normalize would rewrite it (D285).
+        literal = getattr(value, "literal", None)
+        if isinstance(literal, str) and literal.strip():
+            return literal
         return safe_decimal_text(value) or ""
 
     if isinstance(value, datetime):

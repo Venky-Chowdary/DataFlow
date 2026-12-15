@@ -111,6 +111,22 @@ def _deserialize(value: Any, *, set_kind: str | None = None) -> Any:
     return value
 
 
+class DynamoN(Decimal):
+    """A DynamoDB ``N`` literal. The type is exact decimal, never a binary float.
+
+    Up to 38 significant digits. ``1.5`` and ``19.99`` stay the text Dynamo
+    stored; a double is not the carrier (product ruling, superseding the
+    earlier "N with a fraction is FLOAT" line).
+    """
+
+    literal: str
+
+    def __new__(cls, text: str) -> "DynamoN":
+        obj = Decimal.__new__(cls, text)
+        obj.literal = str(text)
+        return obj
+
+
 def _item_to_record(item: dict) -> dict[str, Any]:
     """Typed AttributeValue → Python, preserving explicit NULL vs nested structure."""
     from boto3.dynamodb.types import TypeDeserializer
@@ -123,6 +139,9 @@ def _item_to_record(item: dict) -> dict[str, Any]:
             continue
         if "NULL" in av:
             out[key] = DDB_EXPLICIT_NULL
+            continue
+        if set(av) == {"N"}:
+            out[key] = DynamoN(str(av["N"]))
             continue
         set_kind = None
         if "SS" in av:
@@ -156,27 +175,13 @@ def infer_logical_from_native(value: Any) -> str | None:
         return None
     if isinstance(value, bool):
         return "BOOLEAN"
-    if isinstance(value, int) and not isinstance(value, bool):
-        return "INTEGER"
-    if isinstance(value, Decimal):
-        # Whole numbers stay INTEGER when within bigint; else DECIMAL (never invent FLOAT).
-        # A declared scale still makes it a decimal: ``Decimal("1000.00")`` is
-        # integral in value but carries two fractional digits, and calling that
-        # column INTEGER drops the scale a money field depends on.
-        try:
-            exponent = value.as_tuple().exponent
-            scaled = isinstance(exponent, int) and exponent < 0
-            if (
-                not scaled
-                and value == value.to_integral_value()
-                and abs(value) <= Decimal("9223372036854775807")
-            ):
-                return "INTEGER"
-        except Exception as exc:
-            logger.warning("Exception suppressed: %s", exc, exc_info=exc)
+    if type(value).__name__ == "DynamoN":
         return "DECIMAL"
-    if isinstance(value, float):
-        return "FLOAT"
+    from services.type_lattice import observed_number_carrier
+
+    number = observed_number_carrier(value)
+    if number:
+        return number
     if isinstance(value, (bytes, bytearray)) or value.__class__.__name__ == "Binary":
         return "BINARY"
     if isinstance(value, dict):
@@ -377,17 +382,65 @@ def read_table_batch(
     else:
         headers = page_keys
 
-    # Majority native types for this page (introspect / Map seed).
+    # Types for this page. A numeric column is sized from the values, so a
+    # float beside ``1000.00`` is a DECIMAL wide enough for both, not the
+    # bare DECIMAL floor (BR-05).
+    from services.type_lattice import envelope_for, observed_number_carrier
+
     native_votes: dict[str, dict[str, int]] = {h: {} for h in headers}
+    value_lists: dict[str, list[Any]] = {h: [] for h in headers}
     for rec in records:
         for h in headers:
             if h not in rec:
                 continue
+            value_lists[h].append(rec[h])
             lt = infer_logical_from_native(rec[h])
             if not lt:
                 continue
             native_votes[h][lt] = native_votes[h].get(lt, 0) + 1
-    native_types = {h: widen_logical_votes(votes) for h, votes in native_votes.items()}
+    native_types: dict[str, str] = {}
+    numeric_envelopes: dict[str, dict[str, Any]] = {}
+    numeric_notes: dict[str, str] = {}
+    for h, votes in native_votes.items():
+        vals = value_lists[h]
+        # Explicit NULL does not vote. BOOL must not drag N down to the bare
+        # DECIMAL floor: the numbers keep a sized envelope, and the note says
+        # the booleans quarantine (BR-05).
+        voting = [v for v in vals if v is not None and v is not DDB_EXPLICIT_NULL]
+        nums: list[Any] = []
+        bools = 0
+        others = 0
+        for value in voting:
+            if isinstance(value, bool):
+                bools += 1
+            elif observed_number_carrier(value):
+                nums.append(value)
+            else:
+                others += 1
+        widened = widen_logical_votes(votes)
+        if nums and others == 0:
+            env = envelope_for(nums)
+            carrier = env.carrier() or widened
+            if carrier == "DECIMAL":
+                carrier = "TEXT"
+            native_types[h] = carrier
+            numeric_envelopes[h] = env.to_dict()
+            if bools:
+                numeric_notes[h] = (
+                    "boolean cells beside DynamoDB numbers — sized DECIMAL; "
+                    "booleans quarantine rather than bare DECIMAL (BR-05)"
+                )
+            elif env.note():
+                numeric_notes[h] = env.note()
+        elif nums and widened == "DECIMAL":
+            env = envelope_for(nums)
+            carrier = env.carrier() or "TEXT"
+            native_types[h] = carrier if carrier != "DECIMAL" else "TEXT"
+            numeric_envelopes[h] = env.to_dict()
+            if env.note():
+                numeric_notes[h] = env.note()
+        else:
+            native_types[h] = widened
 
     rows = []
     for rec in records:
@@ -411,7 +464,13 @@ def read_table_batch(
     next_key = resp.get("LastEvaluatedKey")
     # DescribeTable.ItemCount is approximate — never use it as a hard Scan bound.
     # LastEvaluatedKey is the sole completion authority for multi-page reads.
-    meta: dict[str, Any] = {"native_types": native_types}
+    meta: dict[str, Any] = {
+        "native_types": native_types,
+        "document_number_carriers": True,
+        "numeric_envelopes": numeric_envelopes,
+    }
+    if numeric_notes:
+        meta["numeric_type_notes"] = numeric_notes
     if flatten_record is not None:
         meta[FLATTEN_RECORD_KEY] = flatten_record
     if approx is not None:
@@ -434,6 +493,10 @@ def read_all_paginated(cfg: dict[str, Any], table: str, limit: int = 100_000) ->
     offset = 0
     total_estimate: int | None = None
     native_acc: dict[str, dict[str, int]] = {}
+    from services.type_lattice import NumericEnvelope
+
+    envelope_acc: dict[str, NumericEnvelope] = {}
+    note_acc: dict[str, str] = {}
     flatten_records: list[Any] = []
 
     while len(all_rows) < limit:
@@ -469,15 +532,31 @@ def read_all_paginated(cfg: dict[str, Any], table: str, limit: int = 100_000) ->
             for name, lt in (meta.get("native_types") or {}).items():
                 votes = native_acc.setdefault(name, {})
                 votes[lt] = votes.get(lt, 0) + 1
+            for name, raw in (meta.get("numeric_envelopes") or {}).items():
+                env = NumericEnvelope.from_dict(raw if isinstance(raw, dict) else None)
+                envelope_acc[name] = envelope_acc.get(name, NumericEnvelope()).merge(env)
+            for name, note in (meta.get("numeric_type_notes") or {}).items():
+                note_acc[name] = str(note)
 
         offset += len(batch.rows)
         if not next_key or not batch.rows:
             break
 
-    native_types = {h: widen_logical_votes(votes) for h, votes in native_acc.items()}
+    native_types = {}
+    for h, votes in native_acc.items():
+        env = envelope_acc.get(h)
+        native_types[h] = env.carrier() if env and env.seen else widen_logical_votes(votes)
+        if env and env.note():
+            note_acc[h] = env.note() or note_acc.get(h, "")
     from services.json_intelligence import merge_flatten_records
 
-    out_meta: dict[str, Any] = {"native_types": native_types}
+    out_meta: dict[str, Any] = {
+        "native_types": native_types,
+        "document_number_carriers": True,
+        "numeric_envelopes": {n: e.to_dict() for n, e in envelope_acc.items()},
+    }
+    if note_acc:
+        out_meta["numeric_type_notes"] = note_acc
     merged = merge_flatten_records(*flatten_records)
     if merged is not None:
         out_meta["flatten_record"] = merged

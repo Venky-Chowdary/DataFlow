@@ -1231,11 +1231,22 @@ def safe_ddl_logical_type(
 
 
 def infer_column(
-    samples: list[str], *, field_name: str | None = None, invalid_calendar_votes: bool = False
+    samples: list[str],
+    *,
+    field_name: str | None = None,
+    invalid_calendar_votes: bool = False,
+    json_numbers: bool = False,
 ) -> dict[str, Any]:
     """Full schema-intelligence record for one column.
 
     Returns keys: logical_type, semantic_role, confidence, notes, samples.
+
+    ``json_numbers`` is a JSON number (Kafka, JSON/JSONL, a document payload
+    read back as text). A float-like literal is FLOAT. A written scale or a
+    fraction a double cannot spell stays DECIMAL (BR-05, BR-06). CSV text
+    leaves this false: the characters are the value (D161, D418). A long
+    residue stays the observed decimal here; SQL create-new is what turns
+    that residue into FLOAT.
     """
     non_empty = evidence_samples(samples)
     notes: list[str] = []
@@ -1318,10 +1329,48 @@ def infer_column(
 
     if types <= {"INTEGER", "DECIMAL"}:
         # Sample-aware DECIMAL(p,s) / FLOAT invent — never bare DECIMAL → (38,15).
+        # JSON numbers share the document lattice (DW-D451). CSV text stays on
+        # the observe path unless every cell is a long float spelling.
+        from services.type_lattice import classify_numeric_texts
+
+        # JSON numbers and a long float spelling share one lattice. A written
+        # scale or a fraction a double cannot spell still returns DECIMAL,
+        # so CSV ``1.10`` beside a residue stays exact (D161, BR-06).
+        lattice = classify_numeric_texts(numeric_samples, json_numbers=json_numbers)
         obs = observe_source_numeric_samples(numeric_samples)
-        inferred = str(obs.get("carrier") or ("DECIMAL" if "DECIMAL" in types else "INTEGER"))
-        role = "numeric"
-        if obs.get("kind") == "ieee_float":
+        # CSV text stays on observe (D161) unless the cell is a long float
+        # spelling. JSON numbers use the lattice for 1.5 as well as for
+        # 0.14285714285714285 (BR-05).
+        # CSV text does not become FLOAT here. A long residue is FLOAT only
+        # when a SQL engine is choosing a create-new column (D418: Kafka and
+        # the other text sinks keep the written spelling).
+        use_lattice = bool(lattice) and json_numbers
+        if use_lattice:
+            inferred = lattice
+            role = "numeric"
+            if lattice == "FLOAT":
+                notes.append(
+                    "float-like number — FLOAT (a fixed decimal would quarantine "
+                    "a double this column can hold; BR-05)"
+                )
+            elif lattice == "TEXT":
+                notes.append(
+                    "exact numbers do not fit a portable DECIMAL — TEXT, not a "
+                    "silent float (BR-05)"
+                )
+            elif lattice.startswith("DECIMAL"):
+                notes.append(
+                    f"exact number kept as {lattice} (BR-05, BR-06); a value "
+                    "that misses this scale is quarantined, not rounded"
+                )
+            else:
+                notes.append("all integral samples")
+        else:
+            inferred = str(obs.get("carrier") or ("DECIMAL" if "DECIMAL" in types else "INTEGER"))
+            role = "numeric"
+        if use_lattice:
+            pass
+        elif obs.get("kind") == "ieee_float":
             from services.decimal_observe import exact_residue_carrier
 
             exact = exact_residue_carrier(obs)

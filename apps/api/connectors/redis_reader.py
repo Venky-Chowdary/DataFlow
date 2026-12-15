@@ -186,7 +186,9 @@ def load_redis_json_doc(raw: Any) -> Any:
             raw = raw.decode("utf-8")
         if not isinstance(raw, str):
             return None
-        return json_loads_exact(raw)
+        # keep_literals so ``1000.00`` is not demoted to float 1000.0 before
+        # the scale is classified (BR-06).
+        return json_loads_exact(raw, keep_literals=True)
     except (TypeError, ValueError, UnicodeDecodeError, json.JSONDecodeError):
         return None
 
@@ -562,13 +564,29 @@ def read_keys_batch(
                 types = profile_schemaless_source_schema(
                     headers, rows, source_format="redis"
                 )
+                # JSON numbers are still typed on ``object_values``. Their
+                # cell text infers a fixed decimal and then quarantines the
+                # expansion (DW-D451).
+                from services.type_lattice import (
+                    apply_document_number_carriers,
+                    document_field_carriers,
+                    document_field_notes,
+                )
+
+                types = apply_document_number_carriers(
+                    types, document_field_carriers(object_values)
+                )
+                notes = document_field_notes(object_values)
                 if types:
                     meta = {
                         "native_types": types,
+                        "document_number_carriers": True,
                         "native_types_authority": {
                             name: CARRIER_SAMPLED for name in types
                         },
                     }
+                    if notes:
+                        meta["numeric_type_notes"] = notes
             except Exception:
                 meta = {}
         return ReadBatch(

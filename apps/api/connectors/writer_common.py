@@ -3692,24 +3692,24 @@ def physical_integer_carrier(type_str: str, dest_db: str) -> str:
     return physical
 
 
-#: Engines whose REAL / DOUBLE PRECISION store NaN and ±Infinity as values.
-_NONFINITE_FLOAT_ENGINES = frozenset(
-    {"postgresql", "postgres", "timescaledb", "supabase", "cockroachdb"}
-)
+_NONFINITE_FLOAT_ENGINES = frozenset({
+    "postgresql", "postgres", "timescaledb", "supabase", "cockroachdb", "redshift",
+    "snowflake", "bigquery", "clickhouse", "databricks", "duckdb",
+})
 
-
-def engine_stores_nonfinite_float(engine: str) -> bool:
-    """True when a non-finite float is data the destination keeps, not an invent.
-
-    MySQL / SQL Server have no NaN or Infinity (MySQL would store NULL), so
-    those are held out; PostgreSQL stores them, and refusing them made a
-    PG->PG copy of a NaN column impossible (D51).
-    """
+def engine_stores_nonfinite_float(engine: str, ddl_type: str | None = None) -> bool:
+    """NaN is kept. Oracle only for BINARY_DOUBLE / BINARY_FLOAT."""
     from services.type_system import _normalize_dest_db
+    from src.transfer.engine_family import family_or_kind
 
     eng = (engine or "").strip().lower()
-    return bool(eng) and _normalize_dest_db(eng) in _NONFINITE_FLOAT_ENGINES
-
+    folded = (_normalize_dest_db(eng) or family_or_kind(eng)) if eng else ""
+    if not eng or folded == "sybase" or eng == "sybase":
+        return False
+    if folded == "oracle":
+        base = (ddl_type or "").strip().upper().split("(", 1)[0].replace(" ", "")
+        return base in {"BINARY_DOUBLE", "BINARY_FLOAT"}
+    return folded in _NONFINITE_FLOAT_ENGINES or eng in _NONFINITE_FLOAT_ENGINES
 
 def _is_nonfinite_float(value: Any) -> bool:
     return isinstance(value, float) and (
@@ -3812,7 +3812,7 @@ def bind_rows_keeping_numbers(
                 bound = normalize_sql_bind_value(
                     val, ddl, engine=engine
                 )
-                if _is_nonfinite_float(bound) and not engine_stores_nonfinite_float(engine):
+                if _is_nonfinite_float(bound) and not engine_stores_nonfinite_float(engine, ddl):
                     raise ValueError(
                         f"non-finite float into {dialect_label}({ddl}) "
                         "— quarantined (refuse silent NULL)"
