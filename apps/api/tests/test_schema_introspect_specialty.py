@@ -170,8 +170,9 @@ def test_tz_polarity_introspect_and_ddl():
     assert _pg_to_logical("timestamp with time zone") == "TIMESTAMPTZ"
     assert _pg_to_logical("timestamp without time zone") == "TIMESTAMP_NTZ"
     assert _pg_to_logical("timestamptz") == "TIMESTAMPTZ"
-    assert _mysql_to_logical("timestamp") == "TIMESTAMPTZ"
-    assert _mysql_to_logical("datetime") == "TIMESTAMP_NTZ"
+    # Bare MySQL DATETIME/TIMESTAMP are fsp 0, not the create-new DATETIME(6).
+    assert _mysql_to_logical("timestamp") == "TIMESTAMPTZ(0)"
+    assert _mysql_to_logical("datetime") == "TIMESTAMP_NTZ(0)"
     assert _mysql_to_logical("datetime(6)") == "TIMESTAMP_NTZ(6)"
     assert _sqlserver_to_logical("datetimeoffset") == "TIMESTAMP_TZ"
     assert _sqlserver_to_logical("datetime2") == "TIMESTAMP_NTZ"

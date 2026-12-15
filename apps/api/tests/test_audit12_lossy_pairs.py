@@ -161,13 +161,15 @@ def test_the_products_own_create_new_target_is_never_graded_lossy(source_db, des
     [
         ("postgresql", "numeric", "mysql", "DECIMAL(38,15)", None),
         ("sqlserver", "tinyint", "mysql", "TINYINT", None),
-        ("sqlserver", "datetime2(7)", "postgresql", "TIMESTAMP(6)", ["2024-01-01 00:00:00.1234567"]),
         ("oracle", "DATE", "postgresql", "DATE", None),
         ("mysql", "timestamp", "postgresql", "TIMESTAMP", None),
     ],
 )
 def test_formerly_deferred_pairs_are_flagged(source_db, source_type, dest_db, target_type, population):
-    """C3: all five are lossy for their source engine (datetime2 on measured values)."""
+    """C3: these pairs stay lossy for their source engine.
+
+    A measured datetime2(7) into TIMESTAMP(6) is a truncation, not one of them (D468).
+    """
     from services.source_engine_scope import bind_source_engine
 
     with bind_source_engine(source_db):

@@ -2615,12 +2615,16 @@ def _mysql_to_logical(dtype: str) -> str:
         return "DATE"
     # MySQL TIMESTAMP is session-TZ aware; DATETIME is wall-clock NTZ.
     # Preserve fractional-second precision (datetime(6), time(3), timestamp(2)).
+    # A bare DATETIME or TIMESTAMP is fsp 0. Leaving the precision off made the
+    # destination probe rematerialize it as DATETIME(6), so a datetime2(7)
+    # load into an existing whole-second column was treated as a 100 ns
+    # truncation and MySQL rounded the fraction (D468, D470).
     if "timestamp" in d and "datetime" not in d:
         m = re.search(r"timestamp\s*\(\s*(\d+)\s*\)", d)
-        return f"TIMESTAMPTZ({m.group(1)})" if m else "TIMESTAMPTZ"
+        return f"TIMESTAMPTZ({m.group(1)})" if m else "TIMESTAMPTZ(0)"
     if "datetime" in d:
         m = re.search(r"datetime\s*\(\s*(\d+)\s*\)", d)
-        return f"TIMESTAMP_NTZ({m.group(1)})" if m else "TIMESTAMP_NTZ"
+        return f"TIMESTAMP_NTZ({m.group(1)})" if m else "TIMESTAMP_NTZ(0)"
     if d.startswith("time"):
         m = re.search(r"time\s*\(\s*(\d+)\s*\)", d)
         return f"TIME({m.group(1)})" if m else "TIME"

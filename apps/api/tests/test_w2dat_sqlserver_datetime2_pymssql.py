@@ -53,18 +53,25 @@ def test_pyodbc_keeps_the_column_objects():
     assert "convert" not in _sql(out).lower()
 
 
-def test_seventh_digit_in_either_driver_shape_refuses_microsecond_target():
+def test_seventh_digit_in_either_driver_shape_does_not_block_a_microsecond_target():
     from connectors.sqlserver_tick import with_tick
-    from services.decision_kernel.type_invent import temporal_precision_would_narrow
+    from services.decision_kernel.type_invent import (
+        temporal_precision_would_narrow,
+        temporal_tick_disclosure,
+    )
 
-    # pymssql after the fix: SQL Server's own text, seven digits.
+    # pymssql: SQL Server's own text, seven digits.
     pymssql_rows = ["2024-01-01 10:00:00.1234567", "2024-01-01 10:00:01.0000001"]
     # pyodbc: the output converter's Datetime2Tick.
     pyodbc_rows = [with_tick(datetime(2024, 1, 1, 10, 0, 0, 123456), 7)]
     for rows in (pymssql_rows, pyodbc_rows):
         assert temporal_precision_would_narrow(
             "DATETIME2(7)", "TIMESTAMP(6)", dest_db="postgresql", population=rows
-        ) is True, rows
+        ) is False, rows
+        note = temporal_tick_disclosure(
+            "DATETIME2(7)", "TIMESTAMP(6)", dest_db="postgresql", population=rows, column="at",
+        )
+        assert "truncat" in note and "value(s)" in note, note
     # Values with no seventh digit still copy (the exemption is unchanged).
     assert temporal_precision_would_narrow(
         "DATETIME2(7)", "TIMESTAMP(6)", dest_db="postgresql",

@@ -40,6 +40,21 @@ def _type_repr(type_obj: Any) -> str:
         return ""
 
 
+def _explicit_temporal_digits(col_type: Any) -> int | None:
+    """Fractional digits the reflected type actually declared.
+
+    MySQL ``DATETIME(6)`` and ``TIMESTAMP(6)`` carry ``fsp``. Reading them as
+    bare ``DATETIME`` makes run 2 of a SQL Server ``datetime2(7)`` sync see
+    fractional-second precision 0 and block, while PostgreSQL's bare timestamp
+    is already microseconds and the same loss is accepted (D468).
+    """
+    for attr in ("fsp", "precision"):
+        digits = getattr(col_type, attr, None)
+        if isinstance(digits, int) and digits >= 0:
+            return digits
+    return None
+
+
 def _logical_type_from_sa(col_type: Any) -> str:
     """Map a SQLAlchemy type instance to a Datawrap logical type."""
     from services.type_system import normalize_logical_type
@@ -149,6 +164,11 @@ def _logical_type_from_sa(col_type: Any) -> str:
         if type_name == "SMALLDATETIME":
             return "SMALLDATETIME"
         if type_name == "DATETIME":
+            # SQL Server's legacy DATETIME has no fsp. MySQL DATETIME(fsp)
+            # does, and dropping it made the column look like whole seconds.
+            digits = _explicit_temporal_digits(col_type)
+            if digits is not None:
+                return f"DATETIME({digits})"
             return "DATETIME"
         if "datetimeoffset" in (
             f"{type_name} {col_type!r}".lower()
@@ -161,16 +181,21 @@ def _logical_type_from_sa(col_type: Any) -> str:
         if getattr(col_type, "local_timezone", False):
             return "timestamp_ltz"
         tz = getattr(col_type, "timezone", None)
+        digits = _explicit_temporal_digits(col_type)
+        suffix = f"({digits})" if digits is not None else ""
         if tz is True:
-            return "timestamptz"
+            return f"timestamptz{suffix}"
         if tz is False:
-            return "timestamp_ntz"
-        return "datetime"
+            return f"timestamp_ntz{suffix}"
+        return f"datetime{suffix}" if suffix else "datetime"
 
     if isinstance(col_type, (sa.Date,)):
         return "date"
 
     if isinstance(col_type, (sa.Time,)):
+        digits = _explicit_temporal_digits(col_type)
+        if digits is not None:
+            return f"TIME({digits})"
         return "time"
 
     if isinstance(col_type, (sa.String, sa.Text, sa.CHAR)):
