@@ -111,6 +111,14 @@ describe("jobVerdict (the Trust Report's five words, never a grid-only vocabular
     assert.equal(jobVerdict(job("e", { verification_summary: independent, parity_verdict: null })), "not_loaded");
   });
 
+  it("a backend unexplained verdict stays Unexplained when Gate-8 fully passed", () => {
+    const row = job("both", {
+      verification_summary: independent,
+      parity_verdict: listed("unexplained", 1),
+    });
+    assert.equal(jobVerdict(row), "unexplained");
+  });
+
   it("a run Gate-8 never reconciled is Unverifiable (the API's rule), with no read needed", () => {
     assert.equal(jobVerdict(job("n")), "unverifiable");
     assert.equal(jobVerdict(job("f", { status: "failed" })), "unverifiable");

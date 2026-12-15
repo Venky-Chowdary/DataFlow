@@ -511,6 +511,23 @@ def compute_job_trust(job: dict[str, Any] | None) -> dict[str, Any]:
     elif not recon or _is_unproven(recon):
         score = min(score, _UNPROVEN_VERDICT_CAP)
 
+    # A full checksum can score 100 while the certificate refuses proven
+    # (missing ddl/mapping hash or connector versions). Parity then says the
+    # run is not proven. The score must not stay grade A beside that verdict.
+    if recon:
+        from services.signed_proof_pack import migration_proven_blockers
+
+        blockers = migration_proven_blockers(j)
+        if blockers:
+            score = min(score, 89.0)
+            for factor in factors:
+                if factor["id"] == "reconcile":
+                    factor["note"] = (
+                        f"{factor.get('note') or ''} The certificate will not say proven: "
+                        + "; ".join(str(item) for item in blockers[:2])
+                        + "."
+                    ).strip()
+
     if source_ha_role in {"SECONDARY", "PHYSICAL_STANDBY", "LOGICAL_STANDBY", "SNAPSHOT_STANDBY"}:
         # Reading from a standby is unusual for CDC capture — surface in confidence.
         for f in factors:
@@ -569,6 +586,25 @@ def compute_job_trust(job: dict[str, Any] | None) -> dict[str, Any]:
         "cursor_gap": cursor_gap,
         "source_ha_role": source_ha_role,
     }
+
+
+def present_job_trust(view: dict[str, Any], source: dict[str, Any] | None = None) -> dict[str, Any]:
+    """The score a reader sees. Recomputed on read.
+
+    ``trust_score`` on the stored document is the audit copy from when the job
+    finished. List and detail responses replace the displayed score and keep
+    that copy as ``trust_score_recorded``. The stored document is not written.
+    """
+    job = source if source is not None else view
+    if not is_terminal_status(str(job.get("status") or "")):
+        return view
+    trust = compute_job_trust(job)
+    recorded = job.get("trust_score")
+    if recorded is not None:
+        view["trust_score_recorded"] = recorded
+    view["trust_score"] = trust["score"]
+    view["trust"] = trust
+    return view
 
 
 def attach_trust_to_updates(status: str, updates: dict[str, Any], *, previous: dict[str, Any] | None = None) -> dict[str, Any]:

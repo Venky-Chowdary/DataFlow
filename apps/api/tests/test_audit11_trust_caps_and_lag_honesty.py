@@ -40,7 +40,21 @@ _UNPROVEN = {"passed": True, "unproven": True, "assurance_level": "none"}
 
 
 def _trust(status="completed", **job):
-    return compute_job_trust({"status": status, "records_processed": 1000, **job})
+    body = {
+        "status": status,
+        "records_processed": 1000,
+        "mapping_proof": {"mapping_hash": "map-1"},
+        "destination_summary": {"ddl_hash": "ddl-1"},
+        "connector_versions": {
+            "source": "psycopg 3.2.1",
+            "destination": "snowflake-connector 3.6.0",
+        },
+        **job,
+    }
+    recon = body.get("reconciliation")
+    if isinstance(recon, dict) and recon.get("source_checksum_provenance") == "independent_source_reread":
+        body["reconciliation"] = {**recon, "identity_hash_aligned": recon.get("identity_hash_aligned", True)}
+    return compute_job_trust(body)
 
 
 # ── M1: verdict caps ────────────────────────────────────────────────────────
@@ -103,6 +117,16 @@ def test_completed_with_warnings_is_terminal_not_in_progress():
 def test_a_verified_job_is_unchanged_by_the_caps():
     trust = _trust(reconciliation=_FULL)
     assert trust["grade"] == "A" and trust["tone"] == "ok"
+
+
+def test_a_full_checksum_without_the_certificate_is_capped():
+    bare = compute_job_trust({
+        "status": "completed",
+        "records_processed": 1000,
+        "reconciliation": _FULL,
+    })
+    assert bare["grade"] != "A" and bare["score"] < 90
+    assert bare["score"] < _trust(reconciliation=_FULL)["score"]
 
 
 # ── M2: lag honesty ─────────────────────────────────────────────────────────

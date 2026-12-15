@@ -591,6 +591,35 @@ def _append_merged_in_place(job: dict[str, Any], mode: str) -> bool:
     return any(str(c or "").strip() for c in dest.get("primary_key_columns") or [])
 
 
+def _balanced_declared_filter(
+    job: dict[str, Any], dest: dict[str, Any], recon: dict[str, Any],
+) -> int:
+    """Rows a declared source filter removed, only when the ledger closes on them.
+
+    A balanced ledger with ``unaccounted == 0`` has already counted
+    ``rows_source_filtered``. Those rows are explained. An unbalanced ledger,
+    or one that still has an unaccounted remainder, does not get to spend the
+    filter against the gap.
+    """
+    for carrier in (job, dest, recon):
+        ledger = carrier.get("row_accounting") if isinstance(carrier, dict) else None
+        if not isinstance(ledger, dict) or not ledger:
+            continue
+        try:
+            filtered = int(ledger.get("rows_source_filtered") or 0)
+        except (TypeError, ValueError):
+            filtered = 0
+        raw_gap = ledger.get("unaccounted")
+        try:
+            unaccounted = int(raw_gap) if raw_gap is not None else None
+        except (TypeError, ValueError):
+            unaccounted = None
+        if ledger.get("balanced") is True and unaccounted == 0 and filtered > 0:
+            return filtered
+        return 0
+    return 0
+
+
 def _count_observations(job: dict[str, Any], ev: TableEvidence) -> list[Observation]:
     """Rows the counts say are missing or extra beyond the keyed evidence.
 
@@ -617,6 +646,7 @@ def _count_observations(job: dict[str, Any], ev: TableEvidence) -> list[Observat
     quarantined = max(_int(recon.get("rejected_rows")) or _int(dest.get("rejected_rows")) or 0, 0)
     quarantined -= max(_int(recon.get("coerced_null_rows")) or 0, 0)
     filtered = sum(max(_int(dest.get(k)) or 0, 0) for k in ("rows_shape_filtered", "rows_shape_diverted"))
+    declared = _balanced_declared_filter(job, dest, recon)
     skipped = max(_int(recon.get("rows_skipped")) or _int(dest.get("rows_skipped")) or 0, 0)
     if quarantined > 0:
         out.append(Observation(
@@ -629,6 +659,19 @@ def _count_observations(job: dict[str, Any], ev: TableEvidence) -> list[Observat
             table=ev.name, kind="missing_in_destination", rows=filtered, origin="recipe_effect",
             cause=cause(TRANSFORM_APPLIED, "Rows your recipe filtered or diverted, as configured.", explained=True),
         ))
+    if declared > 0:
+        out.append(Observation(
+            table=ev.name, kind="missing_in_destination", rows=declared, origin="recipe_effect",
+            cause=cause(
+                TRANSFORM_APPLIED,
+                "Rows a declared source filter excluded, as configured.",
+                explained=True,
+            ),
+        ))
+        if ev.check in {"none", "count_only"}:
+            # The gap is explained, and the table still did not compare values.
+            sentence = f"{declared:,} row(s) were excluded by a declared source filter."
+            ev.note = f"{ev.note} {sentence}".strip() if ev.note else sentence
     if skipped > 0:
         policy = _skip_policy(dest)
         out.append(Observation(
@@ -647,7 +690,7 @@ def _count_observations(job: dict[str, Any], ev: TableEvidence) -> list[Observat
     keyed_extra = len({o.key for o in counted if o.kind == "extra_in_destination" and o.key not in already})
     before = max(_int(recon.get("target_rows_before")) or _int(dest.get("target_rows_before")) or 0, 0)
     mode = sync_mode_of(job)
-    landed_expected = src_n - quarantined - filtered - skipped
+    landed_expected = src_n - quarantined - filtered - skipped - declared
     # An append or upsert into an occupied table writes only source rows: a
     # destination-only key it names was there before — outside this run.
     ev.outside_run = mode not in _OVERWRITE_MODES and before > 0

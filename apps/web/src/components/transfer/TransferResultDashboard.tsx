@@ -14,7 +14,7 @@ import { downloadJobExport, type RepairMapping } from "../../lib/api";
 import { exportDownloadTarget, exportRetentionNote } from "../../lib/jobExportDownload";
 import { Gate8ProofCard } from "./Gate8ProofCard";
 import { classifyGate8Status, gate8AppendIdentity, isGate8AppendDelta, isGate8KeyedBatch, isGate8LastStream, presentMultiStreamGate8, type Gate8Reconciliation } from "./gate8Status";
-import { JobTrustScoreCard } from "./JobTrustScoreCard";
+import { ServerJobTrustCard } from "./ServerJobTrustCard";
 import { RunCheckSummary, runCheckRows } from "./RunCheckSummary";
 import { readGate8Population } from "../../lib/gate8Population";
 import { ConservationLedgerCard } from "./ConservationLedgerCard";
@@ -547,20 +547,9 @@ export function TransferResultDashboard({
         </section>
       )}
 
-      <JobTrustScoreCard
-        job={{
-          status: result.success
-            ? (rejected > 0 || coercedNull > 0 ? "completed_with_quarantine" : "completed")
-            : "failed",
-          records_processed: rec,
-          rejected_rows: rejected,
-          coerced_null_rows: coercedNull,
-          reconciliation: (gate8Report ?? result.reconciliation) as Record<string, unknown> | undefined,
-          destination_summary: ds as Record<string, unknown> | undefined,
-          cdc_cursor_gap: result.cdc_cursor_gap,
-          error_code: result.error_code,
-          source_ha_role: result.source_ha_role,
-        }}
+      <ServerJobTrustCard
+        jobId={result.job_id}
+        streamTrust={result.trust}
         onOpenValidate={onOpenValidate}
         onResume={onResume}
         onOpenGate8={() => {

@@ -9838,6 +9838,13 @@ html.df2-resizing-x * {
   opacity: 0.75;
 }
 
+.df2-trust-score-wait {
+  margin: 0.15rem 0 0;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
 .df2-trust-score h3 {
   margin: 0;
   font-size: 15px;

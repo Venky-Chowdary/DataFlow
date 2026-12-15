@@ -1512,6 +1512,8 @@ export interface TransferResult {
   reconciliation?: Gate8ReconciliationPayload;
   explanation?: string;
   mapping_proof?: Record<string, unknown>;
+  /** Server-computed trust from the job detail or the stream frame. */
+  trust?: TransferJob["trust"];
   job_id?: string;
   /**
    * Independent dest COUNT(*) conservation from execute_tracked.
