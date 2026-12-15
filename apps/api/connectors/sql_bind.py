@@ -1655,9 +1655,11 @@ def _refuse_nonfinite_float(num: float, engine: str, ddl_type: str | None) -> No
     if engine_stores_nonfinite_float(eng):
         return
     label = "NaN" if num != num else "Infinity"
+    # The bind wrapper appends the single "quarantined" suffix. Saying it
+    # here doubled it and dropped the word the quarantine contract matches.
     raise ValueError(
-        f"{ddl_type or 'FLOAT'} on {engine or 'destination'} cannot store {label} "
-        "— quarantined"
+        f"non-finite {ddl_type or 'FLOAT'} on {engine or 'destination'} "
+        f"cannot store {label}"
     )
 
 

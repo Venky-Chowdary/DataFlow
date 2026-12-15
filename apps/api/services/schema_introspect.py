@@ -3236,13 +3236,26 @@ def _mongodb_types_with_notes(
     types: dict[str, str] = {}
     notes: dict[str, str] = {}
     for key, per in counts.items():
-        nums = [v for v in values.get(key, []) if observed_number_carrier(v) or _is_bson_decimal(v)]
-        if nums and len(nums) == len(values.get(key, [])):
-            env = envelope_for(nums)
-            resolved = env.carrier()
-            note = env.note()
+        vals = values.get(key, [])
+        nums = [v for v in vals if observed_number_carrier(v) or _is_bson_decimal(v)]
+        finalized, note = _finalize_mongodb_type_with_note(per)
+        # A text sentinel must not throw away the numbers. The name-only join
+        # of DECIMAL and FLOAT is the bare word DECIMAL, and create-new turns
+        # that into the platform floor, which then quarantines a float the
+        # sample already held (BR-05).
+        typed_share = (len(nums) / len(vals)) if vals else 0
+        if nums and (len(nums) == len(vals) or (finalized != "TEXT" and typed_share >= 0.85)):
+            if all(_is_bson_decimal(v) for v in nums):
+                # Decimal128 is the declared domain. Sizing it from the sample
+                # would replace a profiled DECIMAL(10,2) with a narrower guess.
+                resolved = "DECIMAL"
+                note = note if len(nums) != len(vals) else None
+            else:
+                env = envelope_for(nums)
+                resolved = env.carrier() or finalized
+                note = env.note() or (note if len(nums) != len(vals) else None)
         else:
-            resolved, note = _finalize_mongodb_type_with_note(per)
+            resolved = finalized
         if resolved:
             types[key] = resolved
         if note:

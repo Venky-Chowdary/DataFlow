@@ -779,6 +779,31 @@ def sample_topic_batch(
 
 #: Messages the plan reads to decide each field's type over the whole topic.
 _TYPE_CENSUS_LIMIT = 20_000
+_INT32_MAX = 2_147_483_647
+
+
+def _widen_kafka_integer(typed: str, cells: list[Any]) -> str:
+    """``3e9`` is BIGINT. The string fallback must not leave it INTEGER."""
+    if typed != "INTEGER":
+        return typed
+    from decimal import Decimal, InvalidOperation
+
+    widest = "INTEGER"
+    for cell in cells:
+        text = str(cell).strip()
+        if not text:
+            continue
+        try:
+            number = int(Decimal(text))
+        except (InvalidOperation, ValueError):
+            continue
+        if number != Decimal(text):
+            continue
+        if abs(number) > 2**63 or number >= 2**63:
+            return "DECIMAL"
+        if abs(number) > _INT32_MAX:
+            widest = "BIGINT"
+    return widest
 
 
 def infer_topic_schema(
@@ -888,6 +913,7 @@ def infer_topic_schema(
             typed = infer_column(
                 [str(cell) for cell in cells], field_name=header, json_numbers=True
             )["logical_type"] if cells else ""
+            typed = _widen_kafka_integer(typed, cells)
             schema[header] = typed or inferred.get(header, "TEXT")
         return schema, schema, registry_warning
     except Exception:

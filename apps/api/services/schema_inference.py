@@ -1244,8 +1244,9 @@ def infer_column(
     ``json_numbers`` is a JSON number (Kafka, JSON/JSONL, a document payload
     read back as text). A float-like literal is FLOAT. A written scale or a
     fraction a double cannot spell stays DECIMAL (BR-05, BR-06). CSV text
-    leaves this false: the characters are the value (D161), and only a
-    15-digit float spelling is FLOAT.
+    leaves this false: the characters are the value (D161, D418). A long
+    residue stays the observed decimal here; SQL create-new is what turns
+    that residue into FLOAT.
     """
     non_empty = evidence_samples(samples)
     notes: list[str] = []
@@ -1340,7 +1341,10 @@ def infer_column(
         # CSV text stays on observe (D161) unless the cell is a long float
         # spelling. JSON numbers use the lattice for 1.5 as well as for
         # 0.14285714285714285 (BR-05).
-        use_lattice = bool(lattice) and (json_numbers or lattice == "FLOAT")
+        # CSV text does not become FLOAT here. A long residue is FLOAT only
+        # when a SQL engine is choosing a create-new column (D418: Kafka and
+        # the other text sinks keep the written spelling).
+        use_lattice = bool(lattice) and json_numbers
         if use_lattice:
             inferred = lattice
             role = "numeric"

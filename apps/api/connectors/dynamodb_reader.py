@@ -384,7 +384,10 @@ def read_table_batch(
     for h, votes in native_votes.items():
         vals = value_lists[h]
         nums = [v for v in vals if observed_number_carrier(v)]
-        if nums and len(nums) == len(vals):
+        # A string sentinel beside the numbers must not fall through to the
+        # name-only join: that join's bare DECIMAL is the create-new floor.
+        share = (len(nums) / len(vals)) if vals else 0
+        if nums and (len(nums) == len(vals) or share >= 0.85):
             env = envelope_for(nums)
             native_types[h] = env.carrier() or widen_logical_votes(votes)
             numeric_envelopes[h] = env.to_dict()

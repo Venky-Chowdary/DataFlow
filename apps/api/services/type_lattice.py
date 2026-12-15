@@ -302,8 +302,9 @@ def observed_number_carrier(value: Any) -> str | None:
         except (InvalidOperation, ValueError):
             return None
     if type(value).__name__ == "Decimal128":
-        dec = _written_decimal(value)
-        return observed_number_carrier(dec) if dec is not None else None
+        # BSON Decimal128 is a declared exact decimal. ``1.5`` and ``0.01``
+        # are not floats just because a double can spell them (BR-05).
+        return "DECIMAL" if _written_decimal(value) is not None else None
     if isinstance(value, float):
         # NaN and Infinity are float values. The write path quarantines them
         # on engines whose binary float cannot store them.
@@ -361,6 +362,15 @@ class NumericEnvelope:
             return
         self.seen = True
         self._grow(dec)
+        # Decimal128, and a Decimal that still carries the source token, are
+        # exact even when a double spells the same digits. A Python float and
+        # a float-spellable plain Decimal are not.
+        if type(value).__name__ == "Decimal128" or (
+            isinstance(value, Decimal) and isinstance(getattr(value, "literal", None), str)
+            and not isinstance(value, float)
+        ):
+            self.exact = True
+            return
         if decimal_is_exact_only(dec) or (not json_numbers and not _long_float_spelling(dec)):
             if _fractional(dec) or _fixed_scale(dec) or abs(dec) > Decimal(_FLOAT_EXACT_INT):
                 self.exact = True

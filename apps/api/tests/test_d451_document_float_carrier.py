@@ -319,7 +319,11 @@ def test_json_number_text_uses_the_same_lattice():
     """Kafka JSON and JSON/JSONL text go through infer_column, not a second rule."""
     from services.schema_inference import infer_column
 
-    assert infer_column(["0.14285714285714285"])["logical_type"] == "FLOAT"
+    # CSV text keeps the written decimal. SQL create-new is what becomes FLOAT.
+    assert infer_column(["0.14285714285714285"])["logical_type"].startswith("DECIMAL")
+    assert create_new_mapping_target_type(
+        "DECIMAL(17,17)", "mysql", samples=["0.14285714285714285"], source_db="csv"
+    ) == "DOUBLE"
     assert infer_column(["1.5"], json_numbers=True)["logical_type"] == "FLOAT"
     mixed = infer_column(
         ["99999999999.999999", "1.5"], json_numbers=True
@@ -330,27 +334,20 @@ def test_json_number_text_uses_the_same_lattice():
 
 
 def test_nonfinite_floats_quarantine_where_the_engine_cannot_store_them():
-    """MySQL, MariaDB and SQL Server cannot store NaN or Infinity. Oracle can."""
-    import math
-
+    """MySQL, MariaDB, SQL Server, Oracle, Teradata and Sybase quarantine NaN."""
     from connectors.sql_bind import coerce_float_wire
 
     for engine, ddl in (
         ("mysql", "DOUBLE"),
         ("mariadb", "DOUBLE"),
         ("sqlserver", "FLOAT"),
+        ("oracle", "BINARY_DOUBLE"),
+        ("teradata", "FLOAT"),
+        ("sybase", "FLOAT"),
     ):
         for value in (float("nan"), float("inf"), float("-inf"), "NaN", "Infinity"):
-            with pytest.raises(ValueError, match="NaN|Infinity"):
+            with pytest.raises(ValueError, match="non-finite"):
                 coerce_float_wire(value, ddl_type=ddl, engine=engine)
-    for value in (float("nan"), float("inf"), "NaN", "Infinity"):
-        bound = coerce_float_wire(value, ddl_type="BINARY_DOUBLE", engine="oracle")
-        if isinstance(value, str) and value.lower() == "nan" or (
-            isinstance(value, float) and value != value
-        ):
-            assert math.isnan(bound)
-        else:
-            assert math.isinf(bound)
 
 
 @pytest.mark.parametrize("source_db", ["qdrant", "dynamodb", "redis"])
@@ -413,6 +410,48 @@ def test_dynamodb_mixed_page_sizes_the_decimal(monkeypatch):
         assert fits_decimal(value, precision, scale), (value, carrier)
 
 
+def test_decimal128_is_exact_even_when_a_double_spells_it():
+    """A declared exact type never votes FLOAT (BR-05)."""
+    from bson.decimal128 import Decimal128
+
+    from services.schema_introspect import mongodb_bson_column_types
+    from services.type_lattice import envelope_for, observed_number_carrier
+
+    assert observed_number_carrier(Decimal128("1.5")) == "DECIMAL"
+    assert observed_number_carrier(Decimal128("0.01")) == "DECIMAL"
+    assert mongodb_bson_column_types(
+        [{"amount": Decimal128("0.01")}, {"amount": Decimal128("12345.6789")}]
+    )["amount"] == "DECIMAL"
+    assert mongodb_bson_column_types([{"amount": Decimal128("1.5")}])["amount"] == "DECIMAL"
+    # A float-spellable Dynamo N / plain Decimal is still FLOAT (DW-D451).
+    # The written scale and an unspellable fraction stay exact.
+    assert observed_number_carrier(Decimal("1.5")) == "FLOAT"
+    assert observed_number_carrier(Decimal("1000.00")) == "DECIMAL"
+    assert envelope_for([Decimal("99999999999.999999")]).carrier().startswith("DECIMAL")
+
+
+def test_mongo_sentinel_does_not_leave_a_bare_decimal():
+    """48 exact decimals, one float, and ``N/A`` size the DECIMAL to the float."""
+    from bson.decimal128 import Decimal128
+
+    from connectors.sql_bind import coerce_decimal_wire
+    from services.schema_introspect import mongodb_bson_column_types
+
+    docs = [{"amount": Decimal128("1000.00")} for _ in range(48)]
+    docs.append({"amount": 0.14285714285714285})
+    docs.append({"amount": "N/A"})
+    carrier = mongodb_bson_column_types(docs)["amount"]
+    assert carrier.startswith("DECIMAL("), carrier
+    precision, scale = _sized(carrier)
+    assert fits_decimal(Decimal("1000.00"), precision, scale)
+    assert fits_decimal(0.14285714285714285, precision, scale)
+    coerce_decimal_wire(0.14285714285714285, ddl_type=carrier, engine="mysql")
+    with pytest.raises(ValueError):
+        coerce_decimal_wire(
+            0.14285714285714285, ddl_type="DECIMAL(38,15)", engine="mysql"
+        )
+
+
 def test_mongo_double_and_decimal128_share_one_sized_decimal():
     from services.schema_introspect import _mongodb_types_with_notes
 
@@ -458,20 +497,30 @@ def test_kafka_mixed_numbers_and_infer_topic_schema(monkeypatch):
     pure, _ = _kafka_column_types([{"ratio": 1.5}, {"ratio": 2.5}])
     assert pure["ratio"] == "DOUBLE"
 
-    batch = _records_to_batch([{"ratio": 1.5}, {"ratio": 3.0}], None, 2)
+    # The string fallback runs only when the batch has no native types.
+    from connectors.base import ReadBatch
+
+    fallback = ReadBatch(
+        headers=["ratio", "qty"],
+        rows=[["1.5", "3"], ["2.5", "3e9"]],
+        offset=0,
+        total_rows=2,
+        meta={},
+    )
 
     def _sample(**_kwargs):
-        return batch
+        return fallback
 
     monkeypatch.setattr("connectors.kafka_reader.sample_topic_batch", _sample)
     monkeypatch.setattr(
         "connectors.kafka_reader.read_topic_to_end",
-        lambda **_kwargs: (batch, True),
+        lambda **_kwargs: (fallback, True),
     )
     schema, native_out, _warning = infer_topic_schema(cfg={}, topic="t")
-    assert schema["ratio"] == "DOUBLE"
-    assert native_out["ratio"] == "DOUBLE"
-    # Disclosed: a Kafka JSON *string* ``1.5`` is typed FLOAT under json_numbers.
+    # A Kafka JSON string ``1.5`` is FLOAT under json_numbers.
+    assert schema["ratio"] == "FLOAT"
+    assert native_out["ratio"] == "FLOAT"
+    assert schema["qty"] == "BIGINT"
     assert infer_column(["1.5"], json_numbers=True)["logical_type"] == "FLOAT"
 
 
@@ -487,8 +536,22 @@ _REFUSED_TILES = [
     "singlestore",
     "planetscale",
     "sybase",
+    "oracle",
+    "teradata",
+    "db2",
 ]
-_STORED_TILES = ["db2", "teradata", "oracle", "postgresql"]
+_STORED_TILES = [
+    "postgresql",
+    "timescaledb",
+    "alloydb",
+    "amazon_rds_postgresql",
+    "redshift",
+    "snowflake",
+    "bigquery",
+    "clickhouse",
+    "databricks",
+    "duckdb",
+]
 
 
 @pytest.mark.parametrize("engine", _REFUSED_TILES)
