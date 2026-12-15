@@ -170,7 +170,7 @@ def test_zone_less_mysql_datetime_is_disclosed_by_validate(r) -> None:
 @pytest.mark.parametrize("dest,target", [("bigquery", "TIMESTAMP"), ("mysql", "DATETIME(6)"),
                                          ("mariadb", "TIMESTAMP(6)"), ("postgresql", "TIMESTAMPTZ(6)")])
 def test_a_seventh_digit_is_judged_the_same_way_everywhere(dest, target) -> None:
-    """datetimeoffset(7) into a microsecond carrier: no sample -> disclosed, a used 7th digit -> contract."""
+    """datetimeoffset(7) into a max-fsp carrier: disclosed, and a used 7th digit does not block."""
     with bind_source_engine("sqlserver"):
         unmeasured = classify_conversion("datetimeoffset(7)", target, dest_db=dest)
         measured = classify_conversion("datetimeoffset(7)", target, dest_db=dest,
@@ -178,7 +178,8 @@ def test_a_seventh_digit_is_judged_the_same_way_everywhere(dest, target) -> None
     assert not unmeasured["requires_risk_contract"], unmeasured
     assert "a 7th fractional digit was not observed" in unmeasured["unmeasured_loss"]
     assert "the offset is not" in unmeasured["unmeasured_loss"]
-    assert measured["requires_risk_contract"], measured
+    assert not measured["requires_risk_contract"], measured
+    assert "1 value(s)" in measured.get("unmeasured_loss", "") and "truncat" in measured.get("unmeasured_loss", ""), measured
 
 
 TIME_OF_DAY = ["time with time zone", "timetz", "TIME(6) WITH TIME ZONE", "TIMETZ(3)"]

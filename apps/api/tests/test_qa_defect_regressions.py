@@ -178,11 +178,17 @@ def test_sqlserver_timestamp_ntz7_into_postgres_microseconds_is_disclosed_when_u
         "created_at: TIMESTAMP_NTZ(7) → TIMESTAMP(6) (microseconds): a 7th fractional "
         "digit was not observed in the sample; any such digit would be truncated."
     )
-    # An observed 7th digit is lossy instead: a Risk Contract item, not a note.
+    # An observed 7th digit into a column already at the engine maximum is
+    # truncated and disclosed, not a Risk Contract (D468).
     assert temporal_precision_would_narrow(
         "TIMESTAMP_NTZ(7)", "TIMESTAMP(6)", dest_db="postgresql",
         population=["2026-01-01 00:00:00.1234567"],
-    ) is True
+    ) is False
+    observed = temporal_tick_disclosure(
+        "TIMESTAMP_NTZ(7)", "TIMESTAMP(6)", dest_db="postgresql", column="created_at",
+        population=["2026-01-01 00:00:00.1234567", "2026-01-01 00:00:00.0000000"],
+    )
+    assert "1 value(s)" in observed and "truncates" in observed, observed
     assert (
         temporal_precision_would_narrow(
             "TIMESTAMP_NTZ(7)", "TIMESTAMP(3)", dest_db="postgresql"

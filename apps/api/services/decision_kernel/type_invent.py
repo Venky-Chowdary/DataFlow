@@ -2470,6 +2470,24 @@ def population_fits_temporal_precision(population: object, digits: int) -> bool 
     return True if measured else None
 
 
+def fractional_tick_at_dest_ceiling(
+    source_type: str,
+    target_type: str,
+    *,
+    dest_db: str = "",
+) -> bool:
+    """True when the only loss is a tick past the destination's maximum fsp.
+
+    MySQL ``DATETIME(6)`` and PostgreSQL ``TIMESTAMP(6)`` cannot be widened
+    to seven digits. A later ``datetime2(7)`` run truncates that digit; it
+    must not be graded as a narrowing (D468).
+    """
+    narrow, tick_digits = _temporal_precision_assessment(
+        source_type, target_type, dest_db=dest_db
+    )
+    return (not narrow) and tick_digits is not None
+
+
 def temporal_precision_would_narrow(
     source_type: str,
     target_type: str,
@@ -2494,6 +2512,25 @@ def _ordinal(n: int) -> str:
     return f"{n}{'th' if 10 <= n % 100 <= 20 else {1: 'st', 2: 'nd', 3: 'rd'}.get(n % 10, 'th')}"
 
 
+def _cells_past_tick(population: object, digits: int) -> int:
+    """How many measured cells keep a fractional digit past ``digits``."""
+    from services.type_system import value_fractional_second_digits
+
+    if population is None:
+        return 0
+    try:
+        values = list(population)  # type: ignore[call-overload]
+    except TypeError:
+        return 0
+    count = 0
+    for value in values:
+        if value is None or (isinstance(value, str) and not str(value).strip()):
+            continue
+        if value_fractional_second_digits(value) > digits:
+            count += 1
+    return count
+
+
 def temporal_tick_disclosure(
     source_type: str,
     target_type: str,
@@ -2506,26 +2543,35 @@ def temporal_tick_disclosure(
     """What the plan must say about a declared tick past the destination's ceiling.
 
     SQL Server's default ``datetime2(7)`` counts 100 ns; PostgreSQL and MySQL
-    keep at most microseconds, so no carrier there holds the 7th digit (R3:
-    preserve, or disclose and accept). A 7th digit observed non-zero is lossy
-    (:func:`temporal_precision_would_narrow` is True, a Risk Contract item).
+    keep at most microseconds, so no carrier there holds the 7th digit. When
+    the destination column is already at that maximum, the extra digit is an
+    expected truncation of at most 100 ns: a warning, not a block (D468).
     When every row was measured and none has one, nothing is lost and this
-    returns ``""``. Otherwise, unmeasured or only sampled, it is not a blocker
-    (it is the product's own create-new carrier) but it is disclosed, naming
-    the column. ``population_complete`` is the caller's claim that
-    ``population`` is every value of the column.
+    returns ``""``. Otherwise it names the column and, when the sample shows
+    the digit, how many cells are truncated. ``population_complete`` is the
+    caller's claim that ``population`` is every value of the column.
     """
     narrow, tick_digits = _temporal_precision_assessment(
         source_type, target_type, dest_db=dest_db, population=population
     )
     if narrow or tick_digits is None:
         return ""
-    if population_complete and population_fits_temporal_precision(population, tick_digits) is True:
+    past = _cells_past_tick(population, tick_digits)
+    if population_complete and past == 0 and population_fits_temporal_precision(
+        population, tick_digits
+    ) is True:
         return ""
     unit = _FRACTION_UNITS.get(tick_digits, f"{tick_digits} fractional digits")
     label = f"{column}: " if column else ""
+    nth = _ordinal(tick_digits + 1)
+    if past:
+        return (
+            f"{label}{source_type} → {target_type} ({unit}): {past} value(s) carry a "
+            f"{nth} fractional digit; {target_type} truncates it (at most 100 ns) "
+            "and does not round."
+        )
     return (
-        f"{label}{source_type} → {target_type} ({unit}): a {_ordinal(tick_digits + 1)} "
+        f"{label}{source_type} → {target_type} ({unit}): a {nth} "
         "fractional digit was not observed in the sample; any such digit would be truncated."
     )
 
@@ -2630,12 +2676,13 @@ def _temporal_precision_assessment(
         else:
             return False, None
     # SQL Server DATETIME2(7) / TIMESTAMP_NTZ(7) into a destination that is
-    # already at its documented maximum (PostgreSQL microseconds) cannot be
-    # widened. Blocking that pair made every MSSQL→Postgres timestamp route
-    # unrunnable. A destination below its own cap (TIMESTAMP(3) on Postgres)
-    # still blocks so the operator can widen it. The exemption covers only that
+    # already at its documented maximum (PostgreSQL / MySQL microseconds)
+    # cannot be widened. The 7th digit is an expected truncation of at most
+    # 100 ns: disclose it, do not block or pause a later run (D468). A
+    # destination below its own cap (TIMESTAMP(3), DATETIME(0)) still blocks
+    # so the operator can widen it. The exemption covers only that
     # dialect-default tick: a declared ``(8)``/``(9)`` is nanosecond evidence,
-    # and dropping it needs the Risk Contract.
+    # and dropping it needs the Risk Contract. Never ALTER to DATETIME(7).
     from services.dest_dialect_facts import _normalize_dest_db
     from services.type_system import _TEMPORAL_FSP_CAPS
 
@@ -2648,14 +2695,7 @@ def _temporal_precision_assessment(
         and tgt_p >= cap
         and cap < src_p <= SQLSERVER_DEFAULT_TEMPORAL_FRACTIONAL_DIGITS
     ):
-        # C3/D372: the exemption covers a declared tick the rows do not use.
-        # A measured non-zero digit past the cap is truncated (DATETIME2(7)
-        # into microseconds): lossy at plan and at execute. A 7th digit of 0
-        # loses nothing. Unmeasured or only sampled is not a blocker (no
-        # PostgreSQL/MySQL type holds 100 ns, so blocking would refuse the
-        # product's own create-new carrier on every second run) but R3 asks
-        # for disclosure: temporal_tick_disclosure says so, from this verdict.
-        return population_fits_temporal_precision(population, tgt_p) is False, tgt_p
+        return False, tgt_p
     if src_p <= tgt_p:
         return False, None
     # A declared ceiling (a warehouse's nanosecond default) narrows only if the

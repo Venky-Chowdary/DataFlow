@@ -220,6 +220,13 @@ def _is_type_narrow(old_type: str, new_type: str, *, dest_db: str = "") -> bool:
         return False
     if is_lossy_coercion(old_type, new_type, dest_db=dest_db):
         return True
+    from services.decision_kernel.type_invent import fractional_tick_at_dest_ceiling
+
+    if fractional_tick_at_dest_ceiling(old_type, new_type, dest_db=dest_db):
+        # DATETIME2(7) into a column already at the engine maximum is a
+        # truncation, not a drift pause (D468). TIMESTAMP(6) → TIMESTAMP(3)
+        # is below the cap and still narrows.
+        return False
     if old_logical == new_logical:
         old_len = _type_length(old_type)
         new_len = _type_length(new_type)
@@ -966,8 +973,28 @@ def family_widen(live_type: str, source_type: str, *, dest_db: str = "") -> str:
     live, source = str(live_type or "").strip(), str(source_type or "").strip()
     if not live or not source:
         return ""
-    carrier = widened_dest_carrier(live, source)
+    carrier = _clamp_temporal_fsp_to_dest_cap(
+        widened_dest_carrier(live, source), dest_db
+    )
     return carrier if carrier and is_wider_type(live, carrier, dest_db=dest_db) else ""
+
+
+def _clamp_temporal_fsp_to_dest_cap(carrier: str, dest_db: str) -> str:
+    """Never propose a fractional precision the destination cannot store.
+
+    ``DATETIME(6)`` widened for ``TIMESTAMP_NTZ(7)`` would be ``DATETIME(7)``.
+    MySQL rejects that ALTER. The column stays at the engine maximum (D468).
+    """
+    from services.dest_dialect_facts import _normalize_dest_db
+    from services.type_system import _TEMPORAL_FSP_CAPS, parse_temporal_fractional_precision
+
+    digits = parse_temporal_fractional_precision(carrier)
+    if digits is None:
+        return carrier
+    cap = _TEMPORAL_FSP_CAPS.get(_normalize_dest_db(dest_db) if dest_db else "")
+    if cap is None or digits <= cap:
+        return carrier
+    return re.sub(r"\(\s*\d+", f"({cap}", carrier, count=1)
 
 
 def propose_dest_widens(

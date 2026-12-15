@@ -47,8 +47,10 @@ def test_reread_datetime6_matches_postgres_on_a_seventh_digit():
         "DATETIME2(7)", "DATETIME", dest_db="mysql"
     ) is True
     measured = [_SEVENTH]
-    assert temporal_precision_would_narrow(
+    mysql_narrow = temporal_precision_would_narrow(
         "DATETIME2(7)", mysql_live, dest_db="mysql", population=measured
-    ) == temporal_precision_would_narrow(
+    )
+    pg_narrow = temporal_precision_would_narrow(
         "DATETIME2(7)", "TIMESTAMP(6)", dest_db="postgresql", population=measured
     )
+    assert mysql_narrow is False and pg_narrow is False
