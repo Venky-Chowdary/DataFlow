@@ -237,8 +237,138 @@ def test_new_transient_failures_retry_on_a_fresh_connection():
     assert meta["primary_key_columns"] == ["id"]
 
 
+_LEAK = (
+    "OperationalError: (2013, 'Lost connection') user 'svc_df' user \"svc_df\" "
+    "login=bob ACME\\jsmith SQLPROD01\\INST1 Server 'corp-sql-01' "
+    "fe80::1 [2001:db8::1] [08001]"
+)
+_LEAK_ABSENT = (
+    "svc_df", "bob", "jsmith", "ACME", "SQLPROD01", "INST1", "corp-sql-01",
+    "fe80", "2001:db8",
+)
+
+
+def _assert_cause_is_scrubbed(text: str) -> None:
+    folded = text.lower()
+    for secret in _LEAK_ABSENT:
+        assert secret.lower() not in folded, (secret, text)
+    assert "2013" in text
+    assert "[08001]" in text or "08001" in text
+    assert "OperationalError" in text
+
+
+@pytest.mark.parametrize("message,kind", [
+    ('(1205, "Transaction (Process ID 229) was deadlocked")', "timeout"),
+    ('(40001, "could not serialize access Process ID 1044")', "timeout"),
+    ("(1205, 'The SELECT permission was denied')", "timeout"),
+    ("Invalid object name 'sales 40001'", "catalog"),
+    ("Invalid object name 'dbo.timeout_settings'", "catalog"),
+    ("Incorrect syntax near 2003", "catalog"),
+])
+def test_driver_code_position_not_every_number(message, kind):
+    from services.unique_key_introspect import catalog_failure_kind
+
+    exc = RuntimeError(message)
+    assert catalog_failure_kind(exc) == kind
+    fresh = _Flaky([], _ok_row())
+    dead = _Flaky([exc], _ok_row())
+    meta = _sqlserver_fetch_unique_keys(dead, "dbo", "users", reconnect=lambda: fresh)
+    if kind == "timeout":
+        assert fresh.calls == 1
+        assert meta["primary_key_columns"] == ["id"]
+    else:
+        assert fresh.calls == 0
+        assert meta["primary_key_observed"] is False
+
+
+def _cause_on_path(path: str, monkeypatch, caplog) -> str:
+    """One string from each place a catalog cause is stored, shown, or logged."""
+    import logging
+
+    from services.unique_key_introspect import catalog_key_failure
+
+    caplog.set_level(logging.DEBUG)
+    if path == "catalog_key_failure":
+        return catalog_key_failure(
+            RuntimeError(_LEAK),
+            host="SQLPROD01", user="svc_df", database="salesdb", instance="INST1", port=1433,
+        )["primary_key_error"]
+    if path == "sqlserver_fallback":
+        import connectors.generic_sql as generic_sql
+        from services.schema_introspect_enterprise import _introspect_sqlserver
+
+        class _Engine:
+            def connect(self):
+                raise RuntimeError(_LEAK)
+
+            def dispose(self):
+                return None
+
+        monkeypatch.setattr(generic_sql, "_engine", lambda _cfg: _Engine())
+        monkeypatch.setattr(
+            generic_sql, "introspect_table_schema", lambda *_a, **_k: {"ok": False, "columns": []},
+        )
+        out = _introspect_sqlserver(
+            host="SQLPROD01\\INST1", username="svc_df", database="salesdb",
+            table="orders", port=1433,
+        )
+        return str(out.get("primary_key_error") or out.get("error") or "")
+    if path == "unique_key_log":
+        dead = _Flaky([RuntimeError(_LEAK)], _ok_row())
+        _sqlserver_fetch_unique_keys(dead, "dbo", "users")
+        return caplog.text
+    if path == "schedule_log":
+        import services.schedule_runner as runner
+        from tests.test_schedule_schema_baseline import BASE, _Request, _Sched
+
+        sched = _Sched(BASE)
+        sched.source_primary_key = ["id"]
+        monkeypatch.setattr(
+            runner, "probe_schedule_source_schema",
+            lambda _source: (_ for _ in ()).throw(RuntimeError(_LEAK)),
+        )
+        with pytest.raises(ValueError):
+            runner._guard_source_schema_drift(sched, _Request(), observed={})
+        return caplog.text
+    from tests.test_schedule_schema_baseline import BASE, _Sched
+
+    sched = _Sched(BASE)
+    sched.source_primary_key = ["id"]
+    payload = (
+        _catalog_payload(primary_key_columns=[], primary_key_observed=False, primary_key_error=_LEAK)
+        if path == "endpoint_primary_key"
+        else {"ok": False, "error": _LEAK, "columns": [], "primary_key_error": _LEAK}
+    )
+    with pytest.raises(ValueError) as excinfo:
+        _guard_through_introspect_schema(monkeypatch, sched, payload)
+    if path == "schedule_refusal":
+        return str(excinfo.value)
+    from src.transfer.endpoint_intelligence import introspect_endpoint
+    from src.transfer.models import EndpointConfig
+
+    shown = introspect_endpoint(EndpointConfig(
+        kind="database", format="mysql", host="SQLPROD01", port=1433,
+        database="salesdb", table="orders", username="svc_df",
+    ))
+    if path == "endpoint_probe_error":
+        return str(shown.get("probe_error") or shown.get("message") or shown.get("error") or "")
+    return str(shown.get("primary_key_error") or "")
+
+
+@pytest.mark.parametrize("path", [
+    "catalog_key_failure",
+    "sqlserver_fallback",
+    "endpoint_primary_key",
+    "endpoint_probe_error",
+    "schedule_refusal",
+    "unique_key_log",
+    "schedule_log",
+])
+def test_every_cause_path_drops_login_host_and_ipv6(path, monkeypatch, caplog):
+    _assert_cause_is_scrubbed(_cause_on_path(path, monkeypatch, caplog))
+
+
 def test_catalog_cause_keeps_the_class_and_code_and_drops_the_host(monkeypatch):
-    import services.schedule_runner as runner
     from tests.test_schedule_schema_baseline import BASE, _Sched
 
     leak = (

@@ -978,16 +978,34 @@ def _introspect_sqlserver(**kwargs) -> dict[str, Any]:
                         )
             return result
     except Exception as exc:
-        logger.warning("sqlserver introspect failed", exc_info=True)
+        from services.error_taxonomy import scrub_catalog_cause
+
+        logger.warning(
+            "sqlserver introspect failed: %s",
+            scrub_catalog_cause(f"{type(exc).__name__}: {exc}"),
+        )
         try:
             from connectors.generic_sql import introspect_table_schema
 
+            cause = scrub_catalog_cause(
+                f"{type(exc).__name__}: {exc}",
+                host=str(cfg.get("host") or ""),
+                port=cfg.get("port") or "",
+                user=str(cfg.get("username") or ""),
+                database=str(cfg.get("database") or ""),
+                instance=str(cfg.get("instance") or ""),
+            )[:500]
             fallback = introspect_table_schema(cfg, table)
             fallback["primary_key_observed"] = False
-            fallback["primary_key_error"] = f"{type(exc).__name__}: {exc}"[:500]
+            fallback["primary_key_error"] = cause
             return fallback
         except Exception:
-            return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "columns": [], "tables": []}
+            return {
+                "ok": False,
+                "error": scrub_catalog_cause(f"{type(exc).__name__}: {exc}")[:500],
+                "columns": [],
+                "tables": [],
+            }
     finally:
         try:
             release_engine(engine)

@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 # One short pause, then one fresh connection. A dead cursor cannot succeed.
 _CATALOG_RETRY_BACKOFF_SECONDS = 0.05
 
-# Phrases. Codes are matched separately so 12050 is not error 1205.
+# Phrases use word boundaries so ``dbo.timeout_settings`` is not a timeout.
 _TRANSIENT_CATALOG_PHRASES = (
     "timeout",
     "timed out",
@@ -30,6 +30,7 @@ _TRANSIENT_CATALOG_PHRASES = (
     "server has gone away",
     "lost connection",
     "deadlock",
+    "deadlocked",
     "connection reset",
     "connection was reset",
     "communication link failure",
@@ -38,9 +39,9 @@ _TRANSIENT_CATALOG_PHRASES = (
     "brokenpipeerror",
     "serializationfailure",
 )
-_TRANSIENT_CATALOG_CODES = (
-    "2006", "2013", "2003", "1205", "3960", "40001", "08S01", "10054",
-)
+_TRANSIENT_CATALOG_CODES = frozenset({
+    "2006", "2013", "2003", "1205", "3960", "40001", "08s01", "10054",
+})
 # A dead session cannot run the plain STATISTICS fallback. A statement timeout can.
 _DEAD_CONNECTION_PHRASES = (
     "server has gone away",
@@ -48,7 +49,7 @@ _DEAD_CONNECTION_PHRASES = (
     "connection reset",
     "connection was reset",
 )
-_DEAD_CONNECTION_CODES = ("2006", "2013")
+_DEAD_CONNECTION_CODES = frozenset({"2006", "2013"})
 # Real permission errors only. A bare "denied" also matches a refused connection.
 # 229 is SQL Server "permission was denied", which does not contain "permission denied".
 _PERMISSION_CATALOG_PHRASES = (
@@ -59,48 +60,87 @@ _PERMISSION_CATALOG_PHRASES = (
     "command denied",
     "view definition",
 )
-_PERMISSION_CATALOG_CODES = ("1142", "1044", "1045", "229")
-_ERROR_CODE = re.compile(r"(?<![\w])([0-9A-Za-z]{3,5})(?![\w])")
+_PERMISSION_CATALOG_CODES = frozenset({"1142", "1044", "1045", "229"})
+# The driver's own code, not a number later in the sentence.
+# ``(1205,`` / ``('08S01',`` after the class, ``[08S01] [`` from ODBC, args[0].
+_HEAD_DRIVER_CODE = re.compile(
+    r"(?i)(?:^|:\s*)\(\s*['\"]?([0-9A-Za-z]{3,5})['\"]?\s*,"
+)
+_ODBC_SQLSTATE = re.compile(r"(?i)\[([0-9A-Za-z]{5})\]\s*\[")
+_SQLSTATE_ARG = re.compile(r"(?i)^[0-9A-Za-z]{3,5}$")
 
 
 def _catalog_text(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {exc}".lower()
 
 
-def _catalog_codes(text: str) -> set[str]:
-    return {match.group(1).lower() for match in _ERROR_CODE.finditer(text)}
+def _phrase_hit(text: str, phrases: tuple[str, ...]) -> bool:
+    return any(re.search(rf"(?i)\b{re.escape(phrase)}\b", text) for phrase in phrases)
+
+
+def _driver_codes(exc: BaseException) -> set[str]:
+    """Codes from the driver position only.
+
+    A Process ID, a quoted object name, and ``near 2003`` are not that position.
+    """
+    found: set[str] = set()
+    args = getattr(exc, "args", ()) or ()
+    if args:
+        head = args[0]
+        if isinstance(head, int) and not isinstance(head, bool):
+            found.add(str(head))
+        elif isinstance(head, str) and _SQLSTATE_ARG.fullmatch(head.strip(" '\"")):
+            found.add(head.strip(" '\""))
+    blob = f"{type(exc).__name__}: {exc}"
+    for source in (str(exc), blob):
+        match = _HEAD_DRIVER_CODE.search(source)
+        if match:
+            found.add(match.group(1))
+        for state in _ODBC_SQLSTATE.finditer(source):
+            found.add(state.group(1))
+    return {code.lower() for code in found}
 
 
 def catalog_connection_is_dead(exc: BaseException) -> bool:
     """MySQL 2006/2013 and a connection reset. The cursor cannot be reused."""
     text = _catalog_text(exc)
-    if any(phrase in text for phrase in _DEAD_CONNECTION_PHRASES):
+    if _phrase_hit(text, _DEAD_CONNECTION_PHRASES):
         return True
-    return bool(_catalog_codes(text) & {code.lower() for code in _DEAD_CONNECTION_CODES})
+    return bool(_driver_codes(exc) & _DEAD_CONNECTION_CODES)
 
 
 def catalog_failure_kind(exc: BaseException) -> str:
-    """Transient failures are retried once. A permission error is the cause, not a missing key."""
+    """Transient failures are retried once. A permission error is the cause, not a missing key.
+
+    A real transient code wins over a permission phrase in the same sentence.
+    """
     text = _catalog_text(exc)
-    codes = _catalog_codes(text)
-    if any(phrase in text for phrase in _PERMISSION_CATALOG_PHRASES):
-        return "permission"
-    if codes & {code.lower() for code in _PERMISSION_CATALOG_CODES}:
-        return "permission"
-    if any(phrase in text for phrase in _TRANSIENT_CATALOG_PHRASES):
+    codes = _driver_codes(exc)
+    if codes & _TRANSIENT_CATALOG_CODES or _phrase_hit(text, _TRANSIENT_CATALOG_PHRASES):
         return "timeout"
-    if codes & {code.lower() for code in _TRANSIENT_CATALOG_CODES}:
-        return "timeout"
+    if codes & _PERMISSION_CATALOG_CODES or _phrase_hit(text, _PERMISSION_CATALOG_PHRASES):
+        return "permission"
     return "catalog"
 
 
-def catalog_key_failure(exc: BaseException) -> dict[str, Any]:
+def catalog_log_text(exc: BaseException) -> str:
+    """What a log line may say: the class, the code, and no host or login."""
+    from services.error_taxonomy import scrub_catalog_cause
+
+    return scrub_catalog_cause(f"{type(exc).__name__}: {exc}")
+
+
+def catalog_key_failure(exc: BaseException, **identity: Any) -> dict[str, Any]:
     """The catalog did not answer. The key is not observed, and the cause is kept."""
+    from services.error_taxonomy import scrub_catalog_cause
+
     return {
         "primary_key_columns": [],
         "unique_keys": [],
         "primary_key_observed": False,
-        "primary_key_error": f"{type(exc).__name__}: {exc}"[:500],
+        "primary_key_error": scrub_catalog_cause(
+            f"{type(exc).__name__}: {exc}", **identity
+        )[:500],
         "primary_key_error_kind": catalog_failure_kind(exc),
     }
 
@@ -169,7 +209,7 @@ def _pg_fetch_unique_keys(cur: Any, schema: str, table: str) -> dict[str, Any]:
             )
             bucket["columns"].append(str(col))
     except Exception as exc:
-        logger.warning("PostgreSQL constraint catalog unavailable for %s.%s: %s", schema, table, exc)
+        logger.warning("PostgreSQL constraint catalog unavailable for %s.%s: %s", schema, table, catalog_log_text(exc))
         return {"primary_key_columns": [], "unique_keys": [], "primary_key_observed": False}
 
     # Unique indexes (including expression / functional indexes).
@@ -316,7 +356,7 @@ def _pg_fetch_unique_keys(cur: Any, schema: str, table: str) -> dict[str, Any]:
     except Exception as exc:
         # Constraints alone are still useful when pg_index probe fails.
         index_catalog_read = False
-        logger.warning("PostgreSQL index catalog unavailable for %s.%s: %s", schema, table, exc)
+        logger.warning("PostgreSQL index catalog unavailable for %s.%s: %s", schema, table, catalog_log_text(exc))
 
     for bucket in by_name.values():
         if bucket.get("primary"):
@@ -590,7 +630,7 @@ def _sqlserver_fetch_unique_keys(
         except Exception as exc:  # noqa: BLE001 - the reconnect error is the cause
             logger.warning(
                 "SQL Server unique-key catalog reconnect failed for %s.%s: %s",
-                schema, table, exc,
+                schema, table, catalog_log_text(exc),
             )
             return catalog_key_failure(exc)
         errors.clear()
@@ -598,7 +638,7 @@ def _sqlserver_fetch_unique_keys(
     if rows is None:
         exc = errors[-1] if errors else RuntimeError("SQL Server unique-key catalog did not answer")
         logger.warning(
-            "SQL Server unique-key catalog unavailable for %s.%s: %s", schema, table, exc
+            "SQL Server unique-key catalog unavailable for %s.%s: %s", schema, table, catalog_log_text(exc)
         )
         return catalog_key_failure(exc)
 
@@ -818,7 +858,7 @@ def _oracle_fetch_unique_keys(
                 owner_u, table_u = owner_try, table_try
                 break
     except Exception as exc:
-        logger.warning("Oracle constraint catalog unavailable for %s.%s: %s", owner, table, exc)
+        logger.warning("Oracle constraint catalog unavailable for %s.%s: %s", owner, table, catalog_log_text(exc))
         return {"primary_key_columns": [], "unique_keys": [], "primary_key_observed": False}
 
     from services.foreign_key_metadata import (
@@ -1072,7 +1112,7 @@ def _snowflake_fetch_unique_keys(cur: Any, schema: str, table: str) -> dict[str,
             if col:
                 bucket["columns"].append(str(col))
     except Exception as exc:
-        logger.warning("Snowflake constraint catalog unavailable for %s.%s: %s", schema, table, exc)
+        logger.warning("Snowflake constraint catalog unavailable for %s.%s: %s", schema, table, catalog_log_text(exc))
         return {
             "primary_key_columns": [], "unique_keys": [], "table_kind": "",
             "primary_key_observed": False,
@@ -1206,11 +1246,11 @@ def _mysql_fetch_unique_keys(
             except Exception as again:  # noqa: BLE001 - the reconnect error is the cause
                 logger.warning(
                     "MySQL unique-key catalog reconnect failed for %s.%s: %s",
-                    schema, table, again,
+                    schema, table, catalog_log_text(again),
                 )
                 return catalog_key_failure(again)
             return _mysql_fetch_unique_keys(fresh, schema, table, _retry=False)
-        logger.warning("MySQL unique-key catalog unavailable for %s.%s: %s", schema, table, exc)
+        logger.warning("MySQL unique-key catalog unavailable for %s.%s: %s", schema, table, catalog_log_text(exc))
         return catalog_key_failure(exc)
     names = [col for col, _seq, _non_unique, _expr in primary_parts]
     primary_observed = all(
@@ -1333,8 +1373,8 @@ def _sqlite_index_sql(cur: Any, index_name: str) -> str:
             (index_name,),
         )
         row = cur.fetchone()
-    except Exception as exc:
-        logger.debug("sqlite index sql unread: %s", exc, exc_info=exc)
+    except Exception as exc:  # noqa: BLE001 - log the scrubbed cause, not the raw traceback
+        logger.debug("sqlite index sql unread: %s", catalog_log_text(exc))
         return ""
     if not row:
         return ""
@@ -1651,8 +1691,8 @@ def _sqlite_fetch_unique_keys(
                     "enforced": True,
                 }
             )
-    except Exception as exc:
-        logger.debug("sqlite unique index introspect failed: %s", exc, exc_info=exc)
+    except Exception as exc:  # noqa: BLE001 - log the scrubbed cause, not the raw traceback
+        logger.debug("sqlite unique index introspect failed: %s", catalog_log_text(exc))
     return {
         "primary_key_columns": pk_cols,
         "unique_keys": unique_keys,
