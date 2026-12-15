@@ -8,7 +8,7 @@
  * (visible columns, density).
  */
 import { classifyGate8Status, presentMultiStreamGate8 } from "../components/transfer/gate8Status";
-import { formatJobRowMetric, destMetricCompact, readConservationLedger } from "./conservationLedger";
+import { formatJobRowMetric, destMetricCompact } from "./conservationLedger";
 import { connectorDisplayName } from "./connectorTypes";
 import { delimitedCell } from "./csvSafety";
 import { formatJobRoute, isRestoredEndpointTitle } from "./jobEvidence";
@@ -136,43 +136,9 @@ export function jobVerification(job: TransferJob): JobVerificationView {
  * `GET /parity/verdicts` (merged onto the row as `parity_verdict`: undefined
  * while it loads, null when it could not be read).
  */
-function presentedGate8(job: TransferJob) {
-  const summary = job.verification_summary;
-  if (!summary || typeof summary !== "object" || Object.keys(summary).length === 0) return null;
-  const streams = Array.from({ length: Math.max(0, Number(job.stream_count) || 0) }, () => ({}));
-  const report = presentMultiStreamGate8(summary, { multi_stream: job.multi_stream, streams }) ?? summary;
-  return classifyGate8Status(report);
-}
-
-/** A balanced ledger whose gap is only a declared source filter. */
-function declaredFilterCovers(job: TransferJob, unexplained: number | null | undefined): boolean {
-  const ledger = readConservationLedger(job);
-  if (!ledger?.balanced) return false;
-  const filtered = Math.max(0, Number(ledger.rows_source_filtered) || 0);
-  if (filtered <= 0) return false;
-  if (ledger.unaccounted != null && ledger.unaccounted !== 0) return false;
-  const n = Number(unexplained);
-  return Number.isFinite(n) && n > 0 && n <= filtered;
-}
-
 export function jobVerdict(job: TransferJob): VerdictState {
-  if (LIVE_JOB_STATUSES.has(presentedJobStatus(job))) return "not_checked";
-  // Gate-8's stored full checksum is the verification verdict. A parity list
-  // that still says unverifiable must not override a checksum that passed.
-  if (presentedGate8(job)?.fullPass) return "proven";
   const listed = job.parity_verdict ?? undefined;
-  // A declared filter is not an unexplained row. The ledger already balanced it.
-  if (listed?.verdict === "unexplained" && declaredFilterCovers(job, listed.unexplained)) {
-    return "explained";
-  }
   return jobVerdictState(job, listed, job.parity_verdict === null ? "error" : "loading");
-}
-
-/** The unexplained count the chip may print. Zero once the ledger explains it. */
-export function jobVerdictUnexplained(job: TransferJob): number | null {
-  if (jobVerdict(job) !== "unexplained") return null;
-  const n = job.parity_verdict?.unexplained;
-  return typeof n === "number" && n > 0 ? n : null;
 }
 
 /** Tooltip for the Verification cell: what the verdict means, then how Gate-8 checked. */
@@ -180,15 +146,10 @@ export function jobVerdictTitle(job: TransferJob): string {
   const state = jobVerdict(job);
   const basis = jobVerification(job);
   const meaning = verdictPresentation(state).meaning;
-  const ledger = readConservationLedger(job);
-  const filtered = ledger?.balanced ? Math.max(0, Number(ledger.rows_source_filtered) || 0) : 0;
-  const filterNote = state === "explained" && filtered > 0
-    ? ` ${filtered.toLocaleString()} ${filtered === 1 ? "row" : "rows"} removed by a declared filter.`
-    : "";
   const held = basis.quarantined > 0 ? ` ${basis.quarantined.toLocaleString()} rows held in quarantine.` : "";
   return basis.label === "Pending" || basis.label === "Not run" || basis.label === "Not captured"
-    ? `${meaning}${filterNote}${held}`
-    : `${meaning}${filterNote} Checked by: ${basis.label}.${held}`;
+    ? `${meaning}${held}`
+    : `${meaning} Checked by: ${basis.label}.${held}`;
 }
 
 /** Grid status: one short word; the full label goes in its title / aria-label. */

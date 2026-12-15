@@ -16,7 +16,6 @@ import {
   jobStatusShortLabel,
   jobVerdict,
   jobVerdictTitle,
-  jobVerdictUnexplained,
   LIVE_JOB_STATUSES,
   nextJobsGridSort,
 } from "../../lib/jobGrid";
@@ -293,7 +292,7 @@ export function JobsGrid({
                 <span className="df2-jobs-grid-verify">
                   <VerdictChip
                     state={verdict}
-                    unexplainedRows={jobVerdictUnexplained(job)}
+                    unexplainedRows={job.parity_verdict?.unexplained}
                     title={jobVerdictTitle(job)}
                   />
                 </span>

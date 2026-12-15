@@ -511,6 +511,23 @@ def compute_job_trust(job: dict[str, Any] | None) -> dict[str, Any]:
     elif not recon or _is_unproven(recon):
         score = min(score, _UNPROVEN_VERDICT_CAP)
 
+    # A full checksum can score 100 while the certificate refuses proven
+    # (missing ddl/mapping hash or connector versions). Parity then says the
+    # run is not proven. The score must not stay grade A beside that verdict.
+    if recon:
+        from services.signed_proof_pack import migration_proven_blockers
+
+        blockers = migration_proven_blockers(j)
+        if blockers:
+            score = min(score, 89.0)
+            for factor in factors:
+                if factor["id"] == "reconcile":
+                    factor["note"] = (
+                        f"{factor.get('note') or ''} The certificate will not say proven: "
+                        + "; ".join(str(item) for item in blockers[:2])
+                        + "."
+                    ).strip()
+
     if source_ha_role in {"SECONDARY", "PHYSICAL_STANDBY", "LOGICAL_STANDBY", "SNAPSHOT_STANDBY"}:
         # Reading from a standby is unusual for CDC capture — surface in confidence.
         for f in factors:
