@@ -936,6 +936,7 @@ def _introspect_sqlserver(**kwargs) -> dict[str, Any]:
                         for pk in unique_meta.get("primary_key_columns") or []
                     )
                 ),
+                "primary_key_error": str(unique_meta.get("primary_key_error") or ""),
                 "unique_keys": unique_meta.get("unique_keys") or [],
                 "foreign_keys": foreign_keys,
                 "foreign_keys_meta": foreign_keys_meta,
@@ -962,6 +963,7 @@ def _introspect_sqlserver(**kwargs) -> dict[str, Any]:
 
             fallback = introspect_table_schema(cfg, table)
             fallback["primary_key_observed"] = False
+            fallback["primary_key_error"] = f"{type(exc).__name__}: {exc}"[:500]
             return fallback
         except Exception:
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "columns": [], "tables": []}

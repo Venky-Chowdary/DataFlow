@@ -483,11 +483,12 @@ def test_sqlserver_disabled_unique_index_does_not_block():
             raise RuntimeError("is_disabled unavailable")
 
     assert read_sqlserver_uniqueness_rows(_Broken(), "dbo", "users") is None
-    assert _sqlserver_fetch_unique_keys(_Broken(), "dbo", "users") == {
-        "primary_key_columns": [],
-        "unique_keys": [],
-        "primary_key_observed": False,
-    }
+    failed = _sqlserver_fetch_unique_keys(_Broken(), "dbo", "users")
+    assert failed["primary_key_columns"] == []
+    assert failed["unique_keys"] == []
+    assert failed["primary_key_observed"] is False
+    assert "is_disabled unavailable" in failed["primary_key_error"]
+    assert failed["primary_key_error_kind"] == "catalog"
 
     assert _unique_constraint_enforced(
         {"name": "UQ_EMAIL", "columns": ["email"], "disabled": True},

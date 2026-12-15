@@ -18,6 +18,39 @@ from connectors.sql_identifiers import quote_sql_identifier
 logger = logging.getLogger(__name__)
 
 
+def catalog_failure_kind(exc: BaseException) -> str:
+    """Timeouts are retried once. A permission error is the cause, not a missing key."""
+    text = f"{type(exc).__name__}: {exc}".lower()
+    if any(tok in text for tok in ("timeout", "timed out", "login timeout")):
+        return "timeout"
+    if any(tok in text for tok in ("permission", "access denied", "not authorized", "denied")):
+        return "permission"
+    return "catalog"
+
+
+def catalog_key_failure(exc: BaseException) -> dict[str, Any]:
+    """The catalog did not answer. The key is not observed, and the cause is kept."""
+    return {
+        "primary_key_columns": [],
+        "unique_keys": [],
+        "primary_key_observed": False,
+        "primary_key_error": f"{type(exc).__name__}: {exc}"[:500],
+        "primary_key_error_kind": catalog_failure_kind(exc),
+    }
+
+
+def primary_key_unavailable_message(cause: BaseException | str | None) -> str:
+    """The schedule sentence, plus the catalog's own words when we have them."""
+    base = (
+        "Source primary-key metadata is unavailable; the previously observed key "
+        "cannot be verified. No key change has been inferred."
+    )
+    text = str(cause or "").strip()
+    if text:
+        return f"{base} Cause: {text[:500]}"
+    return base
+
+
 def _pg_fetch_unique_keys(cur: Any, schema: str, table: str) -> dict[str, Any]:
     """Return PRIMARY KEY + UNIQUE constraints and unique indexes (incl. expressions).
 
@@ -413,7 +446,7 @@ def sqlserver_uniqueness_proof(rows: Any) -> dict[frozenset[str], str]:
 
 
 def read_sqlserver_uniqueness_rows(
-    conn: Any, schema: str, table: str
+    conn: Any, schema: str, table: str, errors: list[BaseException] | None = None
 ) -> list[Any] | None:
     """Unique-index rows, or None when the catalog did not answer.
 
@@ -457,7 +490,9 @@ def read_sqlserver_uniqueness_rows(
                 {"schema": schema, "table": table},
             ).fetchall()
         )
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 - the catalog error is the cause we report
+        if errors is not None:
+            errors.append(exc)
         return None
 
 
@@ -471,10 +506,17 @@ def _sqlserver_fetch_unique_keys(conn: Any, schema: str, table: str) -> dict[str
 
     pk: list[str] = []
     unique_keys: list[dict[str, Any]] = []
-    rows = read_sqlserver_uniqueness_rows(conn, schema, table)
+    errors: list[BaseException] = []
+    rows = read_sqlserver_uniqueness_rows(conn, schema, table, errors)
+    if rows is None and errors and catalog_failure_kind(errors[-1]) == "timeout":
+        errors.clear()
+        rows = read_sqlserver_uniqueness_rows(conn, schema, table, errors)
     if rows is None:
-        logger.warning("SQL Server unique-key catalog unavailable for %s.%s", schema, table)
-        return {"primary_key_columns": [], "unique_keys": [], "primary_key_observed": False}
+        exc = errors[-1] if errors else RuntimeError("SQL Server unique-key catalog did not answer")
+        logger.warning(
+            "SQL Server unique-key catalog unavailable for %s.%s: %s", schema, table, exc
+        )
+        return catalog_key_failure(exc)
 
     grouped: dict[str, dict[str, Any]] = {}
     observed = True
@@ -989,7 +1031,9 @@ def _snowflake_table_kind(cur: Any, schema: str, table: str) -> str:
     return read_snowflake_table_kind(cur, schema, table)
 
 
-def _mysql_fetch_unique_keys(cur: Any, schema: str, table: str) -> dict[str, Any]:
+def _mysql_fetch_unique_keys(
+    cur: Any, schema: str, table: str, *, _retry: bool = True
+) -> dict[str, Any]:
     """Return PRIMARY / UNIQUE indexes from ``STATISTICS`` (incl. functional exprs)."""
     from services.type_system import parse_case_insensitive_index_expression
 
@@ -1065,9 +1109,11 @@ def _mysql_fetch_unique_keys(cur: Any, schema: str, table: str) -> dict[str, Any
             if bucket["primary"]:
                 pk = list(bucket["columns"])
             unique_keys.append(bucket)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - the catalog error is the cause we report
+        if _retry and catalog_failure_kind(exc) == "timeout":
+            return _mysql_fetch_unique_keys(cur, schema, table, _retry=False)
         logger.warning("MySQL unique-key catalog unavailable for %s.%s: %s", schema, table, exc)
-        return {"primary_key_columns": [], "unique_keys": [], "primary_key_observed": False}
+        return catalog_key_failure(exc)
     names = [col for col, _seq, _non_unique, _expr in primary_parts]
     primary_observed = all(
         isinstance(col, str)
