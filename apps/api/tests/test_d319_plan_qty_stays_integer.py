@@ -279,3 +279,38 @@ def test_dash_and_nan_among_decimals_are_named_for_quarantine():
     text = found[0]["message"]
     assert "'-'" in text and "quarantined" in text, text
     assert "'nan'" in text and "written as NaN" in text, text
+
+
+def test_leading_zero_scan_stops_at_500_rows_and_skips_plain_values():
+    """Row 500's 007 is kept. Row 501's is not. Plain cells are not parsed."""
+    from services.value_serializer import evidence_text
+    from src.ai.copilot.transfer_tools import (
+        _COLUMN_SAMPLE_SCAN_ROWS,
+        _column_samples,
+    )
+
+    kept = [{"qty": str(i)} for i in range(1, _COLUMN_SAMPLE_SCAN_ROWS)]
+    kept.append({"qty": "007"})
+    assert "007" in _column_samples(kept, ["qty"])["qty"]
+
+    missed = [{"qty": str(i)} for i in range(1, _COLUMN_SAMPLE_SCAN_ROWS + 1)]
+    missed.append({"qty": "007"})
+    assert "007" not in _column_samples(missed, ["qty"])["qty"]
+
+    calls = {"n": 0}
+    real = evidence_text
+
+    def counting(value):
+        calls["n"] += 1
+        return real(value)
+
+    import services.value_serializer as serializer
+    serializer.evidence_text = counting
+    try:
+        wide = [{f"c{i}": "1" for i in range(40)} for _ in range(2000)]
+        _column_samples(wide, [f"c{i}" for i in range(40)])
+    finally:
+        serializer.evidence_text = real
+    # The profile window only. The rest of the 2000 rows are rejected by the
+    # first character, so they never reach the identifier check.
+    assert calls["n"] == 20 * 40, calls["n"]

@@ -73,8 +73,9 @@ def sign_request_risk_acceptance(
 ) -> list[str]:
     """Sign ``acceptance`` onto ``xfer_req.mappings``; return the columns signed.
 
-    The same signing MCP's ``rerun_job`` performs on Confirm (D170). Raises
-    ``ValueError`` when the request carries no mappings or nothing was signed.
+    The same signing a rerun uses (D170). Raises ``ValueError`` when the
+    request carries no mappings. An acceptance that matches no column returns
+    an empty list and leaves the mappings unchanged.
     """
     from src.ai.copilot.transfer_tools import _sign_required_risk_contracts
 

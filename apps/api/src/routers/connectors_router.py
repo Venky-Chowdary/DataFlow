@@ -931,8 +931,9 @@ def _body_acceptance(body: RerunRequest | None) -> dict[str, Any] | None:
 def _sign_rerun_risk_acceptance(xfer_req: Any, acceptance: dict[str, Any]) -> list[str]:
     """Sign the operator's acceptance onto the replayed request's mappings (D170).
 
-    Returns the columns that gained a contract. Refuses (400) rather than
-    silently ignoring an acceptance that signs nothing.
+    Returns the columns that gained a contract. An acceptance that matches no
+    column returns an empty list; the rerun is not refused for that. A job
+    with no saved mappings still refuses (400).
     """
     from services.risk_acceptance import sign_request_risk_acceptance
 

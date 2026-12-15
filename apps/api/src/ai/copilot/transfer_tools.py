@@ -277,34 +277,63 @@ def resolve_callable_plan_source(
     }
 
 
+# The profile is the first values. A leading zero later in the same sample
+# (``007`` on row 29) is kept too. The scan stops at this many rows: walking
+# every cell of a wide extract called the full identifier check and dominated
+# plan time (5000×500).
+_COLUMN_SAMPLE_PROFILE = 20
+_COLUMN_SAMPLE_SCAN_ROWS = 500
+
+
+def _raw_might_keep_a_leading_zero(value: Any) -> bool:
+    """True when the cell is worth the identifier check.
+
+    Only a string can still be carrying a zero. The first character (after an
+    optional sign) has to be ``0``, and the next character not ``.``.
+    """
+    if not isinstance(value, str):
+        return False
+    text = value.strip()
+    if len(text) <= 1:
+        return False
+    if text[0] in "+-":
+        return len(text) > 2 and text[1] == "0" and text[2] != "."
+    return text[0] == "0" and text[1] != "."
+
+
 def _column_samples(rows: list[dict[str, Any]], columns: list[str]) -> dict[str, list[str]]:
     """Per-column sample values, nulls excluded, in the pipeline's shape.
 
-    The first 20 values are the profile. A leading-zero identifier later in
-    the same sample (``007`` on row 29) is kept too: stopping at 20 typed the
+    The first ``_COLUMN_SAMPLE_PROFILE`` values are the profile. One
+    leading-zero identifier in the next rows, up to
+    ``_COLUMN_SAMPLE_SCAN_ROWS``, is kept as well: stopping at 20 typed the
     column integer and the run stored 7.
     """
     from services.schema_inference import leading_zero_identifier
     from services.value_serializer import evidence_text
 
     out: dict[str, list[str]] = {}
+    window = rows[:_COLUMN_SAMPLE_SCAN_ROWS]
     for name in columns:
         vals: list[str] = []
         saw_identifier = False
-        for row in rows:
+        for row in window:
             v = row.get(name)
             if v is None or v == "":
                 continue
-            text = evidence_text(v)
-            if len(vals) < 20:
-                vals.append(text)
-                saw_identifier = saw_identifier or leading_zero_identifier(text)
+            if len(vals) >= _COLUMN_SAMPLE_PROFILE:
+                if saw_identifier:
+                    break
+                if not _raw_might_keep_a_leading_zero(v):
+                    continue
+                text = evidence_text(v)
+                if leading_zero_identifier(text):
+                    vals.append(text)
+                    break
                 continue
-            if saw_identifier:
-                break
-            if leading_zero_identifier(text):
-                vals.append(text)
-                break
+            text = evidence_text(v)
+            vals.append(text)
+            saw_identifier = saw_identifier or leading_zero_identifier(text)
         out[name] = vals
     return out
 

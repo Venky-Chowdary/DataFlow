@@ -293,7 +293,7 @@ primary keys as safe for production.
 
 ## D319: mixed file types and operator visibility
 
-**Status: fixed in review; QA has not verified.** A file or object plan
+**Status: merged in #456 (`3f4b42b80`); QA has not verified.** A file or object plan
 keeps a numeric column when at least 20 sampled values are numbers and the
 strays are under one fifth. The plan names each stray and says those rows
 will be quarantined. A leading zero (`007`, `+007`, `-007`) wins over a
