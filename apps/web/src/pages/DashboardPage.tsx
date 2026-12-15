@@ -599,7 +599,9 @@ export function DashboardPage({
                 <h2 className="df2-overview-v3-card-title">Schedules</h2>
               </header>
               <div className="df2-overview-v3-card-body">
-                {schedules.length === 0 ? (
+                {listsLoading && schedules.length === 0 ? (
+                  <p className="df2-overview-v3-inline-empty" role="status">Loading schedules…</p>
+                ) : schedules.length === 0 ? (
                   <p className="df2-overview-v3-inline-empty">No schedules yet.</p>
                 ) : (
                   <>
