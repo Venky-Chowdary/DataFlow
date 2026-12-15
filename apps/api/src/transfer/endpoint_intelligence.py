@@ -419,7 +419,20 @@ def _classify_failure_message(out: dict, fmt: str) -> None:
     """
     if not isinstance(out, dict):
         return
-    from services.error_taxonomy import PRODUCT_COPY_CODES, OperatorCopy, classify
+    from services.error_taxonomy import (
+        PRODUCT_COPY_CODES,
+        OperatorCopy,
+        classify,
+        scrub_catalog_cause,
+    )
+
+    # These two ride next to the schema and used to skip the sanitiser, so a
+    # catalog failure showed the server's host, address, login or connection
+    # string in Studio and in the schedule refusal. The class and the code stay.
+    for key in ("primary_key_error", "probe_error"):
+        text = out.get(key)
+        if isinstance(text, str) and text.strip():
+            out[key] = scrub_catalog_cause(text)
 
     from .connector_registry import _DRIVER_DUMP, humanize_connection_error
 
@@ -1627,10 +1640,12 @@ def _attach_db_sample(out: dict, endpoint: EndpointConfig, sample_limit: int = 1
                 strict_namespace=strict_namespace,
                 physical_carriers=physical_carriers,
             )
-        probe_error = str((schema_keys or {}).get("probe_error") or "").strip()
+        from services.error_taxonomy import scrub_catalog_cause
+
+        probe_error = scrub_catalog_cause(str((schema_keys or {}).get("probe_error") or ""))
         if probe_error:
             out["probe_error"] = probe_error
-        pk_err = str((schema_keys or {}).get("primary_key_error") or "")
+        pk_err = scrub_catalog_cause(str((schema_keys or {}).get("primary_key_error") or ""))
         if pk_err:
             out["primary_key_error"] = pk_err
         if not schema_map and probe_error and not _is_absent_object_error(probe_error):
