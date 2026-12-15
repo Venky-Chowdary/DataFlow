@@ -172,26 +172,86 @@ def test_source_id_and_destination_name_are_the_same_connector(monkeypatch, tmp_
     assert key == "id"
 
 
-def test_an_unresolved_connector_refuses_a_file_overwrite(monkeypatch, tmp_path):
+def test_a_different_connector_pair_with_the_same_tables_does_not_inherit(monkeypatch, tmp_path):
+    """Staging and prod can share table names. Only the planned pair collapses."""
+    import services.planned_dedupe as mem
+
+    monkeypatch.setattr(mem, "STORE_PATH", tmp_path / "planned.json")
+    monkeypatch.setattr(mem, "_resolve_connector", lambda ref: str(ref or ""))
+    remember_planned_dedupe(
+        source_connector_id="s3-a", source_table="data.csv",
+        dest_connector_id="pg-a", dest_table="orders",
+        sync_mode="full_refresh_overwrite", dedupe_key="id",
+    )
+    planned = dedupe_for_start(
+        source_connector_id="s3-a", source_table="data.csv",
+        dest_connector_id="pg-a", dest_table="orders",
+        sync_mode="full_refresh_overwrite",
+    )
+    other_dest = dedupe_for_start(
+        source_connector_id="s3-a", source_table="data.csv",
+        dest_connector_id="pg-b", dest_table="orders",
+        sync_mode="full_refresh_overwrite",
+    )
+    other_source = dedupe_for_start(
+        source_connector_id="s3-b", source_table="data.csv",
+        dest_connector_id="pg-a", dest_table="orders",
+        sync_mode="full_refresh_overwrite",
+    )
+    neither = dedupe_for_start(
+        source_connector_id="s3-b", source_table="data.csv",
+        dest_connector_id="pg-b", dest_table="orders",
+        sync_mode="full_refresh_overwrite",
+    )
+    assert planned[0] == "id"
+    assert other_dest[0] == ""
+    assert other_source[0] == ""
+    assert neither[0] == ""
+
+
+def test_an_unresolved_spelling_matches_only_that_raw_ref(monkeypatch, tmp_path):
+    import services.planned_dedupe as mem
+
+    monkeypatch.setattr(mem, "STORE_PATH", tmp_path / "planned.json")
+    monkeypatch.setattr(mem, "_resolve_connector", lambda _ref: "")
+    remember_planned_dedupe(
+        source_connector_id="bucket-a", source_table="data.csv",
+        dest_connector_id="pg-a", dest_table="orders",
+        sync_mode="full_refresh_overwrite", dedupe_key="id",
+    )
+    same = dedupe_for_start(
+        source_connector_id="Bucket-A", source_table="data.csv",
+        dest_connector_id="PG-A", dest_table="orders",
+        sync_mode="full_refresh_overwrite",
+    )
+    other = dedupe_for_start(
+        source_connector_id="bucket-b", source_table="data.csv",
+        dest_connector_id="pg-b", dest_table="orders",
+        sync_mode="full_refresh_overwrite",
+    )
+    assert same[0] == "id"
+    assert other[0] == ""
+
+
+def test_a_corrupt_store_refuses_only_a_known_file_source(monkeypatch, tmp_path):
     import services.planned_dedupe as mem
     from services.planned_dedupe import PlannedDedupeUnresolved
 
-    monkeypatch.setattr(mem, "STORE_PATH", tmp_path / "planned.json")
-    monkeypatch.setattr(
-        mem, "_resolve_connector",
-        lambda ref: {"src": "src", "Dest": "dst-1"}.get(str(ref), ""),
-    )
-    remember_planned_dedupe(
-        source_connector_id="src", source_table="dups.csv",
-        dest_connector_name="Dest", dest_table="orders",
-        sync_mode="full_refresh_overwrite", dedupe_key="id",
-    )
-    with pytest.raises(PlannedDedupeUnresolved, match="did not resolve"):
+    path = tmp_path / "planned.json"
+    path.write_text("{", encoding="utf-8")
+    monkeypatch.setattr(mem, "STORE_PATH", path)
+    with pytest.raises(PlannedDedupeUnresolved, match="could not be read"):
         dedupe_for_start(
             source_connector_id="src", source_table="dups.csv",
-            dest_connector_name="other-dest", dest_table="orders",
-            sync_mode="full_refresh_overwrite", source_format="csv",
+            dest_connector_id="dst", dest_table="orders",
+            sync_mode="full_refresh_overwrite", source_kind="file", source_format="csv",
         )
+    key, _eq, _mode = dedupe_for_start(
+        source_connector_id="src", source_table="dups.csv",
+        dest_connector_id="dst", dest_table="orders",
+        sync_mode="full_refresh_overwrite",
+    )
+    assert key == ""
 
 
 def test_a_plan_is_not_saved_when_there_is_no_route(monkeypatch, tmp_path):
@@ -258,6 +318,14 @@ def test_an_expired_plan_is_not_applied(monkeypatch, tmp_path):
         sync_mode="full_refresh_overwrite",
     )
     assert key == ""
+    remember_planned_dedupe(
+        source_connector_id="other", source_table="dups.csv",
+        dest_connector_id="dst", dest_table="orders",
+        sync_mode="full_refresh_overwrite", dedupe_key="sku",
+    )
+    kept = json.loads(path.read_text(encoding="utf-8"))
+    assert len(kept) == 1
+    assert next(iter(kept.values()))["dedupe_key"] == "sku"
 
 
 def test_mcp_and_rest_share_the_workspace_and_actor(monkeypatch, tmp_path):

@@ -135,16 +135,17 @@ def _live(record: Any, now: float) -> dict[str, Any] | None:
     return record
 
 
-def _file_overwrite(sync_mode: str, source_kind: str, source_format: str) -> bool:
+def _known_file_source(source_kind: str, source_format: str) -> bool:
+    """True only when the caller named a file or object source.
+
+    An omitted kind and format is not a file. Schedule create and a database
+    overwrite pass neither, and a missing store must not refuse those.
+    """
+    if not str(source_kind or "").strip() and not str(source_format or "").strip():
+        return False
     from services.preflight_source_kind import source_is_record_batch
 
-    mode = _norm_mode(sync_mode)
-    if mode not in {"", "full_refresh_overwrite", "overwrite"}:
-        return False
-    if source_is_record_batch(source_kind or "database", source_format):
-        return True
-    # Overwrite whose source type we could not read: do not guess it is a table.
-    return mode in {"full_refresh_overwrite", "overwrite"} and not str(source_format or "").strip()
+    return source_is_record_batch(source_kind, source_format)
 
 
 def remember_planned_dedupe(
@@ -168,6 +169,8 @@ def remember_planned_dedupe(
         dest_connector_name=dest_connector_name,
         dest_table=dest_table,
     )
+    source_id, source_resolved = _connector_slot(source_connector_id, source_connector_name)
+    dest_id, dest_resolved = _connector_slot(dest_connector_id, dest_connector_name)
     key = _norm_key(dedupe_key)
     has_route = bool(
         str(source_connector_id or source_connector_name or "").strip()
@@ -189,6 +192,10 @@ def remember_planned_dedupe(
         "workspace": _workspace,
         "source_table": _table(source_table),
         "dest_table": _table(dest_table),
+        "source_id": source_id if source_resolved else "",
+        "dest_id": dest_id if dest_resolved else "",
+        "source_ref": str(source_connector_id or source_connector_name or "").strip().casefold(),
+        "dest_ref": str(dest_connector_id or dest_connector_name or "").strip().casefold(),
     }
     try:
         STORE_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -196,7 +203,12 @@ def remember_planned_dedupe(
         with locked_update(STORE_PATH), open(lock_path, "a+", encoding="utf-8") as lock:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
             try:
-                data = _load()
+                now = time.time()
+                data = {
+                    item_key: item
+                    for item_key, item in _load().items()
+                    if _live(item, now)
+                }
                 if key:
                     data[token] = record
                 else:
@@ -225,19 +237,22 @@ def dedupe_for_start(
     """``(dedupe_key, equality, sync_mode to fill)`` when the caller omitted the key.
 
     An explicit key is returned unchanged. A different sync mode does not
-    inherit the plan. A file overwrite whose planned key cannot be read or
-    lined up with these connectors raises :class:`PlannedDedupeUnresolved`.
+    inherit the plan. Inheritance is the exact route, or the same resolved
+    source and destination connector ids, or the same unresolved raw refs.
+    Shared table names are not a route. A known file source whose store
+    cannot be read raises :class:`PlannedDedupeUnresolved`; anything else
+    proceeds with no inherited key.
     """
     asked = str(dedupe_key or "").strip()
     equality = str(dedupe_key_equality or "").strip()
     if asked:
         return asked, equality, ""
-    refuse = _file_overwrite(sync_mode, source_kind, source_format)
+    known_file = _known_file_source(source_kind, source_format)
     try:
         data = _load()
     except OSError as exc:
         logger.warning("planned dedupe was not read: %s", exc)
-        if refuse:
+        if known_file:
             raise PlannedDedupeUnresolved(
                 "The plan's dedupe key could not be read, so this file overwrite "
                 "will not write both copies of a key. Repeat dedupe_key, or "
@@ -245,7 +260,7 @@ def dedupe_for_start(
             ) from exc
         return "", equality, ""
     now = time.time()
-    token, workspace, both_resolved, _dest, _ok = _route(
+    token, workspace, _both, _dest, _ok = _route(
         source_connector_id=source_connector_id,
         source_connector_name=source_connector_name,
         source_table=source_table,
@@ -254,24 +269,18 @@ def dedupe_for_start(
         dest_table=dest_table,
     )
     held = _live(data.get(token), now)
-    if held is None and _table(source_table) and _table(dest_table):
-        same_tables = [
-            record
-            for record in data.values()
-            if _live(record, now)
-            and str(record.get("workspace") or "") == workspace
-            and str(record.get("source_table") or "") == _table(source_table)
-            and str(record.get("dest_table") or "") == _table(dest_table)
-        ]
-        if same_tables and not both_resolved and refuse:
-            key_name = str(same_tables[0].get("dedupe_key") or "the planned key")
-            raise PlannedDedupeUnresolved(
-                f"A plan keeps the last row of each {key_name} for these tables, "
-                "but this run did not resolve to the same connectors. Repeat "
-                f"dedupe_key={key_name!r}, or name the connectors the plan used."
-            )
-        if len(same_tables) == 1 and both_resolved:
-            held = same_tables[0]
+    if held is None:
+        held = _same_connectors(
+            data,
+            now,
+            workspace=workspace,
+            source_connector_id=source_connector_id,
+            source_connector_name=source_connector_name,
+            source_table=source_table,
+            dest_connector_id=dest_connector_id,
+            dest_connector_name=dest_connector_name,
+            dest_table=dest_table,
+        )
     if held is None:
         return "", equality, ""
     held_key = _norm_key(str(held.get("dedupe_key") or ""))
@@ -283,6 +292,50 @@ def dedupe_for_start(
         return "", equality, ""
     held_eq = str(held.get("dedupe_key_equality") or "").strip()
     return held_key, equality or held_eq, "" if asked_mode else held_mode
+
+
+def _same_connectors(
+    data: dict[str, Any],
+    now: float,
+    *,
+    workspace: str,
+    source_connector_id: str,
+    source_connector_name: str,
+    source_table: str,
+    dest_connector_id: str,
+    dest_connector_name: str,
+    dest_table: str,
+) -> dict[str, Any] | None:
+    """A plan for these connectors, never one that only shares table names.
+
+    An exact token is checked by the caller. This accepts a record whose
+    resolved source and destination ids equal the current ones, or a record
+    stored under an unresolved spelling when this call uses that same raw ref.
+    """
+    source_id, source_resolved = _connector_slot(source_connector_id, source_connector_name)
+    dest_id, dest_resolved = _connector_slot(dest_connector_id, dest_connector_name)
+    raw_source = str(source_connector_id or source_connector_name or "").strip().casefold()
+    raw_dest = str(dest_connector_id or dest_connector_name or "").strip().casefold()
+    source_table_key = _table(source_table)
+    dest_table_key = _table(dest_table)
+    for record in data.values():
+        live = _live(record, now)
+        if live is None or str(live.get("workspace") or "") != workspace:
+            continue
+        if str(live.get("source_table") or "") != source_table_key:
+            continue
+        if str(live.get("dest_table") or "") != dest_table_key:
+            continue
+        stored_source = str(live.get("source_id") or "")
+        stored_dest = str(live.get("dest_id") or "")
+        if stored_source and stored_dest and source_resolved and dest_resolved:
+            if stored_source == source_id and stored_dest == dest_id:
+                return live
+            continue
+        if not stored_source and not stored_dest:
+            if str(live.get("source_ref") or "") == raw_source and str(live.get("dest_ref") or "") == raw_dest:
+                return live
+    return None
 
 
 def inherit_omitted_dedupe(

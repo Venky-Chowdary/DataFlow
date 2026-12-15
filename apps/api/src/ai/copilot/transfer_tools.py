@@ -3586,6 +3586,12 @@ def start_transfer(
         )
     if inherited_dedupe_key:
         preview["dedupe_key_inherited"] = inherited_dedupe_key
+        preview["dedupe_key_scope"] = (
+            "This key was remembered from the last plan on this volume and "
+            "expires 24 hours after that plan. It is not shared with other "
+            "replicas. A run more than 24 hours later does not dedupe unless "
+            "dedupe_key or plan_id is sent."
+        )
     if inherited_sync_mode:
         preview["sync_mode_inherited"] = inherited_sync_mode
         preview["sync_mode"] = inherited_sync_mode
