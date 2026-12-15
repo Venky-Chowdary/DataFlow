@@ -55,7 +55,6 @@ from services.cdc_capability import (
     classify_log_capture_failure,
 )
 from services.cdc_key_identity import (
-    cdc_key_transform_refusal,
     refuse_cdc_key_transforms as _refuse_cdc_key_transforms,
 )
 from services.cdc_catchup import stamp_capture_identity
