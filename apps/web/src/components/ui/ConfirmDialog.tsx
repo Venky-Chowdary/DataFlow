@@ -16,6 +16,8 @@ export type ConfirmTone = "danger" | "warning" | "default";
 export interface ConfirmFact {
   label: string;
   value: string;
+  /** Announce value changes. The element stays in place, so the layout does not move. */
+  live?: boolean;
 }
 
 export interface ConfirmOptions {
@@ -183,7 +185,7 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
             {pending.facts.map((fact) => (
               <div key={fact.label}>
                 <dt>{fact.label}</dt>
-                <dd>{fact.value}</dd>
+                <dd aria-live={fact.live ? "polite" : undefined}>{fact.value}</dd>
               </div>
             ))}
           </dl>

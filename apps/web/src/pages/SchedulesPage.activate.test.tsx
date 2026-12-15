@@ -343,4 +343,31 @@ describe("SchedulesPage activate", () => {
     assert.equal(document.body.textContent?.includes("11:00"), false);
     assert.equal(gate.calls.length, 0);
   });
+
+  it("fills computed on activation when the drawer closes during the preview", async () => {
+    gate.preview = "hold";
+    const { act } = await renderPage();
+    await act(async () => {
+      buttonByName("Open Nightly orders details").click();
+    });
+    await act(async () => {
+      buttonByName("Activate").click();
+    });
+    await settle(act);
+    const dialog = document.querySelector(".df2-confirm-dialog");
+    assert.ok(dialog, "confirm stays open");
+    assert.match(dialog?.textContent || "", /Calculating…/);
+    const nextRun = [...(dialog?.querySelectorAll("dd") || [])].find((node) => node.previousElementSibling?.textContent === "Next run");
+    assert.equal(nextRun?.getAttribute("aria-live"), "polite");
+    await act(async () => {
+      (document.querySelector(".df2-drawer-close") as HTMLButtonElement).click();
+    });
+    await settle(act);
+    await settle(act);
+    const still = document.querySelector(".df2-confirm-dialog");
+    assert.ok(still, "the confirm stays up after the drawer closes");
+    assert.match(still?.textContent || "", /computed on activation/);
+    assert.equal(still?.textContent?.includes("Calculating"), false);
+    assert.equal(gate.calls.length, 0);
+  });
 });

@@ -487,8 +487,14 @@ export function SchedulesPage({
             revise(scheduleActivateConfirm(clicked, activatePreviewInstant(answer)).facts ?? []);
           })
           .catch((error: unknown) => {
+            // Drawer closed or another schedule selected: the confirm is still
+            // up, so replace Calculating… instead of leaving it spinning.
+            if (preview.signal.reason === "closed") {
+              revise(scheduleActivateConfirm(clicked, null).facts ?? []);
+              return;
+            }
             if (!stillThisDialog()) return;
-            if (preview.signal.reason === "cancel" || preview.signal.reason === "closed") return;
+            if (preview.signal.reason === "cancel" || preview.signal.reason === "confirmed") return;
             if (error instanceof Error && error.name !== "AbortError" && preview.signal.reason !== "timeout") {
               console.error(error);
             }
