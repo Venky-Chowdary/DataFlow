@@ -841,14 +841,14 @@ def _guard_source_schema_drift(
     from services.export_paths import connector_export_scope
 
     try:
-        # The scheduler loop binds no workspace: probe as the schedule's (follow-up review 5, H1).
         with connector_export_scope(str(getattr(sched, "workspace_id", "") or "")):
             info = probe_schedule_source_schema(request.source) or {}
     except Exception as exc:
+        from services.error_taxonomy import scrub_catalog_cause
         logger.info(
             "Schedule %s source schema probe unavailable: %s",
             getattr(sched, "id", ""),
-            exc,
+            scrub_catalog_cause(f"{type(exc).__name__}: {exc}"),
         )
         if previous_pk:
             raise _key_unavailable(exc) from exc

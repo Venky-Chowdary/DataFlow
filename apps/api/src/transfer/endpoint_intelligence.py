@@ -1642,10 +1642,22 @@ def _attach_db_sample(out: dict, endpoint: EndpointConfig, sample_limit: int = 1
             )
         from services.error_taxonomy import scrub_catalog_cause
 
-        probe_error = scrub_catalog_cause(str((schema_keys or {}).get("probe_error") or ""))
+        host = str(cfg.get("host") or "")
+        identity = {
+            "host": host,
+            "port": cfg.get("port") or "",
+            "user": str(cfg.get("username") or cfg.get("user") or ""),
+            "database": str(cfg.get("database") or ""),
+            "instance": str(cfg.get("instance") or ""),
+        }
+        probe_error = scrub_catalog_cause(
+            str((schema_keys or {}).get("probe_error") or ""), **identity
+        )
         if probe_error:
             out["probe_error"] = probe_error
-        pk_err = scrub_catalog_cause(str((schema_keys or {}).get("primary_key_error") or ""))
+        pk_err = scrub_catalog_cause(
+            str((schema_keys or {}).get("primary_key_error") or ""), **identity
+        )
         if pk_err:
             out["primary_key_error"] = pk_err
         if not schema_map and probe_error and not _is_absent_object_error(probe_error):
@@ -1669,9 +1681,6 @@ def _attach_db_sample(out: dict, endpoint: EndpointConfig, sample_limit: int = 1
             )
             if "primary_key_observed" in (schema_keys or {}):
                 out["primary_key_observed"] = schema_keys["primary_key_observed"]
-            out["primary_key_error"] = schema_keys.get("primary_key_error", "")
-            if schema_keys.get("probe_error"):
-                out["probe_error"] = schema_keys.get("probe_error")
             out["unique_keys"] = list((schema_keys or {}).get("unique_keys") or [])
             # Every index, plain ones included: a keyed column widens by the
             # key budget (schema_drift.dest_key_groups).
