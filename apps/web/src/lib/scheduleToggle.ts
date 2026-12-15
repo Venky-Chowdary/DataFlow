@@ -109,7 +109,7 @@ export function scheduleActivateConfirm(
     facts: [
       { label: "Schedule", value: label },
       { label: "Cadence", value: scheduleCadenceLabel(sched) },
-      { label: "Next run", value: nextRun },
+      { label: "Next run", value: nextRun, live: true },
     ],
   };
 }
