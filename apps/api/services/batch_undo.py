@@ -652,24 +652,25 @@ def _mode_merges_append(mode: str) -> bool:
         return False
 
 
-# A bare "does not exist" also matches "database/role does not exist" and must
-# not be treated as a confirmed drop (DW-D463).
+# Phrases that name a missing table without a numeric code. "invalid object
+# name" is not here: SQL Server 208 is accepted only beside that phrase.
 _MISSING_OBJECT_PHRASES = (
-    "invalid object name",
     "undefined table",
     "unknown table",
     "no such table",
     "base table or view not found",
 )
+_MISSING_SQLSTATES = frozenset({"42P01", "42S02"})
 
 
 def _missing_object_error(exc: BaseException) -> bool:
     """True when the driver says this table is already gone, not unreachable.
 
-    PostgreSQL puts 42P01 on ``pgcode`` / ``sqlstate``, not always in the
-    text. MySQL 1146 and SQL Server 208 are matched on a word boundary so a
-    longer number cannot collide. Snowflake says ``Object ... does not exist``.
-    A database, role, or schema that does not exist stays unconfirmed.
+    PostgreSQL is ``pgcode`` / ``sqlstate`` 42P01 (42S02 is the same fact on
+    ODBC). MySQL is ``args[0] == 1146``. SQL Server text counts only as
+    ``Msg 208`` or ``(208)`` next to ``Invalid object name``. A 1146 or 208
+    that appears in a host, a port, or a duration is not a missing table.
+    Snowflake ``does not exist or not authorized`` is not a confirmed drop.
     """
     seen: set[int] = set()
 
@@ -680,22 +681,34 @@ def _missing_object_error(exc: BaseException) -> bool:
         code = str(
             getattr(err, "pgcode", "") or getattr(err, "sqlstate", "") or ""
         ).upper()
-        if code in {"42P01", "42S02"}:
+        if code in _MISSING_SQLSTATES:
+            return True
+        args = getattr(err, "args", ()) or ()
+        head = args[0] if args else None
+        if isinstance(head, str) and head.upper() in _MISSING_SQLSTATES:
+            return True
+        # bool is an int. A driver code is a real int.
+        if type(head) is int and head == 1146:
             return True
         text = str(err)
-        if re.search(r"\b1146\b", text) or re.search(r"\b208\b", text):
-            return True
-        if "42P01" in text.upper():
-            return True
         low = text.lower()
-        if any(phrase in low for phrase in _MISSING_OBJECT_PHRASES):
+        sqlserver_text = "invalid object name" in low and (
+            "(208)" in text or re.search(r"\bmsg\s+208\b", low) is not None
+        )
+        sqlserver_code = type(head) is int and head == 208 and "invalid object name" in low
+        if sqlserver_text or sqlserver_code:
             return True
-        if "object" in low and "does not exist" in low:
-            return True
-        if "doesn't exist" in low or "does not exist" in low:
-            if any(word in low for word in ("database", "role", "schema", "user")):
-                return False
-            return "table" in low
+        # "or not authorized" means the object may exist and this login cannot
+        # see it. That is not proof the table was dropped.
+        if "not authorized" not in low:
+            if any(phrase in low for phrase in _MISSING_OBJECT_PHRASES):
+                return True
+            if "object" in low and "does not exist" in low:
+                return True
+            if "doesn't exist" in low or "does not exist" in low:
+                named_other = any(word in low for word in ("database", "role", "schema", "user"))
+                if not named_other and "table" in low:
+                    return True
         orig = getattr(err, "orig", None)
         if isinstance(orig, BaseException) and orig is not err:
             return _one(orig)

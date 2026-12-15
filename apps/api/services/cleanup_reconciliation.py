@@ -104,8 +104,13 @@ def settle_cleanup_marker(
     destination: Any = None,
     dest_type: str = "",
     table: str = "",
+    apply_cleanup: bool = True,
 ) -> tuple[str | None, dict[str, Any]]:
-    """Apply a stored cleanup marker. Returns the watermark this read should use."""
+    """Apply a stored cleanup marker. Returns the watermark this read should use.
+
+    ``apply_cleanup=False`` is the Validate path: it reports the same decision
+    and does not rewind or clear the stored cursor.
+    """
     marker = metadata.get("cleanup_reconciliation")
     if not isinstance(marker, dict):
         return watermark, metadata
@@ -119,6 +124,8 @@ def settle_cleanup_marker(
     kept = {key: value for key, value in metadata.items() if key != "cleanup_reconciliation"}
     kept["cleanup_reconciliation"] = None
     if missing or count == 0:
+        if not apply_cleanup:
+            return watermark, metadata
         restore = marker.get("restore_point")
         if restore in (None, ""):
             clear_watermark(cursor_key)
@@ -126,6 +133,8 @@ def settle_cleanup_marker(
         set_watermark(cursor_key, str(restore), metadata=kept)
         return str(restore), kept
     if isinstance(expected, int) and count == expected and watermark not in (None, ""):
+        if not apply_cleanup:
+            return watermark, metadata
         set_watermark(cursor_key, str(watermark), metadata=kept)
         return watermark, kept
     if count is None:
@@ -135,6 +144,13 @@ def settle_cleanup_marker(
             f"This run could not count the destination ({detail}). "
             "Truncate the table, run a full refresh, or reset the cursor "
             f"({cursor_key}) before the next incremental run."
+        )
+    if not isinstance(expected, int):
+        raise CleanupReconciliationNeeded(
+            f"The previous run could not confirm cleanup of {table_name}: {cause}. "
+            f"The destination now has {count} row(s). This run does not know how many "
+            "rows the failed run left, so it cannot tell whether that count is the "
+            f"partial batch. Reconcile {table_name} before the next incremental run."
         )
     raise CleanupReconciliationNeeded(
         f"The previous run could not confirm cleanup of {table_name}: {cause}. "

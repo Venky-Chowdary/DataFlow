@@ -739,6 +739,7 @@ def resolve_incremental_read_scope(
     source: Any = None,
     destination: Any = None,
     destination_config: Any = None,
+    apply_cleanup: bool = True,
 ) -> IncrementalReadScope:
     """Resolve the cursor state of a route — the read side's own view of it.
 
@@ -808,6 +809,7 @@ def resolve_incremental_read_scope(
             destination=destination,
             dest_type=dest_type,
             table=dest_object,
+            apply_cleanup=apply_cleanup,
         )
         metadata = dict(metadata or {})
     tiebreak = incremental_tiebreak_column(source_type, cursor_column, pk_cols)

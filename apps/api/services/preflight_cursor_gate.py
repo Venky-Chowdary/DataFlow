@@ -304,6 +304,8 @@ def resolve_read_scope(
             dest_database=str(dst_cfg.get("database") or ""),
             dest_object=destination_table,
             destination=dst_cfg,
+            # Validate reads the cursor. It does not rewind it (DW-D463).
+            apply_cleanup=False,
         )
     except CleanupReconciliationNeeded as exc:
         # A dict destination is enough to count. Hiding this exception made

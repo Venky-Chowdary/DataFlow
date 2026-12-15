@@ -202,13 +202,61 @@ def test_database_or_role_missing_is_not_a_confirmed_table_drop():
     class _Pg(Exception):
         pgcode = "42P01"
 
+    class _Mysql(Exception):
+        def __init__(self):
+            super().__init__(1146, "Table 'app.orders' doesn't exist")
+
     assert _missing_object_error(RuntimeError("role \"app\" does not exist")) is False
     assert _missing_object_error(RuntimeError("database \"app\" does not exist")) is False
     assert _missing_object_error(RuntimeError("(1146, \"Table 'app.orders' doesn't exist\")")) is True
+    assert _missing_object_error(_Mysql()) is True
     assert _missing_object_error(RuntimeError("error 11460 is unrelated")) is False
     assert _missing_object_error(_Pg("relation \"orders\" does not exist")) is True
     assert _missing_object_error(RuntimeError("Object 'DB.SCH.T' does not exist")) is True
+    assert _missing_object_error(
+        RuntimeError("Object 'DB.SCH.T' does not exist or not authorized")
+    ) is False
     assert _missing_object_error(RuntimeError("Invalid object name 'dbo.orders'. (208)")) is True
+    assert _missing_object_error(
+        RuntimeError("Invalid object name 'dbo.orders'. Msg 208, Level 16")
+    ) is True
+    assert _missing_object_error(
+        RuntimeError("Can't connect to MySQL server on '10.20.30.208' (timed out)")
+    ) is False
+    assert _missing_object_error(
+        RuntimeError("Can't connect to MySQL server on 'db.internal' port 1146 (timed out)")
+    ) is False
+    assert _missing_object_error(
+        RuntimeError("Can't connect to MySQL server on 'db-208.internal' (timed out)")
+    ) is False
+    assert _missing_object_error(RuntimeError("Lost connection after 208 ms")) is False
+
+
+def test_a_timeout_that_mentions_208_does_not_claim_a_rollback(monkeypatch):
+    """10.20.30.208 is an address, not SQL Server error 208."""
+    import services.batch_undo as bu
+
+    cleared: list[str] = []
+
+    def _drop(*_a, **_k):
+        raise OSError("Can't connect to MySQL server on '10.20.30.208' (timed out)")
+
+    monkeypatch.setattr(bu, "_drop_run_created", _drop)
+    monkeypatch.setattr(
+        "services.sync_cursor.clear_watermark",
+        lambda key: cleared.append(key) or {"cleared": True},
+    )
+    summary = _summary()
+    note = undo_failed_batch_if_dest_was_empty(
+        destination=_mysql(),
+        dest_summary=summary,
+        sync_mode="incremental_append",
+    )
+    lowered = note.lower()
+    assert summary.get("partial_batch_removed") is not True
+    assert "byte-identical" not in lowered
+    assert "could not be confirmed" in lowered
+    assert cleared == []
 
 
 def test_validate_shows_a_pending_reconciliation_as_a_blocker():
@@ -381,3 +429,76 @@ def test_unreachable_object_store_does_not_claim_the_file_was_removed(monkeypatc
     assert summary.get("partial_batch_removed") is not True
     assert summary["needs_reconciliation"] is True
     assert "30" in note
+
+
+def test_validate_does_not_rewind_a_pending_cleanup(tmp_path, monkeypatch):
+    """Opening Validate must report the cursor, not clear it."""
+    import services.sync_cursor as sync_cursor
+    from services.preflight_cursor_gate import resolve_read_scope
+
+    monkeypatch.setattr(sync_cursor, "STORE_PATH", tmp_path / "cursors.json")
+    monkeypatch.setattr(sync_cursor, "_mongo_cursors", lambda: None)
+    contracts = [{
+        "name": "orders",
+        "selected": True,
+        "sync_mode": "incremental_append",
+        "cursor_field": "updated_at",
+        "primary_key": "id",
+    }]
+    kwargs = dict(
+        sync_mode="incremental_append",
+        stream_contracts=contracts,
+        source_format="postgresql",
+        source_config={"database": "app"},
+        source_table="orders",
+        destination_db_type="mysql",
+        destination_config={"database": "app", "host": "db"},
+        destination_table="orders",
+    )
+    key = resolve_read_scope(**kwargs).cursor_key
+    sync_cursor.set_watermark(
+        key,
+        "100",
+        metadata={
+            "cursor_column": "updated_at",
+            "cleanup_reconciliation": {
+                "restore_point": None,
+                "rows_may_remain": 30,
+                "table": "orders",
+                "cause": "the destination could not be read after the write",
+            },
+        },
+    )
+    monkeypatch.setattr("services.dest_precount.precount_table", lambda *_a, **_k: 0)
+    scope = resolve_read_scope(**kwargs)
+    assert scope.watermark == "100"
+    assert sync_cursor.get_watermark(key) == "100"
+    _value, meta = sync_cursor.get_watermark_record(key)
+    assert meta.get("cleanup_reconciliation")
+    assert scope.reconciliation_refusal == ""
+
+
+def test_an_unknown_leftover_count_is_not_called_none(monkeypatch):
+    from services.cleanup_reconciliation import CleanupReconciliationNeeded, settle_cleanup_marker
+
+    monkeypatch.setattr(
+        "services.cleanup_reconciliation._live_count",
+        lambda *_a, **_k: (12, False, ""),
+    )
+    with pytest.raises(CleanupReconciliationNeeded) as caught:
+        settle_cleanup_marker(
+            "route-sd2",
+            "100",
+            {
+                "cleanup_reconciliation": {
+                    "restore_point": None,
+                    "rows_may_remain": None,
+                    "table": "orders",
+                    "cause": "the destination could not be read after the write",
+                }
+            },
+        )
+    message = str(caught.value)
+    assert "None would mean" not in message
+    assert "does not know how many" in message
+    assert "12" in message
