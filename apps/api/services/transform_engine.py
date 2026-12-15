@@ -2659,18 +2659,22 @@ def apply_transform(
     ``services.cell_fastpath.fast_transform`` (the same result).
     """
     canon_early = normalize_engine_transform(transform)
-    if canon_early in {"integer", "decimal"} and isinstance(raw, str):
-        from services.schema_inference import leading_zero_identifier
+    if canon_early in {"integer", "decimal"} and isinstance(raw, str) and raw:
+        # Most cells are ordinary digits. Only 0, a sign, or a space can be
+        # '007' (D467). Skip the identifier check otherwise.
+        head = raw[0]
+        if head in "0+-" or head.isspace():
+            from services.schema_inference import leading_zero_identifier
 
-        token = raw.strip()
-        if leading_zero_identifier(token):
-            # '007' and '+007' are identifiers. The fast path would store 7
-            # (D467). Phrase it as a numeric cast refusal so a file load holds
-            # the row out instead of aborting the mapping.
-            return None, (
-                f"Invalid {canon_early}: {token!r} keeps a leading zero; "
-                f"a {canon_early} column would drop it"
-            )
+            if leading_zero_identifier(raw):
+                # '007' and '+007' are identifiers. The fast path would store 7
+                # (D467). Phrase it as a numeric cast refusal so a file load holds
+                # the row out instead of aborting the mapping.
+                token = raw.strip()
+                return None, (
+                    f"Invalid {canon_early}: {token!r} keeps a leading zero; "
+                    f"a {canon_early} column would drop it"
+                )
     fast = _cell_fastpath.fast_transform(raw, transform)
     if fast is not _cell_fastpath.MISS:
         return fast

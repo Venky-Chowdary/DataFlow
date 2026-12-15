@@ -618,30 +618,107 @@ def describe_numeric_strays(strays: list[str], total: int, *, kind: str) -> str:
     return "; ".join(parts)
 
 
-def leading_zero_identifier(text: str) -> bool:
-    """``007``, ``+007`` and ``-007`` are identifiers. ``0``, ``-0`` and ``0.5`` are numbers.
+def _leading_zero_candidate(text: str) -> bool:
+    """True when the first character can still be a leading-zero identifier.
 
-    A numeric carrier stores 7 for every one of those identifiers. An optional
-    sign, then a zero, then more digits, and the second character is not
-    ``.``. ``+007`` is refused as a plain number by the numeric parser and
-    would otherwise be called a stray that gets quarantined, while the integer
-    cast still writes 7.
+    A normal digit, letter, or decimal mark is not. Callers on the bind and
+    transform hot path use this before any import or parse (D467).
     """
-    token = str(text or "").strip()
-    if not token:
+    if not text:
         return False
-    body = token[1:] if token[:1] in "+-" else token
-    if len(body) <= 1 or body[:1] != "0" or body[1:2] == ".":
+    return text[0] in "0+-" or text[0].isspace()
+
+
+def leading_zero_identifier(text: str) -> bool:
+    """``007``, ``+007``, ``-007``, ``00`` and ``0042`` are identifiers.
+
+    ``0``, ``-0``, ``0.5``, ``00.5``, ``0,5``, ``0,07`` and ``0e5`` are numbers.
+    A numeric column stores 7 for ``007``. Flag only when, after trim and an
+    optional sign, the first character is ``0`` and the next is another digit.
+    A comma or dot in that second place is a fraction (``0,5`` / ``0.5``).
+    An exponent (``e`` / ``E``) is a number. A decimal token is an identifier
+    only when the digits before the separator are a run of 2 or more that
+    starts with ``0`` and contains a non-zero digit (``007.5``). A run of only
+    zeros (``00.5``) is the number zero.
+    """
+    if not isinstance(text, str):
+        text = str(text or "")
+    if not _leading_zero_candidate(text):
         return False
+    token = text.strip()
+    if not token or "e" in token or "E" in token:
+        return False
+    i = 1 if token[0] in "+-" else 0
+    if i >= len(token) or token[i] != "0":
+        return False
+    if i + 1 >= len(token):
+        return False
+    nxt = token[i + 1]
+    if nxt in ",.":
+        return False
+    if not nxt.isdigit():
+        return False
+    body = token[i:]
     if body.isdigit():
         return True
-    if _refuses_numeric_inference(token) or _parse_decimal(token) is None:
+    sep_at = -1
+    for pos, ch in enumerate(body):
+        if ch in ",.":
+            sep_at = pos
+            break
+        if not ch.isdigit():
+            return False
+    if sep_at < 2:
         return False
-    from services.transform_engine import numeric_text_without_markers
+    head = body[:sep_at]
+    frac = body[sep_at + 1 :]
+    if not frac.isdigit() or not any(ch != "0" for ch in head):
+        return False
+    return True
 
-    marked = numeric_text_without_markers(body) or body
-    digits_only = marked[1:] if marked[:1] in "+-" else marked
-    return len(digits_only) > 1 and digits_only[:1] == "0" and digits_only[1:2] != "."
+
+def population_is_numbers_and_leading_zero_codes(values: Any) -> bool:
+    """True when every value is a number or a leading-zero code, and both occur.
+
+    ``007`` beside plain integers is a row quarantine into a numeric column,
+    not a VARCHAR→BIGINT collapse of the whole column (D467). A word, a date,
+    or an empty population is not this case.
+    """
+    saw_code = False
+    saw_number = False
+    for raw in values or []:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        if leading_zero_identifier(text):
+            saw_code = True
+            continue
+        body = text[1:] if text[0] in "+-" else text
+        if "e" in body or "E" in body:
+            body = body.replace("e", "").replace("E", "").replace("+", "").replace("-", "")
+        if (
+            not body
+            or not any(ch.isdigit() for ch in body)
+            or not all(ch.isdigit() or ch in ",." for ch in body)
+        ):
+            return False
+        saw_number = True
+    return saw_code and saw_number
+
+
+def profile_samples_keeping_identifier(values: Any, limit: int = 8) -> list:
+    """The profile head, plus one leading-zero code if it sits past that head.
+
+    Fidelity was judged on the first eight cells. ``007`` on a later preview
+    row typed the column text and then disappeared from the sample, so
+    VARCHAR→BIGINT stayed a blocking collapse (D467).
+    """
+    vals = list(values or [])
+    head = vals[:limit]
+    for extra in vals[limit:]:
+        if leading_zero_identifier(str(extra or "")):
+            return head + [extra]
+    return head
 
 
 def _count_stray_numeric_votes(
@@ -767,13 +844,9 @@ def classify_value(value: str, *, field_name: str | None = None) -> str:
     else:
         decimal_parsed = None
     if decimal_parsed is not None:
-        from services.transform_engine import numeric_text_without_markers
-
-        marked = numeric_text_without_markers(s) or s
-        digits_only = marked[1:] if marked[:1] in "+-" else marked
-        # "0" and "0.5" are numbers. "02115" and "007" are codes: a numeric
-        # carrier drops the zero and the later VARCHAR check then blocks.
-        if len(digits_only) > 1 and digits_only[:1] == "0" and digits_only[1:2] != ".":
+        # "0", "0.5", "0,5" and "00.5" are numbers. "007" and "0042" are codes:
+        # a numeric carrier drops the zero (D319 / D467).
+        if leading_zero_identifier(s):
             return "VARCHAR"
         if "." in decimal_parsed or "e" in s.lower():
             return "DECIMAL"

@@ -897,6 +897,13 @@ def is_lossy_coercion(
     source_type = create_new_source_type(source_type, dest_db)
     src = normalize_logical_type(source_type)
     tgt = normalize_logical_type(target_type)
+    if src in {"string", "text"} and tgt in {"integer", "decimal", "float"} and population:
+        from services.schema_inference import population_is_numbers_and_leading_zero_codes
+
+        # 007 beside integers is quarantined at write. The pair is not a
+        # silent VARCHAR→BIGINT collapse (D467, file and object routes).
+        if population_is_numbers_and_leading_zero_codes(population):
+            return False
     # A dialect-legal widen of a MySQL-only token (UNSIGNED, YEAR, display
     # width) onto a destination that cannot spell it keeps every value.
     _legal = legal_widen_holds_source(source_type, target_type, dest_db=dest_db)

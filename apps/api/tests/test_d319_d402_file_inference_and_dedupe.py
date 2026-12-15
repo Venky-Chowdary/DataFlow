@@ -382,3 +382,191 @@ def test_d467_leading_zero_past_the_infer_window_is_quarantined(store, tmp_path)
     assert "leading zero" in reasons.lower(), rejected
     held = {int(r.get("row") or 0) for r in rejected}
     assert {200, 201, 202} <= held, rejected
+
+
+def test_d467_decimal_comma_prices_load(store, tmp_path):
+    """A European price column below 1 is not a leading-zero identifier."""
+    prices = ["12,50", "0,5", "0,07", "3,25", "0,50"]
+    lines = ["id,price"]
+    for i in range(1, 65):
+        lines.append(f'{i},"{prices[(i - 1) % len(prices)]}"')
+    dest = tmp_path / "eu.db"
+    request = TransferRequest(
+        source=EndpointConfig(kind="file", format="csv"),
+        source_content=("\n".join(lines) + "\n").encode(),
+        source_filename="prices.csv",
+        destination=EndpointConfig(kind="database", format="sqlite", database=str(dest), table="t"),
+        sync_mode="full_refresh_overwrite",
+        validation_mode="balanced",
+        number_locale="EU",
+    )
+    job_id = "d467eu" + uuid.uuid4().hex[:10]
+    store.update_job_status(job_id, "pending", transfer_request={})
+    result = UniversalTransferEngine().execute_tracked(request, job_id)
+    assert result.success, result.error
+    with sqlite3.connect(dest) as db:
+        rows = list(db.execute("SELECT id, price FROM t ORDER BY id"))
+    assert len(rows) == 64, (len(rows), result.error)
+    by_id = {int(i): v for i, v in rows}
+    # Row 3 is 0,07: seven hundredths, written, not dropped and not stored as 7.
+    assert float(str(by_id[3]).replace(",", ".")) == pytest.approx(0.07)
+    assert float(str(by_id[2]).replace(",", ".")) == pytest.approx(0.5)
+
+
+def test_d467_file_with_007_in_the_sample_quarantines_the_row(store, tmp_path):
+    """A local file that shows 007 must quarantine that row, not fail the job."""
+    lines = ["id,qty"]
+    for i in range(1, 30):
+        lines.append(f"{i},{i}")
+    lines.append("30,007")
+    lines.append("31,0042")
+    dest = tmp_path / "early.db"
+    with sqlite3.connect(dest) as db:
+        db.execute("CREATE TABLE t (id INTEGER, qty BIGINT)")
+    request = TransferRequest(
+        source=EndpointConfig(kind="file", format="csv"),
+        source_content=("\n".join(lines) + "\n").encode(),
+        source_filename="early.csv",
+        destination=EndpointConfig(
+            kind="database", format="sqlite", database=str(dest), table="t",
+        ),
+        sync_mode="full_refresh_append",
+        validation_mode="balanced",
+    )
+    job_id = "d467early" + uuid.uuid4().hex[:8]
+    store.update_job_status(job_id, "pending", transfer_request={})
+    result = UniversalTransferEngine().execute_tracked(request, job_id)
+    assert result.success, result.error
+    with sqlite3.connect(dest) as db:
+        stored = {int(i): v for i, v in db.execute("SELECT id, qty FROM t")}
+    assert 1 in stored and 30 not in stored and 31 not in stored, {
+        k: stored.get(k) for k in (1, 30, 31)
+    }
+    job = store.get_job(job_id) or {}
+    reasons = " ".join(
+        str(r.get("reason") or "")
+        for r in ((job.get("destination_summary") or {}).get("rejected_details") or [])
+    )
+    assert "leading zero" in reasons.lower(), reasons
+
+
+def test_d467_postgres_numeric_keeps_decimal_commas_and_quarantines_007(store):
+    """postgres numeric(12,2) loads 0,07; a BIGINT column quarantines 007."""
+    import psycopg2
+
+    from tests.helpers.live_env import pg_creds, pg_up
+
+    if not pg_up():
+        pytest.skip("live PostgreSQL not configured")
+    p = pg_creds()
+    token = uuid.uuid4().hex[:8]
+    price = f"d467p_{token}"
+    qty = f"d467q_{token}"
+    pg = psycopg2.connect(
+        host=p["host"], port=int(p["port"]), user=p["username"],
+        password=p["password"], dbname=p["database"],
+    )
+    pg.autocommit = True
+    with pg.cursor() as cur:
+        cur.execute(f"CREATE TABLE {price} (id int, price numeric(12,2))")
+        cur.execute(f"CREATE TABLE {qty} (id int, qty bigint)")
+    try:
+        prices = ["12,50", "0,5", "0,07", "3,25", "0,50"]
+        lines = ["id,price"]
+        for i in range(1, 65):
+            lines.append(f'{i},"{prices[(i - 1) % len(prices)]}"')
+        def _pg_dest(table: str) -> EndpointConfig:
+            return EndpointConfig(
+                kind="database", format="postgresql", host=str(p["host"]),
+                port=int(p["port"]), database=str(p["database"]),
+                username=str(p["username"]), password=str(p["password"]),
+                table=table,
+            )
+
+        request = TransferRequest(
+            source=EndpointConfig(kind="file", format="csv"),
+            source_content=("\n".join(lines) + "\n").encode(),
+            source_filename="prices.csv",
+            destination=_pg_dest(price),
+            sync_mode="full_refresh_append", validation_mode="balanced",
+            number_locale="EU",
+        )
+        job_id = "d467pg" + uuid.uuid4().hex[:8]
+        store.update_job_status(job_id, "pending", transfer_request={})
+        result = UniversalTransferEngine().execute_tracked(request, job_id)
+        assert result.success, result.error
+        with pg.cursor() as cur:
+            cur.execute(f"SELECT count(*), min(price), max(price) FROM {price}")
+            count, lo, hi = cur.fetchone()
+        assert count == 64, count
+        assert float(lo) == pytest.approx(0.07)
+        assert float(hi) == pytest.approx(12.50)
+
+        qlines = ["id,qty"]
+        for i in range(1, 30):
+            qlines.append(f"{i},{i}")
+        qlines.append("30,007")
+        qreq = TransferRequest(
+            source=EndpointConfig(kind="file", format="csv"),
+            source_content=("\n".join(qlines) + "\n").encode(),
+            source_filename="codes.csv",
+            destination=_pg_dest(qty),
+            sync_mode="full_refresh_append", validation_mode="balanced",
+        )
+        qjob = "d467pgq" + uuid.uuid4().hex[:8]
+        store.update_job_status(qjob, "pending", transfer_request={})
+        qresult = UniversalTransferEngine().execute_tracked(qreq, qjob)
+        assert qresult.success, qresult.error
+        with pg.cursor() as cur:
+            cur.execute(f"SELECT qty FROM {qty} WHERE id = 30")
+            assert cur.fetchone() is None
+            cur.execute(f"SELECT qty FROM {qty} WHERE id = 1")
+            assert cur.fetchone()[0] == 1
+    finally:
+        with pg.cursor() as cur:
+            cur.execute(f"DROP TABLE IF EXISTS {price}")
+            cur.execute(f"DROP TABLE IF EXISTS {qty}")
+        pg.close()
+
+
+def test_d467_parquet_007_is_quarantined_not_a_blocked_job(store, tmp_path):
+    """Parquet uses the same file Map and write as a CSV upload."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    import io
+
+    ids = list(range(1, 32))
+    qtys = [str(i) for i in range(1, 30)] + ["007", "0042"]
+    buf = io.BytesIO()
+    pq.write_table(pa.table({"id": ids, "qty": qtys}), buf)
+    dest = tmp_path / "pq.db"
+    with sqlite3.connect(dest) as db:
+        db.execute("CREATE TABLE t (id INTEGER, qty BIGINT)")
+    request = TransferRequest(
+        source=EndpointConfig(kind="file", format="parquet"),
+        source_content=buf.getvalue(),
+        source_filename="codes.parquet",
+        destination=EndpointConfig(
+            kind="database", format="sqlite", database=str(dest), table="t",
+        ),
+        sync_mode="full_refresh_append", validation_mode="balanced",
+    )
+    job_id = "d467pq" + uuid.uuid4().hex[:8]
+    store.update_job_status(job_id, "pending", transfer_request={})
+    result = UniversalTransferEngine().execute_tracked(request, job_id)
+    assert result.success, result.error
+    with sqlite3.connect(dest) as db:
+        stored = {int(i): v for i, v in db.execute("SELECT id, qty FROM t")}
+    assert 1 in stored and 30 not in stored, stored.get(30)
+
+
+def test_d467_object_stores_share_the_file_quarantine_path():
+    """SFTP, GCS and Azure are record batches, so a bad numeric cell is a row holdout."""
+    from services.preflight_source_kind import source_is_record_batch
+    from services.validation_mode_contract import mode_holds_out_refusal
+
+    reason = "Invalid integer: '007' keeps a leading zero; an integer column would drop it"
+    for fmt in ("sftp", "gcs", "adls", "s3", "azure_blob_storage", "azure_data_lake"):
+        assert source_is_record_batch("database", fmt), fmt
+        assert mode_holds_out_refusal("balanced", reason, record_batch=True)
