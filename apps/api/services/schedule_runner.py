@@ -795,12 +795,9 @@ def _guard_source_schema_drift(
     Returns whether the run proceeded *on delegated authority* rather than because
     nothing changed, so the caller can record the authority as exercised.
 
-    Raises ``ApprovalRequired`` (a ``ValueError``) so the caller records it the way
-    it records a contract refusal — before a row moves. The damaging drift is the kind that
-    would otherwise succeed: a column that keeps its name and changes type loads
-    cleanly and writes wrong values, and nothing downstream reports an error.
-
-    An unavailable source probe is not evidence of a change. When a previous
+    Raises ``ApprovalRequired`` (a ``ValueError``) before a row moves. The damaging
+    drift is a column that keeps its name and changes type. An unavailable probe
+    is not evidence of a change. When a previous
     schema or primary key is known, however, the run must wait for a usable
     probe rather than bypassing the corresponding drift check.
     """
@@ -820,10 +817,11 @@ def _guard_source_schema_drift(
         if str(p).strip()
     ]
 
-    def _key_unavailable() -> ApprovalRequired:
+    def _key_unavailable(cause: BaseException | str | None = None) -> ApprovalRequired:
+        from services.unique_key_introspect import primary_key_unavailable_message
+
         return ApprovalRequired(
-            "Source primary-key metadata is unavailable; the previously observed key "
-            "cannot be verified. No key change has been inferred.",
+            primary_key_unavailable_message(cause),
             kind=KIND_SOURCE_DRIFT,
             code="SOURCE_PRIMARY_KEY_UNAVAILABLE",
             corrective_action="Restore primary-key catalog access and retry the schedule.",
@@ -853,7 +851,7 @@ def _guard_source_schema_drift(
             exc,
         )
         if previous_pk:
-            raise _key_unavailable() from exc
+            raise _key_unavailable(exc) from exc
         if previous:
             raise _schema_unavailable() from exc
         return False
@@ -870,11 +868,11 @@ def _guard_source_schema_drift(
         if previous_pk and (
             info.get("primary_key_columns") is None or not source_primary_key_observable(info)
         ):
-            raise _key_unavailable()
+            raise _key_unavailable(info.get("primary_key_error"))
         raise _schema_unavailable()
     if not current:
         if previous_pk:
-            raise _key_unavailable()
+            raise _key_unavailable(info.get("primary_key_error"))
         if previous:
             raise _schema_unavailable()
         return False
@@ -890,7 +888,7 @@ def _guard_source_schema_drift(
             scopes=(),
         )
     if raw_pk is None and previous_pk:
-        raise _key_unavailable()
+        raise _key_unavailable(info.get("primary_key_error"))
     current_pk = [str(p).strip() for p in (raw_pk or []) if str(p).strip()]
     cursor = str(getattr(sched, "cursor_column", "") or "").strip()
 

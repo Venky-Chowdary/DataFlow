@@ -1697,6 +1697,7 @@ def _introspect_mysql(**kwargs) -> dict[str, Any]:
                     for pk in unique_meta.get("primary_key_columns") or []
                 )
             ),
+            "primary_key_error": str(unique_meta.get("primary_key_error") or ""),
             "unique_keys": unique_meta.get("unique_keys") or [],
             "foreign_keys": foreign_keys,
             "foreign_keys_meta": foreign_keys_meta,
