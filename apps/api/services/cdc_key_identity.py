@@ -16,7 +16,11 @@ does not emit the field, and a saved schedule strips it, so a client edit
 
 from __future__ import annotations
 
+import logging
+import re
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 # Operator spellings that do not change a delete identity.
 CDC_IDENTITY_TRANSFORMS = frozenset(
@@ -38,7 +42,8 @@ def _logical(token: Any) -> str:
         from services.type_system import normalize_logical_type
 
         return _norm(normalize_logical_type(str(token)))
-    except Exception:
+    except (TypeError, ValueError, re.error) as exc:
+        logger.warning("logical type %r was not normalized: %s", token, exc)
         return _norm(token)
 
 
@@ -162,10 +167,8 @@ def operator_key_transform(mapping: dict[str, Any]) -> str:
     if (
         resolved in _WIRE_NUMERIC_SWAPS
         and _numeric_ends(mapping)
-        and (
-            (has_prior and prior in CDC_IDENTITY_TRANSFORMS)
-            or (not has_prior and resolved in CDC_IDENTITY_TRANSFORMS)
-        )
+        and has_prior
+        and prior in CDC_IDENTITY_TRANSFORMS
     ):
         return ""
     if has_prior and prior not in CDC_IDENTITY_TRANSFORMS:
