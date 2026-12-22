@@ -388,6 +388,53 @@ def test_every_cause_path_drops_login_host_and_ipv6(path, monkeypatch, caplog):
     _assert_cause_is_scrubbed(_cause_on_path(path, monkeypatch, caplog))
 
 
+@pytest.mark.parametrize("message", [
+    "lost connection to server",
+    "permission denied for relation",
+    "no route to host",
+    "failed to connect",
+    "timeout expired waiting for connection",
+    "DPY-4027: ... to search for tnsnames.ora",
+])
+def test_ordinary_words_are_not_scrubbed_as_hosts(message):
+    from services.error_taxonomy import scrub_catalog_cause
+
+    assert scrub_catalog_cause(message) == message
+
+
+def test_schedule_probe_keeps_lost_connection_to_server(monkeypatch):
+    import services.schedule_runner as runner
+    from src.transfer.models import EndpointConfig
+    from tests.test_schedule_schema_baseline import BASE, _Request, _Sched
+
+    sched = _Sched(BASE)
+    sched.source_primary_key = ["id"]
+    request = _Request()
+    request.source = EndpointConfig(
+        kind="database", format="mysql", host="127.0.0.1", port=3306,
+        database="dataflow", table="orders", username="dataflow",
+    )
+    monkeypatch.setattr(
+        runner, "probe_schedule_source_schema",
+        lambda _source: (_ for _ in ()).throw(RuntimeError("lost connection to server")),
+    )
+    with pytest.raises(ValueError) as excinfo:
+        runner._guard_source_schema_drift(sched, request, observed={})
+    assert "lost connection to server" in str(excinfo.value)
+    assert "the host" not in str(excinfo.value)
+
+
+def test_host_before_port_and_unknown_name_are_scrubbed():
+    from services.error_taxonomy import scrub_catalog_cause
+
+    ported = scrub_catalog_cause("connection to server at corp-sql-01 port 5432 failed")
+    assert "corp-sql-01" not in ported
+    assert "port 5432" in ported
+    unknown = scrub_catalog_cause("Name or service not known: dbhost01")
+    assert "dbhost01" not in unknown
+    assert "Name or service not known:" in unknown
+
+
 def test_database_name_is_not_stripped_from_object_names():
     from services.error_taxonomy import scrub_catalog_cause
 

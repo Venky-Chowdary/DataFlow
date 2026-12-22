@@ -718,11 +718,17 @@ _KV_HOST = re.compile(
     r"(?i)\b(?:host|server|address|data\s*source)\s*=\s*[^;\s]+"
 )
 # ``server corp-sql-01 refused``, ``on host dbhost``, ``to dbhost01:3306``.
+# A word after on/at/to/for is a host only before a port, ``(``, ``refused``,
+# or ``port <n>``. End of message is not enough: ``to server`` and
+# ``for tnsnames.ora`` are ordinary wording.
 _INTRO_HOST = re.compile(
     r"(?i)\bon\s+host\s+[A-Za-z][\w.-]*"
-    r"|\bserver\s+[A-Za-z][\w.-]*(?=\s+(?:refused|\())"
-    r"|\b(?:on|at|to|for)\s+[A-Za-z][\w.-]*(?=\s*(?::\d+|\(|\brefused\b|$))"
+    r"|\bserver\s+[A-Za-z][\w.-]*(?=\s+(?:refused|\(|port\s+\d+))"
+    r"|\b(?:on|at|to|for)\s+[A-Za-z][\w.-]*(?=\s*(?::\d+|\(|\brefused\b|\bport\s+\d+))"
     r"|\b(?:getaddrinfo failed for|connecting to)\s+[A-Za-z][\w.-]*(?::\d{2,5})?"
+)
+_DNS_UNKNOWN_HOST = re.compile(
+    r"(?i)(name or service not known:\s*)[A-Za-z][\w.-]*"
 )
 _BARE_HOST_PORT = re.compile(r"(?i)\b[A-Za-z][\w.-]*:\d{2,5}\b")
 _TCP_NP = re.compile(r"(?i)\b(?:tcp|np):[A-Za-z][\w.-]*(?:,\d+)?")
@@ -817,6 +823,7 @@ def scrub_catalog_cause(
     shielded = _TNS_KEY.sub("", shielded)
     shielded = _ODBC_SECRET.sub("the login", shielded)
     shielded = _INTRO_HOST.sub("the host", shielded)
+    shielded = _DNS_UNKNOWN_HOST.sub(r"\1the host", shielded)
     shielded = _BARE_HOST_PORT.sub("the host", shielded)
     shielded = _PAREN_HOST.sub("the host", shielded)
     host_text = str(host or "").strip()
