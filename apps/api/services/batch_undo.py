@@ -275,6 +275,10 @@ def _account_retained_append(
     mode = normalize_sync_mode(sync_mode or dest_summary.get("sync_mode"), default="")
     if getattr(destination, "kind", "") != "database":
         return note
+    # An unconfirmed cleanup already names the rows that may remain and the
+    # reconciliation the next run must do. Replacing that sentence hides it.
+    if dest_summary.get("cleanup_unconfirmed"):
+        return note
     before = dest_summary.get(PRECOUNT_KEY)
     if not isinstance(before, int):
         before = (getattr(destination, "extra", None) or {}).get("dest_rows_before")
@@ -750,7 +754,7 @@ def _unconfirmed_cleanup_note(dest_summary: dict[str, Any], *, cause: str) -> st
         remain = f"{count:,} row(s) may remain."
         dest_summary["rows_may_remain"] = count
     return (
-        "The drop could not be confirmed because "
+        "Cleanup could not drop the created table because "
         f"{cause}. {remain} The incremental watermark was not rolled back. "
         "The next run checks this destination before reading the source."
     )
@@ -829,7 +833,20 @@ def _clear(destination: Any, dest_summary: dict[str, Any]) -> str:
             logger.warning("drop of %s could not be confirmed: %s", name, drop_exc)
             return "unconfirmed", "the destination could not be read after the write"
         if dropped:
-            return "dropped", ""
+            # A driver that returned from DROP is not proof the table is gone.
+            # Confirm before the job says the destination is byte-identical.
+            try:
+                left = precount_table(db_type, cfg, name)
+            except Exception as probe_exc:  # noqa: BLE001
+                if _missing_object_error(probe_exc):
+                    return "dropped", ""
+                logger.warning("drop of %s was not confirmed: %s", name, probe_exc)
+                return "unconfirmed", "the destination could not be read after the drop"
+            if left is None:
+                return "unconfirmed", "the destination could not be read after the drop"
+            if left == 0:
+                return "dropped", ""
+            return "present", ""
         try:
             still = precount_table(db_type, cfg, name)
         except Exception as probe_exc:  # noqa: BLE001
@@ -919,13 +936,11 @@ def _clear(destination: Any, dest_summary: dict[str, Any]) -> str:
                 removed = True
                 remaining_after.append(0)
                 continue
-            if _probe is None:
-                logger.warning("delete of uncounted %s failed: %s", _t, del_exc)
-                return _unconfirmed_cleanup_note(
-                    dest_summary,
-                    cause=f"the delete failed ({del_exc})",
-                )
-            raise
+            logger.warning("delete of %s could not be confirmed: %s", _t, del_exc)
+            return _unconfirmed_cleanup_note(
+                dest_summary,
+                cause="the destination could not be read after the drop",
+            )
         removed_any = removed_any or removed
         after_delete = precount_table(db_type, cfg, _t)
         if after_delete is None:
@@ -967,9 +982,11 @@ def _clear(destination: Any, dest_summary: dict[str, Any]) -> str:
     if after == 0:
         dest_summary["partial_batch_removed"] = True
         return "The destination was empty before this run and is still empty."
-    return (
-        "The destination was empty before this run, but the partial batch "
-        "could not be removed. The failed rows are still in the table."
+    # Rows are still there, or the delete did not remove them. The next
+    # incremental append must not treat this route as a clean first run.
+    return _unconfirmed_cleanup_note(
+        dest_summary,
+        cause="the partial batch could not be removed",
     )
 
 

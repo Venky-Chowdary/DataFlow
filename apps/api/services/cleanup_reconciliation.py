@@ -36,8 +36,6 @@ def remember_unconfirmed_cleanup(dest_summary: dict[str, Any]) -> None:
     from services.sync_cursor import get_watermark_record, set_watermark
 
     current, meta = get_watermark_record(cursor_key)
-    if current in (None, ""):
-        return
     meta = dict(meta or {})
     count = dest_summary.get("rows_may_remain")
     meta["cleanup_reconciliation"] = {
@@ -51,7 +49,9 @@ def remember_unconfirmed_cleanup(dest_summary: dict[str, Any]) -> None:
             or "cleanup could not be confirmed"
         ),
     }
-    set_watermark(cursor_key, str(current), metadata=meta)
+    # An unset cursor still has to carry the marker. Otherwise the next
+    # incremental_append treats the route as a first run and appends again.
+    set_watermark(cursor_key, "" if current in (None, "") else str(current), metadata=meta)
 
 
 def _live_count(
