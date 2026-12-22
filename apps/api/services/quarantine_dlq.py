@@ -872,6 +872,20 @@ def replay_row_identity(detail: dict[str, Any] | None) -> str:
     return f"cell:{col}|{reason}"
 
 
+def replay_finding_identity(detail: dict[str, Any] | None) -> str:
+    """Identity of one column finding. Row identity stays shared for closure.
+
+    Two findings on the same source row share ``replay_row_identity`` so a
+    landed row promotes both. Snapshot, restore, and edit binding must not:
+    keying those by the row alone copied the later column's rejected value
+    onto the earlier column's ledger entry (DW-D490).
+    """
+    row = detail if isinstance(detail, dict) else {}
+    col = str(row.get("column") or row.get("target") or "").strip()
+    base = replay_row_identity(row)
+    return f"{base}|{col}" if col else base
+
+
 def is_open_retry_status(status: str | None) -> bool:
     from services.quarantine_row_contract import RETRY_OPEN_STATUSES
 
@@ -948,25 +962,40 @@ def overlay_cell_edit(posted: dict[str, Any], durable: list[dict[str, Any]]) -> 
     if not isinstance(posted, dict):
         return posted
     base = None
-    ident = replay_row_identity(posted)
-    for row in durable or []:
-        if isinstance(row, dict) and replay_row_identity(row) == ident:
-            base = row
-            break
-    if base is None:
+    posted_col = str(posted.get("column") or posted.get("target") or "").strip()
+    if posted_col:
+        want = replay_finding_identity(posted)
+        for row in durable or []:
+            if isinstance(row, dict) and replay_finding_identity(row) == want:
+                base = row
+                break
+    if base is None and not posted_col:
+        ident = replay_row_identity(posted)
+        for row in durable or []:
+            if isinstance(row, dict) and replay_row_identity(row) == ident:
+                base = row
+                break
+    if base is None and not posted_col:
         try:
-            want = int(posted.get("row") or 0)
+            want_row = int(posted.get("row") or 0)
         except (TypeError, ValueError):
-            want = 0
-        if want:
+            want_row = 0
+        if want_row:
             for row in durable or []:
-                if isinstance(row, dict) and int(row.get("row") or 0) == want:
+                if isinstance(row, dict) and int(row.get("row") or 0) == want_row:
                     base = row
                     break
     if base is None:
         base = _finding_for_posted_pk(posted, durable)
+        if (
+            base is not None
+            and posted_col
+            and str(base.get("column") or base.get("target") or "").strip() not in {"", posted_col}
+        ):
+            base = _finding_for_posted_pk_and_column(posted, durable, posted_col)
     if base is None:
         return posted
+    _refuse_conflicting_cell_edit(posted, base)
     merged = copy.deepcopy(base)
     for bag_name in ("values", "source_values"):
         edit_bag = posted.get(bag_name)
@@ -1061,6 +1090,58 @@ def _apply_cell_edits(merged: dict[str, Any], edits: dict[str, Any]) -> None:
         merged["value"] = edits[col]
 
 
+def _finding_for_posted_pk_and_column(
+    posted: dict[str, Any], durable: list[dict[str, Any]], column: str
+) -> dict[str, Any] | None:
+    """PK match restricted to the posted finding's own column."""
+    matched = _finding_for_posted_pk(posted, durable)
+    if matched is None:
+        return None
+    pk_ident = replay_row_identity(matched)
+    for row in durable or []:
+        if not isinstance(row, dict):
+            continue
+        if replay_row_identity(row) != pk_ident:
+            continue
+        if str(row.get("column") or row.get("target") or "").strip() == column:
+            return row
+    return None
+
+
+def _refuse_conflicting_cell_edit(posted: dict[str, Any], base: dict[str, Any]) -> None:
+    """Refuse a payload that edits ``value`` and ``values[column]`` apart.
+
+    An echoed finding often leaves the original ``value`` in place and edits
+    only ``values[column]`` (D294). That stale echo is not a conflict. A
+    conflict is both fields changed from the stored finding and disagreeing
+    with each other — writing either one would guess.
+    """
+    col = str(posted.get("column") or base.get("column") or "").strip()
+    if not col or "value" not in posted:
+        return
+    bag = posted.get("values") if isinstance(posted.get("values"), dict) else None
+    if bag is None and isinstance(posted.get("source_values"), dict):
+        bag = posted.get("source_values")
+    if not isinstance(bag, dict) or col not in bag:
+        return
+    posted_value = posted.get("value")
+    bag_value = bag.get(col)
+    if str(posted_value) == str(bag_value):
+        return
+    stored_bag = base.get("source_values") if isinstance(base.get("source_values"), dict) else None
+    if stored_bag is None and isinstance(base.get("values"), dict):
+        stored_bag = base.get("values")
+    stored_cell = (stored_bag or {}).get(col, base.get("value"))
+    value_changed = str(posted_value) != str(base.get("value"))
+    bag_changed = str(bag_value) != str(stored_cell)
+    if value_changed and bag_changed:
+        raise ConflictingQuarantineReplayError(
+            "Quarantine replay refused: "
+            f"column {col!r} has value {posted_value!r} but values[{col!r}] is {bag_value!r}. "
+            "Edit one of them, or set both to the same cell. The ledger stays open."
+        )
+
+
 def _finding_for_posted_pk(
     posted: dict[str, Any], durable: list[dict[str, Any]]
 ) -> dict[str, Any] | None:
@@ -1115,7 +1196,7 @@ def snapshot_quarantine_cells(
     for detail in details or []:
         if not isinstance(detail, dict):
             continue
-        ident = replay_row_identity(detail)
+        ident = replay_finding_identity(detail)
         snaps[ident] = {
             "value": copy.deepcopy(detail.get("value")),
             "values": copy.deepcopy(detail.get("values"))
@@ -1140,7 +1221,7 @@ def restore_replay_source_cells(
     for row in attempt_rows or []:
         if not isinstance(row, dict):
             continue
-        attempts[replay_row_identity(row)] = {
+        attempts[replay_finding_identity(row)] = {
             "value": copy.deepcopy(row.get("value")),
             "values": copy.deepcopy(row.get("values"))
             if isinstance(row.get("values"), dict)
@@ -1152,14 +1233,17 @@ def restore_replay_source_cells(
         if not isinstance(row, dict):
             continue
         stamped = copy.deepcopy(row)
-        snap = (snaps or {}).get(replay_row_identity(stamped))
+        snap = (snaps or {}).get(replay_finding_identity(stamped))
         if snap:
             stamped["value"] = snap.get("value")
             if snap.get("values") is not None:
                 stamped["values"] = snap["values"]
             if snap.get("source_values") is not None:
                 stamped["source_values"] = snap["source_values"]
-        attempt = attempts.get(replay_row_identity(stamped))
+        attempt = attempts.get(replay_finding_identity(stamped))
+        if attempt is None:
+            # A child reject that names no column belongs to the row.
+            attempt = attempts.get(replay_row_identity(stamped))
         if attempt:
             stamped["replay_attempt"] = attempt
         out.append(stamped)
@@ -1487,6 +1571,10 @@ def compact_replay_closure(closure: dict[str, Any] | None) -> dict[str, Any]:
 
 class MaskedQuarantineReplayError(ValueError):
     """Replay refused because the only stored cells are operator masks."""
+
+
+class ConflictingQuarantineReplayError(ValueError):
+    """Replay refused because ``value`` and ``values[column]`` disagree."""
 
 
 def looks_like_stored_mask(value: Any) -> bool:

@@ -2580,6 +2580,7 @@ async def replay_job_quarantine(job_id: str, body: QuarantineReplayRequest, requ
         quarantine_sample_incomplete,
         record_replay,
         overlay_cell_edit,
+        ConflictingQuarantineReplayError,
         replay_row_identity,
         restore_replay_source_cells,
         snapshot_quarantine_cells,
@@ -2641,7 +2642,7 @@ async def replay_job_quarantine(job_id: str, body: QuarantineReplayRequest, requ
                     for d in body.rows
                     if isinstance(d, dict) and replay_row_identity(d) not in promoted_ids
                 ]
-            except MaskedQuarantineReplayError as exc:
+            except (MaskedQuarantineReplayError, ConflictingQuarantineReplayError) as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
     else:
         details = open_quarantine_details(durable)
