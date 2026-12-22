@@ -148,24 +148,60 @@ def _oracle_identity(
             exact = [f for f in found if f[1] == want_table]
             owner, stored_table = exact[0] if exact else found[0]
             col_map: dict[str, str] = {}
+            col_types: dict[str, Any] = {}
             if columns:
-                stored_cols = [
-                    str(r[0])
-                    for r in conn.execute(
-                        sa.text(
-                            "SELECT column_name FROM all_tab_columns "
-                            "WHERE table_name = :t AND owner = :o"
-                        ),
-                        {"t": stored_table, "o": owner},
-                    ).fetchall()
-                ]
+                reflected = conn.execute(
+                    sa.text(
+                        "SELECT column_name, data_type, data_precision, data_scale "
+                        "FROM all_tab_columns "
+                        "WHERE table_name = :t AND owner = :o"
+                    ),
+                    {"t": stored_table, "o": owner},
+                ).fetchall()
+                stored_cols = [str(r[0]) for r in reflected]
+                by_name = {str(r[0]): r for r in reflected}
                 for want in columns:
                     hit = _pick(stored_cols, str(want or ""))
                     if hit:
                         col_map[str(want)] = hit
-            return ObjectIdentity(owner, stored_table, True, columns=col_map)
+                        row = by_name.get(hit)
+                        if row is not None:
+                            col_types[hit] = _oracle_reflected_type(row[1], row[2], row[3])
+            return ObjectIdentity(
+                owner, stored_table, True, columns=col_map, column_types=col_types
+            )
     except Exception:
         return ObjectIdentity(want_schema, want_table, False, resolved=False)
+
+
+def _oracle_reflected_type(data_type: Any, precision: Any, scale: Any) -> Any:
+    """A SQLAlchemy type for one Oracle catalog row, so a cursor bind is typed.
+
+    The stale-row count binds the watermark against this type. A missing type
+    became ``CAST(:seed AS NULL)``, which the Oracle dialect cannot compile.
+    """
+    import sqlalchemy as sa
+    from sqlalchemy.dialects import oracle
+
+    name = str(data_type or "").strip().upper()
+    if "WITH LOCAL TIME ZONE" in name:
+        return oracle.TIMESTAMP(local_timezone=True)
+    if "WITH TIME ZONE" in name:
+        return oracle.TIMESTAMP(timezone=True)
+    if name.startswith("TIMESTAMP"):
+        return oracle.TIMESTAMP()
+    if name == "DATE":
+        return oracle.DATE()
+    if name in {"NUMBER", "FLOAT", "BINARY_FLOAT", "BINARY_DOUBLE"}:
+        if precision is None and scale is None:
+            return oracle.NUMBER()
+        return oracle.NUMBER(
+            int(precision) if precision is not None else None,
+            int(scale) if scale is not None else None,
+        )
+    if name in {"VARCHAR2", "NVARCHAR2", "CHAR", "NCHAR", "VARCHAR", "CLOB", "NCLOB"}:
+        return sa.String()
+    return sa.String()
 
 
 def _connection(engine: Any) -> Any:
