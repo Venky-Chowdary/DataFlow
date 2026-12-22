@@ -750,7 +750,7 @@ def _unconfirmed_cleanup_note(dest_summary: dict[str, Any], *, cause: str) -> st
         remain = f"{count:,} row(s) may remain."
         dest_summary["rows_may_remain"] = count
     return (
-        "The drop could not be confirmed because "
+        "Cleanup could not drop the created table because "
         f"{cause}. {remain} The incremental watermark was not rolled back. "
         "The next run checks this destination before reading the source."
     )
@@ -829,7 +829,20 @@ def _clear(destination: Any, dest_summary: dict[str, Any]) -> str:
             logger.warning("drop of %s could not be confirmed: %s", name, drop_exc)
             return "unconfirmed", "the destination could not be read after the write"
         if dropped:
-            return "dropped", ""
+            # A driver that returned from DROP is not proof the table is gone.
+            # Confirm before the job says the destination is byte-identical.
+            try:
+                left = precount_table(db_type, cfg, name)
+            except Exception as probe_exc:  # noqa: BLE001
+                if _missing_object_error(probe_exc):
+                    return "dropped", ""
+                logger.warning("drop of %s was not confirmed: %s", name, probe_exc)
+                return "unconfirmed", "cleanup could not drop the created table"
+            if left is None:
+                return "unconfirmed", "cleanup could not drop the created table"
+            if left == 0:
+                return "dropped", ""
+            return "present", ""
         try:
             still = precount_table(db_type, cfg, name)
         except Exception as probe_exc:  # noqa: BLE001

@@ -144,7 +144,7 @@ def _default_code(entry: dict[str, Any]) -> str:
 LEDGER_ROW_COUNTS = ("rows_read", "rows_written", "rows_quarantined")
 
 
-def ledger_row_counts(row_accounting: Any) -> dict[str, int | None]:
+def ledger_row_counts(row_accounting: Any, job: Any = None) -> dict[str, int | None]:
     ledger = row_accounting if isinstance(row_accounting, dict) else {}
     out: dict[str, int | None] = {}
     for key in LEDGER_ROW_COUNTS:
@@ -153,13 +153,25 @@ def ledger_row_counts(row_accounting: Any) -> dict[str, int | None]:
             out[key] = None if value is None or value == "" else int(value)
         except (TypeError, ValueError):
             out[key] = None
+    # Dest COUNT(*) is the ledger's rows_written. When cleanup could not
+    # prove the rows were removed, history still names the rows that landed.
+    if out.get("rows_written") is None and isinstance(job, dict):
+        dest = job.get("destination_summary") if isinstance(job.get("destination_summary"), dict) else {}
+        if dest.get("cleanup_unconfirmed") or dest.get("needs_reconciliation"):
+            for raw in (dest.get("rows_may_remain"), dest.get("rows_written"), job.get("records_processed")):
+                try:
+                    if raw is not None and str(raw).strip() != "" and not isinstance(raw, bool):
+                        out["rows_written"] = max(0, int(raw))
+                        break
+                except (TypeError, ValueError):
+                    continue
     return out
 
 
 def run_view(entry: dict[str, Any], index: int = 0) -> dict[str, Any]:
     """A record as readers see it; legacy rows get an id, a reason and a code."""
     row = dict(entry)
-    for key, value in ledger_row_counts(row.get("row_accounting")).items():
+    for key, value in ledger_row_counts(row.get("row_accounting"), row).items():
         if row.get(key) is None:
             row[key] = value
     row.setdefault("job_id", "")

@@ -90,8 +90,8 @@ def test_unreachable_created_table_does_not_claim_a_rollback(monkeypatch, destin
         sync_mode="incremental_append",
     )
     lowered = note.lower()
-    assert "could not be confirmed" in lowered
-    assert "dropped" not in lowered
+    assert "could not drop" in lowered
+    assert "was dropped" not in lowered
     assert "byte-identical" not in lowered
     assert "30" in note
     assert "not rolled back" in lowered
@@ -135,6 +135,7 @@ def test_main_table_drop_rewinds_even_when_the_quarantine_drop_cannot_connect(mo
         return True
 
     monkeypatch.setattr(bu, "_drop_run_created", _drop)
+    monkeypatch.setattr(bu, "precount_table", lambda *_a, **_k: 0)
     monkeypatch.setattr("services.sync_cursor.get_watermark", lambda _key: "100")
     monkeypatch.setattr(
         "services.sync_cursor.clear_watermark",
@@ -256,7 +257,7 @@ def test_a_timeout_that_mentions_208_does_not_claim_a_rollback(monkeypatch):
     lowered = note.lower()
     assert summary.get("partial_batch_removed") is not True
     assert "byte-identical" not in lowered
-    assert "could not be confirmed" in lowered
+    assert "could not drop" in lowered
     assert cleared == []
 
 
@@ -424,7 +425,7 @@ def test_unreachable_object_store_does_not_claim_the_file_was_removed(monkeypatc
         sync_mode="incremental_append",
     )
     lowered = note.lower()
-    assert "could not be confirmed" in lowered
+    assert "could not drop" in lowered
     assert "removed" not in lowered
     assert "byte-identical" not in lowered
     assert summary.get("partial_batch_removed") is not True
@@ -503,3 +504,95 @@ def test_an_unknown_leftover_count_is_not_called_none(monkeypatch):
     assert "None would mean" not in message
     assert "does not know how many" in message
     assert "12" in message
+
+
+def test_a_drop_that_returns_while_rows_remain_is_not_called_byte_identical(monkeypatch):
+    """DROP returned, but the table still holds the rows. Do not claim a rollback."""
+    import services.batch_undo as bu
+
+    cleared: list[str] = []
+    monkeypatch.setattr(bu, "_drop_run_created", lambda *_a, **_k: True)
+    monkeypatch.setattr(bu, "precount_table", lambda *_a, **_k: 30)
+    monkeypatch.setattr(bu, "_delete_all_rows", _unreachable)
+    monkeypatch.setattr(
+        "services.sync_cursor.clear_watermark",
+        lambda key: cleared.append(key) or {"cleared": True},
+    )
+    summary = _summary()
+    note = undo_failed_batch_if_dest_was_empty(
+        destination=_mysql(),
+        dest_summary=summary,
+        sync_mode="incremental_append",
+    )
+    lowered = note.lower()
+    assert "byte-identical" not in lowered
+    assert "dropped, so the destination" not in lowered
+    assert summary.get("partial_batch_removed") is not True
+    assert cleared == []
+
+
+def test_a_drop_that_returns_but_cannot_be_read_back_is_unconfirmed(monkeypatch):
+    import services.batch_undo as bu
+
+    cleared: list[str] = []
+    monkeypatch.setattr(bu, "_drop_run_created", lambda *_a, **_k: True)
+    monkeypatch.setattr(bu, "precount_table", _unreachable)
+    monkeypatch.setattr(
+        "services.sync_cursor.clear_watermark",
+        lambda key: cleared.append(key) or {"cleared": True},
+    )
+    summary = _summary()
+    note = undo_failed_batch_if_dest_was_empty(
+        destination=_mysql(),
+        dest_summary=summary,
+        sync_mode="incremental_append",
+    )
+    lowered = note.lower()
+    assert "could not drop" in lowered
+    assert "30" in note
+    assert "byte-identical" not in lowered
+    assert summary["needs_reconciliation"] is True
+    assert cleared == []
+
+
+def test_schedule_history_keeps_rows_written_when_cleanup_is_unconfirmed():
+    from services.schedule_runner import _run_entry
+    from services.schedule_run_lifecycle import run_view
+
+    entry = _run_entry(
+        "job-d463",
+        "failed",
+        0,
+        __import__("datetime").datetime(2026, 12, 22, tzinfo=__import__("datetime").timezone.utc),
+        {
+            "status": "failed",
+            "records_processed": 30,
+            "row_accounting": {"rows_written": None, "rows_read": 30},
+            "destination_summary": {
+                "cleanup_unconfirmed": True,
+                "needs_reconciliation": True,
+                "rows_may_remain": 30,
+                "rows_written": 30,
+            },
+        },
+    )
+    assert entry["rows_written"] == 30
+    assert run_view(entry)["rows_written"] == 30
+
+
+def test_unset_cursor_still_stores_the_cleanup_marker(tmp_path, monkeypatch):
+    import services.sync_cursor as sync_cursor
+    from services.cleanup_reconciliation import remember_unconfirmed_cleanup
+
+    monkeypatch.setattr(sync_cursor, "STORE_PATH", tmp_path / "cursors.json")
+    monkeypatch.setattr(sync_cursor, "_mongo_cursors", lambda: None)
+    remember_unconfirmed_cleanup({
+        "watermark_restore_point": {"cursor_key": "route-d463", "watermark": None},
+        "rows_may_remain": 30,
+        "table": "orders",
+        "cleanup_unconfirmed_cause": "cleanup could not drop the created table",
+    })
+    _value, meta = sync_cursor.get_watermark_record("route-d463")
+    marker = (meta or {}).get("cleanup_reconciliation") or {}
+    assert marker.get("rows_may_remain") == 30
+    assert marker.get("table") == "orders"

@@ -296,6 +296,7 @@ def test_dropped_partial_collection_says_so(monkeypatch):
     from services.batch_undo import _clear
 
     monkeypatch.setattr("services.batch_undo._drop_run_created", lambda *_a, **_k: True)
+    monkeypatch.setattr("services.batch_undo.precount_table", lambda *_a, **_k: 0)
     note = _clear(
         EndpointConfig(kind="database", format="mongodb", database="db", table="events"),
         {"table": "events", "dest_table_existed_before": False, "rejected_rows": 29},

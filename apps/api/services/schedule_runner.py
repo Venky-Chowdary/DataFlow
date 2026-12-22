@@ -1125,7 +1125,7 @@ def _run_entry(job_id: str, status: str, attempt: int, started_at: datetime, job
     }
     from services.schedule_run_lifecycle import ledger_row_counts
 
-    entry.update(ledger_row_counts(ledger))
+    entry.update(ledger_row_counts(ledger, doc))
     if doc.get("catch_up"):
         entry["catch_up"] = True
     if doc.get("_run_reason_code"):
