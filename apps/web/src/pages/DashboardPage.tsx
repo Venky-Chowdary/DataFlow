@@ -50,6 +50,12 @@ interface DashboardPageProps extends ConnectorListStatusProps {
   /** True while the first scoped workspace lists are still in flight. */
   listsLoading?: boolean;
   schedules?: PipelineSchedule[];
+  /** True while fetchSchedules itself is in flight. Independent of the rest of boot. */
+  schedulesLoading?: boolean;
+  /** Set when that read fails. Empty after a successful read. */
+  schedulesLoadError?: string;
+  /** Re-runs only the schedules read. */
+  onRetrySchedules?: () => void;
   onOpenConnectors?: () => void;
   onOpenJobs?: () => void;
   /** ``panel`` deep-links a job detail section (e.g. "trust-report"). */
@@ -100,6 +106,9 @@ export function DashboardPage({
   history,
   listsLoading = false,
   schedules = [],
+  schedulesLoading = false,
+  schedulesLoadError = "",
+  onRetrySchedules,
   onOpenConnectors,
   onOpenJobs,
   onOpenJob,
@@ -599,7 +608,18 @@ export function DashboardPage({
                 <h2 className="df2-overview-v3-card-title">Schedules</h2>
               </header>
               <div className="df2-overview-v3-card-body">
-                {schedules.length === 0 ? (
+                {schedulesLoadError ? (
+                  <>
+                    <p className="df2-overview-v3-inline-empty" role="alert">Couldn't load schedules</p>
+                    {onRetrySchedules && (
+                      <Button size="sm" variant="secondary" onClick={() => onRetrySchedules()}>
+                        Retry
+                      </Button>
+                    )}
+                  </>
+                ) : schedulesLoading && schedules.length === 0 ? (
+                  <p className="df2-overview-v3-inline-empty" role="status">Loading schedules…</p>
+                ) : schedules.length === 0 ? (
                   <p className="df2-overview-v3-inline-empty">No schedules yet.</p>
                 ) : (
                   <>
