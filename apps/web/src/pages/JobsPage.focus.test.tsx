@@ -301,8 +301,11 @@ describe("Jobs evidence: isolated real components with synthetic jobs", () => {
 
   it("labels the existing mapping-table fallback honestly and keeps proof unavailable in Mapping", async () => {
     mobile = false;
-    await render([{ ...jobs[0], transfer_request: { mappings: [{ source: "customer_id", target: "account_id" }] } } as TransferJob]);
+    const mapped = { ...jobs[0], transfer_request: { mappings: [{ source: "customer_id", target: "account_id" }] } } as TransferJob;
+    detailRecords.set(mapped._id, mapped);
+    await render([mapped]);
     await openDetail(0);
+    await settle();
     assert.equal(evidenceSection().querySelector('button[aria-label="Open Mapping proof"]'), null);
     await click(evidenceAction("Column mappings"));
     assert.match(topDialog()?.textContent || "", /Column map.*customer_id.*account_id/s);
@@ -329,8 +332,10 @@ describe("Jobs evidence: isolated real components with synthetic jobs", () => {
         mappings: [{ source: "customer_id", target: "account_id", source_type: "INTEGER", target_type: "INTEGER",
           transform: "none", transform_fidelity: "preserve", confidence: 0.8 }] },
     } as TransferJob;
+    detailRecords.set(job._id, job);
     await render([job]);
     await openDetail(0);
+    await settle();
     for (const label of ["Gate-8 reconcile", "Validate / preflight"]) {
       assert.equal(evidenceAction(label).disabled, false);
       assert.equal(evidenceAction(label).closest("li")!.querySelector(".tone-ok"), null);
@@ -357,8 +362,11 @@ describe("Jobs evidence: isolated real components with synthetic jobs", () => {
 
   it("preserves log and explanation drawer callbacks with separately labeled evidence actions", async () => {
     mobile = false;
-    await render([{ ...jobs[0], ddl_log: ["CREATE TABLE synthetic_accounts"], explanation: "Synthetic pipeline summary." } as TransferJob]);
+    const logged = { ...jobs[0], ddl_log: ["CREATE TABLE synthetic_accounts"], explanation: "Synthetic pipeline summary." } as TransferJob;
+    detailRecords.set(logged._id, logged);
+    await render([logged]);
     await openDetail(0);
+    await settle();
     await click(evidenceAction("DDL & stream log"));
     assert.match(topDialog()?.textContent || "", /CREATE TABLE synthetic_accounts/);
     await closeDrawer();
