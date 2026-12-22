@@ -4164,11 +4164,11 @@ def _maybe_attach_verification_ladder(
             report["unproven"] = True
         return _return(report, "source_or_dest_population_empty")
 
-    dest_types = {
+    dest_types = overlay_physical_dest_types({
         str(m.get("target") or ""): str(m.get("target_type") or m.get("inferredType") or "")
         for m in mappings
         if m.get("target") and (m.get("target_type") or m.get("inferredType"))
-    }
+    }, dest_summary.get("column_types") or dest_summary.get("target_types"))
     # A source column the catalog declares datetime / boolean, landing in a text
     # column, compares as what it is in whichever spelling the writer stored —
     # the engine copy writes '2024-01-01 00:00:00', the re-read reads the ISO
@@ -4282,7 +4282,7 @@ def _maybe_attach_verification_ladder(
     # whole-table count via target_row_count / target_rows_before.
     batch_scoped = False
     if (
-        census is not None
+        (census is not None or allow_extra)
         and dest_before
         and key_cols
         and source_rows
