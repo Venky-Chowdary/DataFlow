@@ -114,7 +114,18 @@ def _seed(watermark: Any) -> str:
     return seed
 
 
-def _target_sql(cfg: dict[str, Any], source_table: str, cursor: str, added: list[str]):
+def _filter_columns(spec: dict[str, Any] | None) -> list[str]:
+    from services.row_filter import filter_columns
+
+    if not spec:
+        return []
+    return [str(c) for c in filter_columns(spec) if str(c).strip()]
+
+
+def _target_sql(
+    cfg: dict[str, Any], source_table: str, cursor: str, added: list[str],
+    extra: list[str] | None = None,
+):
     import sqlalchemy as sa
 
     from connectors.generic_sql import _engine
@@ -123,10 +134,11 @@ def _target_sql(cfg: dict[str, Any], source_table: str, cursor: str, added: list
 
     engine = _engine(cfg)
     schema, table = split_qualified_table(source_table, (cfg.get("schema") or "").strip() or None)
-    ident = resolve_object_identity(engine, table, schema, columns=[cursor, *added])
+    wanted = [cursor, *added, *(extra or [])]
+    ident = resolve_object_identity(engine, table, schema, columns=wanted)
     if not ident.exists:
         return None
-    missing = [c for c in [cursor, *added] if ident.columns and c not in ident.columns]
+    missing = [c for c in wanted if ident.columns and c not in ident.columns]
     if missing:
         raise Unmeasured(
             f"column(s) {', '.join(missing)} are not columns of the source table "
@@ -135,24 +147,88 @@ def _target_sql(cfg: dict[str, Any], source_table: str, cursor: str, added: list
     stored = [ident.columns.get(c, c) for c in [cursor, *added]]
     types = dict(getattr(ident, "column_types", None) or {})
     cols = [sa.column(sa.sql.quoted_name(str(c), True), types.get(c)) for c in stored]
+    filter_cols = {
+        name: sa.column(
+            sa.sql.quoted_name(str(ident.columns.get(name, name)), True),
+            types.get(ident.columns.get(name, name)),
+        )
+        for name in (extra or [])
+    }
     tbl = sa.table(
         sa.sql.quoted_name(ident.table, True),
         schema=sa.sql.quoted_name(ident.schema, True) if ident.schema else None,
     )
-    return engine, tbl, cols
+    return engine, tbl, cols, filter_cols
 
 
-def _sql_count(engine: Any, tbl: Any, cols: list[Any], seed: str, keyed: bool):
-    """Exact counts in the source engine, no cap, under a statement timeout.
+def _sql_filter(spec: dict[str, Any] | None, columns: dict[str, Any]) -> Any:
+    """The schedule filter as a SQL predicate on the same quoted columns.
 
-    The cursor is compared exactly as the run's own read compares it: the
-    reader's typed bind (``connectors.cursor_bind.sa_cursor_bind``), so a TEXT
-    cursor holding numbers orders as text in both, and SQLite's mixed ISO
-    spellings through the reader's operand.
+    Rows the filter drops were never copied, so they are not stale. An operator
+    this count cannot express in SQL is unmeasured, not ignored.
     """
     import sqlalchemy as sa
 
-    from services.null_marker_probe import statement_timeout, timed_out
+    from services.row_filter import canonical_filter_spec
+
+    if not spec:
+        return None
+    try:
+        node = canonical_filter_spec(spec)
+    except ValueError as exc:
+        raise Unmeasured("the source filter could not be applied to the count") from exc
+    if not node:
+        return None
+
+    def walk(item: dict[str, Any]) -> Any:
+        if "and" in item:
+            return sa.and_(*[walk(child) for child in item["and"]])
+        if "or" in item:
+            return sa.or_(*[walk(child) for child in item["or"]])
+        name = str(item.get("column") or item.get("field") or "")
+        col = columns.get(name)
+        if col is None:
+            folded = {k.lower(): v for k, v in columns.items()}
+            col = folded.get(name.lower())
+        if col is None:
+            raise Unmeasured(
+                f"filter column {name} is not a column of the source table, "
+                "so copied rows cannot be counted"
+            )
+        op = str(item.get("op") or item.get("operator") or "eq")
+        if op == "is_null":
+            return col.is_(None)
+        if op == "is_not_null":
+            return col.isnot(None)
+        value = item.get("value")
+        if op in {"eq", "ne", "gt", "gte", "lt", "lte"}:
+            bound = sa.bindparam(None, value, unique=True)
+            return {
+                "eq": col == bound,
+                "ne": col != bound,
+                "gt": col > bound,
+                "gte": col >= bound,
+                "lt": col < bound,
+                "lte": col <= bound,
+            }[op]
+        if op in {"in", "not_in"}:
+            values = list(value) if isinstance(value, (list, tuple)) else [value]
+            clause = col.in_(values)
+            return ~clause if op == "not_in" else clause
+        raise Unmeasured(
+            "the source filter uses an operator the stale-row count cannot apply in SQL"
+        )
+
+    return walk(node)
+
+
+def count_statement(
+    engine: Any, tbl: Any, cols: list[Any], seed: str, keyed: bool,
+    source_filter: dict[str, Any] | None = None,
+    filter_cols: dict[str, Any] | None = None,
+):
+    """The stale-row count SELECT, compiled by the caller's dialect."""
+    import sqlalchemy as sa
 
     cursor = cols[0]
     dialect = engine.dialect.name
@@ -175,10 +251,35 @@ def _sql_count(engine: Any, tbl: Any, cols: list[Any], seed: str, keyed: bool):
 
         bound = sa_cursor_bind(cursor, seed, dialect=dialect)
     copied = cursor < bound if keyed else cursor <= bound
-    stmt = (
+    clauses = [copied, sa.or_(*[c.isnot(None) for c in cols[1:]])]
+    predicate = _sql_filter(source_filter, filter_cols or {})
+    if predicate is not None:
+        clauses.append(predicate)
+    return (
         sa.select(sa.func.count(), *[sa.func.count(c) for c in cols[1:]])
         .select_from(tbl)
-        .where(copied, sa.or_(*[c.isnot(None) for c in cols[1:]]))
+        .where(*clauses)
+    )
+
+
+def _sql_count(
+    engine: Any, tbl: Any, cols: list[Any], seed: str, keyed: bool,
+    source_filter: dict[str, Any] | None = None,
+    filter_cols: dict[str, Any] | None = None,
+):
+    """Exact counts in the source engine, no cap, under a statement timeout.
+
+    The cursor is compared exactly as the run's own read compares it: the
+    reader's typed bind (``connectors.cursor_bind.sa_cursor_bind``), so a TEXT
+    cursor holding numbers orders as text in both, and SQLite's mixed ISO
+    spellings through the reader's operand.
+    """
+    from services.null_marker_probe import statement_timeout, timed_out
+
+    dialect = engine.dialect.name
+    stmt = count_statement(
+        engine, tbl, cols, seed, keyed,
+        source_filter=source_filter, filter_cols=filter_cols,
     )
     seconds = _count_seconds()
     with engine.connect() as conn:
@@ -208,7 +309,7 @@ def _count_seconds() -> float:
 
 def measure(
     *, source_cfg: dict[str, Any] | None, source_table: str, cursor: str, watermark: Any,
-    added_sources: list[str], keyed: bool,
+    added_sources: list[str], keyed: bool, source_filter: dict[str, Any] | None = None,
 ) -> tuple[dict[str, int], int] | None:
     """``(per_column, rows)`` for rows earlier runs copied that hold a value.
 
@@ -223,20 +324,25 @@ def measure(
                          refuse=False)
     seed = _seed(watermark)
     try:
-        target = _target_sql(source_cfg, source_table, cursor, added_sources)
+        target = _target_sql(
+            source_cfg, source_table, cursor, added_sources, _filter_columns(source_filter)
+        )
     except Unmeasured:
         raise
     except Exception as exc:  # noqa: BLE001 - reported as unmeasured, never green
         logger.warning("added-column stale-row count: source unread", exc_info=True)
-        raise Unmeasured(f"the source could not be read ({type(exc).__name__})", unread=True) from exc
+        raise Unmeasured("the source could not be read", unread=True) from exc
     if target is None:
         return None
-    engine, tbl, cols = target
+    engine, tbl, cols, filter_cols = target
     from src.ai.copilot.tool_deadline import bounded_step
 
     step = bounded_step(
         "counting copied rows that hold values in the added column(s)",
-        lambda: _sql_count(engine, tbl, cols, seed, keyed),
+        lambda: _sql_count(
+            engine, tbl, cols, seed, keyed,
+            source_filter=source_filter, filter_cols=filter_cols,
+        ),
         seconds=PLAN_COUNT_SECONDS, conn=dict(source_cfg), role="source",
     )
     if step.timed_out:
@@ -245,8 +351,7 @@ def measure(
         if isinstance(step.error, Unmeasured):
             raise step.error
         logger.warning("added-column stale-row count failed", exc_info=step.error)
-        raise Unmeasured(
-            f"the count failed in the source ({type(step.error).__name__})") from step.error
+        raise Unmeasured("the count failed in the source") from step.error
     rows, per = step.value
     return {c: n for c, n in zip(added_sources, per) if n}, rows
 
@@ -340,6 +445,7 @@ def judge_added_columns(request: Any, added_sources: list[str], record: Any = No
             cursor=str(getattr(scope, "cursor_column", "") or ""),
             watermark=getattr(scope, "watermark", None),
             added_sources=added_sources, keyed=mode != "incremental_append",
+            source_filter=dict(getattr(request, "source_filter", None) or {}) or None,
         )
     except Unmeasured as exc:
         measured = exc
@@ -394,6 +500,10 @@ def preflight_gate(
             cursor=str(getattr(read_scope, "cursor_column", "") or ""),
             watermark=getattr(read_scope, "watermark", None),
             added_sources=added, keyed=mode != "incremental_append",
+            source_filter=(
+                dict(source_config.get("source_filter") or {})
+                if isinstance(source_config, dict) else None
+            ) or None,
         )
     except Unmeasured as exc:
         measured = exc
