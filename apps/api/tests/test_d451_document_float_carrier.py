@@ -469,6 +469,71 @@ def test_dynamodb_bool_majority_keeps_sized_decimal(monkeypatch):
         coerce_decimal_wire("true", ddl_type=carrier, engine="mysql")
 
 
+def _dynamo_pages(monkeypatch, pages):
+    from connectors.dynamodb_reader import read_all_paginated
+
+    class _Client:
+        def __init__(self):
+            self.calls = 0
+
+        def scan(self, **_kwargs):
+            index = self.calls
+            self.calls += 1
+            out = {"Items": pages[index]}
+            if index + 1 < len(pages):
+                out["LastEvaluatedKey"] = {"pk": {"S": str(index)}}
+            return out
+
+    client = _Client()
+    monkeypatch.setattr(
+        "connectors.dynamodb_reader.boto3_client", lambda *_a, **_k: client
+    )
+    batch = read_all_paginated(cfg={}, table="t", limit=100)
+    notes = batch.meta.get("numeric_type_notes") or {}
+    return batch.meta["native_types"]["amount"], notes.get("amount")
+
+
+def test_dynamodb_pages_below_bool_majority_are_text(monkeypatch):
+    """8 numbers then 3 booleans are 73% numbers: TEXT, including the reverse order."""
+    from services.type_lattice import BOOL_TEXT_NOTE
+
+    numbers = [{"amount": {"N": "19.99"}} for _ in range(8)]
+    bools = [{"amount": {"BOOL": True}} for _ in range(3)]
+    carrier, note = _dynamo_pages(monkeypatch, [numbers, bools])
+    assert carrier == "TEXT", carrier
+    assert note == BOOL_TEXT_NOTE
+    carrier, note = _dynamo_pages(monkeypatch, [bools, numbers])
+    assert carrier == "TEXT", carrier
+    assert note == BOOL_TEXT_NOTE
+
+
+def test_dynamodb_pages_at_bool_majority_keep_sized_decimal(monkeypatch):
+    """17 numbers and 2 booleans across pages stay a sized DECIMAL."""
+    from services.type_lattice import BOOL_QUARANTINE_NOTE
+
+    numbers = [{"amount": {"N": f"{i}.25"}} for i in range(1, 18)]
+    bools = [{"amount": {"BOOL": True}}, {"amount": {"BOOL": False}}]
+    carrier, note = _dynamo_pages(monkeypatch, [numbers, bools])
+    assert carrier.startswith("DECIMAL("), carrier
+    assert note == BOOL_QUARANTINE_NOTE
+    precision, scale = _sized(carrier)
+    assert fits_decimal("17.25", precision, scale)
+
+
+def test_dynamodb_page_overflow_stays_text(monkeypatch):
+    """One page past scale 30 stays TEXT even when the other page fits."""
+    from services.type_lattice import TEXT_OVERFLOW_NOTE
+
+    overflow = [{"amount": {"N": "1e-31"}}]
+    normal = [{"amount": {"N": "19.99"}}, {"amount": {"N": "5.25"}}]
+    carrier, note = _dynamo_pages(monkeypatch, [overflow, normal])
+    assert carrier == "TEXT", carrier
+    assert note == TEXT_OVERFLOW_NOTE
+    carrier, note = _dynamo_pages(monkeypatch, [normal, overflow])
+    assert carrier == "TEXT", carrier
+    assert note == TEXT_OVERFLOW_NOTE
+
+
 def test_dynamodb_bool_below_majority_is_text(monkeypatch):
     """4 numbers and 4 booleans are under 85%: TEXT holds every value."""
     items = [{"amount": {"N": text}} for text in ("19.99", "5.25", "1.5", "7")]

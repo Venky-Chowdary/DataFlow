@@ -409,6 +409,9 @@ def read_table_batch(
     native_types: dict[str, str] = {}
     numeric_envelopes: dict[str, dict[str, Any]] = {}
     numeric_notes: dict[str, str] = {}
+    number_counts: dict[str, int] = {}
+    bool_counts: dict[str, int] = {}
+    overflow_text: list[str] = []
     for h, votes in native_votes.items():
         vals = value_lists[h]
         # Explicit NULL does not vote. BOOL must not drag N down to the bare
@@ -426,10 +429,16 @@ def read_table_batch(
             else:
                 others += 1
         widened = widen_logical_votes(votes)
+        number_counts[h] = len(nums)
+        bool_counts[h] = bools
         mix = bool_mix_decision(len(nums), bools) if others == 0 else None
         if mix and mix[0] == "TEXT":
             native_types[h] = "TEXT"
             numeric_notes[h] = mix[1]
+            # Keep the envelope so a later page can re-decide the share.
+            # The multi-page merge must not treat this TEXT as a final type.
+            if nums:
+                numeric_envelopes[h] = envelope_for(nums).to_dict()
         elif nums and others == 0:
             env = envelope_for(nums)
             carrier = env.carrier() or widened
@@ -437,6 +446,8 @@ def read_table_batch(
                 carrier = "TEXT"
             native_types[h] = carrier
             numeric_envelopes[h] = env.to_dict()
+            if carrier == "TEXT" and env.overflows():
+                overflow_text.append(h)
             if mix:
                 numeric_notes[h] = mix[1]
             elif env.note():
@@ -477,6 +488,9 @@ def read_table_batch(
         "native_types": native_types,
         "document_number_carriers": True,
         "numeric_envelopes": numeric_envelopes,
+        "number_counts": number_counts,
+        "bool_counts": bool_counts,
+        "overflow_text": overflow_text,
     }
     if numeric_notes:
         meta["numeric_type_notes"] = numeric_notes
@@ -502,10 +516,19 @@ def read_all_paginated(cfg: dict[str, Any], table: str, limit: int = 100_000) ->
     offset = 0
     total_estimate: int | None = None
     native_acc: dict[str, dict[str, int]] = {}
-    from services.type_lattice import NumericEnvelope
+    from services.type_lattice import (
+        BOOL_QUARANTINE_NOTE,
+        BOOL_TEXT_NOTE,
+        TEXT_OVERFLOW_NOTE,
+        NumericEnvelope,
+        bool_mix_decision,
+    )
 
     envelope_acc: dict[str, NumericEnvelope] = {}
     note_acc: dict[str, str] = {}
+    number_acc: dict[str, int] = {}
+    bool_acc: dict[str, int] = {}
+    overflow_acc: set[str] = set()
     flatten_records: list[Any] = []
 
     while len(all_rows) < limit:
@@ -546,6 +569,11 @@ def read_all_paginated(cfg: dict[str, Any], table: str, limit: int = 100_000) ->
                 envelope_acc[name] = envelope_acc.get(name, NumericEnvelope()).merge(env)
             for name, note in (meta.get("numeric_type_notes") or {}).items():
                 note_acc[name] = str(note)
+            for name, count in (meta.get("number_counts") or {}).items():
+                number_acc[name] = number_acc.get(name, 0) + int(count)
+            for name, count in (meta.get("bool_counts") or {}).items():
+                bool_acc[name] = bool_acc.get(name, 0) + int(count)
+            overflow_acc.update(str(name) for name in (meta.get("overflow_text") or []))
 
         offset += len(batch.rows)
         if not next_key or not batch.rows:
@@ -554,8 +582,21 @@ def read_all_paginated(cfg: dict[str, Any], table: str, limit: int = 100_000) ->
     native_types = {}
     for h, votes in native_acc.items():
         env = envelope_acc.get(h)
+        if h in overflow_acc or (env and env.seen and env.carrier() == "TEXT" and env.overflows()):
+            # A page that overflowed stays TEXT. Another page's envelope
+            # must not put a sized DECIMAL back on top of it.
+            native_types[h] = "TEXT"
+            note_acc[h] = TEXT_OVERFLOW_NOTE
+            continue
+        mix = bool_mix_decision(number_acc.get(h, 0), bool_acc.get(h, 0))
+        if mix and mix[0] == "TEXT":
+            native_types[h] = "TEXT"
+            note_acc[h] = BOOL_TEXT_NOTE
+            continue
         native_types[h] = env.carrier() if env and env.seen else widen_logical_votes(votes)
-        if env and env.note():
+        if mix:
+            note_acc[h] = BOOL_QUARANTINE_NOTE
+        elif env and env.note():
             note_acc[h] = env.note() or note_acc.get(h, "")
     from services.json_intelligence import merge_flatten_records
 
