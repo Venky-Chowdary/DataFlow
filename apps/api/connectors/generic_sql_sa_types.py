@@ -919,6 +919,15 @@ def _sa_type_for_logical(
             # sa.UnicodeText compiles to deprecated NTEXT; NVARCHAR(max) is the
             # only supported SQL Server Unicode LOB wire.
             return _maybe_nullable(sa.Unicode())
+        if _is_oracle_wire(dialect_name, db_type) and oracle is not None:
+            # sa.UnicodeText compiles to Oracle CLOB. CLOB stores the database
+            # character set; SQL Server NVARCHAR(MAX) and Oracle NCLOB are the
+            # national LOB, so CREATE must emit NCLOB (D453).
+            head = raw.upper().replace(" ", "")
+            if head in {"NCLOB", "NTEXT", "NVARCHAR(MAX)"} or (
+                head.startswith("NVARCHAR(") and "MAX" in head
+            ):
+                return _maybe_nullable(oracle.NCLOB())
         return _maybe_nullable(sa.UnicodeText())
 
     # Declared width survives to DDL for the non-national carriers too: every

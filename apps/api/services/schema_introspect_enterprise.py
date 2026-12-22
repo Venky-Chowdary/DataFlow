@@ -47,6 +47,14 @@ def _oracle_to_logical(dtype: str) -> str:
     BINARY_FLOAT/DOUBLE → FLOAT. Oracle DATE includes time-of-day → TIMESTAMP.
     """
     raw = (dtype or "").strip()
+    # A measured database character set is stitched onto CLOB as
+    # ``CHARACTER SET AL32UTF8``. Strip it before the carrier match so the
+    # LOB is not folded to TEXT, then put the measurement back.
+    charset_m = re.search(r"(?i)\s+CHARACTER\s+SET\s+(\S+)\s*$", raw)
+    charset_tail = ""
+    if charset_m:
+        charset_tail = f" CHARACTER SET {charset_m.group(1)}"
+        raw = raw[: charset_m.start()].strip()
     d = raw.upper().replace(" ", "")
     # NUMBER(p,s) / FLOAT(p) carriers
     m = re.match(r"^NUMBER\((\d+)(?:,(\d+))?\)$", d)
@@ -138,9 +146,9 @@ def _oracle_to_logical(dtype: str) -> str:
     # Keep the LOB spelling. Folding CLOB/NCLOB to TEXT made run 2 grade the
     # NVARCHAR(MAX) Datawrap stored in that LOB as a fidelity collapse (D453).
     if d == "NCLOB":
-        return "NCLOB"
+        return f"NCLOB{charset_tail}"
     if d == "CLOB":
-        return "CLOB"
+        return f"CLOB{charset_tail}"
     if d in {"LONG", "VARCHAR2", "NVARCHAR2", "CHAR", "NCHAR", "VARCHAR"}:
         return "TEXT"
     if d in {"BLOB", "RAW", "LONGRAW", "BFILE"} or d.startswith("RAW("):
@@ -158,6 +166,41 @@ def _oracle_to_logical(dtype: str) -> str:
     if d == "GEOMETRY":
         return "GEOMETRY"
     return "TEXT"
+
+
+def _oracle_database_charset(conn: Any) -> str:
+    """``NLS_CHARACTERSET``, or empty when the catalog did not answer.
+
+    A CLOB stores this character set. An unread value is not AL32UTF8: the
+    fidelity gate must keep treating that CLOB as unmeasured.
+    """
+    try:
+        import sqlalchemy as sa
+        from sqlalchemy.exc import SQLAlchemyError
+    except ImportError:
+        return ""
+    try:
+        row = conn.execute(
+            sa.text(
+                "SELECT value FROM nls_database_parameters "
+                "WHERE parameter = 'NLS_CHARACTERSET'"
+            )
+        ).fetchone()
+    except SQLAlchemyError as exc:
+        # An unread CLOB stays unmeasured; it is not assumed to be AL32UTF8.
+        logger.warning("oracle NLS_CHARACTERSET was not read: %s", type(exc).__name__)
+        return ""
+    token = str(row[0] or "").strip() if row else ""
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", token):
+        return ""
+    return token.upper()
+
+
+def _oracle_clob_carrier(logical: str, charset: str) -> str:
+    """Attach a measured database character set to a plain CLOB."""
+    if logical != "CLOB" or not charset:
+        return logical
+    return f"CLOB CHARACTER SET {charset}"
 
 
 def _sqlserver_to_logical(dtype: str) -> str:
@@ -517,6 +560,7 @@ def _introspect_oracle_once(**kwargs) -> dict[str, Any]:
                         owner = found_owner
                         resolved_table = str(found_table)
                         break
+            db_charset = _oracle_database_charset(conn)
             columns: list[dict] = []
             for row in col_rows:
                 name, data_type, precision, scale, nullable = row[:5]
@@ -555,7 +599,7 @@ def _introspect_oracle_once(**kwargs) -> dict[str, Any]:
                         unit = "CHAR"
                     dtype = f"{dtype_u}({int(char_length)} {unit})"
                 dtype = _oracle_apply_timestamp_scale(dtype, scale)
-                logical = _oracle_to_logical(dtype)
+                logical = _oracle_clob_carrier(_oracle_to_logical(dtype), db_charset)
                 if str(virtual_col or "").upper() == "YES":
                     logical = f"{logical} GENERATED ALWAYS"
                 elif str(identity_col or "").upper() == "YES":
@@ -577,6 +621,8 @@ def _introspect_oracle_once(**kwargs) -> dict[str, Any]:
                     "is_identity": str(identity_col or "").upper() == "YES",
                     "data_type": dtype,
                 }
+                if logical.startswith("CLOB CHARACTER SET ") and db_charset:
+                    col_ora["charset"] = db_charset
                 attach_declared_catalog_type(
                     col_ora, str(dtype or ""), dest_db="oracle"
                 )
