@@ -240,11 +240,16 @@ def test_new_transient_failures_retry_on_a_fresh_connection():
 _LEAK = (
     "OperationalError: (2013, 'Lost connection') user 'svc_df' user \"svc_df\" "
     "login=bob ACME\\jsmith SQLPROD01\\INST1 Server 'corp-sql-01' "
+    "host=corp-sql-01 Server=corp-sql-01,1433 server corp-sql-01 refused "
+    "on host dbhost connecting to dbhost01:3306 getaddrinfo failed for dbhost01 "
+    "tcp:SQLPROD01,1433 (SQLPROD01) "
+    "ORA-12541 (HOST=corp-sql-01)(PORT=1521)(SERVICE_NAME=svc1)(SID=ORCL) "
+    "UID=bob;PWD=s3cret "
     "fe80::1 [2001:db8::1] [08001]"
 )
 _LEAK_ABSENT = (
     "svc_df", "bob", "jsmith", "ACME", "SQLPROD01", "INST1", "corp-sql-01",
-    "fe80", "2001:db8",
+    "dbhost", "dbhost01", "svc1", "ORCL", "s3cret", "fe80", "2001:db8",
 )
 
 
@@ -309,7 +314,7 @@ def _cause_on_path(path: str, monkeypatch, caplog) -> str:
             generic_sql, "introspect_table_schema", lambda *_a, **_k: {"ok": False, "columns": []},
         )
         out = _introspect_sqlserver(
-            host="SQLPROD01\\INST1", username="svc_df", database="salesdb",
+            host="127.0.0.1", username="svc_df", database="salesdb",
             table="orders", port=1433,
         )
         return str(out.get("primary_key_error") or out.get("error") or "")
@@ -317,18 +322,32 @@ def _cause_on_path(path: str, monkeypatch, caplog) -> str:
         dead = _Flaky([RuntimeError(_LEAK)], _ok_row())
         _sqlserver_fetch_unique_keys(dead, "dbo", "users")
         return caplog.text
-    if path == "schedule_log":
+    if path in {"schedule_log", "probe_exception"}:
+        import traceback
+
         import services.schedule_runner as runner
+        from src.transfer.models import EndpointConfig
         from tests.test_schedule_schema_baseline import BASE, _Request, _Sched
 
         sched = _Sched(BASE)
         sched.source_primary_key = ["id"]
+        request = _Request()
+        request.source = EndpointConfig(
+            kind="database", format="mysql", host="corp-sql-01", port=1433,
+            database="salesdb", table="orders", username="svc_df",
+        )
         monkeypatch.setattr(
             runner, "probe_schedule_source_schema",
             lambda _source: (_ for _ in ()).throw(RuntimeError(_LEAK)),
         )
-        with pytest.raises(ValueError):
-            runner._guard_source_schema_drift(sched, _Request(), observed={})
+        with pytest.raises(ValueError) as excinfo:
+            runner._guard_source_schema_drift(sched, request, observed={})
+        if path == "probe_exception":
+            assert excinfo.value.__cause__ is None
+            trace = "".join(traceback.format_exception(excinfo.value))
+            for secret in _LEAK_ABSENT:
+                assert secret.lower() not in trace.lower(), (secret, trace)
+            return str(excinfo.value)
         return caplog.text
     from tests.test_schedule_schema_baseline import BASE, _Sched
 
@@ -347,7 +366,7 @@ def _cause_on_path(path: str, monkeypatch, caplog) -> str:
     from src.transfer.models import EndpointConfig
 
     shown = introspect_endpoint(EndpointConfig(
-        kind="database", format="mysql", host="SQLPROD01", port=1433,
+        kind="database", format="mysql", host="127.0.0.1", port=3306,
         database="salesdb", table="orders", username="svc_df",
     ))
     if path == "endpoint_probe_error":
@@ -363,9 +382,21 @@ def _cause_on_path(path: str, monkeypatch, caplog) -> str:
     "schedule_refusal",
     "unique_key_log",
     "schedule_log",
+    "probe_exception",
 ])
 def test_every_cause_path_drops_login_host_and_ipv6(path, monkeypatch, caplog):
     _assert_cause_is_scrubbed(_cause_on_path(path, monkeypatch, caplog))
+
+
+def test_database_name_is_not_stripped_from_object_names():
+    from services.error_taxonomy import scrub_catalog_cause
+
+    text = scrub_catalog_cause(
+        "Table 'sales.sales' doesn't exist. Unknown column 'sales'",
+        database="sales", user="sales",
+    )
+    assert "Table 'sales.sales' doesn't exist" in text
+    assert "Unknown column 'sales'" in text
 
 
 def test_catalog_cause_keeps_the_class_and_code_and_drops_the_host(monkeypatch):

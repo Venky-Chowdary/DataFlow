@@ -713,6 +713,31 @@ _DOMAIN_ACCOUNT = re.compile(r"\b[A-Za-z][\w.-]*\\[A-Za-z][\w.-]*\b")
 _SERVER_QUOTED = re.compile(
     r"\b(?:server|host)\b\s*(?:on|at|=|:)?\s*['\"][^'\"]+['\"]", re.I
 )
+# Unquoted assignment forms. ``Server=corp-sql-01,1433`` keeps the port on the value.
+_KV_HOST = re.compile(
+    r"(?i)\b(?:host|server|address|data\s*source)\s*=\s*[^;\s]+"
+)
+# ``server corp-sql-01 refused``, ``on host dbhost``, ``to dbhost01:3306``.
+_INTRO_HOST = re.compile(
+    r"(?i)\bon\s+host\s+[A-Za-z][\w.-]*"
+    r"|\bserver\s+[A-Za-z][\w.-]*(?=\s+(?:refused|\())"
+    r"|\b(?:on|at|to|for)\s+[A-Za-z][\w.-]*(?=\s*(?::\d+|\(|\brefused\b|$))"
+    r"|\b(?:getaddrinfo failed for|connecting to)\s+[A-Za-z][\w.-]*(?::\d{2,5})?"
+)
+_BARE_HOST_PORT = re.compile(r"(?i)\b[A-Za-z][\w.-]*:\d{2,5}\b")
+_TCP_NP = re.compile(r"(?i)\b(?:tcp|np):[A-Za-z][\w.-]*(?:,\d+)?")
+# Sybase/pymssql ``(SQLPROD01)``. A leading letter keeps ``(2013)`` and ``[08001]``.
+_PAREN_HOST = re.compile(r"\([A-Za-z][A-Za-z0-9]*\d[A-Za-z0-9]*\)")
+_TNS_KEY = re.compile(r"(?i)\((?:HOST|SERVICE_NAME|SID|PORT)\s*=\s*[^)]*\)")
+_ODBC_SECRET = re.compile(r"(?i)\b(?:UID|PWD|Password)\s*=\s*[^;,\s]+")
+# A configured login or database is removed only beside those words, so a
+# table named the same as the database is not rewritten to ``Table '.'``.
+_LABELED_USER = re.compile(
+    r"(?i)\b(?:user|login|uid|username)\s*(?:=|:)?\s*['\"]?{value}['\"]?"
+)
+_LABELED_DATABASE = re.compile(
+    r"(?i)\b(?:database|initial\s+catalog|catalog)\s*(?:=|:)?\s*['\"]?{value}['\"]?"
+)
 _BARE_HOST = re.compile(
     r"\b(?:[a-z0-9-]+\.)+(?:internal|local|corp|example|invalid|com|net|io|lan|org|edu|cloud)\b",
     re.I,
@@ -731,6 +756,30 @@ def _redact_exact(text: str, value: str) -> str:
     if len(token) < 2:
         return text
     return re.sub(rf"(?i)(?<!\w){re.escape(token)}(?!\w)", "", text)
+
+
+def _redact_labeled(text: str, template: str, value: str, replacement: str) -> str:
+    token = str(value or "").strip()
+    if len(token) < 2:
+        return text
+    return re.sub(template.format(value=re.escape(token)), replacement, text)
+
+
+def source_identity(source: Any) -> dict[str, Any]:
+    """Host, port, login, database and instance from a schedule endpoint."""
+    extra = getattr(source, "extra", None)
+    extra = extra if isinstance(extra, dict) else {}
+    host = str(getattr(source, "host", "") or extra.get("host") or "")
+    instance = str(getattr(source, "instance", "") or extra.get("instance") or "")
+    if "\\" in host and not instance:
+        host, instance = host.split("\\", 1)
+    return {
+        "host": host,
+        "port": getattr(source, "port", None) or extra.get("port") or "",
+        "user": str(getattr(source, "username", "") or extra.get("username") or ""),
+        "database": str(getattr(source, "database", "") or extra.get("database") or ""),
+        "instance": instance,
+    }
 
 
 def scrub_catalog_cause(
@@ -763,12 +812,21 @@ def scrub_catalog_cause(
     # Instance and domain accounts before an exact host redact, so
     # ``SQLPROD01\INST1`` is not split into a leftover ``\INST1``.
     shielded = _DOMAIN_ACCOUNT.sub("the host", shielded)
+    shielded = _KV_HOST.sub("server", shielded)
+    shielded = _TCP_NP.sub("the host", shielded)
+    shielded = _TNS_KEY.sub("", shielded)
+    shielded = _ODBC_SECRET.sub("the login", shielded)
+    shielded = _INTRO_HOST.sub("the host", shielded)
+    shielded = _BARE_HOST_PORT.sub("the host", shielded)
+    shielded = _PAREN_HOST.sub("the host", shielded)
     host_text = str(host or "").strip()
     inst = str(instance or "").strip()
     if "\\" in host_text and not inst:
         host_text, inst = host_text.split("\\", 1)
-    for value in (f"{host_text}\\{inst}" if host_text and inst else "", host_text, inst, user, database):
+    for value in (f"{host_text}\\{inst}" if host_text and inst else "", host_text, inst):
         shielded = _redact_exact(shielded, value)
+    shielded = _redact_labeled(shielded, _LABELED_USER.pattern, user, "the login")
+    shielded = _redact_labeled(shielded, _LABELED_DATABASE.pattern, database, "the database")
     port_text = str(port or "").strip()
     if port_text.isdigit():
         shielded = re.sub(
