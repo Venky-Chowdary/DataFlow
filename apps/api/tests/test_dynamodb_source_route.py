@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import sys
 import uuid
-from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -43,12 +42,19 @@ def test_column_type_widens_instead_of_taking_the_majority():
 
 
 def test_scaled_decimal_is_not_reported_as_an_integer():
-    """``Decimal("1000.00")`` is integral in value but carries a scale."""
-    from connectors.dynamodb_reader import infer_logical_from_native
+    """``Decimal("1000.00")`` and ``Decimal("2000.50")`` keep their written scale.
 
-    assert infer_logical_from_native(Decimal("1000.00")) == "DECIMAL"
-    assert infer_logical_from_native(Decimal("2000.50")) == "DECIMAL"
-    assert infer_logical_from_native(Decimal("1000")) == "INTEGER"
+    A double would spell them back as ``1000.0`` and ``2000.5`` (BR-06).
+    DynamoDB ``N`` is a declared exact decimal, so ``1.5`` is DECIMAL, not
+    FLOAT. A Python int is not an N.
+    """
+    from connectors.dynamodb_reader import DynamoN, infer_logical_from_native
+
+    assert infer_logical_from_native(DynamoN("1000.00")) == "DECIMAL"
+    assert infer_logical_from_native(DynamoN("2000.50")) == "DECIMAL"
+    assert infer_logical_from_native(DynamoN("1.5")) == "DECIMAL"
+    assert infer_logical_from_native(DynamoN("99999999999.999999")) == "DECIMAL"
+    assert infer_logical_from_native(DynamoN("1000")) == "DECIMAL"
     assert infer_logical_from_native(5) == "INTEGER"
 
 

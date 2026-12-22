@@ -493,6 +493,7 @@ def _kafka_column_types(records: list[dict[str, Any]]) -> tuple[dict[str, str], 
 
     native: dict[str, str] = {}
     numbers: dict[str, str] = {}
+    number_values: dict[str, list[Any]] = {}
     strings: dict[str, bool] = {}
     other: set[str] = set()
     past_double: set[str] = set()
@@ -506,10 +507,26 @@ def _kafka_column_types(records: list[dict[str, Any]]) -> tuple[dict[str, str], 
                 strings[key] = strings.get(key, True) and bool(_PLAIN_DECIMAL.fullmatch(value))
             elif logical in _KAFKA_NUMERIC_LOGICALS and not isinstance(value, bool):
                 numbers[key] = merge_kafka_logicals(numbers.get(key), logical)
+                number_values.setdefault(key, []).append(value)
                 if isinstance(value, int) and abs(value) > 2**53:
                     past_double.add(key)
             else:
                 other.add(key)
+    from services.type_lattice import resolve_document_numbers
+
+    for key, vals in number_values.items():
+        if key in other or key in strings:
+            continue
+        resolved = resolve_document_numbers(vals)
+        # Kafka's word for a JSON float is DOUBLE. A mixed exact column keeps
+        # the sized DECIMAL the shared envelope computed. An INTEGER answer
+        # stays with merge_kafka_logicals, which already widened 3e9 to BIGINT.
+        if resolved == "FLOAT":
+            native[key] = "DOUBLE"
+            numbers[key] = "DOUBLE"
+        elif resolved.startswith("DECIMAL") or resolved == "TEXT":
+            native[key] = resolved
+            numbers[key] = resolved
     for key in past_double:
         # An integer binary64 cannot hold beside a fraction: DOUBLE would round it.
         for types in (native, numbers):
@@ -762,6 +779,31 @@ def sample_topic_batch(
 
 #: Messages the plan reads to decide each field's type over the whole topic.
 _TYPE_CENSUS_LIMIT = 20_000
+_INT32_MAX = 2_147_483_647
+
+
+def _widen_kafka_integer(typed: str, cells: list[Any]) -> str:
+    """``3e9`` is BIGINT. The string fallback must not leave it INTEGER."""
+    if typed != "INTEGER":
+        return typed
+    from decimal import Decimal, InvalidOperation
+
+    widest = "INTEGER"
+    for cell in cells:
+        text = str(cell).strip()
+        if not text:
+            continue
+        try:
+            number = int(Decimal(text))
+        except (InvalidOperation, ValueError):
+            continue
+        if number != Decimal(text):
+            continue
+        if abs(number) > 2**63 or number >= 2**63:
+            return "DECIMAL"
+        if abs(number) > _INT32_MAX:
+            widest = "BIGINT"
+    return widest
 
 
 def infer_topic_schema(
@@ -863,7 +905,16 @@ def infer_topic_schema(
 
         records = [dict(zip(batch.headers, row)) for row in batch.rows]
         inferred = FileParser.infer_schema(records) if records else {}
-        schema = {h: inferred.get(h, "TEXT") for h in batch.headers}
+        from services.schema_inference import infer_column
+
+        schema = {}
+        for header in batch.headers:
+            cells = [row.get(header) for row in records if row.get(header) not in (None, "")]
+            typed = infer_column(
+                [str(cell) for cell in cells], field_name=header, json_numbers=True
+            )["logical_type"] if cells else ""
+            typed = _widen_kafka_integer(typed, cells)
+            schema[header] = typed or inferred.get(header, "TEXT")
         return schema, schema, registry_warning
     except Exception:
         return {h: "TEXT" for h in batch.headers}, {}, registry_warning

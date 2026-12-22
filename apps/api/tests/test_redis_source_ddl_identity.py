@@ -224,5 +224,13 @@ def test_redis_reader_stamps_sampled_native_types(monkeypatch):
     native = (batch.meta or {}).get("native_types") or {}
     assert "id" in batch.headers
     assert normalize_logical_type(native.get("id")) == "integer"
+    # 1000.00 and 2000.50 keep a written scale. The column is DECIMAL, and
+    # that DECIMAL holds both (BR-06). It is not FLOAT.
     assert normalize_logical_type(native.get("amount")) == "decimal"
-    assert "(" not in str(native.get("amount") or "")
+    from connectors.writer_common import fits_decimal
+    from services.type_system import parse_numeric_precision_scale
+
+    precision, scale = parse_numeric_precision_scale(str(native.get("amount") or ""))
+    if precision is not None:
+        assert fits_decimal("1000.00", precision, scale or 0)
+        assert fits_decimal("2000.50", precision, scale or 0)

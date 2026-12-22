@@ -282,7 +282,7 @@ def quarantine_unfit_floats(
             if (
                 not reason
                 and _is_nonfinite_float(coerced)
-                and not engine_stores_nonfinite_float(engine)
+                and not engine_stores_nonfinite_float(engine, typ)
             ):
                 reason = (
                     f"non-finite float into {dialect_label}({typ}) "

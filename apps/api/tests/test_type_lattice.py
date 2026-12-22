@@ -81,7 +81,10 @@ def test_text_is_the_top(carrier: str) -> None:
         # The headline defect: one decimal among a thousand integers.
         ({"INTEGER": 999, "DECIMAL": 1}, "DECIMAL"),
         ({"INTEGER": 999, "FLOAT": 1}, "FLOAT"),
-        ({"DECIMAL": 50, "FLOAT": 1}, "FLOAT"),
+        # Name-only: an exact DECIMAL does not widen to FLOAT (BR-05).
+        # Sizing that DECIMAL so the float still fits needs the values, and
+        # that is NumericEnvelope, not this count join.
+        ({"DECIMAL": 50, "FLOAT": 1}, "DECIMAL"),
         ({"BOOLEAN": 9, "INTEGER": 1}, "INTEGER"),
         # A date is a timestamp at midnight; an aware value keeps its offset.
         ({"DATE": 9, "TIMESTAMP": 1}, "TIMESTAMP"),

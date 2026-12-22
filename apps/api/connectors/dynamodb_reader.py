@@ -111,38 +111,65 @@ def _deserialize(value: Any, *, set_kind: str | None = None) -> Any:
     return value
 
 
-def _item_to_record(item: dict) -> dict[str, Any]:
-    """Typed AttributeValue → Python, preserving explicit NULL vs nested structure."""
+class DynamoN(Decimal):
+    """A DynamoDB ``N`` literal. The type is exact decimal, never a binary float.
+
+    Up to 38 significant digits. ``1.5`` and ``19.99`` stay the text Dynamo
+    stored; a double is not the carrier (product ruling, superseding the
+    earlier "N with a fraction is FLOAT" line).
+    """
+
+    literal: str
+
+    def __new__(cls, text: str) -> "DynamoN":
+        obj = Decimal.__new__(cls, text)
+        obj.literal = str(text)
+        return obj
+
+
+def _av_to_python(av: Any) -> Any:
+    """One AttributeValue, including N inside M, L and NS, as DynamoN."""
+    if not isinstance(av, dict) or not av:
+        return av
+    if "NULL" in av:
+        return DDB_EXPLICIT_NULL
+    if "N" in av and len(av) == 1:
+        return DynamoN(str(av["N"]))
+    if "M" in av and len(av) == 1:
+        raw_map = av["M"] if isinstance(av["M"], dict) else {}
+        return {str(k): _av_to_python(v) for k, v in raw_map.items()}
+    if "L" in av and len(av) == 1:
+        raw_list = av["L"] if isinstance(av["L"], list) else []
+        return [_av_to_python(v) for v in raw_list]
+    if "NS" in av and len(av) == 1:
+        members = [DynamoN(str(x)) for x in (av["NS"] or [])]
+        return _deserialize(set(members), set_kind="NS")
     from boto3.dynamodb.types import TypeDeserializer
 
-    deser = TypeDeserializer()
+    set_kind = "SS" if "SS" in av else "BS" if "BS" in av else None
+    try:
+        raw = TypeDeserializer().deserialize(av)
+    except Exception:
+        return json.dumps({"_df_ddb_error": True, "raw": str(av)}, separators=(",", ":"))
+    if set_kind == "BS":
+        encoded = [_encode_binaryish(v) for v in (raw if isinstance(raw, (set, list)) else [raw])]
+        return {_SET_KIND_KEY: "BS", "v": sorted(encoded)}
+    return _deserialize(raw, set_kind=set_kind)
+
+
+def _item_to_record(item: dict) -> dict[str, Any]:
+    """Typed AttributeValue → Python, preserving explicit NULL vs nested structure.
+
+    Every ``N``, including one nested in a map, a list, or an NS set, is a
+    :class:`DynamoN`. A plain ``Decimal`` from the deserializer would follow
+    the binary-float rule and type ``1.5`` as FLOAT.
+    """
     out: dict[str, Any] = {}
     for key, av in item.items():
         if not isinstance(av, dict):
             out[key] = av
             continue
-        if "NULL" in av:
-            out[key] = DDB_EXPLICIT_NULL
-            continue
-        set_kind = None
-        if "SS" in av:
-            set_kind = "SS"
-        elif "NS" in av:
-            set_kind = "NS"
-        elif "BS" in av:
-            set_kind = "BS"
-        try:
-            raw = deser.deserialize(av)
-        except Exception:
-            # Fail closed into a quarantine-friendly string — never drop the attribute.
-            out[key] = json.dumps({"_df_ddb_error": True, "raw": str(av)}, separators=(",", ":"))
-            continue
-        if set_kind == "BS":
-            # TypeDeserializer may yield set[Binary] — encode without sorted(Binary).
-            encoded = [_encode_binaryish(v) for v in (raw if isinstance(raw, (set, list)) else [raw])]
-            out[key] = {_SET_KIND_KEY: "BS", "v": sorted(encoded)}
-        else:
-            out[key] = _deserialize(raw, set_kind=set_kind)
+        out[key] = _av_to_python(av)
     return out
 
 
@@ -156,27 +183,13 @@ def infer_logical_from_native(value: Any) -> str | None:
         return None
     if isinstance(value, bool):
         return "BOOLEAN"
-    if isinstance(value, int) and not isinstance(value, bool):
-        return "INTEGER"
-    if isinstance(value, Decimal):
-        # Whole numbers stay INTEGER when within bigint; else DECIMAL (never invent FLOAT).
-        # A declared scale still makes it a decimal: ``Decimal("1000.00")`` is
-        # integral in value but carries two fractional digits, and calling that
-        # column INTEGER drops the scale a money field depends on.
-        try:
-            exponent = value.as_tuple().exponent
-            scaled = isinstance(exponent, int) and exponent < 0
-            if (
-                not scaled
-                and value == value.to_integral_value()
-                and abs(value) <= Decimal("9223372036854775807")
-            ):
-                return "INTEGER"
-        except Exception as exc:
-            logger.warning("Exception suppressed: %s", exc, exc_info=exc)
+    if type(value).__name__ == "DynamoN":
         return "DECIMAL"
-    if isinstance(value, float):
-        return "FLOAT"
+    from services.type_lattice import observed_number_carrier
+
+    number = observed_number_carrier(value)
+    if number:
+        return number
     if isinstance(value, (bytes, bytearray)) or value.__class__.__name__ == "Binary":
         return "BINARY"
     if isinstance(value, dict):
@@ -377,17 +390,79 @@ def read_table_batch(
     else:
         headers = page_keys
 
-    # Majority native types for this page (introspect / Map seed).
+    # Types for this page. A numeric column is sized from the values, so a
+    # float beside ``1000.00`` is a DECIMAL wide enough for both, not the
+    # bare DECIMAL floor (BR-05).
+    from services.type_lattice import bool_mix_decision, envelope_for, observed_number_carrier
+
     native_votes: dict[str, dict[str, int]] = {h: {} for h in headers}
+    value_lists: dict[str, list[Any]] = {h: [] for h in headers}
     for rec in records:
         for h in headers:
             if h not in rec:
                 continue
+            value_lists[h].append(rec[h])
             lt = infer_logical_from_native(rec[h])
             if not lt:
                 continue
             native_votes[h][lt] = native_votes[h].get(lt, 0) + 1
-    native_types = {h: widen_logical_votes(votes) for h, votes in native_votes.items()}
+    native_types: dict[str, str] = {}
+    numeric_envelopes: dict[str, dict[str, Any]] = {}
+    numeric_notes: dict[str, str] = {}
+    number_counts: dict[str, int] = {}
+    bool_counts: dict[str, int] = {}
+    other_counts: dict[str, int] = {}
+    overflow_text: list[str] = []
+    for h, votes in native_votes.items():
+        vals = value_lists[h]
+        # Explicit NULL does not vote. BOOL must not drag N down to the bare
+        # DECIMAL floor: the numbers keep a sized envelope, and the note says
+        # the booleans quarantine (BR-05).
+        voting = [v for v in vals if v is not None and v is not DDB_EXPLICIT_NULL]
+        nums: list[Any] = []
+        bools = 0
+        others = 0
+        for value in voting:
+            if isinstance(value, bool):
+                bools += 1
+            elif observed_number_carrier(value):
+                nums.append(value)
+            else:
+                others += 1
+        widened = widen_logical_votes(votes)
+        number_counts[h] = len(nums)
+        bool_counts[h] = bools
+        other_counts[h] = others
+        mix = bool_mix_decision(len(nums), bools) if others == 0 else None
+        if mix and mix[0] == "TEXT":
+            native_types[h] = "TEXT"
+            numeric_notes[h] = mix[1]
+            # Keep the envelope so a later page can re-decide the share.
+            # The multi-page merge must not treat this TEXT as a final type.
+            if nums:
+                numeric_envelopes[h] = envelope_for(nums).to_dict()
+        elif nums and others == 0:
+            env = envelope_for(nums)
+            carrier = env.carrier() or widened
+            if carrier == "DECIMAL":
+                carrier = "TEXT"
+            native_types[h] = carrier
+            numeric_envelopes[h] = env.to_dict()
+            if carrier == "TEXT" and env.overflows():
+                overflow_text.append(h)
+            if mix:
+                numeric_notes[h] = mix[1]
+            elif env.note():
+                numeric_notes[h] = env.note()
+        elif nums and widened == "DECIMAL":
+            env = envelope_for(nums)
+            carrier = env.carrier() or "TEXT"
+            native_types[h] = carrier if carrier != "DECIMAL" else "TEXT"
+            numeric_envelopes[h] = env.to_dict()
+            if env.note():
+                numeric_notes[h] = env.note()
+        else:
+            native_types[h] = widened
 
     rows = []
     for rec in records:
@@ -411,7 +486,17 @@ def read_table_batch(
     next_key = resp.get("LastEvaluatedKey")
     # DescribeTable.ItemCount is approximate — never use it as a hard Scan bound.
     # LastEvaluatedKey is the sole completion authority for multi-page reads.
-    meta: dict[str, Any] = {"native_types": native_types}
+    meta: dict[str, Any] = {
+        "native_types": native_types,
+        "document_number_carriers": True,
+        "numeric_envelopes": numeric_envelopes,
+        "number_counts": number_counts,
+        "bool_counts": bool_counts,
+        "other_counts": other_counts,
+        "overflow_text": overflow_text,
+    }
+    if numeric_notes:
+        meta["numeric_type_notes"] = numeric_notes
     if flatten_record is not None:
         meta[FLATTEN_RECORD_KEY] = flatten_record
     if approx is not None:
@@ -434,6 +519,20 @@ def read_all_paginated(cfg: dict[str, Any], table: str, limit: int = 100_000) ->
     offset = 0
     total_estimate: int | None = None
     native_acc: dict[str, dict[str, int]] = {}
+    from services.type_lattice import (
+        BOOL_QUARANTINE_NOTE,
+        BOOL_TEXT_NOTE,
+        TEXT_OVERFLOW_NOTE,
+        NumericEnvelope,
+        bool_mix_decision,
+    )
+
+    envelope_acc: dict[str, NumericEnvelope] = {}
+    note_acc: dict[str, str] = {}
+    number_acc: dict[str, int] = {}
+    bool_acc: dict[str, int] = {}
+    other_acc: dict[str, int] = {}
+    overflow_acc: set[str] = set()
     flatten_records: list[Any] = []
 
     while len(all_rows) < limit:
@@ -469,15 +568,64 @@ def read_all_paginated(cfg: dict[str, Any], table: str, limit: int = 100_000) ->
             for name, lt in (meta.get("native_types") or {}).items():
                 votes = native_acc.setdefault(name, {})
                 votes[lt] = votes.get(lt, 0) + 1
+            for name, raw in (meta.get("numeric_envelopes") or {}).items():
+                env = NumericEnvelope.from_dict(raw if isinstance(raw, dict) else None)
+                envelope_acc[name] = envelope_acc.get(name, NumericEnvelope()).merge(env)
+            for name, note in (meta.get("numeric_type_notes") or {}).items():
+                note_acc[name] = str(note)
+            for name, count in (meta.get("number_counts") or {}).items():
+                number_acc[name] = number_acc.get(name, 0) + int(count)
+            for name, count in (meta.get("bool_counts") or {}).items():
+                bool_acc[name] = bool_acc.get(name, 0) + int(count)
+            for name, count in (meta.get("other_counts") or {}).items():
+                other_acc[name] = other_acc.get(name, 0) + int(count)
+            overflow_acc.update(str(name) for name in (meta.get("overflow_text") or []))
 
         offset += len(batch.rows)
         if not next_key or not batch.rows:
             break
 
-    native_types = {h: widen_logical_votes(votes) for h, votes in native_acc.items()}
+    native_types = {}
+    for h, votes in native_acc.items():
+        env = envelope_acc.get(h)
+        widened = widen_logical_votes(votes)
+        # A string, map, list, or binary on any page is not a number and not
+        # a BOOL. The numeric envelope from another page must not replace
+        # the widened vote, or those rows quarantine against DECIMAL.
+        # TEXT is not in this set: a page can be TEXT from a BOOL mix or
+        # from overflow, and those decisions are re-applied below.
+        saw_other = other_acc.get(h, 0) > 0 or any(
+            name in {"VARCHAR", "JSON", "BINARY", "ARRAY"} for name in votes
+        )
+        if saw_other:
+            native_types[h] = widened
+            note_acc.pop(h, None)
+            continue
+        if h in overflow_acc or (env and env.seen and env.carrier() == "TEXT" and env.overflows()):
+            # A page that overflowed stays TEXT. Another page's envelope
+            # must not put a sized DECIMAL back on top of it.
+            native_types[h] = "TEXT"
+            note_acc[h] = TEXT_OVERFLOW_NOTE
+            continue
+        mix = bool_mix_decision(number_acc.get(h, 0), bool_acc.get(h, 0))
+        if mix and mix[0] == "TEXT":
+            native_types[h] = "TEXT"
+            note_acc[h] = BOOL_TEXT_NOTE
+            continue
+        native_types[h] = env.carrier() if env and env.seen else widened
+        if mix:
+            note_acc[h] = BOOL_QUARANTINE_NOTE
+        elif env and env.note():
+            note_acc[h] = env.note() or note_acc.get(h, "")
     from services.json_intelligence import merge_flatten_records
 
-    out_meta: dict[str, Any] = {"native_types": native_types}
+    out_meta: dict[str, Any] = {
+        "native_types": native_types,
+        "document_number_carriers": True,
+        "numeric_envelopes": {n: e.to_dict() for n, e in envelope_acc.items()},
+    }
+    if note_acc:
+        out_meta["numeric_type_notes"] = note_acc
     merged = merge_flatten_records(*flatten_records)
     if merged is not None:
         out_meta["flatten_record"] = merged

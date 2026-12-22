@@ -2096,8 +2096,18 @@ def _json_value_kinds_override(schema: dict[str, str], records: list[dict]) -> d
             out[col] = "TEXT"
         elif logical == "boolean" and bool not in kinds:
             out[col] = "TEXT"
-        elif logical == "decimal" and float in kinds and kinds <= {int, float}:
-            out[col] = "DOUBLE"
+        elif logical == "decimal" and float in kinds and kinds <= {int, float, Decimal}:
+            # Same lattice as document sources (BR-05, BR-06). A written
+            # scale or a fraction a double cannot spell stays decimal.
+            from services.type_lattice import resolve_document_numbers
+
+            resolved = resolve_document_numbers(
+                [r.get(col) for r in records if r.get(col) is not None]
+            )
+            if resolved == "FLOAT":
+                out[col] = "DOUBLE"
+            elif resolved:
+                out[col] = resolved
     return out
 
 
