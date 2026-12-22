@@ -551,6 +551,7 @@ export function destMetricCompact(metric: RowMetric): string {
   if (metric.label.includes("Δ") || metric.label.toLowerCase().includes("delta")) {
     return `${metric.value} dest Δ`;
   }
+  if (metric.label.toLowerCase().includes("written")) return `${metric.value} written`;
   return `${metric.value} at dest`;
 }
 
@@ -563,6 +564,30 @@ export function destMetricToneClass(metric: RowMetric): string {
 }
 
 export function formatJobRowMetric(source: LedgerCarrier | null | undefined): RowMetric {
+  const ledger = readConservationLedger(source);
+  // Keyed upserts update existing rows, so dest COUNT(*) delta can be 0
+  // while the run still wrote rows. The Rows column is that write count.
+  // Dest Δ stays on the conservation card; it is not the list total.
+  if (ledger && isKeyedLedger(ledger) && isDestMeasured(ledger)) {
+    const written = ledger.rows_written ?? ledger.writer_ack ?? num(source?.records_processed);
+    if (written != null) {
+      const delta = ledger.dest_delta;
+      const held = ledger.rows_quarantined > 0
+        ? ` ${ledger.rows_quarantined.toLocaleString()} quarantined row(s) did not land.`
+        : "";
+      const deltaText = delta == null ? "not stamped" : Number(delta).toLocaleString();
+      return {
+        value: Number(written).toLocaleString(),
+        label: "Rows written",
+        title:
+          `${Number(written).toLocaleString()} rows written (inserts and updates). `
+          + `Dest COUNT(*) delta is ${deltaText} — updates do not add destination rows. `
+          + `This count is not destination COUNT(*).${held}`,
+        measured: true,
+        tone: ledger.balanced === false ? "danger" : undefined,
+      };
+    }
+  }
   const dest = destHeadline(source);
   if (dest.measured) return dest;
   const writer = writerHeadline(source);
