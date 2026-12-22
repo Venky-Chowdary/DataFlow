@@ -114,6 +114,60 @@ def test_measured_al32utf8_clob_passes_and_a_code_page_clob_still_blocks():
     assert _oracle_clob_carrier("NCLOB", "AL32UTF8") == "NCLOB"
 
 
+def test_charset_read_failure_leaves_oracle_introspection_ok_with_plain_clob():
+    """A non-SQLAlchemy NLS failure must not fail the Oracle catalog read."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock, patch
+
+    from services.schema_introspect_enterprise import _introspect_oracle
+
+    class _Rows:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def fetchall(self):
+            return self._rows
+
+    def execute(stmt, params=None):
+        sql = str(stmt).upper()
+        if "NLS_CHARACTERSET" in sql or "NLS_DATABASE_PARAMETERS" in sql:
+            raise RuntimeError("NLS_DATABASE_PARAMETERS is not readable")
+        if "FROM ALL_TAB_COL" in sql:
+            return _Rows([
+                ("ID", "NUMBER", 10, 0, "N", None, None, "NO", "NO", None, None),
+                ("LONG_TXT", "CLOB", None, None, "Y", None, None, "NO", "NO", None, None),
+            ])
+        return _Rows([])
+
+    conn = MagicMock()
+    conn.execute.side_effect = execute
+    engine = MagicMock()
+    engine.connect.return_value.__enter__.return_value = conn
+    with (
+        patch("connectors.generic_sql._engine", return_value=engine),
+        patch(
+            "services.sql_object_identity.resolve_object_identity",
+            return_value=SimpleNamespace(exists=True, table="JOBS", schema="APP"),
+        ),
+        patch(
+            "services.schema_introspect_enterprise._oracle_fetch_unique_keys",
+            return_value={
+                "primary_key_columns": ["ID"],
+                "unique_keys": [],
+                "primary_key_observed": True,
+            },
+        ),
+    ):
+        result = _introspect_oracle(
+            host="h", port=1521, database="ORCL", username="APP", password="p",
+            schema="APP", connection_string="", table="JOBS", strict_namespace=True,
+        )
+    assert result["ok"] is True
+    types = {col["name"]: col["inferred_type"] for col in result["columns"]}
+    assert types["LONG_TXT"] == "CLOB"
+    assert _oracle_lossy("NVARCHAR(MAX)", types["LONG_TXT"])
+
+
 def test_single_byte_varchar_into_an_existing_nclob_is_a_widen():
     for source in ("VARCHAR(MAX)", "VARCHAR(8000)"):
         assert not _oracle_lossy(source, "NCLOB"), source

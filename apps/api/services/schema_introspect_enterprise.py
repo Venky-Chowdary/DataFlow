@@ -180,17 +180,32 @@ def _oracle_database_charset(conn: Any) -> str:
     except ImportError:
         return ""
     try:
-        row = conn.execute(
+        result = conn.execute(
             sa.text(
                 "SELECT value FROM nls_database_parameters "
                 "WHERE parameter = 'NLS_CHARACTERSET'"
             )
-        ).fetchone()
-    except SQLAlchemyError as exc:
+        )
+        # Catalog fakes answer fetchall only. A missing fetchone is an unread
+        # character set, not a failed table read.
+        fetchone = getattr(result, "fetchone", None)
+        if not callable(fetchone):
+            return ""
+        row = fetchone()
+        token = str(row[0] or "").strip() if row else ""
+    except (
+        SQLAlchemyError,
+        AttributeError,
+        TypeError,
+        ValueError,
+        RuntimeError,
+        OSError,
+        IndexError,
+        KeyError,
+    ) as exc:
         # An unread CLOB stays unmeasured; it is not assumed to be AL32UTF8.
         logger.warning("oracle NLS_CHARACTERSET was not read: %s", type(exc).__name__)
         return ""
-    token = str(row[0] or "").strip() if row else ""
     if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", token):
         return ""
     return token.upper()
