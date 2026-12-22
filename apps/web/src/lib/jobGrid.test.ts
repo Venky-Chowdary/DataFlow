@@ -334,6 +334,85 @@ describe("review: Rows sorts on the number the cell shows", () => {
     );
   });
 
+  it("an upsert that updated existing keys shows rows written, not dest delta 0", () => {
+    const upsert = job("upsert", {
+      sync_mode: "upsert",
+      records_processed: 29,
+      row_accounting: {
+        conservation_kind: "keyed",
+        rows_written: 29,
+        writer_ack: 29,
+        dest_delta: 0,
+        dest_count: 29,
+        dest_count_before: 29,
+        inserts: 0,
+        updates: 29,
+        deletes: 0,
+        balanced: true,
+        rows_written_source: "gate8_dest_readback",
+      },
+    } as Partial<TransferJob>);
+    const shown = jobRowsDisplay(upsert);
+    assert.equal(shown.text, "29");
+    assert.equal(shown.value, 29);
+    assert.match(shown.title, /rows written/i);
+    assert.match(shown.title, /dest.*delta.*0|delta is 0/i);
+    assert.doesNotMatch(shown.title, /29 at dest/);
+  });
+
+  it("a keyed run with no new rows still shows 0", () => {
+    const empty = job("empty", {
+      sync_mode: "incremental",
+      records_processed: 0,
+      row_accounting: {
+        conservation_kind: "keyed",
+        rows_written: 0,
+        writer_ack: 0,
+        dest_delta: 0,
+        dest_count: 10,
+        dest_count_before: 10,
+        inserts: 0,
+        updates: 0,
+        deletes: 0,
+        balanced: true,
+        rows_written_source: "gate8_dest_readback",
+      },
+    } as Partial<TransferJob>);
+    assert.equal(jobRowsDisplay(empty).text, "0");
+    assert.equal(jobRowsDisplay(empty).value, 0);
+  });
+
+  it("overwrite and quarantine still show dest COUNT(*), not writer ack", () => {
+    const overwrite = job("overwrite", {
+      records_processed: 48_210,
+      rejected_rows: 37,
+      row_accounting: {
+        dest_count: 48_173,
+        writer_ack: 48_210,
+        balanced: false,
+        conservation_kind: "overwrite",
+        rows_written_source: "gate8_dest_readback",
+      },
+    } as Partial<TransferJob>);
+    assert.equal(jobRowsDisplay(overwrite).text, "48,173");
+    assert.match(jobRowsDisplay(overwrite).title, /at dest/);
+  });
+
+  it("an unmeasured destination shows writer ack and does not call it dest COUNT", () => {
+    const unmeasured = job("unmeasured", {
+      records_processed: 29,
+      row_accounting: {
+        conservation_kind: "unmeasured",
+        rows_written_source: "unmeasured",
+        writer_ack: 29,
+      },
+    } as Partial<TransferJob>);
+    const shown = jobRowsDisplay(unmeasured);
+    assert.equal(shown.text, "29");
+    assert.match(shown.title, /writer/i);
+    assert.doesNotMatch(shown.title, /at dest/);
+  });
+
   it("a live run shows and sorts by rows so far", () => {
     const live = job("live", { status: "running", progress_pct: 40, records_processed: 400, total_rows: 1000 });
     assert.deepEqual(
