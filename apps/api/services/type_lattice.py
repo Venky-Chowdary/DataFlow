@@ -295,17 +295,17 @@ def observed_number_carrier(value: Any) -> str | None:
     """
     if isinstance(value, bool) or value is None:
         return None
+    if type(value).__name__ in {"Decimal128", "DynamoN"}:
+        # Declared exact decimals. ``1.5`` is not a float because a double
+        # can spell it (BR-05). This check is before ``.literal`` recursion,
+        # which would otherwise classify the token as a plain Decimal.
+        return "DECIMAL" if _written_decimal(value) is not None else None
     literal = getattr(value, "literal", None)
     if isinstance(literal, str):
         try:
             return observed_number_carrier(Decimal(literal))
         except (InvalidOperation, ValueError):
             return None
-    if type(value).__name__ in {"Decimal128", "DynamoN"}:
-        # Declared exact decimals. ``1.5`` is not a float because a double
-        # can spell it (BR-05). Checked before ``.literal`` recursion, which
-        # would otherwise classify the token as a plain Decimal.
-        return "DECIMAL" if _written_decimal(value) is not None else None
     if isinstance(value, float):
         # NaN and Infinity are float values. The write path quarantines them
         # on engines whose binary float cannot store them.
@@ -330,6 +330,29 @@ def observed_number_carrier(value: Any) -> str | None:
 TEXT_OVERFLOW_NOTE = (
     "exact numbers do not fit a portable DECIMAL — TEXT, not a silent float (BR-05)"
 )
+# Same majority Mongo uses for a typed field with outliers (_MONGO_TYPED_MAJORITY).
+BOOL_NUMBER_MAJORITY = 0.85
+BOOL_QUARANTINE_NOTE = (
+    "boolean cells beside numbers — sized DECIMAL; boolean rows quarantine (BR-05)"
+)
+BOOL_TEXT_NOTE = (
+    "boolean cells are below the 85% number majority — TEXT, so every value "
+    "is held rather than quarantined (BR-05)"
+)
+
+
+def bool_mix_decision(number_count: int, bool_count: int) -> tuple[str, str] | None:
+    """How a numbers-plus-booleans column is typed. ``None`` if there are no booleans.
+
+    Numbers at least 85% of the non-null cells keep the sized DECIMAL and the
+    booleans quarantine. Below that, TEXT holds both.
+    """
+    if bool_count <= 0 or number_count <= 0:
+        return None
+    share = number_count / (number_count + bool_count)
+    if share >= BOOL_NUMBER_MAJORITY:
+        return "DECIMAL", BOOL_QUARANTINE_NOTE
+    return "TEXT", BOOL_TEXT_NOTE
 
 
 class NumericEnvelope:

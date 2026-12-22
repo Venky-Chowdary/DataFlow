@@ -3254,7 +3254,13 @@ def _mongodb_types_with_notes(
         # Homogeneous Decimal128 stays the unsized word: that is the declared
         # domain, and prefer_bson keeps a profiled DECIMAL(p,s).
         pure_decimal128 = bool(nums) and all(_is_bson_decimal(v) for v in nums)
-        if nums and others == 0 and pure_decimal128 and bools == 0:
+        from services.type_lattice import bool_mix_decision
+
+        mix = bool_mix_decision(len(nums), bools) if others == 0 else None
+        if mix and mix[0] == "TEXT":
+            resolved = "TEXT"
+            note = mix[1]
+        elif nums and others == 0 and pure_decimal128 and bools == 0:
             resolved = "DECIMAL"
             note = None
         elif nums and (others == 0 or finalized == "DECIMAL"):
@@ -3263,11 +3269,8 @@ def _mongodb_types_with_notes(
             if resolved == "DECIMAL":
                 resolved = "TEXT"
             note = env.note() or note
-            if bools:
-                note = (
-                    "boolean cells beside numbers — sized DECIMAL; booleans "
-                    "quarantine rather than bare DECIMAL (BR-05)"
-                )
+            if mix:
+                note = mix[1]
         else:
             resolved = finalized
         if resolved:

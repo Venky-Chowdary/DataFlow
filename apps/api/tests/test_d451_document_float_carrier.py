@@ -453,16 +453,29 @@ def test_dynamodb_null_does_not_vote_the_column_down_to_bare_decimal(monkeypatch
     assert fits_decimal("0.14285714285714285", precision, scale)
 
 
-def test_dynamodb_bool_does_not_drag_n_to_bare_decimal(monkeypatch):
-    """BOOL beside N keeps the sized envelope and says the booleans quarantine."""
-    numbers = ["19.99", "5.25", "1.5", "0.14285714285714285", "1000.00", "2.50", "7", "8.125"]
+def test_dynamodb_bool_majority_keeps_sized_decimal(monkeypatch):
+    """17 numbers and 2 booleans are at least 85% numbers: sized DECIMAL."""
+    numbers = [f"{i}.25" for i in range(1, 18)]
     items = [{"amount": {"N": text}} for text in numbers]
     items += [{"amount": {"BOOL": True}}, {"amount": {"BOOL": False}}]
     carrier, note = _dynamo_page(monkeypatch, items)
     assert carrier.startswith("DECIMAL("), carrier
     assert note and "boolean" in note
     precision, scale = _sized(carrier)
-    assert fits_decimal("0.14285714285714285", precision, scale)
+    assert fits_decimal("17.25", precision, scale)
+    from connectors.sql_bind import coerce_decimal_wire
+
+    with pytest.raises(ValueError, match="boolean"):
+        coerce_decimal_wire("true", ddl_type=carrier, engine="mysql")
+
+
+def test_dynamodb_bool_below_majority_is_text(monkeypatch):
+    """4 numbers and 4 booleans are under 85%: TEXT holds every value."""
+    items = [{"amount": {"N": text}} for text in ("19.99", "5.25", "1.5", "7")]
+    items += [{"amount": {"BOOL": flag}} for flag in (True, False, True, False)]
+    carrier, note = _dynamo_page(monkeypatch, items)
+    assert carrier == "TEXT", carrier
+    assert note and "boolean" in note
 
 
 def test_decimal128_is_exact_even_when_a_double_spells_it():
@@ -478,8 +491,11 @@ def test_decimal128_is_exact_even_when_a_double_spells_it():
         [{"amount": Decimal128("0.01")}, {"amount": Decimal128("12345.6789")}]
     )["amount"] == "DECIMAL"
     assert mongodb_bson_column_types([{"amount": Decimal128("1.5")}])["amount"] == "DECIMAL"
-    # A float-spellable Dynamo N / plain Decimal is still FLOAT (DW-D451).
-    # The written scale and an unspellable fraction stay exact.
+    from connectors.dynamodb_reader import _item_to_record
+
+    # Declared N is DECIMAL even though the token spells as a float.
+    assert observed_number_carrier(_item_to_record({"n": {"N": "1.5"}})["n"]) == "DECIMAL"
+    # A plain Decimal with no declared type still follows the float rule.
     assert observed_number_carrier(Decimal("1.5")) == "FLOAT"
     assert observed_number_carrier(Decimal("1000.00")) == "DECIMAL"
     assert envelope_for([Decimal("99999999999.999999")]).carrier().startswith("DECIMAL")
@@ -508,7 +524,7 @@ def test_mongo_sentinel_does_not_leave_a_bare_decimal():
 
 
 def test_mongo_bool_beside_decimal128_and_double_is_sized(monkeypatch):
-    """6 Decimal128, 2 doubles, and True/False are not the bare DECIMAL floor."""
+    """Numbers at least 85% keep a sized DECIMAL; booleans quarantine."""
     from bson.decimal128 import Decimal128
 
     from services.schema_introspect import (
@@ -517,13 +533,9 @@ def test_mongo_bool_beside_decimal128_and_double_is_sized(monkeypatch):
         _mongodb_types_with_notes,
     )
 
-    docs = [{"amount": Decimal128("1000.00")} for _ in range(6)]
-    docs += [
-        {"amount": 1.5},
-        {"amount": 0.14285714285714285},
-        {"amount": True},
-        {"amount": False},
-    ]
+    docs = [{"amount": Decimal128("1000.00")} for _ in range(15)]
+    docs += [{"amount": 1.5}, {"amount": 0.14285714285714285}]
+    docs += [{"amount": True}, {"amount": False}]
     types, notes = _mongodb_types_with_notes(docs)
     carrier = types["amount"]
     assert carrier.startswith("DECIMAL("), carrier
@@ -542,6 +554,52 @@ def test_mongo_bool_beside_decimal128_and_double_is_sized(monkeypatch):
     assert prefer_bson_numeric_carrier(
         {"amount": "DECIMAL(3,2)"}, {"amount": "FLOAT"}
     )["amount"] == "FLOAT"
+
+
+def test_mongo_bool_below_majority_is_text():
+    """4 numbers and 4 booleans map to TEXT so neither side is quarantined."""
+    from bson.decimal128 import Decimal128
+
+    from services.schema_introspect import _mongodb_types_with_notes
+
+    docs = [{"amount": Decimal128("1000.00")} for _ in range(2)]
+    docs += [{"amount": 1.5}, {"amount": 2.5}]
+    docs += [{"amount": flag} for flag in (True, False, True, False)]
+    types, notes = _mongodb_types_with_notes(docs)
+    assert types["amount"] == "TEXT"
+    assert notes["amount"] and "boolean" in notes["amount"]
+
+
+def test_dynamodb_nested_n_stays_exact_decimal(monkeypatch):
+    """N inside M, L and NS is DynamoN, and a flattened map leaf is not FLOAT."""
+    from connectors.dynamodb_reader import _item_to_record, read_table_batch
+
+    nested = _item_to_record({
+        "m": {"M": {"x": {"N": "1.5"}}},
+        "xs": {"L": [{"N": "19.99"}]},
+        "ns": {"NS": ["1.5", "19.99"]},
+    })
+    # A plain Decimal follows the float rule. Nested N must stay the declared type.
+    assert type(nested["m"]["x"]).__name__ == "DynamoN"
+    assert type(nested["xs"][0]).__name__ == "DynamoN"
+    assert all(type(v).__name__ == "DynamoN" for v in nested["ns"]["v"])
+
+    items = [
+        {"m": {"M": {"x": {"N": "1.5"}}}},
+        {"m": {"M": {"x": {"N": "19.99"}}}},
+    ]
+
+    class _Client:
+        def scan(self, **_kwargs):
+            return {"Items": items}
+
+    monkeypatch.setattr(
+        "connectors.dynamodb_reader.boto3_client", lambda *_a, **_k: _Client()
+    )
+    batch, _next = read_table_batch(cfg={}, table="t", limit=10)
+    carrier = batch.meta["native_types"]["m_x"]
+    assert carrier.startswith("DECIMAL("), carrier
+    assert carrier != "FLOAT"
 
 
 def test_mongo_double_and_decimal128_share_one_sized_decimal():

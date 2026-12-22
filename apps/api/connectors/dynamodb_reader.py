@@ -127,41 +127,49 @@ class DynamoN(Decimal):
         return obj
 
 
-def _item_to_record(item: dict) -> dict[str, Any]:
-    """Typed AttributeValue → Python, preserving explicit NULL vs nested structure."""
+def _av_to_python(av: Any) -> Any:
+    """One AttributeValue, including N inside M, L and NS, as DynamoN."""
+    if not isinstance(av, dict) or not av:
+        return av
+    if "NULL" in av:
+        return DDB_EXPLICIT_NULL
+    if "N" in av and len(av) == 1:
+        return DynamoN(str(av["N"]))
+    if "M" in av and len(av) == 1:
+        raw_map = av["M"] if isinstance(av["M"], dict) else {}
+        return {str(k): _av_to_python(v) for k, v in raw_map.items()}
+    if "L" in av and len(av) == 1:
+        raw_list = av["L"] if isinstance(av["L"], list) else []
+        return [_av_to_python(v) for v in raw_list]
+    if "NS" in av and len(av) == 1:
+        members = [DynamoN(str(x)) for x in (av["NS"] or [])]
+        return _deserialize(set(members), set_kind="NS")
     from boto3.dynamodb.types import TypeDeserializer
 
-    deser = TypeDeserializer()
+    set_kind = "SS" if "SS" in av else "BS" if "BS" in av else None
+    try:
+        raw = TypeDeserializer().deserialize(av)
+    except Exception:
+        return json.dumps({"_df_ddb_error": True, "raw": str(av)}, separators=(",", ":"))
+    if set_kind == "BS":
+        encoded = [_encode_binaryish(v) for v in (raw if isinstance(raw, (set, list)) else [raw])]
+        return {_SET_KIND_KEY: "BS", "v": sorted(encoded)}
+    return _deserialize(raw, set_kind=set_kind)
+
+
+def _item_to_record(item: dict) -> dict[str, Any]:
+    """Typed AttributeValue → Python, preserving explicit NULL vs nested structure.
+
+    Every ``N``, including one nested in a map, a list, or an NS set, is a
+    :class:`DynamoN`. A plain ``Decimal`` from the deserializer would follow
+    the binary-float rule and type ``1.5`` as FLOAT.
+    """
     out: dict[str, Any] = {}
     for key, av in item.items():
         if not isinstance(av, dict):
             out[key] = av
             continue
-        if "NULL" in av:
-            out[key] = DDB_EXPLICIT_NULL
-            continue
-        if set(av) == {"N"}:
-            out[key] = DynamoN(str(av["N"]))
-            continue
-        set_kind = None
-        if "SS" in av:
-            set_kind = "SS"
-        elif "NS" in av:
-            set_kind = "NS"
-        elif "BS" in av:
-            set_kind = "BS"
-        try:
-            raw = deser.deserialize(av)
-        except Exception:
-            # Fail closed into a quarantine-friendly string — never drop the attribute.
-            out[key] = json.dumps({"_df_ddb_error": True, "raw": str(av)}, separators=(",", ":"))
-            continue
-        if set_kind == "BS":
-            # TypeDeserializer may yield set[Binary] — encode without sorted(Binary).
-            encoded = [_encode_binaryish(v) for v in (raw if isinstance(raw, (set, list)) else [raw])]
-            out[key] = {_SET_KIND_KEY: "BS", "v": sorted(encoded)}
-        else:
-            out[key] = _deserialize(raw, set_kind=set_kind)
+        out[key] = _av_to_python(av)
     return out
 
 
@@ -385,7 +393,7 @@ def read_table_batch(
     # Types for this page. A numeric column is sized from the values, so a
     # float beside ``1000.00`` is a DECIMAL wide enough for both, not the
     # bare DECIMAL floor (BR-05).
-    from services.type_lattice import envelope_for, observed_number_carrier
+    from services.type_lattice import bool_mix_decision, envelope_for, observed_number_carrier
 
     native_votes: dict[str, dict[str, int]] = {h: {} for h in headers}
     value_lists: dict[str, list[Any]] = {h: [] for h in headers}
@@ -418,18 +426,19 @@ def read_table_batch(
             else:
                 others += 1
         widened = widen_logical_votes(votes)
-        if nums and others == 0:
+        mix = bool_mix_decision(len(nums), bools) if others == 0 else None
+        if mix and mix[0] == "TEXT":
+            native_types[h] = "TEXT"
+            numeric_notes[h] = mix[1]
+        elif nums and others == 0:
             env = envelope_for(nums)
             carrier = env.carrier() or widened
             if carrier == "DECIMAL":
                 carrier = "TEXT"
             native_types[h] = carrier
             numeric_envelopes[h] = env.to_dict()
-            if bools:
-                numeric_notes[h] = (
-                    "boolean cells beside DynamoDB numbers — sized DECIMAL; "
-                    "booleans quarantine rather than bare DECIMAL (BR-05)"
-                )
+            if mix:
+                numeric_notes[h] = mix[1]
             elif env.note():
                 numeric_notes[h] = env.note()
         elif nums and widened == "DECIMAL":

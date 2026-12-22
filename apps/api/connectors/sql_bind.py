@@ -2258,7 +2258,7 @@ def coerce_decimal_wire(value: Any, *, ddl_type: str = "", engine: str = "") -> 
             d = value
         elif isinstance(value, bool):
             # bool is int subclass — refuse inventing 0/1 money from True/False.
-            raise ValueError("decimal wire cannot bind bool — refuse invent")
+            raise ValueError("boolean cannot bind to decimal — refuse invent")
         elif isinstance(value, int):
             d = Decimal(value)
         elif isinstance(value, float):
@@ -2272,6 +2272,10 @@ def coerce_decimal_wire(value: Any, *, ddl_type: str = "", engine: str = "") -> 
                 raise ValueError(
                     f"empty string cannot coerce to decimal for {ddl_type or 'DECIMAL'} — "
                     "refuse silent NULL invent (quarantine or remap upstream)"
+                )
+            if text.lower() in {"true", "false"}:
+                raise ValueError(
+                    "boolean cannot bind to decimal — refuse invent"
                 )
             from services.type_system import has_currency_marker
 
