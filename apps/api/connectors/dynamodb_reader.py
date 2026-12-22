@@ -411,6 +411,7 @@ def read_table_batch(
     numeric_notes: dict[str, str] = {}
     number_counts: dict[str, int] = {}
     bool_counts: dict[str, int] = {}
+    other_counts: dict[str, int] = {}
     overflow_text: list[str] = []
     for h, votes in native_votes.items():
         vals = value_lists[h]
@@ -431,6 +432,7 @@ def read_table_batch(
         widened = widen_logical_votes(votes)
         number_counts[h] = len(nums)
         bool_counts[h] = bools
+        other_counts[h] = others
         mix = bool_mix_decision(len(nums), bools) if others == 0 else None
         if mix and mix[0] == "TEXT":
             native_types[h] = "TEXT"
@@ -490,6 +492,7 @@ def read_table_batch(
         "numeric_envelopes": numeric_envelopes,
         "number_counts": number_counts,
         "bool_counts": bool_counts,
+        "other_counts": other_counts,
         "overflow_text": overflow_text,
     }
     if numeric_notes:
@@ -528,6 +531,7 @@ def read_all_paginated(cfg: dict[str, Any], table: str, limit: int = 100_000) ->
     note_acc: dict[str, str] = {}
     number_acc: dict[str, int] = {}
     bool_acc: dict[str, int] = {}
+    other_acc: dict[str, int] = {}
     overflow_acc: set[str] = set()
     flatten_records: list[Any] = []
 
@@ -573,6 +577,8 @@ def read_all_paginated(cfg: dict[str, Any], table: str, limit: int = 100_000) ->
                 number_acc[name] = number_acc.get(name, 0) + int(count)
             for name, count in (meta.get("bool_counts") or {}).items():
                 bool_acc[name] = bool_acc.get(name, 0) + int(count)
+            for name, count in (meta.get("other_counts") or {}).items():
+                other_acc[name] = other_acc.get(name, 0) + int(count)
             overflow_acc.update(str(name) for name in (meta.get("overflow_text") or []))
 
         offset += len(batch.rows)
@@ -582,6 +588,19 @@ def read_all_paginated(cfg: dict[str, Any], table: str, limit: int = 100_000) ->
     native_types = {}
     for h, votes in native_acc.items():
         env = envelope_acc.get(h)
+        widened = widen_logical_votes(votes)
+        # A string, map, list, or binary on any page is not a number and not
+        # a BOOL. The numeric envelope from another page must not replace
+        # the widened vote, or those rows quarantine against DECIMAL.
+        # TEXT is not in this set: a page can be TEXT from a BOOL mix or
+        # from overflow, and those decisions are re-applied below.
+        saw_other = other_acc.get(h, 0) > 0 or any(
+            name in {"VARCHAR", "JSON", "BINARY", "ARRAY"} for name in votes
+        )
+        if saw_other:
+            native_types[h] = widened
+            note_acc.pop(h, None)
+            continue
         if h in overflow_acc or (env and env.seen and env.carrier() == "TEXT" and env.overflows()):
             # A page that overflowed stays TEXT. Another page's envelope
             # must not put a sized DECIMAL back on top of it.
@@ -593,7 +612,7 @@ def read_all_paginated(cfg: dict[str, Any], table: str, limit: int = 100_000) ->
             native_types[h] = "TEXT"
             note_acc[h] = BOOL_TEXT_NOTE
             continue
-        native_types[h] = env.carrier() if env and env.seen else widen_logical_votes(votes)
+        native_types[h] = env.carrier() if env and env.seen else widened
         if mix:
             note_acc[h] = BOOL_QUARANTINE_NOTE
         elif env and env.note():

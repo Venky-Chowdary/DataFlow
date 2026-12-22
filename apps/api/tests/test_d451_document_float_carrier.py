@@ -534,6 +534,26 @@ def test_dynamodb_page_overflow_stays_text(monkeypatch):
     assert note == TEXT_OVERFLOW_NOTE
 
 
+def test_dynamodb_pages_strings_and_numbers_are_text(monkeypatch):
+    """``N/A`` on one page and numbers on the next stay TEXT, either order."""
+    strings = [{"amount": {"S": "N/A"}}]
+    numbers = [{"amount": {"N": "19.99"}} for _ in range(3)]
+    carrier, _note = _dynamo_pages(monkeypatch, [strings, numbers])
+    assert carrier == "TEXT", carrier
+    carrier, _note = _dynamo_pages(monkeypatch, [numbers, strings])
+    assert carrier == "TEXT", carrier
+
+
+def test_dynamodb_pages_map_and_numbers_are_text(monkeypatch):
+    """A map on one page and numbers on the next stay TEXT, either order."""
+    maps = [{"amount": {"M": {"k": {"S": "x"}}}}]
+    numbers = [{"amount": {"N": "19.99"}} for _ in range(3)]
+    carrier, _note = _dynamo_pages(monkeypatch, [maps, numbers])
+    assert carrier == "TEXT", carrier
+    carrier, _note = _dynamo_pages(monkeypatch, [numbers, maps])
+    assert carrier == "TEXT", carrier
+
+
 def test_dynamodb_bool_below_majority_is_text(monkeypatch):
     """4 numbers and 4 booleans are under 85%: TEXT holds every value."""
     items = [{"amount": {"N": text}} for text in ("19.99", "5.25", "1.5", "7")]
