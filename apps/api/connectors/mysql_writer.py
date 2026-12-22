@@ -1504,6 +1504,11 @@ def write_mapped_rows(
             require_physical_types_for_existing_table,
         )
 
+        # Cache is coherent with DDL this process ran. An operator ALTER
+        # between the parent job and a quarantine replay keeps the same
+        # column names, so a cached DECIMAL/INT answer would quarantine
+        # values the live DOUBLE/widened column now holds (DW-D488).
+        reflection_cache.invalidate_by_identity(_identity, "", table_name)
         physical = _fetch_mysql_column_types(
             cursor, table_name, identity=_identity, required_columns=list(target_cols)
         )

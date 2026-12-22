@@ -2602,6 +2602,20 @@ async def replay_job_quarantine(job_id: str, body: QuarantineReplayRequest, requ
         for d in durable
         if str(d.get("retry_status") or "").lower() == "promoted"
     }
+    # A closed ledger must refuse before edited payloads are bound. Binding
+    # against an empty open set answered "does not match any open finding"
+    # and hid the closed-ledger refusal (D401 / DW-D488).
+    if not open_quarantine_details(durable) and (
+        promoted_ids
+        or str((job_quarantine_closure(job) or {}).get("verdict") or "") == VERDICT_CLOSED
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Quarantine ledger is closed — remediations already Gate-8 promoted. "
+                "Replay would only re-upsert already-landed keys."
+            ),
+        )
     record_rows = False
     if body.rows:
         raw_rows = [d for d in body.rows if isinstance(d, dict)]
@@ -2994,6 +3008,19 @@ async def replay_job_quarantine(job_id: str, body: QuarantineReplayRequest, requ
         # "verified" nowhere but reported diverging on a correct write.
         if conflict_columns:
             dest_summary["conflict_columns"] = list(conflict_columns)
+        # The writer landed these rows against the live column. Gate-8 must
+        # digest that same carrier: a parent mapping that still says INT
+        # holds every fractional replay row out of the source digest.
+        if dest.kind == "database" and dest.table:
+            from ..transfer.replay_reconcile import stamp_live_replay_types
+
+            mappings = stamp_live_replay_types(
+                dest_summary,
+                mappings,
+                resolve_driver_type(str(dest_cfg.get("type") or dest.format or "")).lower(),
+                dest_cfg,
+                table=str(dest.table),
+            )
         # reconcile_sample is operator-facing: records carry the
         # ``__DF_SQL_NULL__`` wire sentinel for the writer, but the sample
         # must show real NULL — the destination holds real NULL too (R4).
