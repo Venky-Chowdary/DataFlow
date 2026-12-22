@@ -58,6 +58,30 @@ class _OracleEngine:
         return _OracleConn()
 
 
+def test_name_only_oracle_column_rows_still_resolve_the_table():
+    """A catalog row that carries only the column name must not hide the table."""
+
+    class _NameOnlyConn(_OracleConn):
+        def execute(self, stmt, params=None):
+            sql = str(stmt).upper()
+            if "ALL_TAB_COLUMNS" in sql:
+                return _Result([("ID",), ("UPDATED_AT",), ("TIER",)])
+            return super().execute(stmt, params)
+
+    class _NameOnlyEngine(_OracleEngine):
+        def connect(self):
+            return _NameOnlyConn()
+
+    ident = _oracle_identity(
+        _NameOnlyEngine(), "R96_SE_SRC", "APP", ["UPDATED_AT", "TIER", "ID"]
+    )
+    assert ident.resolved is True
+    assert ident.exists is True
+    assert ident.table == "R96_SE_SRC"
+    assert ident.columns == {"UPDATED_AT": "UPDATED_AT", "TIER": "TIER", "ID": "ID"}
+    assert ident.column_types == {}
+
+
 def test_oracle_identity_returns_cursor_types_for_quoted_columns():
     ident = _oracle_identity(_OracleEngine(), "R96_SE_SRC", "APP", ["UPDATED_AT", "TIER", "ID"])
     assert ident.exists

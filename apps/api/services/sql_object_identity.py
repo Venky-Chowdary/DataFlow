@@ -165,7 +165,9 @@ def _oracle_identity(
                     if hit:
                         col_map[str(want)] = hit
                         row = by_name.get(hit)
-                        if row is not None:
+                        # Name-only catalog rows still resolve the column. Types
+                        # are read only when the row carries them.
+                        if row is not None and len(row) > 3:
                             col_types[hit] = _oracle_reflected_type(row[1], row[2], row[3])
             return ObjectIdentity(
                 owner, stored_table, True, columns=col_map, column_types=col_types
