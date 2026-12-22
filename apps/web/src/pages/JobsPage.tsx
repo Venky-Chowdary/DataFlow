@@ -647,8 +647,8 @@ export function JobsPage({ jobs: recentJobs, history: recentHistory, onRefresh, 
   }, [focusJobId, focusPanel, jobs]);
 
   useEffect(() => {
-    if (!selectedId || !liveJob) {
-      setMappingProof(asMappingProof(liveJob?.mapping_proof));
+    if (!selectedId || !liveJob || detailRead.id !== selectedId || detailRead.state !== "read") {
+      setMappingProof(null);
       return;
     }
     const fromJob = asMappingProof(liveJob.mapping_proof);
@@ -668,7 +668,7 @@ export function JobsPage({ jobs: recentJobs, history: recentHistory, onRefresh, 
     return () => {
       cancelled = true;
     };
-  }, [selectedId, liveJob]);
+  }, [selectedId, liveJob, detailRead]);
 
   useEffect(() => {
     // A deep link owns the selection: while the requested job has not reached
@@ -1173,7 +1173,12 @@ export function JobsPage({ jobs: recentJobs, history: recentHistory, onRefresh, 
     liveJob,
   );
   const logLineCount = eventLog.length + ddlLog.length;
-  const mappingCount = jobMappings.length || Object.keys(columnTypes).length;
+  // The list row is slim. Its trust, mappings, and posture are not the detail
+  // record, and painting them makes the drawer jump when the full read lands.
+  const detailEvidence = detailRead.id === selectedId ? detailRead.state : "pending";
+  const mappingCount = detailEvidence === "read"
+    ? (jobMappings.length || Object.keys(columnTypes).length)
+    : 0;
   const streamHealth = readJobStreams(liveJob);
   const streamNames = readJobStreamNames(liveJob);
   const multiStream = streamNames.length >= 2;
@@ -1695,8 +1700,9 @@ export function JobsPage({ jobs: recentJobs, history: recentHistory, onRefresh, 
                             <SchemaFidelityNotes job={liveJob} />
                             <IdentityAlignmentNote job={liveJob} />
                             <JobTrustScoreCard
-                              job={liveJob}
-                              verified={drawerVerification.verification.supportsSuccess}
+                              job={detailEvidence === "read" ? liveJob : {}}
+                              unavailable={detailEvidence === "failed"}
+                              verified={detailEvidence === "read" ? drawerVerification.verification.supportsSuccess : undefined}
                               onOpenGate8={recon ? () => setEvidenceDrawer("gate8") : undefined}
                               onOpenQuarantine={
                                 showQuarantineTab ? () => setDetailTab("quarantine") : undefined
@@ -1980,16 +1986,18 @@ export function JobsPage({ jobs: recentJobs, history: recentHistory, onRefresh, 
                             <div className="df2-drawer-facts df2-jobs-map-overview">
                               <div className="df2-drawer-fact">
                                 <span>Columns</span>
-                                <strong>{mappingCount.toLocaleString()}</strong>
+                                <strong>{detailEvidence === "read" ? mappingCount.toLocaleString() : detailEvidence === "failed" ? "—" : "Pending"}</strong>
                               </div>
                               <div className="df2-drawer-fact">
                                 <span>Proof pairs</span>
                                 <strong>
-                                  {mappingProof?.summary?.mapped_count != null
-                                    ? mappingProof.summary.mapped_count
-                                    : mappingProof
-                                      ? (mappingProof.mappings?.length ?? 0)
-                                      : "—"}
+                                  {detailEvidence !== "read"
+                                    ? (detailEvidence === "failed" ? "—" : "Pending")
+                                    : mappingProof?.summary?.mapped_count != null
+                                      ? mappingProof.summary.mapped_count
+                                      : mappingProof
+                                        ? (mappingProof.mappings?.length ?? 0)
+                                        : "—"}
                                 </strong>
                               </div>
                               <div className="df2-drawer-fact">
@@ -2024,7 +2032,7 @@ export function JobsPage({ jobs: recentJobs, history: recentHistory, onRefresh, 
                                 },
                               ]}
                             />
-                            {mappingCount === 0 && !mappingProof && (
+                            {detailEvidence === "read" && mappingCount === 0 && !mappingProof && (
                               <EmptyState
                                 compact
                                 icon="connectors"
